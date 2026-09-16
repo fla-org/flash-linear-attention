@@ -7,6 +7,7 @@
 
 """Momentum delta rule backends."""
 
+from fla.ops.momentum_delta_rule.backends.triton import TritonMomentumDeltaRuleBackend
 from fla.ops.momentum_delta_rule.backends.triton_ascend import TritonAscendMomentumDeltaRuleBackend
 
-__all__ = ['TritonAscendMomentumDeltaRuleBackend']
+__all__ = ['TritonAscendMomentumDeltaRuleBackend', 'TritonMomentumDeltaRuleBackend']
