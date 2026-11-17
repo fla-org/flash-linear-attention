@@ -69,6 +69,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     MASK_DMA: tl.constexpr,
     GROUP_SIZE: tl.constexpr = 1,
     G_T_CONTIG: tl.constexpr = True,
+    USE_GRAPH: tl.constexpr = False,
 ):
     T = T.to(tl.int64)
     bt_stride = B.to(tl.int64) * T
@@ -81,60 +82,65 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         i_t = task_id.to(tl.int64) // bh
         i_bh = task_id.to(tl.int64) % bh
         i_b, i_h = i_bh // (HV // GROUP_SIZE), i_bh % (HV // GROUP_SIZE) * GROUP_SIZE
-        if IS_VARLEN:
-            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-            bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-            T = eos - bos
-        else:
-            bos = tl.cast(i_b, tl.int64) * T
-        chunk_start = tl.cast(i_t, tl.int64) * BT
-        o_t = chunk_start + o_i
-        m_t = o_t < T
-        m_A = m_causal & (m_t[:, None] & m_t)
-        if chunk_start + 1 < T:
-            # preserve operand lifetimes on the ungrouped fallback.
-            if GROUP_SIZE == 1:
-                if G_T_CONTIG:
-                    gate_offset = i_h * bt_stride + bos + o_t
-                else:
-                    gate_offset = (bos + o_t) * HV + i_h
-                b_b = mload(beta + gate_offset, m_t, MASK_DMA).to(tl.float32)
-                if USE_G:
-                    b_g = mload(g + gate_offset, m_t, MASK_DMA).to(tl.float32)
-            b_A = tl.zeros([BT, BT], dtype=tl.float32)
-            for i_k in range(tl.cdiv(K, BK)):
-                o_k = i_k * BK + tl.arange(0, BK)
-                m_k = (o_k >= 0) & (o_k < K)
-                m_p_k = m_t[:, None] & m_k[None, :]
-                p_k = k + (bos * H + i_h // (HV // H)) * K + o_t[:, None] * (H * K) + o_k[None, :]
-                b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
-                b_A = tl.dot(b_k, tl.trans(b_k), b_A, allow_tf32=False)
-
-            # only the raw Gram is shared; gates and beta remain value-head specific.
-            for group in range(GROUP_SIZE):
-                head = i_h + group
-                if G_T_CONTIG:
-                    gate_offset = head * bt_stride + bos + o_t
-                else:
-                    gate_offset = (bos + o_t) * HV + head
-                if GROUP_SIZE > 1:
+        is_valid = True
+        if IS_VARLEN and USE_GRAPH:
+            i_n_check = tl.load(chunk_indices + tl.cast(i_t, tl.int64) * 2).to(tl.int32)
+            is_valid = i_n_check >= 0
+        if is_valid:
+            if IS_VARLEN:
+                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+                bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+                T = eos - bos
+            else:
+                bos = tl.cast(i_b, tl.int64) * T
+            chunk_start = tl.cast(i_t, tl.int64) * BT
+            o_t = chunk_start + o_i
+            m_t = o_t < T
+            m_A = m_causal & (m_t[:, None] & m_t)
+            if chunk_start + 1 < T:
+                # preserve operand lifetimes on the ungrouped fallback.
+                if GROUP_SIZE == 1:
+                    if G_T_CONTIG:
+                        gate_offset = i_h * bt_stride + bos + o_t
+                    else:
+                        gate_offset = (bos + o_t) * HV + i_h
                     b_b = mload(beta + gate_offset, m_t, MASK_DMA).to(tl.float32)
-                b_scaled = b_A
-                if USE_G:
-                    if GROUP_SIZE > 1:
+                    if USE_G:
                         b_g = mload(g + gate_offset, m_t, MASK_DMA).to(tl.float32)
-                    # mask first so upper-triangle g_i-g_j cannot overflow to inf.
-                    b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)
-                    b_scaled = b_scaled * exp2(b_g_diff)
-                b_scaled = tl.where(m_A, b_scaled * b_b[:, None], 0)
-                p_A = A + (bos * HV + head) * BT + o_t[:, None] * (BT * HV) + o_i[None, :]
-                mstore(p_A, b_scaled.to(p_A.dtype.element_ty), m_t[:, None], MASK_DMA)
-        elif not IS_VARLEN and chunk_start < T:
-            # dense allocations are fully written, including singleton tail rows.
-            for group in range(GROUP_SIZE):
-                head = i_h + group
-                p_A = A + ((bos + chunk_start) * HV + head) * BT + o_i
-                tl.store(p_A, tl.full([BT], 0, tl.float32).to(A.dtype.element_ty))
+                b_A = tl.zeros([BT, BT], dtype=tl.float32)
+                for i_k in range(tl.cdiv(K, BK)):
+                    o_k = i_k * BK + tl.arange(0, BK)
+                    m_k = (o_k >= 0) & (o_k < K)
+                    m_p_k = m_t[:, None] & m_k[None, :]
+                    p_k = k + (bos * H + i_h // (HV // H)) * K + o_t[:, None] * (H * K) + o_k[None, :]
+                    b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
+                    b_A = tl.dot(b_k, tl.trans(b_k), b_A, allow_tf32=False)
+
+                # only the raw Gram is shared; gates and beta remain value-head specific.
+                for group in range(GROUP_SIZE):
+                    head = i_h + group
+                    if G_T_CONTIG:
+                        gate_offset = head * bt_stride + bos + o_t
+                    else:
+                        gate_offset = (bos + o_t) * HV + head
+                    if GROUP_SIZE > 1:
+                        b_b = mload(beta + gate_offset, m_t, MASK_DMA).to(tl.float32)
+                    b_scaled = b_A
+                    if USE_G:
+                        if GROUP_SIZE > 1:
+                            b_g = mload(g + gate_offset, m_t, MASK_DMA).to(tl.float32)
+                        # mask first so upper-triangle g_i-g_j cannot overflow to inf.
+                        b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)
+                        b_scaled = b_scaled * exp2(b_g_diff)
+                    b_scaled = tl.where(m_A, b_scaled * b_b[:, None], 0)
+                    p_A = A + (bos * HV + head) * BT + o_t[:, None] * (BT * HV) + o_i[None, :]
+                    mstore(p_A, b_scaled.to(p_A.dtype.element_ty), m_t[:, None], MASK_DMA)
+            elif not IS_VARLEN and chunk_start < T:
+                # dense allocations are fully written, including singleton tail rows.
+                for group in range(GROUP_SIZE):
+                    head = i_h + group
+                    p_A = A + ((bos + chunk_start) * HV + head) * BT + o_i
+                    tl.store(p_A, tl.full([BT], 0, tl.float32).to(A.dtype.element_ty))
 
 
 def chunk_scaled_dot_kkt_fwd_verifier(
@@ -230,8 +236,9 @@ def chunk_scaled_dot_kkt_fwd_npu(
         K=K,
         BT=BT,
         BK=BK,
-        MASK_DMA=need_dma_mask(T, BT, K, BK, K, BK, cu_seqlens is not None, cu_seqlens),
+        MASK_DMA=use_graph or need_dma_mask(T, BT, K, BK, K, BK, cu_seqlens is not None, cu_seqlens),
         GROUP_SIZE=group_size,
         G_T_CONTIG=not native_gates,
+        USE_GRAPH=use_graph,
     )
     return A
