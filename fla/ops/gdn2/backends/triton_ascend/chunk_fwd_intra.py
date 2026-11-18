@@ -728,7 +728,8 @@ def chunk_gdn2_fwd_intra_npu(
         ),
     )
     inter_bk = get_inter_bk(K)
-    mask_inter = need_dma_mask(T, BC, K, inter_bk, K, inter_bk, is_varlen, cu_seqlens)
+    # the inter-product grid includes absent sub-blocks in a partial chunk.
+    mask_inter = need_dma_mask(T, BT, K, inter_bk, K, inter_bk, is_varlen, cu_seqlens)
     product_kwargs = dict(
         q=q_intra if use_head_major_intra else q,
         k=k_intra if use_head_major_intra else k,

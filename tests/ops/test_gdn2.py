@@ -7,6 +7,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -23,7 +24,7 @@ from fla.ops.gdn2 import (
 )
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, testing
 
 
 @pytest.mark.parametrize(
@@ -526,12 +527,17 @@ def test_chunk_invalid_args():
             (2, 15, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, True, -2.0, False, False, False, False, torch.float16),
             (1, 63, 2, 64, 64, 1.0, 0.01, 0.0, True, True, False, False, True, -5.0, False, False, False, False, torch.float16),
             (1, 64, 2, 32, 32, 1.0, 1.0, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float32),
+            (1, 64, 8, 64, 64, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
             (1, 65, 2, 48, 32, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.float16),
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
             (1, 65, 2, 32, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
             (2, 100, 3, 64, 64, 1.0, 0.01, 0.5, True, True, False, False, True, -5.0, True, True, False, False, torch.float16),
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
+            (1, 65, 2, 128, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.float16),
+            (1, 64, 2, 256, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.float16),
+            (1, 126, 2, 256, 64, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
+            (1, 129, 1, 256, 256, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.float16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
             (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
@@ -540,6 +546,17 @@ def test_chunk_invalid_args():
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, False, True, True, True, True, -0.01, False, False, True, False, torch.float16),
         ]
+    ] + [
+        pytest.param(
+            1, 129, 2, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.float16,
+            id='dense-state-tail-T129-K128-V128-float16',
+            marks=pytest.mark.skipif(not IS_NPU, reason='Ascend dense state tail regression'),
+        ),
+        pytest.param(
+            1, 65, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16,
+            id='dense-state-tail-T65-K64-V64-bfloat16',
+            marks=pytest.mark.skipif(not IS_NPU, reason='Ascend dense state tail regression'),
+        ),
     ],
 )
 def test_chunk(
@@ -1171,3 +1188,205 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
         } <= set(calls)
+
+
+def _check_chunk_npu_against_reference(B: int, T: int, K: int, V: int, cu_seqlens: list[int] | None = None):
+    if cu_seqlens is None:
+        test_chunk(
+            B=B,
+            T=T,
+            H=2,
+            K=K,
+            V=V,
+            scale=1.0,
+            gate_logit_normalizer=1.0,
+            mask_p=0.0,
+            has_initial_state=True,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=False,
+            safe_gate=False,
+            lower_bound=None,
+            disable_recompute=False,
+            state_v_first=False,
+            has_A_log=False,
+            has_dt_bias=False,
+            dtype=torch.float16,
+        )
+    else:
+        test_chunk_varlen(
+            H=2,
+            K=K,
+            V=V,
+            mask_p=0.0,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=False,
+            safe_gate=False,
+            lower_bound=None,
+            disable_recompute=False,
+            state_v_first=False,
+            cu_seqlens=cu_seqlens,
+            dtype=torch.float16,
+        )
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend dispatch and launch splitting require NPU')
+@pytest.mark.parametrize(
+    ('B', 'T', 'K', 'V', 'varlen'),
+    [
+        pytest.param(2, 257, 48, 32, False, id='dense'),
+        pytest.param(1, 257, 48, 32, True, id='varlen'),
+        pytest.param(1, 65, 64, 24, False, id='V24-wide-k'),
+        pytest.param(1, 64, 32, 48, False, id='V48-full-chunk'),
+        pytest.param(1, 65, 32, 64, False, id='wide-v'),
+    ],
+)
+def test_chunk_npu_launch_splits(B, T, K, V, varlen, monkeypatch):
+    """Check WY launch options alongside the split paths' forward and backward results."""
+    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_wy, chunk_fwd_intra
+    from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
+    from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
+
+    # exercise multiple launches and packed sequence boundaries with a small reference workload.
+    monkeypatch.setattr(chunk_fwd_intra, 'LAUNCH_BLOCK_BUDGET', 4)
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    fwd = backends._function_registries[inspect.unwrap(chunk_gdn2_fwd_intra)]._backends['triton_ascend']
+    bwd = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_wy_dqkg)]._backends['triton_ascend']
+    fwd_spy = Mock(wraps=fwd.implementation)
+    bwd_spy = Mock(wraps=bwd.implementation)
+    monkeypatch.setattr(fwd, 'implementation', fwd_spy)
+    monkeypatch.setattr(bwd, 'implementation', bwd_spy)
+    runs = {}
+    for stage in ('v_part', 'gate_dw', 'gate_part', 'gate_dkgb', 'dA_finalize'):
+        kernel = getattr(chunk_bwd_wy, f'chunk_gdn2_bwd_kernel_wy_{stage}_npu')
+        runs[stage] = Mock(wraps=kernel.run)
+        monkeypatch.setattr(kernel, 'run', runs[stage])
+
+    cu_seqlens = [0, 15, 100, T] if varlen else None
+    _check_chunk_npu_against_reference(B=B, T=T, K=K, V=V, cu_seqlens=cu_seqlens)
+    fwd_spy.assert_called_once()
+    bwd_spy.assert_called_once()
+
+    default = object()
+    slot = 1 if chunk_bwd_wy.get_device_arch().lower().startswith(('ascend950', 'ascend910_95')) else default
+    wide_slot = slot if chunk_bwd_wy.get_bwd_tile(64, block_rows=32) == 64 else default
+    if (K, V) == (64, 24) and slot == 1:
+        split_gate = False
+    else:
+        split_gate = runs['gate_dkgb'].called
+    finalize_options = {(1, default)} if varlen else {(0, slot)}
+    if not varlen and T % 64:
+        finalize_options.add((1, default))
+    v_part_slot = slot if chunk_bwd_wy.get_bwd_tile(V, block_rows=32) >= 64 else default
+    expected = {
+        'v_part': {(None, v_part_slot)},
+        'gate_part': set() if split_gate else {(None, wide_slot if K == 64 else default)},
+        'gate_dkgb': {(None, default)} if split_gate else set(),
+        # gate_dw runs even when the gate epilogue is split.
+        'gate_dw': {(None, default)},
+        'dA_finalize': finalize_options,
+    }
+    for stage, spy in runs.items():
+        options = {
+            (call.kwargs.get('TAIL_MODE'), call.kwargs.get('buf_slot_num_of_veccore', default))
+            for call in spy.call_args_list
+        }
+        assert options == expected[stage], stage
+    gate_dw_bv = {24: 8, 48: 16}.get(V) if slot == 1 else None
+    if gate_dw_bv is not None:
+        assert {call.kwargs['BV'] for call in runs['gate_dw'].call_args_list} == {gate_dw_bv}
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend inter-product launches require NPU')
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'expected_mask'),
+    [
+        pytest.param(None, True, id='dense-tail'),
+        pytest.param([0, 16, 64], True, id='packed-tail'),
+        pytest.param([0, 64, 128], False, id='packed-aligned'),
+    ],
+)
+def test_chunk_npu_inter_product_tail_mask(cu_seqlens, expected_mask, monkeypatch):
+    """Select the inter-product DMA mask from each sequence's chunk boundary."""
+    from fla.ops.gdn2.backends.triton_ascend import chunk_fwd_intra
+
+    launch_inter_kernel = chunk_fwd_intra.launch_inter_kernel
+    saw_inter_product = False
+
+    def check_launch(kernel, *, nt, bh_total, kernel_kwargs):
+        nonlocal saw_inter_product
+        if kernel is chunk_fwd_intra.chunk_gdn2_fwd_kernel_inter_products_npu:
+            assert kernel_kwargs['MASK_DMA'] is expected_mask
+            saw_inter_product = True
+        launch_inter_kernel(kernel, nt=nt, bh_total=bh_total, kernel_kwargs=kernel_kwargs)
+
+    monkeypatch.setattr(chunk_fwd_intra, 'launch_inter_kernel', check_launch)
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    B, T = (2, 80) if cu_seqlens is None else (1, cu_seqlens[-1])
+    _check_chunk_npu_against_reference(B=B, T=T, K=64, V=64, cu_seqlens=cu_seqlens)
+    assert saw_inter_product, 'chunk_gdn2 did not launch the Ascend inter-product kernel'
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend compiler options')
+def test_chunk_npu_compile_options():
+    """Validate launch-option values parsed by the installed Ascend compiler."""
+    # a dataclass field can exist without accepting a launch argument.
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.runtime import driver
+
+    from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_wy import _get_wy_backward_config
+    from fla.ops.gdn2.backends.triton_ascend.chunk_fwd_intra import INTER_COMPILE_KWARGS
+    from fla.utils import ascend_compile_kwargs
+
+    backend = AscendBackend(driver.active.get_current_target())
+    wy_kwargs = ascend_compile_kwargs()
+    wy_kwargs.update(_get_wy_backward_config().single_slot_overrides)
+    for kwargs in (ascend_compile_kwargs(), INTER_COMPILE_KWARGS, wy_kwargs):
+        options = backend.parse_options(kwargs.copy())
+        for name, value in kwargs.items():
+            assert getattr(options, name) == value
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend backward device policy')
+@pytest.mark.parametrize(
+    ('arch', 'is_950'),
+    [
+        ('Ascend950DT_9582', True),
+        ('ascend910_9599', True),
+        ('Ascend910_9382', False),
+    ],
+)
+def test_chunk_npu_backward_device_policy(monkeypatch, arch, is_950):
+    """Keep the 950 compiler workarounds isolated from other Ascend devices."""
+    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_wy
+
+    monkeypatch.setattr(chunk_bwd_wy, 'get_device_arch', lambda: arch)
+    config = chunk_bwd_wy._get_wy_backward_config()
+    assert config.single_slot_overrides == ({'buf_slot_num_of_veccore': 1} if is_950 else {})
+    assert config.gate_dw_tiles == ({24: 8, 48: 16} if is_950 else {})
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend state recurrence policy')
+@pytest.mark.parametrize(
+    ('arch', 'K', 'V', 'BT', 'capacity_kib', 'has_key_gate', 'expected'),
+    [
+        pytest.param('Ascend950DT_9582', 256, 256, 64, 248, True, None, id='950-wide-fallback'),
+        pytest.param('Ascend950DT_9582', 128, 128, 64, 248, True, (128, 16), id='950-medium-tail'),
+        pytest.param('Ascend950DT_9582', 128, 48, 64, 248, True, None, id='950-legacy-masked-tail'),
+        pytest.param('Ascend950DT_9582', 64, 64, 64, 64, True, None, id='950-unknown-ub-fallback'),
+        pytest.param('Ascend950DT_9582', 64, 64, 32, 248, True, None, id='950-other-chunk-size'),
+        pytest.param('Ascend950DT_9582', 64, 64, 64, 248, True, (64, 32), id='950-small-tail'),
+        pytest.param('Ascend950DT_9582', 64, 64, 64, 248, False, (64, 64), id='950-ungated-unchanged'),
+        pytest.param('Ascend910_9382', 128, 64, 64, 192, True, (128, 64), id='a3-unchanged'),
+    ],
+)
+def test_chunk_npu_state_tail_policy(arch, K, V, BT, capacity_kib, has_key_gate, expected, monkeypatch):
+    from fla.ops.common.backends.triton_ascend import chunk_delta_h
+    from fla.utils import ascend_ub_manager
+
+    monkeypatch.setattr(chunk_delta_h, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(capacity_kib * 1024 * 8))
+    gk = Mock(spec=torch.Tensor) if has_key_gate else None
+    assert chunk_delta_h._select_dense_single_slab_tail_tiles(
+        K, V, BT=BT, state_v_first=False, g=None, gk=gk, cu_seqlens=None,
+    ) == expected
