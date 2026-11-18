@@ -23,7 +23,7 @@ from fla.ops.gdn2 import (
 )
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
 
 
 @pytest.mark.parametrize(
@@ -489,6 +489,29 @@ def test_chunk_invalid_args():
         chunk_gdn2(q=q, k=q, v=v, g=g, b=b, w=w, disable_recompute=True, return_intermediate_states=True)
 
 
+@pytest.fixture
+def npu_inter_product_mask(request, monkeypatch):
+    expected = request.param
+    if expected is None or not IS_NPU:
+        yield
+        return
+
+    from fla.ops.gdn2.backends.triton_ascend import chunk_fwd_intra
+
+    launch_inter_kernel = chunk_fwd_intra.launch_inter_kernel
+    masks = []
+
+    def record_launch(kernel, *, nt, bh_total, kernel_kwargs):
+        if kernel is chunk_fwd_intra.chunk_gdn2_fwd_kernel_inter_products_npu:
+            masks.append(kernel_kwargs['MASK_DMA'])
+        launch_inter_kernel(kernel, nt=nt, bh_total=bh_total, kernel_kwargs=kernel_kwargs)
+
+    monkeypatch.setattr(chunk_fwd_intra, 'launch_inter_kernel', record_launch)
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    yield
+    assert masks and all(mask is expected for mask in masks), f'expected MASK_DMA={expected}, got {masks}'
+
+
 @pytest.mark.parametrize(
     (
         'B',
@@ -510,10 +533,12 @@ def test_chunk_invalid_args():
         'has_A_log',
         'has_dt_bias',
         'dtype',
+        'npu_inter_product_mask',
     ),
     [
         pytest.param(
             *test,
+            None,
             id=(
                 'B{}-T{}-H{}-K{}-V{}-scale{}-gate_logit_normalizer{}-mask_p{}-has_initial_state{}'
                 '-output_final_state{}-use_qk_l2norm{}-use_gate{}-safe_gate{}-lower_bound{}'
@@ -540,7 +565,20 @@ def test_chunk_invalid_args():
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, False, True, True, True, True, -0.01, False, False, True, False, torch.float16),
         ]
+    ] + [
+        pytest.param(
+            *shape, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.float16, mask,
+            id=case_id,
+            marks=pytest.mark.skipif(not supported, reason=f'Ascend {reason}'),
+        )
+        for shape, case_id, supported, reason, mask in [
+            ((2, 80, 2, 64, 64), 'dense-inter-product-tail', IS_NPU, 'inter-product tail regression', True),
+            ((1, 129, 2, 128, 128), 'dense-state-tail-T129-K128-V128-float16', is_ascend_950, '950 state tail retiling', None),
+            ((1, 129, 1, 256, 256), 'dense-state-tail-T129-K256-V256-float16', is_ascend_950, '950 state tail fallback', None),
+            ((1, 65, 2, 64, 24), 'wy-v24-wide-k', is_ascend_950, '950 WY backward regression', None),
+        ]
     ],
+    indirect=['npu_inter_product_mask'],
 )
 def test_chunk(
     B: int,
@@ -562,6 +600,7 @@ def test_chunk(
     has_A_log: bool,
     has_dt_bias: bool,
     dtype: torch.dtype,
+    npu_inter_product_mask,
 ):
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
@@ -812,10 +851,12 @@ def test_chunk_causality(
         'state_v_first',
         'cu_seqlens',
         'dtype',
+        'npu_inter_product_mask',
     ),
     [
         pytest.param(
             *test,
+            {(0, 16, 64): True, (0, 64, 128): False}.get(tuple(test[-2])),
             id=(
                 'H{}-K{}-V{}-mask_p{}-use_qk_l2norm{}-use_gate{}-safe_gate{}-lower_bound{}'
                 '-disable_recompute{}-state_v_first{}-cu_seqlens{}-{}'
@@ -837,6 +878,7 @@ def test_chunk_causality(
             (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
         ]
     ],
+    indirect=['npu_inter_product_mask'],
 )
 @pytest.mark.smoke
 def test_chunk_varlen(
@@ -852,6 +894,7 @@ def test_chunk_varlen(
     state_v_first: bool,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    npu_inter_product_mask,
 ):
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')

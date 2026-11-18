@@ -1075,11 +1075,37 @@ def _dense_chunk_store(base, row_base, lanes, cols, values, T, STRIDE: tl.conste
         tl.store((base + row_base * STRIDE) + lanes * STRIDE + cols, values)
 
 
-def _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens):
+def _select_dense_single_slab_tail_tiles(
+    K: int,
+    V: int,
+    BT: int,
+    *,
+    state_v_first: bool,
+    g: torch.Tensor | None,
+    gk: torch.Tensor | None,
+    cu_seqlens: torch.LongTensor | None,
+) -> tuple[int, int] | None:
     if cu_seqlens is not None or state_v_first or g is not None:
-        return False
+        return None
+
+    # retile only inputs already eligible for the ragged single-slab kernel.
     BK, BV = _select_fwd_h_tiles(K, V, False)
-    return K == BK and V % BV == 0
+    if K != BK or V % BV != 0:
+        return None
+
+    if gk is None or not is_ascend_950 or BT != _FWD_H_BT:
+        return BK, BV
+
+    # The analytical footprint misses temporaries introduced by masked DMA and gate
+    # scaling. Use the conservative masked budget and allow a second FP32 state tile.
+    cap = get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
+    for BV in (256, 128, 64, 32, 16):
+        if BV > V or V % BV:
+            continue
+        peak = _fwd_h_peak_bytes(K, BV, 1, BT) + 4 * K * (BV + 1)
+        if peak <= cap:
+            return K, BV
+    return None
 
 
 @triton.heuristics(
@@ -1295,8 +1321,13 @@ def chunk_gated_delta_rule_fwd_h_npu(
 
     # blockdim64 keeps T/K/V masks (and inline exp2 when T % BT != 0).
     masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
-    dense_tail = T % BT != 0 and _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens)
-    BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked and not dense_tail)
+    tail_tiles = None
+    if T % BT != 0:
+        tail_tiles = _select_dense_single_slab_tail_tiles(
+            K, V, BT, state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
+        )
+    dense_tail = tail_tiles is not None
+    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
