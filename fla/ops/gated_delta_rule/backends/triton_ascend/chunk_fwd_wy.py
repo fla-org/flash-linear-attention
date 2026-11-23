@@ -353,7 +353,9 @@ def chunk_gated_delta_rule_fwd_wy_npu(
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, HV, K)
-    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None:
+    # On 950, strided gates can overflow UB with BF16 inputs when both tiles are 128 wide.
+    wide_bf16 = g is not None and k.dtype == torch.bfloat16 and BK == BV == MAX_TILE_FWD
+    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None and not wide_bf16:
         # Short sequences do not amortize separate gate and beta transposes.
         beta_t_contig, g_t_contig = False, False
     else:
