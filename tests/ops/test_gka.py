@@ -523,3 +523,104 @@ def test_chunk_small_head_dim_backward_raises(K: int, V: int, dtype: torch.dtype
         o.float().sum().backward(retain_graph=True)
     with pytest.raises(RuntimeError, match='not supported for K='):
         h_kv.sum().backward()
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'shift'),
+    [
+        pytest.param(torch.bfloat16, 1.0, id='bf16-accumulation'),
+        pytest.param(torch.float16, 4.5, id='fp16-overflow'),
+    ],
+)
+def test_chunk_solve_fwd_fp32_fro_reduction(dtype: torch.dtype, shift: float):
+    """`tl.sum(b_h * b_h)` in `chunk_gka_solve_fwd` must reduce in fp32 to avoid fp16 overflow and bf16 drift."""
+    from fla.ops.gka.chunk_solve_fwd import chunk_gka_solve_fwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 128
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    h = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.5 + shift).to(dtype)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+
+    x, fro = chunk_gka_solve_fwd(q, k, h, gk=gk)
+    fro_ref = torch.sqrt((h.double() * h.double()).sum(dim=(-2, -1))).expand(B, T, H).float()
+
+    assert torch.isfinite(fro).all(), 'fro contains non-finite values'
+    assert torch.isfinite(x).all(), 'x contains non-finite values'
+    assert_close('fro', fro_ref, fro, 1e-4)
+
+
+@pytest.mark.parametrize('K', [64, 128])
+def test_chunk_fwd_fp16_large_state_matches_recurrent(K: int):
+    """Unnormalized fp16 keys accumulate large `H` states where fp16 `||H||_F^2` would overflow."""
+    torch.manual_seed(42)
+    B, T, H = 1, 256, 2
+    q = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    k = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    v = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    g = torch.full((B, T, H), -0.01, dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        tri, _ = chunk_gka(q=q, k=k, v=v, g=g)
+        ref, _ = fused_recurrent_gka(q=q, k=k, v=v, g=g)
+
+    assert torch.isfinite(tri).all(), 'chunk_gka output contains non-finite values'
+    assert_close('o', ref.float(), tri.float(), 0.02)
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'shift'),
+    [
+        pytest.param(torch.bfloat16, 0.5, id='bf16-accumulation'),
+        pytest.param(torch.float16, 5.0, id='fp16-overflow'),
+    ],
+)
+def test_chunk_solve_bwd_fp32_dh_h_reduction(dtype: torch.dtype, shift: float):
+    """`tl.sum(b_dh * b_h)` in `chunk_gka_solve_bwd` must reduce in fp32."""
+    from fla.ops.gka.chunk_solve_bwd import chunk_gka_solve_bwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 64
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    x = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    dq = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    fro = torch.ones(B, T, H, dtype=torch.float32, device=device)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+    h = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + shift).to(dtype)
+    dh = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + shift).to(dtype)
+
+    _, dg, _ = chunk_gka_solve_bwd(k, x, dq, h, dh, fro, gk=gk)
+    dg_last_ref = -(h.double() * dh.double()).sum(dim=(-2, -1))[:, 0, :].float()
+
+    assert torch.isfinite(dg).all(), 'dg contains non-finite values'
+    assert_close('dg_last', dg_last_ref, dg[:, -1, :], 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'scale'),
+    [
+        pytest.param(torch.bfloat16, 1.0, id='bf16-accumulation'),
+        pytest.param(torch.float16, 30.0, id='fp16-overflow'),
+    ],
+)
+def test_chunk_solve_bwd_fp32_dq_x_reduction(dtype: torch.dtype, scale: float):
+    """`tl.sum(b_dq * b_x, axis=1)` in `chunk_gka_solve_bwd` must reduce in fp32."""
+    from fla.ops.gka.chunk_solve_bwd import chunk_gka_solve_bwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 128
+    ridge_ratio = 0.02
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    x = (torch.randn(B, T, H, K, dtype=torch.float32, device=device) * 0.1 + scale).to(dtype)
+    dq = (torch.randn(B, T, H, K, dtype=torch.float32, device=device) * 0.1 + scale).to(dtype)
+    h = torch.zeros(B, 1, H, K, K, dtype=dtype, device=device)
+    dh = torch.zeros(B, 1, H, K, K, dtype=dtype, device=device)
+    fro = torch.ones(B, T, H, dtype=torch.float32, device=device)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+
+    _, dg, _ = chunk_gka_solve_bwd(k, x, dq, h, dh, fro, gk=gk, ridge_ratio=ridge_ratio)
+    dg_ref = -(ridge_ratio * (dq.double() * x.double()).sum(dim=-1)).float()
+
+    assert torch.isfinite(dg).all(), 'dg contains non-finite values'
+    assert_close('dg', dg_ref, dg, 1e-4)
