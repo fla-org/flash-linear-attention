@@ -582,11 +582,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
-        b_dv = b_dv.to(w.dtype.element_ty)
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_dv = b_dv.to(b_w.dtype)
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_g_exp[None, :]
