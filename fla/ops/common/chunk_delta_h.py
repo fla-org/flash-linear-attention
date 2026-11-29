@@ -582,9 +582,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
-        # keep out-of-place when USE_G and K <= 128 to avoid mixed TF32/BF16 accumulator layout overhead at BV=32.
-        if not STATE_V_FIRST and (not USE_G or K > 128):
-            b_dv_neg = (-b_dv).to(w.dtype.element_ty)
+        b_dv = b_dv.to(w.dtype.element_ty)
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
@@ -598,12 +596,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dh1 *= exp2(b_gk_last1[:, None])
         if STATE_V_FIRST:
-            b_dh1 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
-        elif not USE_G or K > 128:
-            b_dh1 = tl.dot(b_w, b_dv_neg, b_dh1)
-            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale
+            b_dh1 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
+        elif K > 128:
+            b_dh1 = tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh1)
         else:
-            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv)
         if K > 64:
             p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
@@ -618,12 +615,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh2 *= exp2(b_gk_last2[:, None])
             if STATE_V_FIRST:
-                b_dh2 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
-            elif not USE_G or K > 128:
-                b_dh2 = tl.dot(b_w, b_dv_neg, b_dh2)
-                b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale
+                b_dh2 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
+            elif K > 128:
+                b_dh2 = tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh2)
             else:
-                b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv)
         if K > 128:
             p_q = q + o_k3[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k3[:, None] + o_t[None, :] * (HV*K)
@@ -638,10 +634,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh3 *= exp2(b_gk_last3[:, None])
             if STATE_V_FIRST:
-                b_dh3 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+                b_dh3 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
             else:
-                b_dh3 = tl.dot(b_w, b_dv_neg, b_dh3)
-                b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale
+                b_dh3 = tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh3)
         if K > 192:
             p_q = q + o_k4[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k4[:, None] + o_t[None, :] * (HV*K)
@@ -656,10 +651,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh4 *= exp2(b_gk_last4[:, None])
             if STATE_V_FIRST:
-                b_dh4 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+                b_dh4 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
             else:
-                b_dh4 = tl.dot(b_w, b_dv_neg, b_dh4)
-                b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale
+                b_dh4 = tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh4)
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
