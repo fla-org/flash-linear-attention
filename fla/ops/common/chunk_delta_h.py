@@ -359,11 +359,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 @fla_cache_autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [1])
+        for num_warps in [2, 4, 8]
+        for num_stages in ([2, 3] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'BV', 'USE_G', 'STATE_V_FIRST'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -582,10 +582,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
-        p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
-        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_dv = b_dv.to(b_w.dtype)
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_g_exp[None, :]
@@ -595,9 +596,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             else:
                 b_dh1 *= exp2(b_gk_last1[:, None])
         if STATE_V_FIRST:
-            b_dh1 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+            b_dh1 += tl.trans(tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
+        elif K > 128:
+            b_dh1 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh1)
         else:
-            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+            b_dh1 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv)
         if K > 64:
             p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
@@ -612,9 +615,11 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh2 *= exp2(b_gk_last2[:, None])
             if STATE_V_FIRST:
-                b_dh2 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+                b_dh2 += tl.trans(tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
+            elif K > 128:
+                b_dh2 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh2)
             else:
-                b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh2 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv)
         if K > 128:
             p_q = q + o_k3[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k3[:, None] + o_t[None, :] * (HV*K)
@@ -629,9 +634,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh3 *= exp2(b_gk_last3[:, None])
             if STATE_V_FIRST:
-                b_dh3 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+                b_dh3 += tl.trans(tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
             else:
-                b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh3 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh3)
         if K > 192:
             p_q = q + o_k4[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k4[:, None] + o_t[None, :] * (HV*K)
@@ -646,9 +651,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 else:
                     b_dh4 *= exp2(b_gk_last4[:, None])
             if STATE_V_FIRST:
-                b_dh4 += tl.trans(tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype)))
+                b_dh4 += tl.trans(tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv))
             else:
-                b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh4 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, -b_dv, b_dh4)
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
