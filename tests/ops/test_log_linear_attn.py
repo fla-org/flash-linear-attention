@@ -178,6 +178,7 @@ def test_chunk_bwd(
             (1, 4, 64, [0, 256, 500, 1000], torch.float32, None),
             (1, 4, 128, [0, 15, 100, 300, 1200, 2000], torch.float32, None),
             (2, 4, 64, [0, 15, 85, 215], torch.float32, None),
+            (2, 4, 64, [0, 1, 65, 68, 327], torch.float32, None),
             (4, 4, 64, [0, 15, 85, 215], torch.float32, 0.37),
         ]
     ],
