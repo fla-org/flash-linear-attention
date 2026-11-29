@@ -524,7 +524,6 @@ def chunk_kda_bwd_kernel_intra(
     p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
     b_q = tl.load(p_q, mask=m_ck, other=0.0)
     b_k = tl.load(p_k, mask=m_ck, other=0.0)
-    b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
     # match the forward anchor so shared query/key diagonal gate factors cancel
     if SAFE_GATE:
         if USE_GATHER:
@@ -551,7 +550,7 @@ def chunk_kda_bwd_kernel_intra(
 
         b_q_exp_diag = b_q * b_gq_diag
         b_kb_exp_diag = b_k * b_b[:, None] * b_gq_diag
-        b_dkt += (
+        b_dkt_diag = (
             tl.dot(tl.trans(b_dAqk_diag), b_q_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
             + tl.dot(tl.trans(b_dAkk_diag), b_kb_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
         ) * b_gk_diag
@@ -585,11 +584,12 @@ def chunk_kda_bwd_kernel_intra(
     tl.store(p_dq2, b_dq2.to(p_dq2.dtype.element_ty), mask=m_ck)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
 
+    b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
+
     NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
         # [1, BK]
         b_gn = tl.load(g + (min(i_ti + BC, T) - 1) * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
-        b_dkt_off = tl.zeros([BC, BK], dtype=tl.float32)
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
             m_j = o_j < T
@@ -617,10 +617,12 @@ def chunk_kda_bwd_kernel_intra(
             b_kbg = b_kb * tl.where(m_j[:, None], b_gkn, 0)
             # [BC, BK]
             # (SY 09/17) important to not use bf16 here to have a good precision.
-            b_dkt_off = tl.dot(b_dAqk, b_qg, b_dkt_off)
-            b_dkt_off = tl.dot(b_dAkk, b_kbg, b_dkt_off)
-        b_dkt += b_dkt_off * exp2(b_gn - b_g)
-    if not SAFE_GATE:
+            b_dkt = tl.dot(b_dAqk, b_qg, b_dkt)
+            b_dkt = tl.dot(b_dAkk, b_kbg, b_dkt)
+        b_dkt *= exp2(b_gn - b_g)
+    if SAFE_GATE:
+        b_dkt += b_dkt_diag
+    else:
         o_dA = i_ti * HV*BT + i_i * BC + o_i
         p_qj = q + i_ti * H*K + o_k
         p_kj = k + i_ti * H*K + o_k
