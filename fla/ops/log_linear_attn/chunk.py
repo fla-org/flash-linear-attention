@@ -632,7 +632,7 @@ def copy_last_chunk_kernel(
     restore_value=["dh", "dg_last"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_dhg(
     do,
     q,
@@ -651,7 +651,7 @@ def chunkwise_bwd_kernel_dhg(
     L: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
 ):
@@ -727,7 +727,7 @@ def chunkwise_bwd_kernel_dhg(
     restore_value=["dq", "dg"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_hdqgl(
     do,
     q,
@@ -748,7 +748,7 @@ def chunkwise_bwd_kernel_hdqgl(
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NUM_INTERVALS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
