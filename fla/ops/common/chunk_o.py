@@ -309,8 +309,7 @@ def chunk_bwd_kernel_dqkwg(
 
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
-        # Keep the row/column cancellation in one fp32 matrix before the
-        # separate Q/K dot products round independently.
+        # share the fp32 QK terms before the separate Q and K gradient dots round independently
         b_ds2 = b_ds * tl.dot(b_q, tl.trans(b_k))
         b_dg += tl.sum(b_ds2, axis=1) - tl.sum(b_ds2, axis=0)
         b_ds = b_ds.to(b_k.dtype)

@@ -134,13 +134,13 @@ def chunk_gka_bwd_kernel_dk_intra(
             b_dg -= b_dgl
             b_dg_last = tl.sum(b_dgl)
         if PART != 1:
-            b_dg_last += tl.sum(b_dh * b_h) * exp2(b_g_last)
+            b_dg_last += tl.sum(b_dh.to(tl.float32) * b_h.to(tl.float32)) * exp2(b_g_last)
         b_dg = tl.where(tl.arange(0, BT) == i_last, b_dg + b_dg_last, b_dg)
 
     # path through lamb_t = ridge_ratio * ||H_t||_F
     if PART != 1:
         b_fro = tl.load(fro + o_t * H, mask=m_t, other=1.)
-        b_tmp = ridge_ratio * tl.sum(b_dq * b_x, axis=1)
+        b_tmp = ridge_ratio * tl.sum(b_dq.to(tl.float32) * b_x.to(tl.float32), axis=1)
         if USE_GK:
             b_dg += b_tmp * b_fro
         b_w = tl.where(m_t, 2 * b_tmp / b_fro, 0.)
