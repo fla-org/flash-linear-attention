@@ -366,7 +366,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T', 'scale'])
+@triton.jit(do_not_specialize=['scale', 'T'])
 def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     q,
     k,
@@ -583,10 +583,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
         b_dv = b_dv.to(w.dtype.element_ty)
-        p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
-        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_g_exp[None, :]
