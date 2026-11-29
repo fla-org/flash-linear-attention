@@ -366,7 +366,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['scale', 'T'])
+@triton.jit(do_not_specialize=['T'])
 def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     q,
     k,
@@ -815,7 +815,7 @@ def chunk_gated_delta_rule_bwd_dhu(
         dv2=dv2,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
-        scale=float(scale) if scale is not None else scale,
+        scale=scale,
         T=T,
         H=H,
         HV=HV,
