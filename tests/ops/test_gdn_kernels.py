@@ -1390,6 +1390,9 @@ def chunk_gated_delta_rule_bwd_dhu_ref(
             (2, 128, 2, 2, 64, True, False, torch.bfloat16),
             (1, 128, 2, 2, 96, True, True, torch.bfloat16),
             (1, 128, 2, 2, 100, True, False, torch.float16),
+            # fp32 keys wider than 128 need a config that fits Ampere's shared memory
+            (1, 128, 2, 2, 192, True, True, torch.float32),
+            (1, 128, 2, 2, 256, True, True, torch.float32),
         ]
     ],
 )

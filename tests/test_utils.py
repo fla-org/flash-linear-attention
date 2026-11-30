@@ -5,12 +5,14 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import ctypes
 import warnings
 
 import pytest
 import torch
 
 from fla import utils
+from fla.utils.env import CU_LIMIT_STACK_SIZE, cuda_driver, cuda_stack_limit
 
 
 def test_assert_close_accepts_close_tensors_and_rejects_mismatch():
@@ -96,6 +98,31 @@ def test_deprecate_kwarg_can_raise_when_both_names_are_set():
 
     with pytest.raises(ValueError, match='Both `old_value` and `new_value`'):
         fn(old_value=1, new_value=2)
+
+
+@pytest.mark.skipif(not utils.IS_NVIDIA, reason='The stack limit belongs to a CUDA context')
+def test_restore_cuda_stack_gives_back_what_a_candidate_grew():
+    """A candidate that spills makes the driver grow every thread's stack; its benchmark must not leave it grown."""
+    torch.zeros(1, device=utils.device)
+    limit, grown = cuda_stack_limit(), []
+
+    def candidate():
+        # what launching a kernel whose frame exceeds the limit makes the driver do
+        cuda_driver().cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ctypes.c_size_t(limit + 1024))
+        grown.append(cuda_stack_limit())
+
+    utils.restore_cuda_stack()(candidate, quantiles=None)
+
+    assert grown and min(grown) == limit + 1024
+    assert cuda_stack_limit() == limit
+
+
+def test_restore_cuda_stack_leaves_other_backends_alone(monkeypatch):
+    monkeypatch.setattr('fla.utils.env.cuda_driver', lambda: None)
+    do_bench = object()
+
+    assert utils.restore_cuda_stack(do_bench) is do_bench
+    assert utils.restore_cuda_stack() is None
 
 
 def test_public_utils_are_reexported():
