@@ -696,6 +696,7 @@ def fused_recurrent(
 
 
 @register(fused_recurrent_simple_gla, backend=TritonAscendBackend, verifier=simple_gla_verifier)
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_simple_gla_npu(
     q: torch.Tensor,
     k: torch.Tensor,

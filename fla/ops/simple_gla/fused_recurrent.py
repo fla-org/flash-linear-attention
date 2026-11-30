@@ -11,9 +11,11 @@ import torch
 
 from fla.backends import dispatch
 from fla.ops.common.fused_recurrent import fused_recurrent, fused_recurrent_fwd
+from fla.utils import input_guard
 
 
 @dispatch
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_simple_gla(
     q: torch.Tensor,
     k: torch.Tensor,
