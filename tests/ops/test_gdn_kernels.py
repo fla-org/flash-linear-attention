@@ -18,9 +18,10 @@ import torch.nn.functional as F
 
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
+from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_chunk_cumsum, gdn_gate_fwd
+from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_fwd
 from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
@@ -45,11 +46,11 @@ def _make_gate(B: int, T: int, HV: int, chunk_size: int = 64) -> torch.Tensor:
     """Build a realistic GDN log-space chunk-cumsum gate (monotonically
     decreasing within each chunk, reset at chunk boundaries), matching what the
     real GDN op feeds into the chunk kernels. Generated via the already-tested
-    `gdn_gate_chunk_cumsum` so the values are faithful to the kernel's contract.
+    `chunk_gate_cumsum_fwd` so the values are faithful to the kernel's contract.
     """
     raw = torch.randn(B, T, HV, device=device)
     A_log = torch.randn(HV, device=device)
-    g = gdn_gate_chunk_cumsum(raw, A_log, chunk_size=chunk_size, scale=1.0 / 0.6931471805599453)
+    g = chunk_gate_cumsum_fwd(g=raw, A_log=A_log, chunk_size=chunk_size, scale=1.0 / 0.6931471805599453)
     return g.float()
 
 
@@ -309,7 +310,7 @@ def gdn_gate_chunk_cumsum_ref(
     scale: float | None = None,
     dt_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Torch baseline for `gdn_gate_chunk_cumsum_scalar_kernel` (forward, REVERSE=False).
+    """Torch baseline for 3D `chunk_gate_cumsum_fwd` (forward, REVERSE=False).
 
     Computes the per-chunk cumulative sum of the gate activation.
     """
@@ -375,12 +376,12 @@ def test_gdn_gate_chunk_cumsum(
     scale = 1.442695041 if use_scale else None  # RCP_LN2
 
     ref = gdn_gate_chunk_cumsum_ref(g, A_log, chunk_size, scale, dt_bias).to(dtype)
-    tri = gdn_gate_chunk_cumsum(
+    tri = chunk_gate_cumsum_fwd(
         g=g,
         A_log=A_log,
+        dt_bias=dt_bias,
         chunk_size=chunk_size,
         scale=scale,
-        dt_bias=dt_bias,
         output_dtype=dtype,
     )
 
