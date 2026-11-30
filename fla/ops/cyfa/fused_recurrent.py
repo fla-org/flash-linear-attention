@@ -657,7 +657,7 @@ def _fused_recurrent_cyfa_decode_fwd(
     q_norm_eps: float,
     k_norm_eps: float,
     initial_state: CyFAState | None,
-    output_final_state: bool,
+    output_final_state: bool = False,
     inplace_final_state: bool = False,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, CyFAState | None]:
@@ -786,7 +786,7 @@ def _fused_recurrent_cyfa_fwd(
     q_norm_eps: float,
     k_norm_eps: float,
     initial_state: CyFAState | None,
-    output_final_state: bool,
+    output_final_state: bool = False,
     inplace_final_state: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     out: torch.Tensor | None = None,

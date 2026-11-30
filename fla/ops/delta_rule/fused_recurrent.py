@@ -264,7 +264,7 @@ def fused_recurrent_delta_rule_fwd(
     beta: torch.Tensor,
     scale: float,
     initial_state: torch.Tensor,
-    output_final_state: bool,
+    output_final_state: bool = False,
     inplace_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     out: torch.Tensor | None = None,
