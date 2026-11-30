@@ -117,47 +117,6 @@ def fused_beta_sigmoid(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     return BetaSigmoidFunction.apply(x, scale)
 
 
-@triton.jit
-def _gate_fwd(
-    b_g,
-    b_A,
-    lower_bound,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    if not USE_LOWER_BOUND:
-        return -b_A * softplus(b_g)
-    return lower_bound * tl.sigmoid(b_A * b_g)
-
-
-@triton.jit
-def _gate_bwd(
-    b_g,
-    b_dyg,
-    b_A,
-    lower_bound,
-    HAS_A: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    if not USE_LOWER_BOUND:
-        b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
-        if HAS_A:
-            b_dA = b_dyg * (-b_A * softplus(b_g))
-        else:
-            b_dA = 0.0
-    else:
-        b_inner = b_A * b_g
-        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
-        b_r = tl.exp(-tl.abs(b_inner))
-        b_inv = 1.0 / (1.0 + b_r)
-        b_dsig = b_r * (b_inv * b_inv)
-        b_dg = b_dyg * (lower_bound * b_dsig) * b_A
-        if HAS_A:
-            b_dA = b_dg * b_g
-        else:
-            b_dA = 0.0
-    return b_dg, b_dA
-
-
 @triton.heuristics({
     'HAS_A': lambda args: args['A_log'] is not None,
     'HAS_BIAS': lambda args: args['dt_bias'] is not None,
@@ -220,8 +179,14 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
     if HAS_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    b_A = exp(tl.load(A_log + i_h).to(tl.float32)) if HAS_A else 1.0
-    b_gate = _gate_fwd(b_g, b_A, lower_bound, USE_LOWER_BOUND)
+    if HAS_A:
+        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
+    else:
+        b_A = 1.0
+    if not USE_LOWER_BOUND:
+        b_gate = -b_A * softplus(b_g)
+    else:
+        b_gate = lower_bound * tl.sigmoid(b_A * b_g)
     if REVERSE:
         b_gate = tl.where(m_t, b_gate, 0.0)
 
@@ -297,8 +262,14 @@ def chunk_gate_cumsum_fwd_vector_kernel(
     if HAS_BIAS:
         b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    b_A = exp(tl.load(A_log + i_h).to(tl.float32)) if HAS_A else 1.0
-    b_gate = _gate_fwd(b_g, b_A, lower_bound, USE_LOWER_BOUND)
+    if HAS_A:
+        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
+    else:
+        b_A = 1.0
+    if not USE_LOWER_BOUND:
+        b_gate = -b_A * softplus(b_g)
+    else:
+        b_gate = lower_bound * tl.sigmoid(b_A * b_g)
     if REVERSE:
         b_gate = tl.where(m_s, b_gate, 0.0)
 
@@ -385,12 +356,27 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
     if HAS_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    b_A = exp(tl.load(A_log + i_h).to(tl.float32)) if HAS_A else 1.0
-    b_dg, b_dA = _gate_bwd(b_g, b_dyg, b_A, lower_bound, HAS_A, USE_LOWER_BOUND)
+    if HAS_A:
+        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
+    else:
+        b_A = 1.0
+    if not USE_LOWER_BOUND:
+        b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
+        if HAS_A:
+            b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)), 0)
+    else:
+        b_inner = b_A * b_g
+        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
+        b_r = tl.exp(-tl.abs(b_inner))
+        b_inv = 1.0 / (1.0 + b_r)
+        b_dsig = b_r * (b_inv * b_inv)
+        b_dg = b_dyg * (lower_bound * b_dsig) * b_A
+        if HAS_A:
+            b_dA = tl.sum(b_dg * b_g, 0)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
     if HAS_A:
-        tl.store(dA + i_tg * H + i_h, tl.sum(b_dA, 0))
+        tl.store(dA + i_tg * H + i_h, b_dA)
     if HAS_BIAS:
         tl.store(dbias + i_tg * H + i_h, tl.sum(b_dg, 0))
 
@@ -476,214 +462,29 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     if HAS_BIAS:
         b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    b_A = exp(tl.load(A_log + i_h).to(tl.float32)) if HAS_A else 1.0
-    b_dg, b_dA = _gate_bwd(b_g, b_dyg, b_A, lower_bound, HAS_A, USE_LOWER_BOUND)
+    if HAS_A:
+        b_A = exp(tl.load(A_log + i_h).to(tl.float32))
+    else:
+        b_A = 1.0
+    if not USE_LOWER_BOUND:
+        b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
+        if HAS_A:
+            b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)))
+    else:
+        b_inner = b_A * b_g
+        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
+        b_r = tl.exp(-tl.abs(b_inner))
+        b_inv = 1.0 / (1.0 + b_r)
+        b_dsig = b_r * (b_inv * b_inv)
+        b_dg = b_dyg * (lower_bound * b_dsig) * b_A
+        if HAS_A:
+            b_dA = tl.sum(b_dg * b_g)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_s)
     if HAS_A:
-        tl.store(dA + (i_tg * tl.cdiv(S, BS) + i_s) * H + i_h, tl.sum(b_dA))
+        tl.store(dA + (i_tg * tl.cdiv(S, BS) + i_s) * H + i_h, b_dA)
     if HAS_BIAS:
         tl.store(dbias + (i_tg * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=o_s < S)
-
-
-def chunk_gate_cumsum_fwd_scalar(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    chunk_size: int = 64,
-    scale: float | None = None,
-    lower_bound: float | None = None,
-    reverse: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-    use_graph: bool = False,
-) -> torch.Tensor:
-    B, T, H = g.shape
-    BT = chunk_size
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    o = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    if NT == 0:
-        return o
-
-    grid = (B * H * NT,)
-    chunk_gate_cumsum_fwd_scalar_kernel[grid](
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=o,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        B=B,
-        H=H,
-        BT=BT,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-    )
-    return o
-
-
-def chunk_gate_cumsum_fwd_vector(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    chunk_size: int = 64,
-    scale: float | None = None,
-    lower_bound: float | None = None,
-    reverse: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-    use_graph: bool = False,
-) -> torch.Tensor:
-    B, T, H, S = g.shape
-    BT = chunk_size
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    o = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    if NT == 0:
-        return o
-
-    def grid(meta):
-        return (triton.cdiv(meta['S'], meta['BS']) * B * H * NT,)
-
-    chunk_gate_cumsum_fwd_vector_kernel[grid](
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=o,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        B=B,
-        H=H,
-        S=S,
-        BT=BT,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-    )
-    return o
-
-
-def chunk_gate_cumsum_bwd_scalar(
-    dg: torch.Tensor,
-    g: torch.Tensor,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    chunk_size: int = 64,
-    scale: float | None = None,
-    lower_bound: float | None = None,
-    reverse: bool = True,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = None,
-    use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    B, T, H = dg.shape
-    BT = chunk_size
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    dg_out = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    if NT == 0:
-        dA = torch.zeros_like(A_log) if A_log is not None else None
-        dbias = torch.zeros_like(dt_bias) if dt_bias is not None else None
-        return dg_out, dA, dbias
-
-    dA = dg.new_empty(B * NT, H, dtype=torch.float32) if A_log is not None else None
-    dbias = dg.new_empty(B * NT, H, dtype=torch.float32) if dt_bias is not None else None
-    grid = (B * H * NT,)
-    chunk_gate_cumsum_bwd_scalar_kernel[grid](
-        dyg=dg,
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        dg=dg_out,
-        dA=dA,
-        dbias=dbias,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        B=B,
-        H=H,
-        BT=BT,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-    )
-    dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
-    dbias = dbias.sum(0).view_as(dt_bias).to(dt_bias) if dt_bias is not None else None
-    return dg_out, dA, dbias
-
-
-def chunk_gate_cumsum_bwd_vector(
-    dg: torch.Tensor,
-    g: torch.Tensor,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    chunk_size: int = 64,
-    scale: float | None = None,
-    lower_bound: float | None = None,
-    reverse: bool = True,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = None,
-    use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    B, T, H, S = dg.shape
-    BT = chunk_size
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    dg_out = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    if NT == 0:
-        dA = torch.zeros_like(A_log) if A_log is not None else None
-        dbias = torch.zeros_like(dt_bias) if dt_bias is not None else None
-        return dg_out, dA, dbias
-
-    # BS=16 keeps register pressure low at num_warps=1 while staying 32B-sector aligned
-    BS = 16 if S <= 256 else 32
-    NS = triton.cdiv(S, BS)
-    dA = dg.new_empty(B * NT * NS, H, dtype=torch.float32) if A_log is not None else None
-    dbias = dg.new_empty(B * NT, H * S, dtype=torch.float32) if dt_bias is not None else None
-    grid = (NS * B * H * NT,)
-    chunk_gate_cumsum_bwd_vector_kernel[grid](
-        dyg=dg,
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        dg=dg_out,
-        dA=dA,
-        dbias=dbias,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        B=B,
-        H=H,
-        S=S,
-        BT=BT,
-        BS=BS,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-    )
-    dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
-    dbias = dbias.sum(0).view_as(dt_bias).to(dt_bias) if dt_bias is not None else None
-    return dg_out, dA, dbias
 
 
 @input_guard
@@ -703,37 +504,8 @@ def chunk_gate_cumsum_fwd(
     use_graph: bool = False,
 ) -> torch.Tensor:
     r"""
-    Compute fused gate activation and chunk-local cumulative sum for 3D `[B, T, H]` or 4D `[B, T, H, S]` inputs.
-
-    Args:
-        g (torch.Tensor):
-            Gate tensor of shape `[B, T, H]` or `[B, T, H, S]`.
-        A_log (torch.Tensor, Optional):
-            Decay parameter tensor with `H` elements. Uses unit scale when `None`. Default: `None`.
-        dt_bias (torch.Tensor, Optional):
-            Bias tensor added to `g` before activation, with `H` (3D) or `H * S` (4D) elements. Default: `None`.
-        chunk_size (int, Optional):
-            Power-of-two chunk size for local cumulative sum. Default: `64`.
-        scale (float, Optional):
-            Optional multiplicative scale applied to the cumulative sum output. Default: `None`.
-        lower_bound (float, Optional):
-            When set, uses bounded sigmoid gate `lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`;
-            otherwise uses `-exp(A_log) * softplus(g + dt_bias)`. Default: `None`.
-        reverse (bool, Optional):
-            Whether to compute the cumulative sum in reverse within each chunk. Default: `False`.
-        cu_seqlens (torch.LongTensor, Optional):
-            Cumulative sequence lengths for variable-length inputs (requires `B == 1`). Default: `None`.
-        chunk_indices (torch.LongTensor, Optional):
-            Precomputed chunk indices for variable-length inputs. Default: `None`.
-        output_dtype (torch.dtype, Optional):
-            Output tensor dtype. Default: `torch.float`.
-        use_gate (bool, Optional):
-            When `False`, skips gate activation and delegates to `chunk_local_cumsum`. Default: `True`.
-        use_graph (bool, Optional):
-            Whether execution runs under CUDA/NPU graph capture with sentinel chunk indices. Default: `False`.
-
-    Returns:
-        Output tensor of shape matching `g`.
+    Fused gate activation and chunk-local cumulative sum for `[B, T, H]` or `[B, T, H, S]` inputs.
+    Delegates to `chunk_local_cumsum` when `use_gate=False`.
     """
     if not use_gate:
         return chunk_local_cumsum(
@@ -748,36 +520,60 @@ def chunk_gate_cumsum_fwd(
         )
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
+    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
+    if g.ndim not in (3, 4):
+        raise ValueError(f"Unsupported input shape {g.shape}, expected (B, T, H) or (B, T, H, S)")
+
+    BT = chunk_size
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    B, T, H = g.shape[:3]
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    o = (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=output_dtype or g.dtype)
+    if NT == 0:
+        return o
+
     if g.ndim == 3:
-        return chunk_gate_cumsum_fwd_scalar(
+        chunk_gate_cumsum_fwd_scalar_kernel[(B * H * NT,)](
             g=g,
             A_log=A_log,
             dt_bias=dt_bias,
-            chunk_size=chunk_size,
+            o=o,
             scale=scale,
-            lower_bound=lower_bound,
-            reverse=reverse,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            output_dtype=output_dtype,
-            use_graph=use_graph,
-        )
-    elif g.ndim == 4:
-        return chunk_gate_cumsum_fwd_vector(
-            g=g,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            chunk_size=chunk_size,
-            scale=scale,
             lower_bound=lower_bound,
-            reverse=reverse,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            output_dtype=output_dtype,
-            use_graph=use_graph,
+            T=T,
+            B=B,
+            H=H,
+            BT=BT,
+            REVERSE=reverse,
+            USE_GRAPH=use_graph,
         )
     else:
-        raise ValueError(f"Unsupported input shape {g.shape}, expected (B, T, H) or (B, T, H, S)")
+        S = g.shape[3]
+
+        def grid(meta):
+            return (triton.cdiv(meta['S'], meta['BS']) * B * H * NT,)
+
+        chunk_gate_cumsum_fwd_vector_kernel[grid](
+            g=g,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            o=o,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            lower_bound=lower_bound,
+            T=T,
+            B=B,
+            H=H,
+            S=S,
+            BT=BT,
+            REVERSE=reverse,
+            USE_GRAPH=use_graph,
+        )
+    return o
 
 
 @input_guard
@@ -798,38 +594,8 @@ def chunk_gate_cumsum_bwd(
     use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     r"""
-    Compute fused chunk-local cumulative sum and gate backward for 3D `[B, T, H]` or 4D `[B, T, H, S]` inputs.
-
-    Args:
-        dg (torch.Tensor):
-            Upstream gradient tensor of shape `[B, T, H]` or `[B, T, H, S]`.
-        g (torch.Tensor, Optional):
-            Pre-activation gate input tensor matching `dg.shape`; required when `use_gate=True`. Default: `None`.
-        A_log (torch.Tensor, Optional):
-            Decay parameter tensor with `H` elements. Default: `None`.
-        dt_bias (torch.Tensor, Optional):
-            Bias tensor with `H` (3D) or `H * S` (4D) elements. Default: `None`.
-        chunk_size (int, Optional):
-            Power-of-two chunk size for local cumulative sum. Default: `64`.
-        scale (float, Optional):
-            Optional multiplicative scale applied to the cumulative sum gradient. Default: `None`.
-        lower_bound (float, Optional):
-            Lower bound matching the forward gate activation. Default: `None`.
-        reverse (bool, Optional):
-            Whether to compute the cumulative sum in reverse within each chunk. Default: `True`.
-        cu_seqlens (torch.LongTensor, Optional):
-            Cumulative sequence lengths for variable-length inputs (requires `B == 1`). Default: `None`.
-        chunk_indices (torch.LongTensor, Optional):
-            Precomputed chunk indices for variable-length inputs. Default: `None`.
-        output_dtype (torch.dtype, Optional):
-            Output dtype for `dg`. Defaults to `g.dtype` when `use_gate=True` and `torch.float` otherwise. Default: `None`.
-        use_gate (bool, Optional):
-            When `False`, delegates to `chunk_local_cumsum` and returns `(dg, None, None)`. Default: `True`.
-        use_graph (bool, Optional):
-            Whether execution runs under CUDA/NPU graph capture with sentinel chunk indices. Default: `False`.
-
-    Returns:
-        Tuple of `(dg, dA_log, ddt_bias)`.
+    Fused chunk-local cumulative sum and gate backward for `[B, T, H]` or `[B, T, H, S]` inputs.
+    Delegates to `chunk_local_cumsum` and returns `(dg, None, None)` when `use_gate=False`.
     """
     if not use_gate:
         dg_out = chunk_local_cumsum(
@@ -849,35 +615,72 @@ def chunk_gate_cumsum_bwd(
         raise ValueError(f"Shape mismatch between `g` {g.shape} and `dg` {dg.shape}.")
     if cu_seqlens is not None:
         assert dg.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
+    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
+    if dg.ndim not in (3, 4):
+        raise ValueError(f"Unsupported input shape {dg.shape}, expected (B, T, H) or (B, T, H, S)")
+
+    BT = chunk_size
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    B, T, H = dg.shape[:3]
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    dg_out = (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=output_dtype or g.dtype)
+    if NT == 0:
+        dA = torch.zeros_like(A_log) if A_log is not None else None
+        dbias = torch.zeros_like(dt_bias) if dt_bias is not None else None
+        return dg_out, dA, dbias
+
     if dg.ndim == 3:
-        return chunk_gate_cumsum_bwd_scalar(
-            dg=dg,
+        dA = dg.new_empty(B * NT, H, dtype=torch.float32) if A_log is not None else None
+        dbias = dg.new_empty(B * NT, H, dtype=torch.float32) if dt_bias is not None else None
+        chunk_gate_cumsum_bwd_scalar_kernel[(B * H * NT,)](
+            dyg=dg,
             g=g,
             A_log=A_log,
             dt_bias=dt_bias,
-            chunk_size=chunk_size,
+            dg=dg_out,
+            dA=dA,
+            dbias=dbias,
             scale=scale,
-            lower_bound=lower_bound,
-            reverse=reverse,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            output_dtype=output_dtype,
-            use_graph=use_graph,
-        )
-    elif dg.ndim == 4:
-        return chunk_gate_cumsum_bwd_vector(
-            dg=dg,
-            g=g,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            chunk_size=chunk_size,
-            scale=scale,
             lower_bound=lower_bound,
-            reverse=reverse,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            output_dtype=output_dtype,
-            use_graph=use_graph,
+            T=T,
+            B=B,
+            H=H,
+            BT=BT,
+            REVERSE=reverse,
+            USE_GRAPH=use_graph,
         )
     else:
-        raise ValueError(f"Unsupported input shape {dg.shape}, expected (B, T, H) or (B, T, H, S)")
+        S = dg.shape[3]
+        # BS=16 keeps register pressure low at num_warps=1 while staying 32B-sector aligned
+        BS = 16 if S <= 256 else 32
+        NS = triton.cdiv(S, BS)
+        dA = dg.new_empty(B * NT * NS, H, dtype=torch.float32) if A_log is not None else None
+        dbias = dg.new_empty(B * NT, H * S, dtype=torch.float32) if dt_bias is not None else None
+        chunk_gate_cumsum_bwd_vector_kernel[(NS * B * H * NT,)](
+            dyg=dg,
+            g=g,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            dg=dg_out,
+            dA=dA,
+            dbias=dbias,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            lower_bound=lower_bound,
+            T=T,
+            B=B,
+            H=H,
+            S=S,
+            BT=BT,
+            BS=BS,
+            REVERSE=reverse,
+            USE_GRAPH=use_graph,
+        )
+
+    dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
+    dbias = dbias.sum(0).view_as(dt_bias).to(dt_bias) if dt_bias is not None else None
+    return dg_out, dA, dbias
