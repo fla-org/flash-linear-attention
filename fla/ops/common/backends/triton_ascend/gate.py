@@ -33,7 +33,7 @@ from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     compute_ub_block_size,
     get_ub_manager,
-    max_grid_axis_chunks,
+    launch_grid_chunked,
 )
 
 NUM_WARPS = 4
@@ -111,13 +111,13 @@ def get_chunk_cumsum_bs(BT: int, S: int, *, ub_capacity_bits: int) -> int:
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gate_cumsum_fwd_scalar_kernel(
     g,
     A_log,
@@ -128,16 +128,16 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
     chunk_indices,
     lower_bound,
     T,
+    NT_OFFSET,
+    BH_OFFSET,
     H: tl.constexpr,
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
@@ -149,19 +149,20 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
             return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
+        T = eos - bos
     else:
         bos = i_b * T
 
     o_t = i_t * BT + tl.arange(0, BT)
-    m_t = (o_t >= 0) & (o_t < T)
+    m_t = o_t < T
     p_g = g + bos * H + i_h + o_t * H
     p_o = o + bos * H + i_h + o_t * H
 
+    # [BT]
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    if USE_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
@@ -169,25 +170,23 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
         b_gate = -b_A * softplus(b_g)
     else:
         b_gate = lower_bound * tl.sigmoid(b_A * b_g)
-
     if REVERSE:
         b_gate = tl.where(m_t, b_gate, 0.0)
-        b_o = tl.cumsum(b_gate, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_gate, axis=0)
-    if HAS_SCALE:
+
+    b_o = tl.cumsum(b_gate, axis=0, reverse=REVERSE)
+    if USE_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'S_OFFSET', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gate_cumsum_fwd_vector_kernel(
     g,
     A_log,
@@ -198,21 +197,22 @@ def chunk_gate_cumsum_fwd_vector_kernel(
     chunk_indices,
     lower_bound,
     T,
+    S_OFFSET,
+    NT_OFFSET,
+    BH_OFFSET,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_s = tl.program_id(0).to(tl.int64)
+    i_s = tl.program_id(0).to(tl.int64) + S_OFFSET
     i_t = tl.program_id(1).to(tl.int64) + NT_OFFSET
     i_bh = tl.program_id(2).to(tl.int64) + BH_OFFSET
     i_b, i_h = i_bh // H, i_bh % H
@@ -222,23 +222,22 @@ def chunk_gate_cumsum_fwd_vector_kernel(
             return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
+        T = eos - bos
     else:
         bos = i_b * T
 
     o_t = i_t * BT + tl.arange(0, BT)
-    m_t = (o_t >= 0) & (o_t < T)
     o_s = i_s * BS + tl.arange(0, BS)
-    m_s = (o_s >= 0) & (o_s < S)
-    m_p = m_t[:, None] & m_s[None, :]
+    m_s = (o_t[:, None] < T) & (o_s[None, :] < S)
     p_g = g + (bos * H + i_h) * S + o_t[:, None] * (H * S) + o_s[None, :]
     p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H * S) + o_s[None, :]
 
-    b_g = tl.load(p_g, mask=m_p, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        b_bias = tl.load(dt_bias + i_h * S + o_s, mask=m_s, other=0.0).to(tl.float32)
+    # [BT, BS]
+    b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
+    if USE_BIAS:
+        b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
@@ -246,143 +245,143 @@ def chunk_gate_cumsum_fwd_vector_kernel(
         b_gate = -b_A * softplus(b_g)
     else:
         b_gate = lower_bound * tl.sigmoid(b_A * b_g)
-
     if REVERSE:
-        b_gate = tl.where(m_p, b_gate, 0.0)
-        b_o = tl.cumsum(b_gate, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_gate, axis=0)
-    if HAS_SCALE:
+        b_gate = tl.where(m_s, b_gate, 0.0)
+
+    b_o = tl.cumsum(b_gate, axis=0, reverse=REVERSE)
+    if USE_SCALE:
         b_o *= scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_p)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_s)
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
 })
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'H_OFFSET'])
 def chunk_gate_cumsum_bwd_scalar_kernel(
+    dyg,
     g,
     A_log,
     dt_bias,
-    dyg,
     dg,
     dA,
     dbias,
     lower_bound,
     T,
+    NT_OFFSET,
+    H_OFFSET,
     H: tl.constexpr,
     BT: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    H_OFFSET: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
     i_h = tl.program_id(1).to(tl.int64) + H_OFFSET
 
     o_t = i_t * BT + tl.arange(0, BT)
-    m_t = (o_t >= 0) & (o_t < T)
+    m_t = o_t < T
+    p_dyg = dyg + i_h + o_t * H
     p_g = g + i_h + o_t * H
     p_dg = dg + i_h + o_t * H
-    p_dyg = dyg + i_h + o_t * H
 
-    b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+    # [BT]
     b_dyg = tl.load(p_dyg, mask=m_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+    if USE_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)), 0)
     else:
         b_inner = b_A * b_g
+        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
         b_r = tl.exp(-tl.abs(b_inner))
         b_inv = 1.0 / (1.0 + b_r)
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dg * b_g, 0)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
-    if HAS_A:
+    if USE_A:
         tl.store(dA + i_t * H + i_h, b_dA)
-    if HAS_BIAS:
+    if USE_BIAS:
         tl.store(dbias + i_t * H + i_h, tl.sum(b_dg, 0))
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
 })
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'H_OFFSET'])
 def chunk_gate_cumsum_bwd_vector_kernel(
+    dyg,
     g,
     A_log,
     dt_bias,
-    dyg,
     dg,
     dA,
     dbias,
     lower_bound,
     T,
+    NT_OFFSET,
+    H_OFFSET,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    H_OFFSET: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
     i_h = tl.program_id(1).to(tl.int64) + H_OFFSET
 
     o_t = i_t * BT + tl.arange(0, BT)
-    m_t = (o_t >= 0) & (o_t < T)
     o_s = tl.arange(0, BS)
-    m_s = (o_s >= 0) & (o_s < S)
-    m_p = m_t[:, None] & m_s[None, :]
+    m_s = (o_t[:, None] < T) & (o_s[None, :] < S)
+    p_dyg = dyg + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
     p_g = g + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
     p_dg = dg + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
-    p_dyg = dyg + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
 
-    b_g = tl.load(p_g, mask=m_p, other=0.0).to(tl.float32)
-    b_dyg = tl.load(p_dyg, mask=m_p, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        b_bias = tl.load(dt_bias + i_h * S + o_s, mask=m_s, other=0.0).to(tl.float32)
+    # [BT, BS]
+    b_dyg = tl.load(p_dyg, mask=m_s, other=0.0).to(tl.float32)
+    b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
+    if USE_BIAS:
+        b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(tl.sum(b_dyg * (-b_A * softplus(b_g)), 1), 0)
     else:
         b_inner = b_A * b_g
+        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
         b_r = tl.exp(-tl.abs(b_inner))
         b_inv = 1.0 / (1.0 + b_r)
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(tl.sum(b_dg * b_g, 1), 0)
 
-    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_p)
-    if HAS_A:
+    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_s)
+    if USE_A:
         tl.store(dA + i_t * H + i_h, b_dA)
-    if HAS_BIAS:
-        tl.store(dbias + (i_t * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=m_s)
+    if USE_BIAS:
+        tl.store(dbias + (i_t * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=o_s < S)
 
 
 @register(chunk_gate_cumsum_fwd, backend=TritonAscendBackend)
@@ -427,8 +426,7 @@ def chunk_gate_cumsum_fwd_npu(
     if NT == 0:
         return o
 
-    bh_total = B * H
-    kwargs = dict(
+    kernel_kwargs = dict(
         g=g,
         A_log=A_log,
         dt_bias=dt_bias,
@@ -438,37 +436,33 @@ def chunk_gate_cumsum_fwd_npu(
         chunk_indices=chunk_indices,
         lower_bound=lower_bound,
         T=T,
+        NT_OFFSET=0,
+        BH_OFFSET=0,
         H=H,
         BT=BT,
         REVERSE=reverse,
         USE_GRAPH=use_graph,
-        num_warps=NUM_WARPS,
     )
     if g.ndim == 3:
-        ns = 1
         kernel = chunk_gate_cumsum_fwd_scalar_kernel
+        grid = (NT, B * H)
+        offset_keys = ('NT_OFFSET', 'BH_OFFSET')
     else:
         S = g.shape[3]
         BS = get_chunk_cumsum_bs(BT, S, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
-        ns = triton.cdiv(S, BS)
-        kwargs.update(S=S, BS=BS)
         kernel = chunk_gate_cumsum_fwd_vector_kernel
+        grid = (triton.cdiv(S, BS), NT, B * H)
+        offset_keys = ('S_OFFSET', 'NT_OFFSET', 'BH_OFFSET')
+        kernel_kwargs.update(S_OFFSET=0, S=S, BS=BS)
 
-    max_nt = max_grid_axis_chunks(NT, ns * bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, NT, max_nt):
-        nt_len = min(max_nt, NT - nt_off)
-        if cu_seqlens is not None:
-            kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-            kwargs['NT_OFFSET'] = 0
-        else:
-            kwargs['chunk_indices'] = chunk_indices
-            kwargs['NT_OFFSET'] = nt_off
-        max_bh = max_grid_axis_chunks(bh_total, ns * nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for bh_off in range(0, bh_total, max_bh):
-            bh_len = min(max_bh, bh_total - bh_off)
-            kwargs['BH_OFFSET'] = bh_off
-            grid = (nt_len, bh_len) if g.ndim == 3 else (ns, nt_len, bh_len)
-            kernel[grid](**kwargs)
+    launch_grid_chunked(
+        kernel=kernel,
+        grid=grid,
+        offset_keys=offset_keys,
+        kernel_kwargs=kernel_kwargs,
+        budget=ASCEND_MAX_GRID_DIM,
+        compile_kwargs={'num_warps': NUM_WARPS},
+    )
     return o
 
 
@@ -549,28 +543,29 @@ def chunk_gate_cumsum_bwd_npu(
         kernel = chunk_gate_cumsum_bwd_vector_kernel
         extra = dict(S=S, BS=triton.next_power_of_2(S))
 
-    kwargs = dict(
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        dyg=dg_cs,
-        dg=dg_out,
-        dA=dA,
-        dbias=dbias,
-        lower_bound=lower_bound,
-        T=T,
-        H=H,
-        BT=BT,
-        num_warps=NUM_WARPS,
-        **extra,
+    launch_grid_chunked(
+        kernel=kernel,
+        grid=(NT, H),
+        offset_keys=('NT_OFFSET', 'H_OFFSET'),
+        kernel_kwargs=dict(
+            dyg=dg_cs,
+            g=g,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            dg=dg_out,
+            dA=dA,
+            dbias=dbias,
+            lower_bound=lower_bound,
+            T=T,
+            NT_OFFSET=0,
+            H_OFFSET=0,
+            H=H,
+            BT=BT,
+            **extra,
+        ),
+        budget=ASCEND_MAX_GRID_DIM,
+        compile_kwargs={'num_warps': NUM_WARPS},
     )
-    max_nt = max_grid_axis_chunks(NT, H, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, NT, max_nt):
-        nt_len = min(max_nt, NT - nt_off)
-        max_h = max_grid_axis_chunks(H, nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for h_off in range(0, H, max_h):
-            h_len = min(max_h, H - h_off)
-            kernel[(nt_len, h_len)](**kwargs, NT_OFFSET=nt_off, H_OFFSET=h_off)
 
     dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
     dbias = dbias.sum(0).view_as(dt_bias).to(dt_bias) if dt_bias is not None else None

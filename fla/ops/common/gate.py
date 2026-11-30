@@ -118,11 +118,11 @@ def fused_beta_sigmoid(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -147,11 +147,11 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
     H: tl.constexpr,
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_bh, i_t = unflatten_program_id(B * H)
@@ -177,9 +177,9 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
 
     # [BT]
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    if USE_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
@@ -191,17 +191,17 @@ def chunk_gate_cumsum_fwd_scalar_kernel(
         b_gate = tl.where(m_t, b_gate, 0.0)
 
     b_o = tl.cumsum(b_gate, axis=0)
-    if HAS_SCALE:
+    if USE_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -229,11 +229,11 @@ def chunk_gate_cumsum_fwd_vector_kernel(
     BT: tl.constexpr,
     BS: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_s, i_bh, i_t = unflatten_program_id(tl.cdiv(S, BS), B * H)
@@ -259,10 +259,10 @@ def chunk_gate_cumsum_fwd_vector_kernel(
 
     # [BT, BS]
     b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    if USE_BIAS:
         b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
@@ -274,17 +274,17 @@ def chunk_gate_cumsum_fwd_vector_kernel(
         b_gate = tl.where(m_s, b_gate, 0.0)
 
     b_o = tl.cumsum(b_gate, axis=0)
-    if HAS_SCALE:
+    if USE_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_s)
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -312,11 +312,11 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     H: tl.constexpr,
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_bh, i_t = unflatten_program_id(B * H)
@@ -325,9 +325,9 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
         i_tg = i_t
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
         if USE_GRAPH and i_n < 0:
-            if HAS_A:
+            if USE_A:
                 tl.store(dA + i_tg * H + i_h, 0.0)
-            if HAS_BIAS:
+            if USE_BIAS:
                 tl.store(dbias + i_tg * H + i_h, 0.0)
             return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -349,20 +349,20 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     # [BT]
     b_dyg = tl.load(p_dyg, mask=m_t, other=0.0).to(tl.float32)
     b_dyg = tl.cumsum(b_dyg, axis=0)
-    if HAS_SCALE:
+    if USE_SCALE:
         b_dyg *= scale
     b_dyg = tl.where(m_t, b_dyg, 0.0)
 
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    if USE_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)), 0)
     else:
         b_inner = b_A * b_g
@@ -371,22 +371,22 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
         b_inv = 1.0 / (1.0 + b_r)
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dg * b_g, 0)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
-    if HAS_A:
+    if USE_A:
         tl.store(dA + i_tg * H + i_h, b_dA)
-    if HAS_BIAS:
+    if USE_BIAS:
         tl.store(dbias + i_tg * H + i_h, tl.sum(b_dg, 0))
 
 
 @triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_SCALE': lambda args: args['scale'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -416,11 +416,11 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     BT: tl.constexpr,
     BS: tl.constexpr,
     REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_SCALE: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     i_s, i_bh, i_t = unflatten_program_id(tl.cdiv(S, BS), B * H)
@@ -430,9 +430,9 @@ def chunk_gate_cumsum_bwd_vector_kernel(
         i_tg = i_t
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
         if USE_GRAPH and i_n < 0:
-            if HAS_A:
+            if USE_A:
                 tl.store(dA + (i_tg * tl.cdiv(S, BS) + i_s) * H + i_h, 0.0)
-            if HAS_BIAS:
+            if USE_BIAS:
                 tl.store(dbias + (i_tg * H + i_h) * S + o_s, tl.zeros([BS], dtype=tl.float32), mask=o_s < S)
             return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -454,21 +454,21 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     # [BT, BS]
     b_dyg = tl.load(p_dyg, mask=m_s, other=0.0).to(tl.float32)
     b_dyg = tl.cumsum(b_dyg, axis=0)
-    if HAS_SCALE:
+    if USE_SCALE:
         b_dyg *= scale
     b_dyg = tl.where(m_s, b_dyg, 0.0)
 
     b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
-    if HAS_BIAS:
+    if USE_BIAS:
         b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
-    if HAS_A:
+    if USE_A:
         b_A = exp(tl.load(A_log + i_h).to(tl.float32))
     else:
         b_A = 1.0
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)))
     else:
         b_inner = b_A * b_g
@@ -477,13 +477,13 @@ def chunk_gate_cumsum_bwd_vector_kernel(
         b_inv = 1.0 / (1.0 + b_r)
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
-        if HAS_A:
+        if USE_A:
             b_dA = tl.sum(b_dg * b_g)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_s)
-    if HAS_A:
+    if USE_A:
         tl.store(dA + (i_tg * tl.cdiv(S, BS) + i_s) * H + i_h, b_dA)
-    if HAS_BIAS:
+    if USE_BIAS:
         tl.store(dbias + (i_tg * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=o_s < S)
 
 
