@@ -13,7 +13,7 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, maxnreg_kwargs
+from fla.utils import autotune_cache_kwargs, maxnreg_kwargs, restore_cuda_stack
 
 
 @triton.heuristics({
@@ -31,6 +31,7 @@ from fla.utils import autotune_cache_kwargs, maxnreg_kwargs
     ],
     key=['H', 'K', 'BT', 'PART'],
     restore_value=['dk', 'dg'],
+    do_bench=restore_cuda_stack(),
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_gka_bwd_kernel_dk_intra(
