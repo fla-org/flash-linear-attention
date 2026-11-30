@@ -45,15 +45,20 @@ def forward_substitution_16x16(
 ):
     """Compute the strictly lower part ``L = (I - b_A)^{-1} - I`` on a ``[16, 16]`` tile via forward substitution.
 
-    Maintains ``L = M - I`` in ``b_A`` and sweeps ``i = BLOCK_OFFSET + 2, ..., min(BLOCK_OFFSET + 16, T - row_base) - 1``
-    (local rows 0 and 1 are already exact since ``M_{0,:} = e_0`` and ``M_{1,0} = -A_{1,0}``)::
+    Maintains ``L = M - I`` in ``b_A`` (initialized to ``N = -tril(A, -1)``) and sweeps
+    ``i = BLOCK_OFFSET + 2, ..., min(BLOCK_OFFSET + 16, T - row_base) - 1`` (local rows 0 and 1 are
+    already exact since ``M_{0,:} = e_0`` and ``M_{1,0} = -A_{1,0}``)::
 
-          c: 0 1 2 3 ... i ... f
-        r=0: . . . .     .     .  \\
-        r=1: L . . .     .     .   | solved strictly lower rows L_{:i, :i}
-        ...: L L . .     .     .  /
-        r=i: a a a a ... . ... .  <- step i: a <- a + a @ L_{:i, :i} = a @ M_{:i, :i}
-        ...: . . . .     .     .     unsolved rows i+1..15
+          c: 0 1 2 3 4 5 6 7 ... f
+        r=0: . . . . . . . .     .   init (rows 0, 1 already exact)
+        r=1: L . . . . . . .     .
+        r=2: L L . . . . . .     .   solved strictly lower rows L_{:i, :i}
+        r=3: L L L . . . . .     .
+        r=4: L L L L . . . .     .
+        r=5: a a a a a . . .     .   <- step i: a <- a + a @ L_{:i, :i} = a @ M_{:i, :i}
+        r=6: N N N N N N . .     .   unsolved rows (initial N; swept i = 2..f)
+        r=7: N N N N N N N .     .
+        ...: N N N N N N N N ... .
 
     Because ``b_A`` stores ``L = M - I`` (zero diagonal), ``b_a + b_a @ L = b_a @ (I + L) = b_a @ M``;
     the caller adds ``I`` once after all diagonal blocks finish.
@@ -79,23 +84,16 @@ def recursive_doubling_16x16(
     Given ``N = b_A`` with ``N[r, c] = 0`` for ``r <= c``, partition ``N`` into disjoint bottom-left
     sub-blocks ``N_0 (0), N_1 (1), N_2 (2), N_3 (3)`` at block sizes ``2, 4, 8, 16`` (``I`` = diagonal 1)::
 
-          c: 0 1 2 3 4 5 6 7 8 9 a b c d e f
-        r=0: I . . . . . . . . . . . . . . .
-        r=1: 0 I . . . . . . . . . . . . . .
-        r=2: 1 1 I . . . . . . . . . . . . .
-        r=3: 1 1 0 I . . . . . . . . . . . .
-        r=4: 2 2 2 2 I . . . . . . . . . . .
-        r=5: 2 2 2 2 0 I . . . . . . . . . .
-        r=6: 2 2 2 2 1 1 I . . . . . . . . .
-        r=7: 2 2 2 2 1 1 0 I . . . . . . . .
-        r=8: 3 3 3 3 3 3 3 3 I . . . . . . .
-        r=9: 3 3 3 3 3 3 3 3 0 I . . . . . .
-        r=a: 3 3 3 3 3 3 3 3 1 1 I . . . . .
-        r=b: 3 3 3 3 3 3 3 3 1 1 0 I . . . .
-        r=c: 3 3 3 3 3 3 3 3 2 2 2 2 I . . .
-        r=d: 3 3 3 3 3 3 3 3 2 2 2 2 0 I . .
-        r=e: 3 3 3 3 3 3 3 3 2 2 2 2 1 1 I .
-        r=f: 3 3 3 3 3 3 3 3 2 2 2 2 1 1 0 I
+          c: 0 1 2 3 4 5 6 7  8 ... f
+        r=0: I . . . . . . .  .     .
+        r=1: 0 I . . . . . .  .     .
+        r=2: 1 1 I . . . . .  .     .
+        r=3: 1 1 0 I . . . .  .     .
+        r=4: 2 2 2 2 I . . .  .     .
+        r=5: 2 2 2 2 0 I . .  .     .
+        r=6: 2 2 2 2 1 1 I .  .     .
+        r=7: 2 2 2 2 1 1 0 I  .     .
+        ...: 3 3 3 3 3 3 3 3  (same 8x8)
 
     Double the exact block-diagonal inverse across levels::
 
