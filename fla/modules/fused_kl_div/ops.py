@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -50,33 +52,31 @@ def kl_div_kernel(
     NV = tl.cdiv(V, BV)
     for iv in range(0, NV):
         o_x = iv * BV + tl.arange(0, BV)
-        b_sl = tl.load(logits + o_x, mask=o_x < V, other=float('-inf'))
+        b_sl = tl.load(logits + o_x, mask=o_x < V, other=float('-inf')).to(tl.float32)
         b_sm = tl.max(b_sl)
         m_new = tl.maximum(sm, b_sm)
-        sd = sd * exp(sm - m_new) + tl.sum(exp(b_sl - m_new))
+        sd = tl.where(m_new == float('-inf'), 0.0, sd * exp(sm - m_new) + tl.sum(exp(b_sl - m_new)))
         sm = m_new
-        b_tl = tl.load(target_logits + o_x, mask=o_x < V, other=float('-inf'))
+        b_tl = tl.load(target_logits + o_x, mask=o_x < V, other=float('-inf')).to(tl.float32)
         b_tm = tl.max(b_tl)
         m_new = tl.maximum(tm, b_tm)
-        td = td * exp(tm - m_new) + tl.sum(exp(b_tl - m_new))
+        td = tl.where(m_new == float('-inf'), 0.0, td * exp(tm - m_new) + tl.sum(exp(b_tl - m_new)))
         tm = m_new
 
     b_loss = 0.
     # KL(y_true || y) = exp(y_true) * (log(y_true) - log(y))
     for iv in range(0, NV):
         o_x = iv * BV + tl.arange(0, BV)
-        b_sl = tl.load(logits + o_x, mask=o_x < V, other=float('-inf'))
-        b_tl = tl.load(target_logits + o_x, mask=o_x < V, other=float('-inf'))
+        b_sl = tl.load(logits + o_x, mask=o_x < V, other=float('-inf')).to(tl.float32)
+        b_tl = tl.load(target_logits + o_x, mask=o_x < V, other=float('-inf')).to(tl.float32)
         b_sp_log = b_sl - sm - log(sd)
         b_tp_log = b_tl - tm - log(td)
         b_sp = exp(b_sp_log)
         b_tp = exp(b_tp_log)
-        b_kl = tl.where(o_x < V, b_tp * (b_tp_log - b_sp_log), 0)
+        b_kl = tl.where((o_x < V) & (b_tp > 0.0), b_tp * (b_tp_log - b_sp_log), 0.0)
         b_dl = -b_tp + b_sp
         b_loss += tl.sum(b_kl)
-        if reduction == 'batchmean':
-            b_dl = b_dl / N
-        tl.store(logits + o_x, b_dl, mask=o_x < V)
+        tl.store(logits + o_x, b_dl.to(logits.dtype.element_ty), mask=o_x < V)
 
     # Normalize the loss by the number of elements if reduction is 'batchmean'
     if reduction == 'batchmean':
@@ -86,16 +86,24 @@ def kl_div_kernel(
 
 
 @triton.jit
-def elementwise_mul_kernel(x, g, N: tl.constexpr, B: tl.constexpr):
+def elementwise_mul_kernel(
+    x,
+    out,
+    g,
+    scale,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    INPLACE: tl.constexpr,
+):
 
     i_x = tl.program_id(0).to(tl.int64)
     o_x = i_x * B + tl.arange(0, B)
 
-    b_g = tl.load(g)
-    if b_g == 1.0:
+    b_g = tl.load(g).to(tl.float32) * scale
+    if INPLACE and b_g == 1.0:
         return
-    b_x = tl.load(x + o_x, mask=o_x < N)
-    tl.store(x + o_x, b_x * b_g, mask=o_x < N)
+    b_x = tl.load(x + o_x, mask=o_x < N).to(tl.float32)
+    tl.store(out + o_x, (b_x * b_g).to(out.dtype.element_ty), mask=o_x < N)
 
 
 @dispatch
@@ -108,6 +116,7 @@ def fused_kl_div_fwd(
     accumulate_grad_in_fp32: bool = True,
     use_dx: bool = True,
     use_dw: bool = True,
+    defer_grad_scale: bool = False,
 ):
     device = x.device
 
@@ -125,6 +134,9 @@ def fused_kl_div_fwd(
     NC = triton.cdiv(N, C)
 
     grad_dtype = torch.float32 if accumulate_grad_in_fp32 else weight.dtype
+    scale_batch = reduction == 'batchmean' and N > 0
+    # Keep per-logit gradients unscaled in c_sl so fp16 values do not underflow to zero before GEMM.
+    dw_fwd_scale = (1.0 / math.sqrt(N)) if (scale_batch and defer_grad_scale and not accumulate_grad_in_fp32) else 1.0
 
     dx = torch.empty_like(x, device=device) if use_dx else None
     dw = torch.empty_like(weight, device=device, dtype=grad_dtype) if use_dw else None
@@ -159,34 +171,63 @@ def fused_kl_div_fwd(
 
         # gradient of logits is computed in-place by the above triton kernel and is of shape: C x V
         # thus dx[start: end] should be of shape: C x H
-        # additionally, since we are chunking the inputs, observe that the loss and gradients are calculated only
-        # on `n_non_ignore` tokens. However, the gradient of the input should be calculated for all tokens.
-        # Thus, we need an additional scaling factor of (n_non_ignore/total) to scale the gradients.
         # [C, H]
-
         if dx is not None:
-            dx[start:end] = torch.mm(c_sl, weight)
+            c_dx = torch.mm(c_sl, weight)
+            if scale_batch and not defer_grad_scale:
+                c_dx = (c_dx.float() / N).to(x.dtype)
+            dx[start:end] = c_dx
 
         if dw is not None:
-            torch.addmm(input=dw, mat1=c_sl.t().to(dtype=grad_dtype), mat2=c_sx, beta=0 if ic == 0 else 1, out=dw)
+            torch.addmm(
+                input=dw,
+                mat1=c_sl.t().to(dtype=grad_dtype),
+                mat2=c_sx,
+                beta=0 if ic == 0 else 1,
+                alpha=dw_fwd_scale,
+                out=dw,
+            )
 
     loss = loss.sum()
-    if dw is not None:
+    if dw is not None and not defer_grad_scale:
+        if scale_batch:
+            dw = dw.float() / N if dw.dtype != torch.float32 else dw / N
         dw = dw.to(weight)
     return loss, dx, dw
 
 
 @dispatch
-def fused_kl_div_bwd(do: torch.Tensor, dx: torch.Tensor | None, dw: torch.Tensor | None):
+def fused_kl_div_bwd(
+    do: torch.Tensor,
+    dx: torch.Tensor | None,
+    dw: torch.Tensor | None,
+    dx_scale: float = 1.0,
+    dw_scale: float = 1.0,
+    dw_dtype: torch.dtype | None = None,
+):
     # in-place gradient storage across repeated backward calls causes PyTorch anomalies; use Triton.
-    for grad in (dx, dw):
+    outputs = []
+    for grad, scale, target_dtype in ((dx, dx_scale, None), (dw, dw_scale, dw_dtype)):
         if grad is None:
+            outputs.append(None)
             continue
         N, H = grad.shape
         B = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
-        elementwise_mul_kernel[(triton.cdiv(N * H, B),)](x=grad, g=do, N=N*H, B=B, num_warps=STATIC_WARPS,)
+        inplace = target_dtype is None or grad.dtype == target_dtype
+        out = grad if inplace else torch.empty_like(grad, dtype=target_dtype)
+        elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
+            x=grad,
+            out=out,
+            g=do,
+            scale=scale,
+            N=N * H,
+            B=B,
+            INPLACE=inplace,
+            num_warps=STATIC_WARPS,
+        )
+        outputs.append(out)
 
-    return dx, dw
+    return outputs[0], outputs[1]
 
 
 class FusedKLDivLossFunction(torch.autograd.Function):
@@ -212,7 +253,13 @@ class FusedKLDivLossFunction(torch.autograd.Function):
             accumulate_grad_in_fp32=accumulate_grad_in_fp32,
             use_dx=grad_enabled and ctx.needs_input_grad[0],
             use_dw=grad_enabled and ctx.needs_input_grad[2],
+            defer_grad_scale=True,
         )
+        N = x.shape[0]
+        scale_batch = reduction == 'batchmean' and N > 0
+        ctx.dx_scale = (1.0 / N) if scale_batch else 1.0
+        ctx.dw_scale = (1.0 / N if accumulate_grad_in_fp32 else 1.0 / math.sqrt(N)) if scale_batch else 1.0
+        ctx.dw_dtype = weight.dtype
         ctx.save_for_backward(dx, dw)
         return loss
 
@@ -220,7 +267,14 @@ class FusedKLDivLossFunction(torch.autograd.Function):
     @input_guard
     def backward(ctx, do):
         dx, dw = ctx.saved_tensors
-        dx, dw = fused_kl_div_bwd(do=do, dx=dx, dw=dw)
+        dx, dw = fused_kl_div_bwd(
+            do=do,
+            dx=dx,
+            dw=dw,
+            dx_scale=ctx.dx_scale,
+            dw_scale=ctx.dw_scale,
+            dw_dtype=ctx.dw_dtype,
+        )
         return dx, None, dw, None, None, None, None
 
 
