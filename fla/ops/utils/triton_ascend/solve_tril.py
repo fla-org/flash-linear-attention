@@ -15,7 +15,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.ops.utils.solve_tril import solve_tril
+from fla.ops.utils.solve_tril import _resolve_dot_precision, solve_tril
 from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, max_grid_axis_chunks
 
@@ -356,8 +356,11 @@ def solve_tril_npu(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
+    dot_precision: str | None = None,
+    use_rdouble: bool | None = None,
 ) -> torch.Tensor:
     assert A.shape[-1] in [16, 32, 64]
+    _resolve_dot_precision(dot_precision)
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
     B, T, H, BT = A.shape
