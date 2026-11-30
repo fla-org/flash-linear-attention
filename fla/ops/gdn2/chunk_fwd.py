@@ -63,10 +63,10 @@ def chunk_gdn2_fwd(
     """
     g = chunk_gate_cumsum_fwd(
         g=g,
-        chunk_size=chunk_size,
-        scale=RCP_LN2,
         A_log=A_log,
         dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,

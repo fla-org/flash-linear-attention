@@ -58,7 +58,7 @@ def chunk_local_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # Reversing the load/store row indices lets reverse cumsum reuse the faster forward tl.cumsum path.
+    # reverse load/store indices so reverse cumsum reuses the faster forward tl.cumsum path
     if REVERSE:
         o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
     else:

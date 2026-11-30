@@ -103,12 +103,11 @@ def gdn_gate_bwd_kernel(
 
 
 @input_guard
-@dispatch
 def gdn_gate_chunk_cumsum(
     g: torch.Tensor,
     A_log: torch.Tensor,
     chunk_size: int,
-    scale: float = None,
+    scale: float | None = None,
     dt_bias: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
@@ -117,11 +116,10 @@ def gdn_gate_chunk_cumsum(
     assert g.ndim == 3
     return chunk_gate_cumsum_fwd(
         g=g,
-        chunk_size=chunk_size,
-        scale=scale,
         A_log=A_log,
         dt_bias=dt_bias,
-        reverse=False,
+        chunk_size=chunk_size,
+        scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         output_dtype=output_dtype,

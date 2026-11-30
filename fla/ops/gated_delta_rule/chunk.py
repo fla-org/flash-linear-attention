@@ -56,10 +56,10 @@ def chunk_gated_delta_rule_fwd(
     g_input = g if use_gate_in_kernel else None
     g = chunk_gate_cumsum_fwd(
         g=g,
-        chunk_size=chunk_size,
-        scale=RCP_LN2,
         A_log=A_log,
         dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        scale=RCP_LN2,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
@@ -250,10 +250,10 @@ def chunk_gated_delta_rule_bwd(
     dg.add_(dg2)
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
-        chunk_size=chunk_size,
         g=g_input,
         A_log=A_log,
         dt_bias=dt_bias,
+        chunk_size=chunk_size,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,

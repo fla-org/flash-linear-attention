@@ -374,10 +374,10 @@ def chunk_gdn2_bwd(
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
                 g=g_org,
-                chunk_size=chunk_size,
-                scale=RCP_LN2,
                 A_log=A_log,
                 dt_bias=dt_bias,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
                 lower_bound=lower_bound,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
@@ -493,10 +493,10 @@ def chunk_gdn2_bwd(
 
     dg, dA_log, dt_bias_grad = chunk_gate_cumsum_bwd(
         dg=dg,
-        chunk_size=chunk_size,
         g=g_org,
         A_log=A_log,
         dt_bias=dt_bias,
+        chunk_size=chunk_size,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,

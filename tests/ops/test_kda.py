@@ -2072,17 +2072,19 @@ def test_flash_kda_chunk_varlen(H, D, cu_seqlens, allow_neg_eigval, has_A, has_b
 
 def _spy_on_triton_ascend_kda_backend():
     """Patch every op of the Triton-Ascend KDA backend to record dispatched calls."""
+    from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
     from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv, chunk_kda_bwd_wy_dqkg_fused
     from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra, chunk_kda_fwd_intra
     from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
-    from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum, kda_gate_fwd
+    from fla.ops.kda.gate import kda_gate_bwd, kda_gate_fwd
     from fla.ops.kda.wy_fast import recompute_w_u_fwd
 
     candidates, calls = {}, []
     for entry in (
+        chunk_gate_cumsum_fwd,
+        chunk_gate_cumsum_bwd,
         kda_gate_fwd,
         kda_gate_bwd,
-        kda_gate_chunk_cumsum,
         fused_kda_gate,
         fused_recurrent_kda_fwd,
         recompute_w_u_fwd,
@@ -2215,13 +2217,13 @@ def test_triton_ascend_backend_routing():
         calls.clear()
         _run_chunk_kda(safe_gate=True)
         expected = {
-            'kda_gate_chunk_cumsum',
+            'chunk_gate_cumsum_fwd',
             'chunk_kda_fwd_intra',
             'recompute_w_u_fwd',
             'chunk_kda_bwd_dAv',
             'chunk_kda_bwd_wy_dqkg_fused',
             'chunk_kda_bwd_intra',
-            'kda_gate_bwd',
+            'chunk_gate_cumsum_bwd',
         }
         missing = expected - set(calls)
         assert not missing, f'ops not routed to the Triton-Ascend backend: {missing} (dispatched: {calls})'
@@ -2305,16 +2307,22 @@ def test_triton_ascend_kda_config_validation(monkeypatch, config, accepted):
 
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend KDA tiling is only exercised on NPU')
 @pytest.mark.parametrize(
-    ('module_name', 'helper_name', 'args', 'expected'),
+    ('module_path', 'helper_name', 'args', 'expected'),
     [
-        pytest.param('chunk_intra', '_get_inter_bk', (256,), (128, 32, 128), id='inter-tile'),
-        pytest.param('gate', 'get_chunk_cumsum_bs', (64, 256), (64, 16, 64), id='gate-tile'),
+        pytest.param('fla.ops.kda.backends.triton_ascend.chunk_intra', '_get_inter_bk', (256,), (128, 32, 128), id='inter-tile'),
+        pytest.param(
+            'fla.ops.common.backends.triton_ascend.gate',
+            'get_chunk_cumsum_bs',
+            (64, 256),
+            (64, 16, 64),
+            id='gate-tile',
+        ),
     ],
 )
-def test_triton_ascend_kda_resource_cache(monkeypatch, module_name, helper_name, args, expected):
+def test_triton_ascend_kda_resource_cache(monkeypatch, module_path, helper_name, args, expected):
     from fla.utils import ascend_ub_manager
 
-    module = importlib.import_module(f'fla.ops.kda.backends.triton_ascend.{module_name}')
+    module = importlib.import_module(module_path)
     helper = getattr(module, helper_name)
     helper.cache_clear()
     try:

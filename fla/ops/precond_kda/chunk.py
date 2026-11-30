@@ -379,10 +379,10 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
         g_org = g
         g = chunk_gate_cumsum_fwd(
             g=g_org,
-            chunk_size=chunk_size,
-            scale=RCP_LN2,
             A_log=A_log,
             dt_bias=dt_bias,
+            chunk_size=chunk_size,
+            scale=RCP_LN2,
             lower_bound=lower_bound,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
@@ -461,10 +461,10 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
         if ctx.use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
                 g=g_org,
-                chunk_size=ctx.chunk_size,
-                scale=RCP_LN2,
                 A_log=A_log,
                 dt_bias=dt_bias,
+                chunk_size=ctx.chunk_size,
+                scale=RCP_LN2,
                 lower_bound=ctx.lower_bound,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
@@ -511,10 +511,10 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
 
         dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
             dg=dg,
-            chunk_size=ctx.chunk_size,
             g=g_org,
             A_log=A_log,
             dt_bias=dt_bias,
+            chunk_size=ctx.chunk_size,
             lower_bound=ctx.lower_bound,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
