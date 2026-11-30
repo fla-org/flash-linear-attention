@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.precond_kda.chunk_intra_token_parallel import chunk_precond_kda_fwd_intra_token_parallel
 from fla.ops.precond_kda.wy_fast import recompute_w_u_fwd
-from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.utils import IS_GATHER_SUPPORTED, IS_NPU, IS_TF32_SUPPORTED, TRITON_ABOVE_3_6_0, autotune_cache_kwargs
@@ -1025,12 +1025,4 @@ def chunk_precond_kda_bwd_intra(
     dk = dk2
     dk_precond = dk_precond2
     db = db2.sum(0).add_(db)
-    dg = chunk_local_cumsum(
-        dg2,
-        chunk_size=chunk_size,
-        reverse=True,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-
-    return dq, dk, dk_precond, db, dg
+    return dq, dk, dk_precond, db, dg2

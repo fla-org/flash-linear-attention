@@ -5,14 +5,21 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Beta-sigmoid gate kernels for Ascend NPU."""
+"""Shared gate kernels for Ascend NPU."""
 
 import torch
 import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.common.gate import fused_beta_sigmoid_bwd, fused_beta_sigmoid_fwd
+from fla.ops.common.gate import (
+    chunk_gate_cumsum_bwd,
+    chunk_gate_cumsum_fwd,
+    fused_beta_sigmoid_bwd,
+    fused_beta_sigmoid_fwd,
+)
+from fla.ops.utils.cumsum import chunk_local_cumsum
+from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_activation_block_size
 
 
@@ -64,3 +71,170 @@ def fused_beta_sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, scale: float =
     grid, block = _beta_sigmoid_launch_config(n_elements=n_elements, is_backward=True)
     fused_beta_sigmoid_bwd_kernel[grid](x=x, dy=dy, dx=dx, scale=scale, n_elements=n_elements, BLOCK_SIZE=block)
     return dx
+
+
+def _chunk_gate_cumsum_fwd_npu_verifier(
+    g: torch.Tensor,
+    chunk_size: int,
+    scale: float | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    reverse: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = torch.float,
+    use_gate: bool = True,
+    use_graph: bool = False,
+) -> tuple[bool, str | None]:
+    if not use_gate:
+        return True, None
+    if reverse:
+        return False, "TritonAscend chunk_gate_cumsum_fwd does not support reverse=True with use_gate=True"
+    if g.ndim == 3:
+        if A_log is None:
+            return False, "TritonAscend 3D chunk_gate_cumsum_fwd requires A_log"
+        if lower_bound is not None:
+            return False, "TritonAscend 3D chunk_gate_cumsum_fwd does not support lower_bound"
+        if use_graph:
+            return False, "TritonAscend 3D chunk_gate_cumsum_fwd does not support use_graph=True"
+        return True, None
+    if g.ndim == 4:
+        return True, None
+    return False, f"Unsupported input ndim {g.ndim}"
+
+
+@register(chunk_gate_cumsum_fwd, backend=TritonAscendBackend, verifier=_chunk_gate_cumsum_fwd_npu_verifier)
+@input_guard
+def chunk_gate_cumsum_fwd_npu(
+    g: torch.Tensor,
+    chunk_size: int,
+    scale: float | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    reverse: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = torch.float,
+    use_gate: bool = True,
+    use_graph: bool = False,
+) -> torch.Tensor:
+    if not use_gate:
+        return chunk_local_cumsum(
+            g=g,
+            chunk_size=chunk_size,
+            reverse=reverse,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            output_dtype=output_dtype,
+            chunk_indices=chunk_indices,
+            use_graph=use_graph,
+        )
+    if g.ndim == 3:
+        from fla.ops.gated_delta_rule.backends.triton_ascend.gate import gdn_gate_chunk_cumsum_npu
+
+        return gdn_gate_chunk_cumsum_npu(
+            g=g,
+            A_log=A_log,
+            chunk_size=chunk_size,
+            scale=scale,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=output_dtype,
+        )
+    from fla.ops.kda.backends.triton_ascend.gate import kda_gate_chunk_cumsum_npu
+
+    return kda_gate_chunk_cumsum_npu(
+        g=g,
+        A_log=A_log,
+        chunk_size=chunk_size,
+        scale=scale,
+        dt_bias=dt_bias,
+        cu_seqlens=cu_seqlens,
+        output_dtype=output_dtype,
+        chunk_indices=chunk_indices,
+        lower_bound=lower_bound,
+        use_graph=use_graph,
+    )
+
+
+def _chunk_gate_cumsum_bwd_npu_verifier(
+    dg: torch.Tensor,
+    chunk_size: int,
+    g: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    scale: float | None = None,
+    reverse: bool = True,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = None,
+    use_gate: bool = True,
+    use_graph: bool = False,
+) -> tuple[bool, str | None]:
+    if not use_gate:
+        return True, None
+    if g is None:
+        return False, "g must be provided when use_gate=True"
+    if dg.ndim == 3:
+        if A_log is None:
+            return False, "TritonAscend 3D chunk_gate_cumsum_bwd requires A_log"
+        if lower_bound is not None:
+            return False, "TritonAscend 3D chunk_gate_cumsum_bwd does not support lower_bound"
+        if use_graph:
+            return False, "TritonAscend 3D chunk_gate_cumsum_bwd does not support use_graph=True"
+        return True, None
+    if dg.ndim == 4:
+        return True, None
+    return False, f"Unsupported input ndim {dg.ndim}"
+
+
+@register(chunk_gate_cumsum_bwd, backend=TritonAscendBackend, verifier=_chunk_gate_cumsum_bwd_npu_verifier)
+@input_guard
+def chunk_gate_cumsum_bwd_npu(
+    dg: torch.Tensor,
+    chunk_size: int,
+    g: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    scale: float | None = None,
+    reverse: bool = True,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = None,
+    use_gate: bool = True,
+    use_graph: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    dg_cs = chunk_local_cumsum(
+        g=dg,
+        chunk_size=chunk_size,
+        reverse=reverse,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        output_dtype=(output_dtype if (not use_gate and output_dtype is not None) else torch.float),
+        chunk_indices=chunk_indices,
+        use_graph=use_graph,
+    )
+    if not use_gate:
+        return dg_cs, None, None
+    if dg.ndim == 3:
+        from fla.ops.gated_delta_rule.backends.triton_ascend.gate import gdn_gate_bwd_npu
+
+        dg_out, dA, dbias = gdn_gate_bwd_npu(g=g, A_log=A_log, dt_bias=dt_bias, dyg=dg_cs)
+    else:
+        from fla.ops.kda.backends.triton_ascend.gate import kda_gate_bwd_npu
+
+        dg_out, dA, dbias = kda_gate_bwd_npu(
+            g=g,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            dyg=dg_cs,
+            lower_bound=lower_bound,
+        )
+    if output_dtype is not None and dg_out.dtype != output_dtype:
+        dg_out = dg_out.to(output_dtype)
+    return dg_out, dA, dbias

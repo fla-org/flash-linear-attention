@@ -11,12 +11,12 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra
-from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
 from fla.ops.kda.wy_fast import recompute_w_u_fwd
-from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
@@ -508,15 +508,16 @@ def chunk_kda_bwd(
 
     if disable_recompute is False:
         if use_gate_in_kernel:
-            g = kda_gate_chunk_cumsum(
+            g = chunk_gate_cumsum_fwd(
                 g=g_org,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
                 A_log=A_log,
                 dt_bias=dt_bias,
-                scale=RCP_LN2,
-                chunk_size=chunk_size,
+                lower_bound=lower_bound,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
-                lower_bound=lower_bound,
+                use_gate=True,
                 use_graph=use_graph,
             )
         w, u, qg, kg = recompute_w_u_fwd(
@@ -650,22 +651,17 @@ def chunk_kda_bwd(
         dq = dq.view(*dq.shape[:2], H, G, dq.shape[-1]).sum(dim=3)
         dk = dk.view(*dk.shape[:2], H, G, dk.shape[-1]).sum(dim=3)
 
-    dA, dbias = None, None
-    dg = chunk_local_cumsum(
-        dg,
+    dg, dA, dbias = chunk_gate_cumsum_bwd(
+        dg=dg,
         chunk_size=chunk_size,
-        reverse=True,
+        g=g_org,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
         use_graph=use_graph,
     )
-    if use_gate_in_kernel:
-        dg, dA, dbias = kda_gate_bwd(
-            g=g_org,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            dyg=dg,
-            lower_bound=lower_bound,
-        )
 
     return dq, dk, dv, db, dg, dh0, dA, dbias
