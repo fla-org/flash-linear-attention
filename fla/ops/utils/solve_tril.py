@@ -23,26 +23,16 @@ from fla.utils import (
     input_guard,
 )
 
-VALID_TRIL_PRECISIONS = ('ieee', 'tf32', 'tf32x3', 'bf16x3')
+TRIL_PRECISIONS = ('ieee', 'tf32', 'tf32x3', 'bf16x3')
+TRIL_METHODS = ('forward_substitution', 'recursive_doubling')
 FLA_TRIL_PRECISION = os.environ.get('FLA_TRIL_PRECISION', 'ieee')
-assert FLA_TRIL_PRECISION in VALID_TRIL_PRECISIONS, (
-    f"FLA_TRIL_PRECISION must be one of {VALID_TRIL_PRECISIONS}, but got {FLA_TRIL_PRECISION}"
+assert FLA_TRIL_PRECISION in TRIL_PRECISIONS, (
+    f"FLA_TRIL_PRECISION must be one of {TRIL_PRECISIONS}, but got {FLA_TRIL_PRECISION}"
 )
 
 
-def _resolve_dot_precision(dot_precision: str | None) -> str:
-    precision = FLA_TRIL_PRECISION if dot_precision is None else dot_precision
-    if precision not in VALID_TRIL_PRECISIONS:
-        raise ValueError(f"dot_precision must be one of {VALID_TRIL_PRECISIONS}, got {precision!r}")
-    if precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED:
-        return 'ieee'
-    if precision == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU):
-        return 'ieee'
-    return precision
-
-
 @triton.jit
-def _solve_tril_16x16_rdouble(
+def recursive_doubling_16x16(
     b_A,
     DOT_PRECISION: tl.constexpr,
 ):
@@ -81,7 +71,7 @@ def _solve_tril_16x16_rdouble(
 def _prune_solve_tril_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     # recursive block doubling has no loop to software-pipeline, so num_stages is invariant.
-    if args.get('USE_RDOUBLE'):
+    if args.get('METHOD') == 'recursive_doubling':
         return [c for c in configs if c.num_stages == 2 and c.num_warps <= 4]
     return configs
 
@@ -95,7 +85,7 @@ def _prune_solve_tril_configs(configs, named_args, **kwargs):
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4, 5]
     ],
-    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'USE_RDOUBLE'],
+    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'METHOD'],
     prune_configs_by={'early_config_prune': _prune_solve_tril_configs},
     **autotune_cache_kwargs,
 )
@@ -111,7 +101,7 @@ def solve_tril_16x16_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
-    USE_RDOUBLE: tl.constexpr,
+    METHOD: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -143,8 +133,8 @@ def solve_tril_16x16_kernel(
         b_A = tl.where(m_A, b_A, 0)
     b_A = -b_A
 
-    if USE_RDOUBLE:
-        b_A = _solve_tril_16x16_rdouble(b_A, DOT_PRECISION)
+    if METHOD == 'recursive_doubling':
+        b_A = recursive_doubling_16x16(b_A, DOT_PRECISION)
     else:
         for i in range(2, min(16, T - i_t * 16)):
             # [16]
@@ -169,7 +159,7 @@ def solve_tril_16x16_kernel(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4, 5]
     ],
-    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'USE_RDOUBLE'],
+    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'METHOD'],
     prune_configs_by={'early_config_prune': _prune_solve_tril_configs},
     **autotune_cache_kwargs,
 )
@@ -185,7 +175,7 @@ def merge_16x16_to_32x32_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
-    USE_RDOUBLE: tl.constexpr,
+    METHOD: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -218,9 +208,9 @@ def merge_16x16_to_32x32_inverse_kernel(
     b_Ai_11 = -tl.where(m_A, b_Ai_11, 0)
     b_Ai_22 = -tl.where(m_A, b_Ai_22, 0)
 
-    if USE_RDOUBLE:
-        b_Ai_11 = _solve_tril_16x16_rdouble(b_Ai_11, DOT_PRECISION)
-        b_Ai_22 = _solve_tril_16x16_rdouble(b_Ai_22, DOT_PRECISION)
+    if METHOD == 'recursive_doubling':
+        b_Ai_11 = recursive_doubling_16x16(b_Ai_11, DOT_PRECISION)
+        b_Ai_22 = recursive_doubling_16x16(b_Ai_22, DOT_PRECISION)
     else:
         for i in range(2, min(16, T - i_t * BT)):
             b_a_11 = -tl.load(A + (i_t * BT + i) * H*BT + o_i)
@@ -264,7 +254,7 @@ def merge_16x16_to_32x32_inverse_kernel(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4, 5]
     ],
-    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'USE_RDOUBLE'],
+    key=['H', 'BT', 'IS_VARLEN', 'DOT_PRECISION', 'METHOD'],
     prune_configs_by={'early_config_prune': _prune_solve_tril_configs},
     **autotune_cache_kwargs,
 )
@@ -280,7 +270,7 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
-    USE_RDOUBLE: tl.constexpr,
+    METHOD: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -321,11 +311,11 @@ def merge_16x16_to_64x64_inverse_kernel(
     b_Ai_33 = -tl.where(m_A, b_Ai_33, 0)
     b_Ai_44 = -tl.where(m_A, b_Ai_44, 0)
 
-    if USE_RDOUBLE:
-        b_Ai_11 = _solve_tril_16x16_rdouble(b_Ai_11, DOT_PRECISION)
-        b_Ai_22 = _solve_tril_16x16_rdouble(b_Ai_22, DOT_PRECISION)
-        b_Ai_33 = _solve_tril_16x16_rdouble(b_Ai_33, DOT_PRECISION)
-        b_Ai_44 = _solve_tril_16x16_rdouble(b_Ai_44, DOT_PRECISION)
+    if METHOD == 'recursive_doubling':
+        b_Ai_11 = recursive_doubling_16x16(b_Ai_11, DOT_PRECISION)
+        b_Ai_22 = recursive_doubling_16x16(b_Ai_22, DOT_PRECISION)
+        b_Ai_33 = recursive_doubling_16x16(b_Ai_33, DOT_PRECISION)
+        b_Ai_44 = recursive_doubling_16x16(b_Ai_44, DOT_PRECISION)
     else:
         for i in range(2, min(16, T - i_t * BT)):
             b_a_11 = -tl.load(A + (i_t * BT + i) * H*BT + o_i)
@@ -439,7 +429,7 @@ def solve_tril(
     chunk_indices: torch.LongTensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
     dot_precision: str | None = None,
-    use_rdouble: bool | None = None,
+    method: str | None = None,
 ) -> torch.Tensor:
     """Compute ``M = (I + A)^{-1}`` for a block-wise strictly lower-triangular matrix ``A`` (``A.triu() == 0``).
 
@@ -448,10 +438,10 @@ def solve_tril(
 
     Algorithms:
         1. Diagonal 16x16 blocks ``M_{bb} = (I + A_{bb})^{-1}``:
-           - Forward substitution (``use_rdouble=False``, default for ``dot_precision='ieee'``):
+           - ``'forward_substitution'`` (default for ``dot_precision='ieee'``):
              Row-wise scalar FP32 recurrence for ``i = 0, ..., 15``,
              ``M_{i, :i} = -A_{i, :i} - A_{i, :i} @ M_{:i, :i}``, ``M_{i, i} = 1``.
-           - Recursive block doubling (``use_rdouble=True``, default for non-``'ieee'`` precisions):
+           - ``'recursive_doubling'`` (default for non-``'ieee'`` precisions):
              Let ``N = -A_{bb}``. Starting from ``M_1 = I + N_0`` (2x2 blocks), double across
              ``2 -> 4 -> 8 -> 16`` via ``M_{k+1} = M_k + (M_k @ N_k) @ M_k`` using 6 ``tl.dot`` calls
              at ``dot_precision``, where ``N_k`` is the bottom-left ``2^{k-1} x 2^{k-1}`` sub-block of each
@@ -479,9 +469,10 @@ def solve_tril(
         dot_precision (str, Optional):
             FP32 ``tl.dot`` precision (``'ieee'``, ``'tf32'``, ``'tf32x3'``, or ``'bf16x3'``).
             If `None`, uses ``FLA_TRIL_PRECISION`` (default ``'ieee'``). Default: `None`.
-        use_rdouble (bool, Optional):
-            Whether to invert diagonal 16x16 blocks with recursive block doubling instead of row-wise
-            forward substitution. If `None`, enabled when resolved ``dot_precision != 'ieee'``. Default: `None`.
+        method (str, Optional):
+            Diagonal 16x16 inversion algorithm (``'forward_substitution'`` or ``'recursive_doubling'``).
+            If `None`, uses ``'forward_substitution'`` for ``'ieee'`` and ``'recursive_doubling'`` otherwise.
+            Default: `None`.
 
     Returns:
         torch.Tensor:
@@ -489,9 +480,20 @@ def solve_tril(
     """
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
-    dot_precision = _resolve_dot_precision(dot_precision)
-    if use_rdouble is None:
-        use_rdouble = dot_precision != 'ieee'
+
+    dot_precision = FLA_TRIL_PRECISION if dot_precision is None else dot_precision
+    if dot_precision not in TRIL_PRECISIONS:
+        raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
+    if (
+        (dot_precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
+        or (dot_precision == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
+    ):
+        dot_precision = 'ieee'
+
+    if method is None:
+        method = 'forward_substitution' if dot_precision == 'ieee' else 'recursive_doubling'
+    elif method not in TRIL_METHODS:
+        raise ValueError(f"method must be one of {TRIL_METHODS}, got {method!r}")
 
     B, T, H, BT = A.shape
     if chunk_indices is None and cu_seqlens is not None:
@@ -516,6 +518,6 @@ def solve_tril(
         BT=BT,
         USE_TMA=IS_TMA_SUPPORTED,
         DOT_PRECISION=dot_precision,
-        USE_RDOUBLE=use_rdouble,
+        METHOD=method,
     )
     return Ai
