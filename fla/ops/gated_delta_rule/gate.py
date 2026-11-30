@@ -11,7 +11,6 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
@@ -100,31 +99,6 @@ def gdn_gate_bwd_kernel(
     if HAS_BIAS:
         b_dbias = tl.sum(b_dg, 0)
         tl.store(dbias + i_t * H + i_h, b_dbias)
-
-
-@input_guard
-def gdn_gate_chunk_cumsum(
-    g: torch.Tensor,
-    A_log: torch.Tensor,
-    chunk_size: int,
-    scale: float | None = None,
-    dt_bias: torch.Tensor | None = None,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-) -> torch.Tensor:
-    assert g.ndim == 3
-    return chunk_gate_cumsum_fwd(
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=chunk_size,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        output_dtype=output_dtype,
-        use_gate=True,
-    )
 
 
 @dispatch

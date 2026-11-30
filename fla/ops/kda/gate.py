@@ -13,7 +13,6 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
@@ -394,33 +393,3 @@ def fused_kda_gate(
         Output tensor of shape `[..., H, K]`.
     """
     return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
-
-
-@input_guard
-def kda_gate_chunk_cumsum(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None,
-    chunk_size: int,
-    scale: float | None = None,
-    dt_bias: torch.Tensor | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-    chunk_indices: torch.LongTensor | None = None,
-    lower_bound: float | None = None,
-    use_graph: bool = False,
-    **kwargs,
-) -> torch.Tensor:
-    assert g.ndim == 4
-    return chunk_gate_cumsum_fwd(
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=chunk_size,
-        scale=scale,
-        lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        output_dtype=output_dtype,
-        use_gate=True,
-        use_graph=use_graph,
-    )
