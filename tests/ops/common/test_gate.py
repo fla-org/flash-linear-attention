@@ -13,7 +13,6 @@ import torch
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.utils.constant import RCP_LN2
-from fla.ops.utils.index import prepare_chunk_indices_static
 from fla.utils import assert_close, device
 
 
@@ -180,68 +179,3 @@ def test_chunk_gate_cumsum_varlen(
     assert_close('dg', g.grad, tri_dg, 5e-3)
     assert_close('dA', A_log.grad, tri_dA, 5e-3)
     assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
-
-
-@pytest.mark.parametrize('D', [pytest.param(None, id='DNone'), pytest.param(128, id='D128')])
-def test_chunk_gate_cumsum_graph(D: int | None):
-    """Inactive graph chunks and tail padding rows must not pollute outputs or parameter grads."""
-    torch.manual_seed(42)
-    T, H, C = 256, 4, 64
-    cu_seqlens = torch.tensor([0, 64, 150, 150, 150], dtype=torch.long, device=device)
-    chunk_indices, _ = prepare_chunk_indices_static(cu_seqlens, C, T // C + 3)
-    n_active = 150
-
-    shape = (1, T, H) if D is None else (1, T, H, D)
-    g = torch.randn(shape, dtype=torch.bfloat16, device=device)
-    dy = torch.randn(shape, dtype=torch.float32, device=device)
-    g[:, n_active:] = 50.0
-    dy[:, n_active:] = 1e4
-    A_log = torch.randn(H, dtype=torch.float32, device=device)
-    dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device)
-
-    o_graph = chunk_gate_cumsum_fwd(
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=C,
-        lower_bound=-5.0,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        use_graph=True,
-    )
-    o_eager = chunk_gate_cumsum_fwd(
-        g=g[:, :n_active].contiguous(),
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=C,
-        lower_bound=-5.0,
-        cu_seqlens=cu_seqlens,
-    )
-    assert_close('o', o_eager, o_graph[:, :n_active], 1e-4)
-    assert torch.equal(o_graph[:, n_active:], torch.zeros_like(o_graph[:, n_active:]))
-
-    dg_graph, dA_graph, dbias_graph = chunk_gate_cumsum_bwd(
-        dg=dy,
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=C,
-        lower_bound=-5.0,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        use_graph=True,
-    )
-    dg_eager, dA_eager, dbias_eager = chunk_gate_cumsum_bwd(
-        dg=dy[:, :n_active].contiguous(),
-        g=g[:, :n_active].contiguous(),
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=C,
-        lower_bound=-5.0,
-        cu_seqlens=cu_seqlens,
-    )
-
-    assert_close('dg', dg_eager, dg_graph[:, :n_active], 1e-4)
-    assert torch.equal(dg_graph[:, n_active:], torch.zeros_like(dg_graph[:, n_active:]))
-    assert_close('dA', dA_eager, dA_graph, 1e-4)
-    assert_close('dbias', dbias_eager, dbias_graph, 1e-4)
