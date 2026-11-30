@@ -357,7 +357,11 @@ def test_chunk_gate_cumsum(
     shape = (B, T, H) if D is None else (B, T, H, D)
     g = torch.randn(shape, dtype=dtype, device=device).requires_grad_(True)
     A_log = torch.randn(H, dtype=torch.float32, device=device).requires_grad_(True) if has_a else None
-    dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True) if has_bias else None
+    dt_bias = (
+        torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
+        if has_bias
+        else None
+    )
     dy = torch.randn(shape, dtype=torch.float32, device=device)
 
     ref = chunk_local_cumsum_ref(naive_gate(g, A_log, dt_bias, lower_bound), C, reverse=reverse) * RCP_LN2

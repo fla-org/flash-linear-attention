@@ -2309,7 +2309,13 @@ def test_triton_ascend_kda_config_validation(monkeypatch, config, accepted):
 @pytest.mark.parametrize(
     ('module_path', 'helper_name', 'args', 'expected'),
     [
-        pytest.param('fla.ops.kda.backends.triton_ascend.chunk_intra', '_get_inter_bk', (256,), (128, 32, 128), id='inter-tile'),
+        pytest.param(
+            'fla.ops.kda.backends.triton_ascend.chunk_intra',
+            '_get_inter_bk',
+            (256,),
+            (128, 32, 128),
+            id='inter-tile',
+        ),
         pytest.param(
             'fla.ops.common.backends.triton_ascend.gate',
             'get_chunk_cumsum_bs',
