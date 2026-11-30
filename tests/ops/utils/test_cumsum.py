@@ -9,9 +9,9 @@ import os
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
+from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.utils import chunk_global_cumsum, chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices_static
@@ -238,15 +238,23 @@ def test_local_cumsum(
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
-    for shape in ((B, T, H), (B, T, H, D)):
-        s = torch.randn(shape, dtype=dtype, device=device)
-        ref = torch.cat([s[:, i:i+C].float().cumsum(1) for i in range(0, T, C)], 1)
-        tri = chunk_local_cumsum(s, chunk_size=C)
-        assert_close('local_cumsum', ref, tri, 1e-3)
+    s = torch.randn(B, T, H, dtype=dtype).to(device)
+    ref = torch.cat([s[:, i:i+C, :].float().cumsum(1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C)
+    assert_close('local_cumsum', ref, tri, 1e-3)
 
-        ref = torch.cat([reversed_cumsum(s[:, i:i+C].float(), 1) for i in range(0, T, C)], 1)
-        tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
-        assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
+    s = torch.randn(B, T, H, D, dtype=dtype).to(device)
+    ref = torch.cat([s[:, i:i+C, :].float().cumsum(1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C)
+    assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
 
 @pytest.mark.parametrize(
@@ -276,55 +284,37 @@ def test_local_cumsum_varlen(
 ):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
-    offsets = cu_seqlens
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
 
-    for shape in ((1, T, H), (1, T, H, D)):
-        s = torch.randn(shape, dtype=dtype, device=device)
-        ref = torch.cat([
-            torch.cat([s[:, i:min(end, i+C)].float().cumsum(1) for i in range(start, end, C)], 1)
-            for start, end in zip(offsets[:-1], offsets[1:], strict=False)
-        ], 1)
-        tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
-        assert_close('local_cumsum', ref, tri, 1e-3)
-
-        ref = torch.cat([
-            torch.cat([reversed_cumsum(s[:, i:min(end, i+C)].float(), 1) for i in range(start, end, C)], 1)
-            for start, end in zip(offsets[:-1], offsets[1:], strict=False)
-        ], 1)
-        tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
-        assert_close('local_reversed_cumsum', ref, tri, 1e-3)
-
-
-def chunk_local_cumsum_ref(
-    x: torch.Tensor,
-    chunk_size: int,
-    reverse: bool = False,
-    cu_seqlens: list[int] | None = None,
-) -> torch.Tensor:
-    segs = [x] if cu_seqlens is None else [
-        x[:, s:e] for s, e in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=False) if e > s
-    ]
-    if not segs:
-        return x.clone()
-    return torch.cat([
-        reversed_cumsum(seg[:, i:i+chunk_size], 1) if reverse else seg[:, i:i+chunk_size].cumsum(1)
-        for seg in segs
-        for i in range(0, seg.shape[1], chunk_size)
+    s = torch.randn(1, T, H, dtype=dtype).to(device)
+    ref = torch.cat([
+        torch.cat([s[:, i:min(end, i+C), :].float().cumsum(1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
     ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
+    assert_close('local_cumsum', ref, tri, 1e-3)
 
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
-def naive_gate(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    lower_bound: float | None,
-) -> torch.Tensor:
-    x = g.float()
-    if dt_bias is not None:
-        x = x + dt_bias.float().view(g.shape[2:])
-    a = A_log.float().view(g.shape[2], *([1] * (g.ndim - 3))).exp() if A_log is not None else 1.0
-    return lower_bound * torch.sigmoid(a * x) if lower_bound is not None else -a * F.softplus(x)
+    s = torch.randn(1, T, H, D, dtype=dtype).to(device)
+    ref = torch.cat([
+        torch.cat([s[:, i:min(end, i+C), :].float().cumsum(1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
+    assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
 
 @pytest.mark.parametrize(
@@ -364,7 +354,17 @@ def test_chunk_gate_cumsum(
     )
     dy = torch.randn(shape, dtype=torch.float32, device=device)
 
-    ref = chunk_local_cumsum_ref(naive_gate(g, A_log, dt_bias, lower_bound), C, reverse=reverse) * RCP_LN2
+    g_ref = g.unsqueeze(-1) if D is None else g
+    if lower_bound is not None:
+        gate = naive_kda_lowerbound_gate(g_ref, A_log, dt_bias, lower_bound=lower_bound)
+    else:
+        gate = naive_kda_gate(g_ref, A_log, dt_bias)
+    if D is None:
+        gate = gate.squeeze(-1)
+    ref = torch.cat([
+        reversed_cumsum(gate[:, i:i+C], 1) if reverse else gate[:, i:i+C].cumsum(1)
+        for i in range(0, T, C)
+    ], 1) * RCP_LN2
     (ref * dy).sum().backward()
 
     tri = chunk_gate_cumsum_fwd(
@@ -396,14 +396,15 @@ def test_chunk_gate_cumsum(
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'cu_seqlens', 'lower_bound', 'dtype'),
+    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-lb{}-{}".format(*test))
+        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-{}".format(*test))
         for test in [
-            (4, None, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, None, [0, 64, 193], -5.0, torch.float32),
-            (4, 128, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, 100, [0, 1, 65, 193, 300], -5.0, torch.bfloat16),
+            (4, 64, None, [0, 15, 100, 100, 260], None, torch.bfloat16),
+            (4, 64, None, [0, 64, 193], -5.0, torch.float32),
+            (4, 64, 128, [0, 15, 100, 100, 260], None, torch.bfloat16),
+            (4, 64, 100, [0, 1, 65, 193, 300], -5.0, torch.bfloat16),
+            (4, 64, 64, [0, 0], None, torch.bfloat16),
         ]
     ],
 )
@@ -413,6 +414,7 @@ def test_chunk_gate_cumsum(
 )
 def test_chunk_gate_cumsum_varlen(
     H: int,
+    C: int,
     D: int | None,
     cu_seqlens: list[int],
     lower_bound: float | None,
@@ -424,18 +426,15 @@ def test_chunk_gate_cumsum_varlen(
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.long, device=device)
     shape = (1, T, H) if D is None else (1, T, H, D)
     g = torch.randn(shape, dtype=dtype, device=device).requires_grad_(True)
-    A_log = torch.randn((1, 1, H, 1) if D is not None else (H,), dtype=torch.float32, device=device).requires_grad_(True)
-    dt_bias = torch.randn((H, D) if D is not None else (H,), dtype=torch.float32, device=device).requires_grad_(True)
+    A_log = torch.randn(H, dtype=torch.float32, device=device).requires_grad_(True)
+    dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
     dy = torch.randn(shape, dtype=torch.float32, device=device)
-
-    ref = chunk_local_cumsum_ref(naive_gate(g, A_log, dt_bias, lower_bound), 64, cu_seqlens=offsets) * RCP_LN2
-    (ref * dy).sum().backward()
 
     tri = chunk_gate_cumsum_fwd(
         g=g.detach(),
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
-        chunk_size=64,
+        chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
@@ -445,11 +444,31 @@ def test_chunk_gate_cumsum_varlen(
         g=g.detach(),
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
-        chunk_size=64,
+        chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
     )
+    if T == 0:
+        assert tri.shape == shape
+        assert tri_dg.shape == shape
+        assert torch.equal(tri_dA, torch.zeros_like(A_log))
+        assert torch.equal(tri_dbias, torch.zeros_like(dt_bias))
+        return
+
+    g_ref = g.unsqueeze(-1) if D is None else g
+    if lower_bound is not None:
+        gate = naive_kda_lowerbound_gate(g_ref, A_log, dt_bias, lower_bound=lower_bound)
+    else:
+        gate = naive_kda_gate(g_ref, A_log, dt_bias)
+    if D is None:
+        gate = gate.squeeze(-1)
+    ref = torch.cat([
+        gate[:, i:min(end, i+C)].cumsum(1)
+        for start, end in zip(offsets[:-1], offsets[1:], strict=False)
+        for i in range(start, end, C)
+    ], 1) * RCP_LN2
+    (ref * dy).sum().backward()
 
     assert_close('o', ref, tri, 5e-3)
     assert_close('dg', g.grad, tri_dg, 5e-3)
@@ -458,7 +477,7 @@ def test_chunk_gate_cumsum_varlen(
 
 
 @pytest.mark.parametrize('D', [pytest.param(None, id='DNone'), pytest.param(128, id='D128')])
-def test_chunk_gate_cumsum_graph_partial_tokens(D: int | None):
+def test_chunk_gate_cumsum_graph(D: int | None):
     """Inactive graph chunks and tail padding rows must not pollute outputs or parameter grads."""
     torch.manual_seed(42)
     T, H, C = 256, 4, 64
@@ -501,8 +520,8 @@ def test_chunk_gate_cumsum_graph_partial_tokens(D: int | None):
     assert_close('dbias', dbias_eager, dbias_graph, 1e-4)
 
 
-def test_chunk_gate_cumsum_large_bh_and_empty():
-    """Verify B * H > 65535 grid handling and empty varlen inputs."""
+def test_chunk_gate_cumsum_large_bh():
+    """Verify B * H > 65535 grid handling in chunk_gate_cumsum."""
     torch.manual_seed(42)
     g = torch.randn(2050, 64, 32, dtype=torch.bfloat16, device=device)
     dy = torch.randn_like(g, dtype=torch.float32)
@@ -514,22 +533,3 @@ def test_chunk_gate_cumsum_large_bh_and_empty():
     assert torch.isfinite(dg).all()
     assert torch.isfinite(dA).all()
     assert dbias is None
-
-    cu_seqlens = torch.tensor([0, 0], dtype=torch.long, device=device)
-    g_empty = torch.empty(1, 0, 4, 64, dtype=torch.bfloat16, device=device)
-    dy_empty = torch.empty(1, 0, 4, 64, dtype=torch.float32, device=device)
-    A_log = torch.randn(4, dtype=torch.float32, device=device)
-    dt_bias = torch.randn(4 * 64, dtype=torch.float32, device=device)
-
-    out_empty = chunk_gate_cumsum_fwd(g=g_empty, A_log=A_log, dt_bias=dt_bias, cu_seqlens=cu_seqlens)
-    dg_empty, dA_empty, dbias_empty = chunk_gate_cumsum_bwd(
-        dg=dy_empty,
-        g=g_empty,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        cu_seqlens=cu_seqlens,
-    )
-    assert out_empty.shape == g_empty.shape
-    assert dg_empty.shape == g_empty.shape
-    assert torch.equal(dA_empty, torch.zeros_like(A_log))
-    assert torch.equal(dbias_empty, torch.zeros_like(dt_bias))
