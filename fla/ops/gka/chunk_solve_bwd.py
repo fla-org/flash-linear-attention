@@ -13,7 +13,7 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, restore_cuda_stack
+from fla.utils import autotune_cache_kwargs, maxnreg_kwargs, restore_cuda_stack
 
 
 @triton.heuristics({
@@ -25,7 +25,7 @@ from fla.utils import autotune_cache_kwargs, restore_cuda_stack
 # and skips those that do not fit.
 @fla_cache_autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
         for num_warps in [2, 4, 8]
         for num_stages in [1, 2]
     ],
