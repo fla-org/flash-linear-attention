@@ -40,7 +40,8 @@ plans/
 
 | 实验 | 状态 | A800 | 910B | 结果 |
 | --- | --- | --- | --- | --- |
-| [GDN chunk 反向复用前向中间量](prs/gdn-disable-recompute/README.md) | **pushed** | 已测 | 已测，[结果](prs/gdn-disable-recompute/npu-test.md#实测结果) | Draft PR [#1872](https://github.com/fla-org/flash-linear-attention/pull/1872) 已开，分支 `perf/gdn-disable-recompute` 提交 `67e03451`，基于 `dc8e61ae`，A800 上 18 个依赖测试文件全部通过。`fwdbwd` 配对耗时下降 11.0–13.9%，梯度逐位一致，A800 回归 203 passed。910B 上降 13.4–20.7%，梯度逐位一致，回归 197 passed，另有 CP 两卡 8 passed。生产路径每层多保留 `V=256` 448 MiB、`K=V=128` 256 MiB，A800 和 910B 实测一致。[PR 草稿](prs/gdn-disable-recompute/pr.md) |
+| [GDN chunk 反向复用前向中间量](prs/gdn-disable-recompute/README.md) | **merged** | 已测 | 已测，[结果](prs/gdn-disable-recompute/npu-test.md#实测结果) | PR [#1872](https://github.com/fla-org/flash-linear-attention/pull/1872) 已合并，merge commit `366bc472`。实现提交 `67e03451`，`fwdbwd` 配对耗时下降 11.0–13.9%，梯度逐位一致，A800 回归 203 passed。910B 上降 13.4–20.7%，梯度逐位一致，回归 197 passed，另有 CP 两卡 8 passed。生产路径每层多保留 `V=256` 448 MiB、`K=V=128` 256 MiB，A800 和 910B 实测一致。[PR 草稿](prs/gdn-disable-recompute/pr.md) |
+| [GDN `chunk_bwd_dqkwg` 的 K=256 `ds` 复用预检](prs/gdn-dqkwg-k256/README.md) | **killed** | 已测 | — | A800 预检确认 `NK=2`，但一次 `ds` 物化约 0.210 ms、额外约 64 MiB，理论节省低于 3% 完整 `fwdbwd` 门槛，未实现。 |
 | [GDN chunk 训练路径的算法优化研讨](prs/gdn-algorithmic-optimization/README.md) | **in progress** | 只读分析 | — | 归纳了社区算法类性能 PR 的五种做法并列出 GDN 候选，候选 B 已独立为上一行的实验。 |
 | [MoM 短续写缓存](prs/mom-short-continuation-cache/README.md) | **in progress** | 未测 | — | 上游 issue #1611 已有贡献者认领，本地尚未运行独立验证。 |
 | [GDN recurrent 的 GVA 头数校验](prs/gdn-recurrent-gva-heads/README.md) | **merged** | 已测 | — | PR [#1851](https://github.com/fla-org/flash-linear-attention/pull/1851) 已合并，merge commit `399504c6`。A800 recurrent 测试 33 项通过。 |

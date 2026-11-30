@@ -1,6 +1,6 @@
 # GDN chunk 反向复用前向中间量（`disable_recompute`）
 
-状态：pushed。Draft PR [#1872](https://github.com/fla-org/flash-linear-attention/pull/1872)，分支 `perf/gdn-disable-recompute` 提交 `67e03451`，rebase 到 `origin/main@dc8e61ae`（rebase 前为 `fa1b94af`，基于 `6511ea3e`，下文的计时和 910B 结果都在 rebase 前的提交上取得）。rebase 后 A800 上 18 个依赖测试文件全部通过，见 [evidence/ready/summary.txt](evidence/ready/summary.txt)。
+状态：merged。PR [#1872](https://github.com/fla-org/flash-linear-attention/pull/1872) 已于 2026-11-30 合并，merge commit `366bc472`。实现提交 `67e03451`，rebase 前的基线为 `6511ea3e`，rebase 后基于 `dc8e61ae`。A800 和 910B 的测试与性能记录保留在本目录。
 
 ## Context
 
