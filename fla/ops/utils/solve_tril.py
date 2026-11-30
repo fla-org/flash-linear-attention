@@ -32,16 +32,74 @@ assert FLA_TRIL_PRECISION in TRIL_PRECISIONS, (
 
 
 @triton.jit
+def forward_substitution_16x16(
+    A,
+    b_A,
+    row_base,
+    T,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    BLOCK_OFFSET: tl.constexpr = 0,
+    col_offset=0,
+    MASK_ROW: tl.constexpr = True,
+):
+    """Compute the strictly lower part ``L = (I - b_A)^{-1} - I`` on a ``[16, 16]`` tile via forward substitution.
+
+    Maintains ``L = M - I`` in ``b_A`` and sweeps ``i = BLOCK_OFFSET + 2, ..., min(BLOCK_OFFSET + 16, T - row_base) - 1``
+    (local rows 0 and 1 are already exact since ``M_{0,:} = e_0`` and ``M_{1,0} = -A_{1,0}``)::
+
+          c: 0 1 2 3 ... i ... f
+        r=0: . . . .     .     .  \\
+        r=1: L . . .     .     .   | solved strictly lower rows L_{:i, :i}
+        ...: L L . .     .     .  /
+        r=i: a a a a ... . ... .  <- step i: a <- a + a @ L_{:i, :i} = a @ M_{:i, :i}
+        ...: . . . .     .     .     unsolved rows i+1..15
+
+    Because ``b_A`` stores ``L = M - I`` (zero diagonal), ``b_a + b_a @ L = b_a @ (I + L) = b_a @ M``;
+    the caller adds ``I`` once after all diagonal blocks finish.
+    """
+    o_i = tl.arange(0, 16)
+    for i in range(BLOCK_OFFSET + 2, min(BLOCK_OFFSET + 16, T - row_base)):
+        # [16]
+        b_a = -tl.load(A + (row_base + i) * H * BT + o_i + BLOCK_OFFSET + col_offset)
+        if MASK_ROW:
+            b_a = tl.where(o_i < i - BLOCK_OFFSET, b_a, 0.)
+        b_a += tl.sum(b_a[:, None] * b_A, 0)
+        b_A = tl.where((o_i == i - BLOCK_OFFSET)[:, None], b_a, b_A)
+    return b_A
+
+
+@triton.jit
 def recursive_doubling_16x16(
     b_A,
     DOT_PRECISION: tl.constexpr,
 ):
     """Invert ``(I - b_A)`` on a strictly lower-triangular ``[16, 16]`` tile via recursive block doubling.
 
-    Given ``N = b_A`` with ``N[r, c] = 0`` for ``r <= c``, partition ``N`` into disjoint lower off-diagonal
-    sub-blocks ``N_0, N_1, N_2, N_3`` at block sizes ``2, 4, 8, 16`` and double the exact inverse:
+    Given ``N = b_A`` with ``N[r, c] = 0`` for ``r <= c``, partition ``N`` into disjoint bottom-left
+    sub-blocks ``N_0 (0), N_1 (1), N_2 (2), N_3 (3)`` at block sizes ``2, 4, 8, 16`` (``I`` = diagonal 1)::
 
-        M_1     = I + N_0                         (2x2 blocks; N_0 = strictly lower 1x1 sub-blocks)
+          c: 0 1 2 3 4 5 6 7 8 9 a b c d e f
+        r=0: I . . . . . . . . . . . . . . .
+        r=1: 0 I . . . . . . . . . . . . . .
+        r=2: 1 1 I . . . . . . . . . . . . .
+        r=3: 1 1 0 I . . . . . . . . . . . .
+        r=4: 2 2 2 2 I . . . . . . . . . . .
+        r=5: 2 2 2 2 0 I . . . . . . . . . .
+        r=6: 2 2 2 2 1 1 I . . . . . . . . .
+        r=7: 2 2 2 2 1 1 0 I . . . . . . . .
+        r=8: 3 3 3 3 3 3 3 3 I . . . . . . .
+        r=9: 3 3 3 3 3 3 3 3 0 I . . . . . .
+        r=a: 3 3 3 3 3 3 3 3 1 1 I . . . . .
+        r=b: 3 3 3 3 3 3 3 3 1 1 0 I . . . .
+        r=c: 3 3 3 3 3 3 3 3 2 2 2 2 I . . .
+        r=d: 3 3 3 3 3 3 3 3 2 2 2 2 0 I . .
+        r=e: 3 3 3 3 3 3 3 3 2 2 2 2 1 1 I .
+        r=f: 3 3 3 3 3 3 3 3 2 2 2 2 1 1 0 I
+
+    Double the exact block-diagonal inverse across levels::
+
+        M_1     = I + N_0                         (2x2 blocks)
         M_{k+1} = M_k + (M_k @ N_k) @ M_k         (k = 1, 2, 3 -> 4x4, 8x8, 16x16)
 
     Each step applies the exact block lower-triangular Schur inverse
@@ -54,15 +112,19 @@ def recursive_doubling_16x16(
     c = o[None, :]
     m_I = r == c
 
+    # 1 -> 2: bottom-left 1x1 of each 2x2 diagonal block (same 2x2 block index, r > c)
     m1 = ((r >> 1) == (c >> 1)) & (r > c)
     b_M = tl.where(m_I, 1.0, tl.where(m1, b_A, 0.0))
 
+    # 2 -> 4: bottom-left 2x2 of each 4x4 block (same 4x4 block, lower half of rows & left half of cols)
     m2 = ((r >> 2) == (c >> 2)) & (((r >> 1) & 1) == 1) & (((c >> 1) & 1) == 0)
     b_M = tl.dot(tl.dot(b_M, tl.where(m2, b_A, 0.0), input_precision=DOT_PRECISION), b_M, b_M, input_precision=DOT_PRECISION)
 
+    # 4 -> 8: bottom-left 4x4 of each 8x8 block (same 8x8 block, lower half of rows & left half of cols)
     m4 = ((r >> 3) == (c >> 3)) & (((r >> 2) & 1) == 1) & (((c >> 2) & 1) == 0)
     b_M = tl.dot(tl.dot(b_M, tl.where(m4, b_A, 0.0), input_precision=DOT_PRECISION), b_M, b_M, input_precision=DOT_PRECISION)
 
+    # 8 -> 16: bottom-left 8x8 of the 16x16 block
     m8 = (r >= 8) & (c < 8)
     b_M = tl.dot(tl.dot(b_M, tl.where(m8, b_A, 0.0), input_precision=DOT_PRECISION), b_M, b_M, input_precision=DOT_PRECISION)
     return b_M
@@ -136,13 +198,7 @@ def solve_tril_16x16_kernel(
     if METHOD == 'recursive_doubling':
         b_A = recursive_doubling_16x16(b_A, DOT_PRECISION)
     else:
-        for i in range(2, min(16, T - i_t * 16)):
-            # [16]
-            b_a = -tl.load(A + (i_t * 16 + i) * H*BT + o_i + offset)
-            b_a = tl.where(o_i < i, b_a, 0.)
-            b_a = b_a + tl.sum(b_a[:, None] * b_A, 0)
-            b_A = tl.where((o_i == i)[:, None], b_a, b_A)
-        b_A += m_I
+        b_A = forward_substitution_16x16(A, b_A, i_t * 16, T, H, BT, col_offset=offset) + m_I
     if not USE_TMA:
         p_Ai = Ai + o_t[:, None] * (H*16) + o_i[None, :]
         tl.store(p_Ai, b_A.to(p_Ai.dtype.element_ty, fp_downcast_rounding="rtne"), mask=m_t[:, None])
@@ -212,15 +268,8 @@ def merge_16x16_to_32x32_inverse_kernel(
         b_Ai_11 = recursive_doubling_16x16(b_Ai_11, DOT_PRECISION)
         b_Ai_22 = recursive_doubling_16x16(b_Ai_22, DOT_PRECISION)
     else:
-        for i in range(2, min(16, T - i_t * BT)):
-            b_a_11 = -tl.load(A + (i_t * BT + i) * H*BT + o_i)
-            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
-            b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
-        for i in range(16 + 2, min(32, T - i_t * BT)):
-            b_a_22 = -tl.load(A + (i_t * BT + i) * H*BT + o_i + 16)
-            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
-            b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
-
+        b_Ai_11 = forward_substitution_16x16(A, b_Ai_11, i_t * BT, T, H, BT, 0, MASK_ROW=False)
+        b_Ai_22 = forward_substitution_16x16(A, b_Ai_22, i_t * BT, T, H, BT, 16, MASK_ROW=False)
         b_Ai_11 += m_I
         b_Ai_22 += m_I
 
@@ -317,26 +366,10 @@ def merge_16x16_to_64x64_inverse_kernel(
         b_Ai_33 = recursive_doubling_16x16(b_Ai_33, DOT_PRECISION)
         b_Ai_44 = recursive_doubling_16x16(b_Ai_44, DOT_PRECISION)
     else:
-        for i in range(2, min(16, T - i_t * BT)):
-            b_a_11 = -tl.load(A + (i_t * BT + i) * H*BT + o_i)
-            b_a_11 = tl.where(o_i < i, b_a_11, 0.)
-            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
-            b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
-        for i in range(16 + 2, min(32, T - i_t * BT)):
-            b_a_22 = -tl.load(A + (i_t * BT + i) * H*BT + o_i + 16)
-            b_a_22 = tl.where(o_i < i - 16, b_a_22, 0.)
-            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
-            b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
-        for i in range(32 + 2, min(48, T - i_t * BT)):
-            b_a_33 = -tl.load(A + (i_t * BT + i) * H*BT + o_i + 32)
-            b_a_33 = tl.where(o_i < i - 32, b_a_33, 0.)
-            b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
-            b_Ai_33 = tl.where((o_i == i - 32)[:, None], b_a_33, b_Ai_33)
-        for i in range(48 + 2, min(64, T - i_t * BT)):
-            b_a_44 = -tl.load(A + (i_t * BT + i) * H*BT + o_i + 48)
-            b_a_44 = tl.where(o_i < i - 48, b_a_44, 0.)
-            b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
-            b_Ai_44 = tl.where((o_i == i - 48)[:, None], b_a_44, b_Ai_44)
+        b_Ai_11 = forward_substitution_16x16(A, b_Ai_11, i_t * BT, T, H, BT, 0)
+        b_Ai_22 = forward_substitution_16x16(A, b_Ai_22, i_t * BT, T, H, BT, 16)
+        b_Ai_33 = forward_substitution_16x16(A, b_Ai_33, i_t * BT, T, H, BT, 32)
+        b_Ai_44 = forward_substitution_16x16(A, b_Ai_44, i_t * BT, T, H, BT, 48)
         b_Ai_11 += m_I
         b_Ai_22 += m_I
         b_Ai_33 += m_I
