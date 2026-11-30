@@ -225,16 +225,25 @@ def chunk_dplr_bwd_kernel_intra(
     tl.store(p_dgk_offset, b_dgk_offset.to(p_dgk_offset.dtype.element_ty), mask=m_kc)
 
 
+def _prune_intra_tensorcore_configs(configs, named_args, **kwargs):
+    # 64-row chunks need more than 255 registers, which ptxas answers with 32 unless asked for 255;
+    # smaller chunks fit, and there the request only changes the allocation
+    lift = {**named_args, **kwargs}['BT'] >= 64
+    return [config for config in configs if (config.maxnreg is not None) == lift] or configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **extra)
+        for extra in ([{}, maxnreg_kwargs] if maxnreg_kwargs else [{}])
         for num_warps in [4, 8]
         for num_stages in [2, 3, 4]
     ],
     key=['BK', 'BT'],
+    prune_configs_by={'early_config_prune': _prune_intra_tensorcore_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
