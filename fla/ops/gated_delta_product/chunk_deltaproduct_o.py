@@ -13,11 +13,9 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_NPU,
-    IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
     TRITON_ABOVE_3_4_0,
     TRITON_ABOVE_3_7_1,
-    TRITON_ABOVE_3_8_0,
     ascend_compile_kwargs,
     autotune_cache_kwargs,
     check_shared_mem,
@@ -25,8 +23,6 @@ from fla.utils import (
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
-BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
-CHUNK_BWD_DV_LOCAL_NUM_WARPS = [2, 4] if BLACKWELL_8_WARP_RACE else NUM_WARPS
 
 
 @triton.heuristics({
@@ -187,7 +183,7 @@ def chunk_gated_delta_product_fwd_o(
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in ([4] if IS_NPU else CHUNK_BWD_DV_LOCAL_NUM_WARPS)
+        for num_warps in ([4] if IS_NPU else NUM_WARPS)
         for num_stages in ([1] if IS_NPU else ([2, 3, 4] if check_shared_mem('ada') else [1, 2, 3]))
     ],
     key=['H', 'K', 'V', 'BT', 'BQ', 'BK', 'BV', 'USE_G'],
@@ -384,7 +380,7 @@ def chunk_gated_delta_product_bwd_kernel_dqkwg(
         b_dh = tl.load(p_dh, mask=m_h, other=0.0)
 
         if USE_G:
-            b_dg_last += tl.sum(b_h * b_dh)
+            b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
         b_ds = tl.dot(b_do.to(b_v.dtype), tl.trans(b_v), b_ds)
         b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
         b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk)
@@ -574,5 +570,5 @@ def chunk_gated_delta_product_bwd_dqkwg(
         **ascend_compile_kwargs(),
     )
     if dg is not None:
-        dg = dg.sum(0)
+        dg = dg[0] if NK == 1 else dg.sum(0)
     return dq, dk, dw, dg

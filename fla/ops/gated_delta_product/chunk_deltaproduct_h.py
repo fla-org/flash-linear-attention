@@ -234,8 +234,8 @@ def chunk_gated_delta_product_fwd_kernel_h_blockdim64(
 @triton.autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in ([4] if IS_NPU else [2, 4])
-        for num_stages in ([1] if IS_NPU else ([2, 3, 4] if check_shared_mem('ampere') else [1, 2, 3]))
+        for num_warps in ([4] if IS_NPU else [2, 4, 8])
+        for num_stages in ([1] if IS_NPU else ([2, 3] if check_shared_mem('ampere') else [1]))
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
     key=['H', 'K', 'V', 'BT', 'BQ', 'USE_G'],
@@ -407,14 +407,15 @@ def chunk_gated_delta_product_bwd_kernel_dhu_blockdim64(
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_vv)
 
         # update dh
-        p_w = w + o_k1[:, None] + o_t[None, :] * stride_k
         p_q = q + o_k1[:, None] + o_q[None, :] * stride_k
-        b_w = tl.load(p_w, mask=(o_k1[:, None] < K) & m_t[None, :], other=0.0)
+        p_w = w + o_k1[:, None] + o_t[None, :] * stride_k
         b_q = tl.load(p_q, mask=(o_k1[:, None] < K) & m_q[None, :], other=0.0)
+        b_w = tl.load(p_w, mask=(o_k1[:, None] < K) & m_t[None, :], other=0.0)
+        b_dv = b_dv.to(b_w.dtype)
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_gq_exp[None, :]
-        b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+        b_dh1 += tl.dot(b_q.to(q.dtype.element_ty), b_do.to(q.dtype.element_ty)) * scale - tl.dot(b_w, b_dv)
         if K > 64:
             p_q = q + o_k2[:, None] + o_q[None, :] * stride_k
             p_w = w + o_k2[:, None] + o_t[None, :] * stride_k
@@ -423,7 +424,7 @@ def chunk_gated_delta_product_bwd_kernel_dhu_blockdim64(
             if USE_G:
                 b_dh2 *= bg_last_exp
                 b_q = b_q * b_gq_exp[None, :]
-            b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+            b_dh2 += tl.dot(b_q.to(q.dtype.element_ty), b_do.to(q.dtype.element_ty)) * scale - tl.dot(b_w, b_dv)
         if K > 128:
             p_q = q + o_k3[:, None] + o_q[None, :] * stride_k
             p_w = w + o_k3[:, None] + o_t[None, :] * stride_k
@@ -432,7 +433,7 @@ def chunk_gated_delta_product_bwd_kernel_dhu_blockdim64(
             if USE_G:
                 b_dh3 *= bg_last_exp
                 b_q = b_q * b_gq_exp[None, :]
-            b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+            b_dh3 += tl.dot(b_q.to(q.dtype.element_ty), b_do.to(q.dtype.element_ty)) * scale - tl.dot(b_w, b_dv)
         if K > 192:
             p_q = q + o_k4[:, None] + o_q[None, :] * stride_k
             p_w = w + o_k4[:, None] + o_t[None, :] * stride_k
@@ -441,7 +442,7 @@ def chunk_gated_delta_product_bwd_kernel_dhu_blockdim64(
             if USE_G:
                 b_dh4 *= bg_last_exp
                 b_q = b_q * b_gq_exp[None, :]
-            b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+            b_dh4 += tl.dot(b_q.to(q.dtype.element_ty), b_do.to(q.dtype.element_ty)) * scale - tl.dot(b_w, b_dv)
 
     if USE_INITIAL_STATE:
         p_dh0 = dh0 + o_k1[:, None] * V + o_v[None, :]
