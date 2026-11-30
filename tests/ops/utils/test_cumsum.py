@@ -474,7 +474,7 @@ def test_chunk_gate_cumsum_graph_partial_tokens(D: int | None):
     A_log = torch.randn(H, dtype=torch.float32, device=device)
     dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device)
 
-    dg_graph, dA_graph, db_graph = chunk_gate_cumsum_bwd(
+    dg_graph, dA_graph, dbias_graph = chunk_gate_cumsum_bwd(
         dg=dy,
         g=g,
         A_log=A_log,
@@ -485,7 +485,7 @@ def test_chunk_gate_cumsum_graph_partial_tokens(D: int | None):
         chunk_indices=chunk_indices,
         use_graph=True,
     )
-    dg_eager, dA_eager, db_eager = chunk_gate_cumsum_bwd(
+    dg_eager, dA_eager, dbias_eager = chunk_gate_cumsum_bwd(
         dg=dy[:, :n_active].contiguous(),
         g=g[:, :n_active].contiguous(),
         A_log=A_log,
@@ -498,7 +498,7 @@ def test_chunk_gate_cumsum_graph_partial_tokens(D: int | None):
     assert_close('dg', dg_eager, dg_graph[:, :n_active], 1e-4)
     assert torch.equal(dg_graph[:, n_active:], torch.zeros_like(dg_graph[:, n_active:]))
     assert_close('dA', dA_eager, dA_graph, 1e-4)
-    assert_close('dbias', db_eager, db_graph, 1e-4)
+    assert_close('dbias', dbias_eager, dbias_graph, 1e-4)
 
 
 def test_chunk_gate_cumsum_large_bh_and_empty():
@@ -522,7 +522,7 @@ def test_chunk_gate_cumsum_large_bh_and_empty():
     dt_bias = torch.randn(4 * 64, dtype=torch.float32, device=device)
 
     out_empty = chunk_gate_cumsum_fwd(g=g_empty, A_log=A_log, dt_bias=dt_bias, cu_seqlens=cu_seqlens)
-    dg_empty, dA_empty, db_empty = chunk_gate_cumsum_bwd(
+    dg_empty, dA_empty, dbias_empty = chunk_gate_cumsum_bwd(
         dg=dy_empty,
         g=g_empty,
         A_log=A_log,
@@ -532,4 +532,4 @@ def test_chunk_gate_cumsum_large_bh_and_empty():
     assert out_empty.shape == g_empty.shape
     assert dg_empty.shape == g_empty.shape
     assert torch.equal(dA_empty, torch.zeros_like(A_log))
-    assert torch.equal(db_empty, torch.zeros_like(dt_bias))
+    assert torch.equal(dbias_empty, torch.zeros_like(dt_bias))

@@ -360,7 +360,7 @@ def chunk_gdn2_bwd(
 ):
     """End-to-end GDN-2 backward.
 
-    Returns (dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad). ``db`` has
+    Returns (dq, dk, dv, db, dw, dg, dh0, dA, dbias). ``db`` has
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
@@ -491,7 +491,7 @@ def chunk_gdn2_bwd(
         safe_gate=safe_gate,
     )
 
-    dg, dA_log, dt_bias_grad = chunk_gate_cumsum_bwd(
+    dg, dA, dbias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_org,
         A_log=A_log,
@@ -503,4 +503,4 @@ def chunk_gdn2_bwd(
         use_gate=use_gate_in_kernel,
     )
 
-    return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+    return dq, dk, dv, db, dw, dg, dh0, dA, dbias
