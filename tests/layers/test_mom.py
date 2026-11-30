@@ -7,8 +7,10 @@
 
 import pytest
 import torch
+import torch.nn as nn
 
 from fla.layers.mom import MomAttention
+from fla.models.cache_utils import Cache
 from fla.utils import assert_close, device
 
 
@@ -75,3 +77,53 @@ def test_causal(T: int, topk: int):
     # the prefix can use fused_recurrent while the full sequence uses chunk
     prefix = layer(hidden_states[:, :T // 2])[0]
     assert_close('prefix', reference[:, :T // 2], prefix, 1e-3, err_atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    'route',
+    [
+        pytest.param([-1, 1, -1, 1, -1, -1, -1, 1, 1, -1], id='short-memory0'),
+        pytest.param([-1, 1, -1, 1, 1, 1, -1, -1, -1, 1], id='short-memory1'),
+    ],
+)
+@torch.no_grad()
+def test_cached_short_continuation_preserves_convolution_history(route):
+    class FixedRouter(nn.Module):
+        def forward(self, hidden_states):
+            route_one = hidden_states[..., :1] > 0
+            logits = torch.where(
+                route_one,
+                torch.tensor(8., device=hidden_states.device),
+                torch.tensor(-8., device=hidden_states.device),
+            )
+            return torch.cat((logits, -logits), dim=-1)
+
+    def make_layer():
+        torch.manual_seed(123)
+        layer = MomAttention(
+            hidden_size=64,
+            head_dim=32,
+            num_heads=2,
+            expand_v=1,
+            num_memories=2,
+            topk=1,
+            conv_size=4,
+            layer_idx=0,
+        ).to(device=device, dtype=torch.float32).eval()
+        layer.gate = FixedRouter().to(device=device)
+        return layer
+
+    torch.manual_seed(42)
+    hidden_states = torch.randn(1, len(route), 64, device=device, dtype=torch.float32)
+    hidden_states[..., 0] = torch.tensor(route, device=device, dtype=torch.float32)
+
+    expected = make_layer()(hidden_states)[0]
+    layer = make_layer()
+    cache = Cache()
+    actual_prefix = layer(hidden_states[:, :4], past_key_values=cache, use_cache=True)[0]
+    actual_continuation = layer(hidden_states[:, 4:9], past_key_values=cache, use_cache=True)[0]
+    actual_decode = layer(hidden_states[:, 9:], past_key_values=cache, use_cache=True)[0]
+
+    assert_close('prefix', expected[:, :4], actual_prefix, 1e-5, err_atol=1e-5)
+    assert_close('continuation', expected[:, 4:9], actual_continuation, 1e-5, err_atol=1e-5)
+    assert_close('decode', expected[:, 9:], actual_decode, 1e-5, err_atol=1e-5)
