@@ -1,6 +1,6 @@
 # GDN chunk 反向复用前向中间量（`disable_recompute`）
 
-状态：in progress（阶段 0 通过，阶段 1a 通过，1b、1c 完成，未提交、未推送）。分支 `perf/gdn-disable-recompute`，基于 `origin/main@6511ea3e`。相对 `399504c6` 只多了 #1740（GDN2 的 CP 测试），没有改动 GDN chunk、共享 kernel 或 `tests/ops/test_gdn.py`。
+状态：pushed。Draft PR [#1872](https://github.com/fla-org/flash-linear-attention/pull/1872)，分支 `perf/gdn-disable-recompute` 提交 `67e03451`，rebase 到 `origin/main@dc8e61ae`（rebase 前为 `fa1b94af`，基于 `6511ea3e`，下文的计时和 910B 结果都在 rebase 前的提交上取得）。rebase 后 A800 上 18 个依赖测试文件全部通过，见 [evidence/ready/summary.txt](evidence/ready/summary.txt)。
 
 ## Context
 
@@ -69,14 +69,17 @@ A800-SXM4-80GB，`6511ea3e`，PyTorch 2.10.0+cu130，seed 42。仍通过实验�
 
 **多层显存。** 每层增量与推算完全一致。[日志](evidence/memory.log)
 
-> 更正（910B 测试后）：下表是实验脚本的数字，脚本保存 `w/u/h/v_new` 四个张量。提交 `fa1b94af` 不保存 `u`，生产路径的每层增量是 `V=256` 主负载 448 MiB、小形状 12 MiB，910B 实测为 449 MiB 和 12 MiB。A800 上没有用生产路径重量过。
+下表是提交 `fa1b94af` 生产路径的实测（A800 GPU 1，worktree `../fla-gdn-disable-recompute`，`evidence/npu/mem_v256.py`，2026-11-27）。生产路径保存 `w/v_new/h`，不保存 `u`。每层增量取 (12 层差 − 1 层差) / 11，与张量字节数完全一致。[日志](evidence/memory-prod-a800.log)
 
 | 负载 | 每层多保留 | 1 层峰值 默认 → 复用 | 4 层 | 12 层 |
 | --- | ---: | --- | --- | --- |
-| BF16 `B=2,T=8192,H=16,K=128,V=256` | 576 MiB | 2023 → 2281 MiB | 2896 → 4882 MiB | 5224 → 11818 MiB |
-| BF16 `B=4,T=2048,H=4,K=V=64` | 16 MiB | 77 → 89 MiB | 126 → 186 MiB | 257 → 445 MiB |
+| BF16 `B=2,T=8192,H=16,K=128,V=256` | 448 MiB | 2024 → 1896 MiB | 2897 → 4113 MiB | 5225 → 10025 MiB |
+| BF16 `B=2,T=8192,H=16,K=V=128` | 256 MiB | 1320 → 1256 MiB | 2001 → 2705 MiB | 3817 → 6569 MiB |
+| BF16 `B=4,T=2048,H=4,K=V=64` | 12 MiB | 77 → 73 MiB | 126 → 158 MiB | 257 → 385 MiB |
 
-堆叠后峰值上升，12 层主负载约 2.26 倍。阶段 0 里单次调用峰值下降只是因为默认路径在反向里临时分配同样的张量。这个代价与 KDA 文档"小模型训练、显存换时间"的定位一致。
+> 早先的实验脚本额外保存了 `u`，量得 576 MiB 和 16 MiB（12 层主负载 5224 → 11818 MiB）。那组数字不代表生产路径，原始记录在 [evidence/memory.log](evidence/memory.log)。
+
+堆叠后峰值上升，12 层主负载约 1.92 倍。阶段 0 里单次调用峰值下降只是因为默认路径在反向里临时分配同样的张量。这个代价与 KDA 文档"小模型训练、显存换时间"的定位一致。
 
 **计时矩阵。** 8 组交错配对，每组 12 次 `fwdbwd`，全部 8/8 胜出。第一次在 GPU 1 上跑完后利用率读数为 54%，15 秒后回到 0% 且卡上无其他进程，随后在空闲的 GPU 2 上重跑做对照。[GPU 1](evidence/matrix.log) · [GPU 2](evidence/matrix-repeat.log)
 
@@ -219,4 +222,4 @@ FLA_CI_ENV=0 .venv/bin/python -m pytest -q tests/cp/test_gdn.py -k cp2
 - 调用次数与 A800 相同，梯度逐位一致。
 - `fwdbwd` 配对耗时降 13.4–20.7%，六个形状全部 8/8 胜出。
 - 每层多保留 `K=V=128` 256 MiB、`V=256` 449 MiB，与 `w + v_new + h` 的字节数一致。
-- 回归 205 passed，23 skipped（均为 NVIDIA 专属用例），CP 两卡 8 passed。
+- 回归 197 passed，23 skipped（均为 NVIDIA 专属用例），另有 CP 两卡 8 passed。

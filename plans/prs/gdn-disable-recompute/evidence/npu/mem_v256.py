@@ -1,5 +1,6 @@
 # Per-layer retained memory of disable_recompute on the committed code, K != V.
 import torch
+
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import device
 
@@ -42,3 +43,4 @@ def run(name, B, T, H, HV, K, V, dtype=torch.bfloat16, layers=(1, 4, 12)):
 print(torch.__version__, device, flush=True)
 run('dense-V256', 2, 8192, 16, 16, 128, 256)
 run('dense-D128', 2, 8192, 16, 16, 128, 128)
+run('small-D64', 4, 2048, 4, 4, 64, 64)

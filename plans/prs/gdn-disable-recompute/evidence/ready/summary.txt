@@ -1,0 +1,27 @@
+head 67e03451 start 2026-11-27 17:31:29
+tests/layers/test_gated_deltanet.py exit=0 sec=11 ======================== 5 passed, 14 warnings in 1.38s ========================
+tests/ops/test_gdn_kernels.py exit=0 sec=12 ================== 58 passed, 2 skipped, 14 warnings in 1.96s ==================
+tests/ops/test_gdn.py exit=0 sec=31 ================ 110 passed, 29 skipped, 14 warnings in 20.95s =================
+JOB a done
+tests/layers/test_attn_varlen_pack_layout.py exit=0 sec=21 ======================= 31 passed, 21 warnings in 12.34s =======================
+tests/layers/test_layer_cache_layer_idx.py exit=0 sec=10 ======================= 30 passed, 21 warnings in 1.04s ========================
+tests/layers/test_mom.py exit=0 sec=20 ======================= 8 passed, 14 warnings in 12.32s ========================
+tests/models/test_hybrid_attention.py exit=0 sec=11 ======================= 239 passed, 14 warnings in 2.05s =======================
+tests/cp/test_gdn.py -k cp2 exit=0 sec=90 =========== 8 passed, 4 deselected, 14 warnings in 78.92s (0:01:18) ============
+tests/cp/test_gdp.py -k cp2 exit=5 sec=8 ====================== 2 deselected, 14 warnings in 0.02s ======================
+tests/models/test_modeling_gated_deltanet.py exit=0 sec=41 ======================= 14 passed, 19 warnings in 32.19s =======================
+tests/models/test_modeling_gated_deltaproduct.py exit=0 sec=42 ================= 10 passed, 2 skipped, 14 warnings in 33.67s ==================
+tests/models/test_modeling_mom.py exit=0 sec=9 ================== 2 passed, 11 skipped, 14 warnings in 0.84s ==================
+tests/models/test_modeling_utils.py exit=0 sec=12 ======================= 347 passed, 14 warnings in 3.01s =======================
+tests/ops/test_gdp.py exit=0 sec=179 ================= 16 passed, 14 warnings in 169.99s (0:02:49) ==================
+JOB b done
+tests/cp/test_intracard.py exit=0 sec=95 ================== 8 passed, 14 warnings in 86.09s (0:01:26) ===================
+JOB e done
+tests/models/test_modeling_yoco.py exit=0 sec=27 ======================= 19 passed, 14 warnings in 18.33s =======================
+JOB d done
+tests/ops/test_delta_product.py exit=0 sec=307 ================= 12 passed, 14 warnings in 296.33s (0:04:56) ==================
+tests/ops/test_dplr_tilelang.py exit=0 sec=8 ================= 30 passed, 42 skipped, 14 warnings in 0.30s ==================
+JOB c done
+# reruns after the parallel batch (logs: e-test_gdp-full.log, cp-test_gdn-full.log)
+tests/cp/test_gdp.py (8 gpus visible, no -k; "-k cp2" above matched no test ids) exit=0 2 passed
+tests/cp/test_gdn.py (8 gpus visible, full) exit=0 12 passed
