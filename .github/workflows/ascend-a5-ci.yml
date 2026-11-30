@@ -210,6 +210,7 @@ jobs:
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \
             tests/modules/test_token_shift.py \
+            tests/ops/test_attnres.py \
             tests/ops/test_backends.py \
             tests/ops/test_cache.py \
             tests/ops/test_oja.py \
