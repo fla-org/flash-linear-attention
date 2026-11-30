@@ -28,7 +28,7 @@ from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate, naive_kda_lowerboun
 from fla.ops.kda.naive import naive_chunk_kda, naive_recurrent_kda
 from fla.ops.utils.cache import FLA_CACHE_MODE
 from fla.ops.utils.index import partition_chunk_indices_full_tail
-from fla.utils import IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
+from fla.utils import IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, IS_NVIDIA_HOPPER, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -2068,6 +2068,270 @@ def test_flash_kda_chunk_varlen(H, D, cu_seqlens, allow_neg_eigval, has_A, has_b
     )
     assert_close("o", ref_o, tri_o, _FLASH_KDA_RTOL)
     assert_close("ht", ref_ht, tri_ht.to(ref_ht.dtype), _FLASH_KDA_RTOL)
+
+
+_SKIP_TILELANG_FUSED = pytest.mark.skipif(
+    device == "cpu" or importlib.util.find_spec("tilelang") is None or not IS_NVIDIA_HOPPER,
+    reason="the fused TileLang KDA backend requires a Hopper GPU and the tilelang package",
+)
+
+
+def _tilelang_fused_run(monkeypatch, unsafe_gate=False, **kwargs):
+    from fla.ops.kda.backends.tilelang import FusedChunkKDATileLangBackend
+    monkeypatch.setenv("FLA_KDA_TILELANG_FUSED", "1")
+    monkeypatch.setenv("FLA_KDA_TILELANG_FUSED_UNSAFE_GATE", "1" if unsafe_gate else "0")
+    dispatched = []
+    impl = FusedChunkKDATileLangBackend.chunk_kda
+
+    def spy(self, *args, **kw):
+        dispatched.append(True)
+        return impl(self, *args, **kw)
+
+    monkeypatch.setattr(FusedChunkKDATileLangBackend, "chunk_kda", spy)
+    out = chunk_kda(**kwargs)
+    assert dispatched, "the fused TileLang backend was not dispatched; the test would only compare the Triton fallback"
+    return out
+
+
+@_SKIP_TILELANG_FUSED
+@pytest.mark.parametrize(
+    (
+        "B", "T", "H", "HV", "D", "gate_logit_normalizer", "use_qk_l2norm_in_kernel", "use_gate_in_kernel",
+        "allow_neg_eigval", "safe_gate", "state_v_first", "dtype",
+    ),
+    [
+        pytest.param(
+            *test,
+            id="B{}-T{}-H{}-HV{}-D{}-gate_logit_normalizer{}-use_qk_l2norm{}-use_gate{}-neg_eigval{}-safe_gate{}"
+               "-state_v_first{}-{}".format(*test),
+        )
+        for test in [
+            (2, 1024, 4, 4, 128, 1, True, False, False, True, False, torch.bfloat16),
+            # partial last chunk; a sequence shorter than one chunk with beta in (0, 2)
+            (2, 1000, 4, 4, 128, 1, True, False, False, True, False, torch.bfloat16),
+            (1, 63, 2, 2, 128, 1, False, False, True, True, False, torch.float16),
+            # GVA with the gate activation
+            (2, 1024, 2, 4, 128, 1, True, True, False, True, False, torch.bfloat16),
+            (2, 512, 2, 2, 256, 1, True, False, False, True, False, torch.bfloat16),
+            (1, 700, 2, 2, 256, 1, False, True, False, False, False, torch.bfloat16),
+            # strong decay: per-token log gates far below the diagonal-block clamp
+            (2, 1024, 4, 4, 128, 0.05, True, False, False, False, False, torch.bfloat16),
+            (2, 1024, 4, 4, 128, 1, True, False, False, True, True, torch.float16),
+        ]
+    ],
+)
+def test_chunk_tilelang_fused(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    D: int,
+    gate_logit_normalizer: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    allow_neg_eigval: bool,
+    safe_gate: bool,
+    state_v_first: bool,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    torch.manual_seed(42)
+    q = torch.rand(B, T, H, D, dtype=dtype)
+    k = torch.rand(B, T, H, D, dtype=dtype)
+    v = torch.rand(B, T, HV, D, dtype=dtype)
+    g = torch.randn(B, T, HV, D, dtype=torch.float if not use_gate_in_kernel else dtype)
+    A_log, dt_bias = None, None
+    lower_bound = -5.0 if safe_gate else None
+    if use_gate_in_kernel:
+        A_log = torch.randn(HV, dtype=torch.float).to(device).requires_grad_(True)
+        dt_bias = torch.randn(HV * D, dtype=torch.float).to(device).requires_grad_(True)
+    else:
+        g = F.logsigmoid(g) / gate_logit_normalizer
+        if safe_gate:
+            g = g.clamp(-5, 0)
+    beta = torch.randn(B, T, HV, dtype=dtype)
+    if not allow_neg_eigval:
+        beta = beta.sigmoid()
+    h0 = torch.randn(B, HV, D, D, dtype=torch.float32)
+    q, k, v, g, beta, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, g, beta, h0))
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+
+    ref, ref_ht = naive_recurrent_kda(
+        q=F.normalize(q.repeat_interleave(HV // H, dim=2), p=2, dim=-1),
+        k=F.normalize(k.repeat_interleave(HV // H, dim=2), p=2, dim=-1),
+        v=v.clone(),
+        g=(
+            (naive_kda_lowerbound_gate(g, A_log, dt_bias, lower_bound) if safe_gate else naive_kda_gate(g, A_log, dt_bias))
+            if use_gate_in_kernel else g.clone()
+        ),
+        beta=beta.sigmoid() * 2 if allow_neg_eigval else beta.clone(),
+        initial_state=h0.clone(),
+        output_final_state=True,
+    )
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    grads = (q, k, v, g, beta, h0) + ((A_log, dt_bias) if use_gate_in_kernel else ())
+    ref_grads = [x.grad for x in grads]
+    for x in grads:
+        x.grad = None
+
+    tri, tri_ht = _tilelang_fused_run(
+        monkeypatch,
+        unsafe_gate=not safe_gate,
+        q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1),
+        k=k.clone() if use_qk_l2norm_in_kernel else F.normalize(k.clone(), p=2, dim=-1),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=h0.transpose(-1, -2) if state_v_first else h0.clone(),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=use_gate_in_kernel,
+        use_beta_sigmoid_in_kernel=allow_neg_eigval,
+        allow_neg_eigval=allow_neg_eigval,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+        state_v_first=state_v_first,
+    )
+    if state_v_first:
+        tri_ht = tri_ht.transpose(-1, -2)
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_grads = [x.grad for x in grads]
+
+    assert_close("o", ref, tri, 0.005)
+    assert_close("ht", ref_ht, tri_ht, 0.005)
+    names = ("dq", "dk", "dv", "dg", "db", "dh0", "dA", "dbias")
+    tolerances = (0.008, 0.008, 0.008, 0.02, 0.02, 0.008, 0.003, 0.008)
+    for name, ref_grad, tri_grad, tol in zip(names, ref_grads, tri_grads, tolerances):
+        assert_close(name, ref_grad, tri_grad, tol, warning=name == "dA")
+
+
+@_SKIP_TILELANG_FUSED
+@pytest.mark.parametrize(
+    ("H", "D", "mask_p", "cu_seqlens", "safe_gate", "dtype"),
+    [
+        pytest.param(*test, id="H{}-D{}-mask_p{}-cu_seqlens{}-safe_gate{}-{}".format(*test))
+        for test in [
+            (4, 128, 0, [0, 256, 500, 1000], True, torch.bfloat16),
+            # one-token and empty sequences, chunk-aligned and unaligned boundaries
+            (3, 128, 0.1, [0, 1, 15, 15, 100, 300, 1200, 2000], False, torch.float16),
+            (2, 256, 0, [0, 100, 300, 1200, 3000, 4096], True, torch.bfloat16),
+            (4, 128, 0, [0, 64, 64, 1024], True, torch.bfloat16),
+        ]
+    ],
+)
+def test_chunk_tilelang_fused_varlen(
+    H: int,
+    D: int,
+    mask_p: float,
+    cu_seqlens: list[int],
+    safe_gate: bool,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    torch.manual_seed(42)
+    cu_seqlens = torch.LongTensor(cu_seqlens).to(device)
+    T = cu_seqlens[-1]
+    N = len(cu_seqlens) - 1
+    q = torch.randn((1, T, H, D), dtype=dtype)
+    k = F.normalize(torch.randn(1, T, H, D, dtype=torch.float32), p=2, dim=-1).to(dtype)
+    v = torch.randn((1, T, H, D), dtype=dtype)
+    g = F.logsigmoid(torch.randn(1, T, H, D, dtype=torch.float))
+    # masked tokens fully reset the state of their channels
+    mask = torch.rand_like(g) > mask_p
+    g = g * mask + (~mask) * (-1000)
+    if safe_gate:
+        g = g.clamp(-5, 0)
+    beta = torch.rand(1, T, H, dtype=dtype).sigmoid()
+    h0 = torch.randn((N, H, D, D), dtype=torch.float32)
+    q, k, v, g, beta, h0 = map(lambda x: x.to(device).requires_grad_(), (q, k, v, g, beta, h0))
+    do = torch.randn_like(v)
+    dht = torch.rand_like(h0)
+
+    tri, tri_ht = _tilelang_fused_run(
+        monkeypatch,
+        unsafe_gate=not safe_gate,
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.clone(),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        safe_gate=safe_gate,
+        cu_seqlens=cu_seqlens,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad
+    q.grad = k.grad = v.grad = g.grad = beta.grad = h0.grad = None
+
+    ref, ref_ht = [], []
+    for i in range(N):
+        bos, eos = cu_seqlens[i], cu_seqlens[i + 1]
+        ref_i, ref_ht_i = naive_recurrent_kda(
+            q=F.normalize(q[:, bos:eos], p=2, dim=-1),
+            k=F.normalize(k[:, bos:eos], p=2, dim=-1),
+            v=v[:, bos:eos],
+            g=g[:, bos:eos],
+            beta=beta[:, bos:eos],
+            initial_state=h0[i:i + 1],
+            output_final_state=True,
+        )
+        ref.append(ref_i)
+        ref_ht.append(ref_ht_i)
+    ref, ref_ht = torch.cat(ref, 1), torch.cat(ref_ht, 0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+
+    assert_close("o", ref, tri, 0.005)
+    assert_close("ht", ref_ht, tri_ht, 0.005)
+    assert_close("dq", q.grad, tri_dq, 0.007)
+    assert_close("dk", k.grad, tri_dk, 0.008)
+    assert_close("dv", v.grad, tri_dv, 0.007)
+    assert_close("dg", g.grad, tri_dg, 0.015)
+    assert_close("db", beta.grad, tri_db, 0.015)
+    assert_close("dh0", h0.grad, tri_dh0, 0.007)
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    ('route', 'expected'),
+    [
+        ('accepted', 'tilelang'),
+        ('disabled', 'triton'),
+        ('unsafe-gate', 'triton'),
+        ('unsafe-gate-allowed', 'tilelang'),
+        ('unsupported-head-dim', 'triton'),
+    ],
+)
+def test_chunk_tilelang_fused_dispatch(monkeypatch, route, expected):
+    from fla.ops.kda.backends.tilelang import FusedChunkKDATileLangBackend
+    from fla.ops.kda.chunk import ChunkKDAFunction
+
+    monkeypatch.setenv('FLA_TILELANG', '0')
+    monkeypatch.setenv('FLA_KDA_TILELANG_FUSED', '0' if route == 'disabled' else '1')
+    monkeypatch.setenv('FLA_KDA_TILELANG_FUSED_UNSAFE_GATE', '1' if route == 'unsafe-gate-allowed' else '0')
+    monkeypatch.setattr(FusedChunkKDATileLangBackend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setattr(tilelang, 'IS_NVIDIA_HOPPER', True)
+    calls = []
+
+    def fused_forward(self, *args, **kwargs):
+        calls.append('tilelang')
+        return args[2], None
+
+    def triton_forward(*args):
+        calls.append('triton')
+        return args[2], None
+
+    monkeypatch.setattr(FusedChunkKDATileLangBackend, 'chunk_kda', fused_forward)
+    monkeypatch.setattr(ChunkKDAFunction, 'apply', triton_forward)
+    D = 64 if route == 'unsupported-head-dim' else 128
+    q = torch.ones(1, 2, 1, D, dtype=torch.bfloat16, device=device)
+    beta = torch.ones(1, 2, 1, dtype=torch.bfloat16, device=device)
+    chunk_kda(q, q, q, q.float(), beta, safe_gate=route not in ('unsafe-gate', 'unsafe-gate-allowed'))
+    assert calls == [expected]
 
 
 def _spy_on_triton_ascend_kda_backend():
