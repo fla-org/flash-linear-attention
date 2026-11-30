@@ -180,7 +180,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
-    USE_DEBUG_BARRIER: tl.constexpr = True,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -279,10 +278,10 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
             b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
-            if USE_DEBUG_BARRIER:
-                # Prevents a Triton pipeliner hazard before the conditional branch on pre-Blackwell GPUs.
+            if K > BK:
+                # Prevents a Triton pipeliner hazard before the conditional i_k == 0 branch.
                 tl.debug_barrier()
-            if i_k == 0:
+            if K <= BK or i_k == 0:
                 p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
                 p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
 
@@ -466,7 +465,6 @@ def chunk_kda_bwd_wy_dqkg_fused(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
-        USE_DEBUG_BARRIER=not IS_NVIDIA_SM100,
     )
     dv = dv2
     return dq, dk, dv, db, dg, dA
