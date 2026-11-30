@@ -366,3 +366,24 @@ def test_fused_recurrent_default_beta_gva():
     )
     assert torch.equal(o_default, o_ones)
     assert torch.equal(ht_default, ht_ones)
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [('fused_recurrent', 4, 4, 2), ('fused_recurrent_fwd', 2, 4, 4), ('chunk', 4, 4, 0)],
+)
+def test_comba_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    from fla.ops.comba.fused_recurrent import fused_recurrent_comba_fwd
+
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_comba(q, k, k, v, g, beta)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_comba_fwd(q, k, v, k, g, beta, 1.0, None, False)
+        else:
+            chunk_comba(q, k, v, k, g, beta)

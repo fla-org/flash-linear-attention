@@ -137,5 +137,48 @@ def test_public_utils_are_reexported():
         'is_nvidia_hopper',
         'supports_transformers_next_sequence_length',
         'tensor_cache',
+        'validate_gva_heads',
+        'validate_gva_tensors',
     ):
         assert hasattr(utils, name), name
+
+
+@pytest.mark.parametrize(
+    ('num_heads', 'num_v_heads', 'require_ge_msg', 'match'),
+    [
+        (0, 4, False, 'must be positive'),
+        (4, 0, False, 'must be positive'),
+        (-2, 4, False, 'must be positive'),
+        (4, -4, True, 'must be positive'),
+        (4, 2, False, r'HV=2\).*divisible by num_heads \(H=4\)'),
+        (4, 2, True, r'num_v_heads=2 must be >= num_heads=4'),
+        (4, 6, False, r'HV=6\).*divisible by num_heads \(H=4\)'),
+        (4, 6, True, r'HV=6\).*divisible by num_heads \(H=4\)'),
+    ],
+)
+def test_validate_gva_heads_rejects_invalid(num_heads, num_v_heads, require_ge_msg, match):
+    with pytest.raises(ValueError, match=match):
+        utils.validate_gva_heads(num_heads, num_v_heads, require_ge_msg=require_ge_msg)
+
+
+def test_validate_gva_heads_and_tensors_accept_valid():
+    utils.validate_gva_heads(4, 4)
+    utils.validate_gva_heads(4, 8, require_ge_msg=True)
+
+    q = torch.empty(1, 2, 4, 8)
+    k = torch.empty(1, 2, 4, 8)
+    v = torch.empty(1, 2, 8, 8)
+    assert utils.validate_gva_tensors(q, k, v) == (4, 8)
+    assert utils.validate_gva_tensors(q, k, v, p=k) == (4, 8)
+
+
+def test_validate_gva_tensors_rejects_qk_and_p_mismatch():
+    q = torch.empty(1, 2, 4, 8)
+    k_bad = torch.empty(1, 2, 2, 8)
+    v = torch.empty(1, 2, 8, 8)
+    with pytest.raises(ValueError, match='q and k must have the same number of heads'):
+        utils.validate_gva_tensors(q, k_bad, v)
+
+    p_bad = torch.empty(1, 2, 2, 8)
+    with pytest.raises(ValueError, match='q, k and p must have the same number of heads'):
+        utils.validate_gva_tensors(q, q, v, p=p_bad)

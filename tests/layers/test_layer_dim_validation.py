@@ -7,14 +7,21 @@
 
 import pytest
 
+from fla.layers.comba import Comba
 from fla.layers.delta_net import DeltaNet
+from fla.layers.gated_deltanet import GatedDeltaNet
+from fla.layers.gated_deltaproduct import GatedDeltaProduct
 from fla.layers.gla import GatedLinearAttention
 from fla.layers.gsa import GatedSlotAttention
 from fla.layers.hgrn2 import HGRN2Attention
+from fla.layers.kda import KimiDeltaAttention
 from fla.layers.lightnet import LightNetAttention
 from fla.layers.linear_attn import LinearAttention
 from fla.layers.mamba2 import Mamba2
+from fla.layers.momentum_deltanet import MomentumDeltaNet
 from fla.layers.multiscale_retention import MultiScaleRetention
+from fla.layers.precond_gated_deltanet import PrecondGatedDeltaNet
+from fla.layers.precond_kda import PrecondKDA
 from fla.layers.rwkv6 import RWKV6Attention
 from fla.layers.rwkv7 import RWKV7Attention
 from fla.layers.simple_gla import SimpleGatedLinearAttention
@@ -74,3 +81,40 @@ def test_lightnet_rejects_undispatchable_mode():
     # failure to a forward that raises `Not supported mode` once the sequence passes 64 tokens
     with pytest.raises(AssertionError, match="Not supported mode"):
         LightNetAttention(mode='fused_chunk', hidden_size=64, num_heads=2, expand_ratio=8)
+
+
+@pytest.mark.parametrize(
+    ('layer_cls', 'num_heads', 'num_v_heads'),
+    [
+        (Comba, 4, 2),
+        (GatedDeltaNet, 4, 0),
+        (GatedDeltaProduct, 4, 2),
+        (KimiDeltaAttention, 4, 0),
+    ],
+)
+def test_gva_layers_reject_fewer_or_zero_v_heads(layer_cls, num_heads: int, num_v_heads: int):
+    with pytest.raises(ValueError):
+        layer_cls(hidden_size=64, head_dim=16, num_heads=num_heads, num_v_heads=num_v_heads, expand_v=1)
+
+
+@pytest.mark.parametrize(
+    ('layer_cls', 'num_heads', 'num_v_heads'),
+    [
+        (MomentumDeltaNet, 4, 6),
+        (PrecondGatedDeltaNet, 4, 6),
+        (PrecondKDA, 4, 6),
+    ],
+)
+def test_gva_layers_reject_non_divisible_v_heads(layer_cls, num_heads: int, num_v_heads: int):
+    with pytest.raises(ValueError):
+        layer_cls(hidden_size=64, head_dim=16, num_heads=num_heads, num_v_heads=num_v_heads, expand_v=1)
+
+
+@pytest.mark.parametrize(
+    'layer_cls',
+    [Comba, GatedDeltaNet, GatedDeltaProduct, KimiDeltaAttention, MomentumDeltaNet, PrecondGatedDeltaNet, PrecondKDA],
+)
+def test_gva_layers_accept_valid_gva_heads(layer_cls):
+    layer = layer_cls(hidden_size=64, head_dim=16, num_heads=4, num_v_heads=8, expand_v=1)
+    assert layer.num_heads == 4
+    assert layer.num_v_heads == 8

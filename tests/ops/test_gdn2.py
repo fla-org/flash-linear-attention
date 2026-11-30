@@ -1536,3 +1536,25 @@ def test_recompute_w_u_fwd_gdn2_ub_budget(store_qg, expected, monkeypatch):
         monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(capacity))
         plans.append(_get_fwd_tiles(64, 256, 512, store_qg=store_qg, ub_capacity_bits=capacity))
     assert plans == expected
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [('fused_recurrent', 4, 4, 2), ('fused_recurrent_fwd', 4, 4, 6), ('fused_recurrent_fwd_npu', 2, 4, 4)],
+)
+def test_gdn2_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    from fla.ops.gdn2.backends.triton_ascend.fused_recurrent import fused_recurrent_gdn2_fwd_npu
+
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV, 16)
+    b = torch.ones(1, 2, HV, 16, dtype=torch.bfloat16)
+    w = torch.ones(1, 2, HV, 16, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_gdn2(q, k, v, g, b, w)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_gdn2_fwd(q, k, v, g, b, w)
+        else:
+            fused_recurrent_gdn2_fwd_npu(q, k, v, g, b, w)

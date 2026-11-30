@@ -956,3 +956,36 @@ def test_fused_recurrent_default_beta_gva():
     )
     assert torch.equal(o_default, o_ones)
     assert torch.equal(ht_default, ht_ones)
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [
+        ('fused_recurrent', 4, 4, 2),
+        ('fused_recurrent_fwd', 4, 4, 6),
+        ('fused_recurrent_fwd_npu', 4, 4, 0),
+        ('chunk', 2, 4, 4),
+    ],
+)
+def test_precond_gdn_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    from fla.ops.precond_gated_delta_rule.backends.triton_ascend.fused_recurrent import (
+        fused_recurrent_precond_gated_delta_rule_fwd_npu,
+    )
+    from fla.ops.precond_gated_delta_rule.fused_recurrent import fused_recurrent_precond_gated_delta_rule_fwd
+
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    g_atk = torch.zeros(1, 2, H_k)
+    beta_atk = torch.ones(1, 2, H_k, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_precond_gated_delta_rule(q, k, v, g=g, beta=beta, g_atk=g_atk, beta_atk=beta_atk)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_precond_gated_delta_rule_fwd(q, k, v, g=g, beta=beta, g_atk=g_atk, beta_atk=beta_atk)
+        elif op_name == 'fused_recurrent_fwd_npu':
+            fused_recurrent_precond_gated_delta_rule_fwd_npu(q, k, v, g=g, beta=beta, g_atk=g_atk, beta_atk=beta_atk)
+        else:
+            chunk_precond_gated_delta_rule(q, k, v, g_atk=g_atk, g=g, beta_atk=beta_atk, beta=beta)

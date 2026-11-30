@@ -1528,3 +1528,63 @@ def test_backend_verifier_and_registration():
         chunk_gated_delta_rule_bwd_wy_dqkg,
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [
+        ('fused_recurrent', 4, 4, 2),
+        ('fused_recurrent', 4, 4, 6),
+        ('fused_recurrent_fwd', 2, 4, 4),
+        ('chunk', 4, 4, 0),
+    ],
+)
+def test_gdn_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV, dtype=torch.float32)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_gated_delta_rule(q, k, v, g=g, beta=beta)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_gated_delta_rule_fwd(q, k, v, g=g, beta=beta)
+        else:
+            chunk_gated_delta_rule(q, k, v, g=g, beta=beta)
+
+
+def test_gdn_fused_recurrent_validates_gva_heads_once(monkeypatch):
+    import fla.ops.gated_delta_rule.fused_recurrent as gdn_fr
+
+    calls = 0
+    orig_validate = gdn_fr.validate_gva_tensors
+
+    def tracked_validate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_validate(*args, **kwargs)
+
+    monkeypatch.setattr(gdn_fr, 'validate_gva_tensors', tracked_validate)
+    monkeypatch.setattr(gdn_fr.FusedRecurrentFunction, 'apply', lambda q, k, v, *a: (torch.empty_like(v), None))
+    q = torch.empty(1, 2, 4, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, 8, 16, dtype=torch.bfloat16)
+    fused_recurrent_gated_delta_rule(q=q, k=q, v=v, g=torch.zeros(1, 2, 8), beta=torch.ones(1, 2, 8, dtype=torch.bfloat16))
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ('H_q', 'H_k', 'HV', 'expected'),
+    [(4, 4, 2, False), (4, 4, 6, False), (4, 4, 0, False), (2, 4, 4, False), (4, 4, 8, True)],
+)
+def test_flash_qla_verifier_gva_heads(monkeypatch, H_q: int, H_k: int, HV: int, expected: bool):
+    from fla.ops.gated_delta_rule.backends import flash_qla
+
+    monkeypatch.setattr(flash_qla, 'IS_NVIDIA_HOPPER', True)
+    q = torch.empty(1, 2, H_q, 128, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 128, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 128, dtype=torch.bfloat16)
+    ok, _ = FlashQLABackend().chunk_gated_delta_rule_verifier(
+        q, k, v, torch.zeros(1, 2, HV), torch.ones(1, 2, HV, dtype=torch.bfloat16),
+    )
+    assert ok is expected

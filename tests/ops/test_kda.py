@@ -1879,3 +1879,72 @@ def test_chunk_bwd_wy_verifier():
     expected = (False, 'KDA Ascend bwd requires chunk_size % 16 == 0, got 17')
     assert chunk_kda_bwd_wy_dqkg_verifier(**bound.arguments) == expected
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound.args, **bound.kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [
+        ('fused_recurrent', 4, 4, 2),
+        ('fused_recurrent_fwd', 4, 4, 6),
+        ('fused_recurrent_fwd_npu', 4, 4, 0),
+        ('chunk', 2, 4, 4),
+    ],
+)
+def test_kda_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    from fla.ops.kda.backends.triton_ascend.fused_recurrent import fused_recurrent_kda_fwd_npu
+
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV, 16)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_kda(q, k, v, g, beta)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_kda_fwd(q, k, v, g, beta, inplace_final_state=False)
+        elif op_name == 'fused_recurrent_fwd_npu':
+            fused_recurrent_kda_fwd_npu(q, k, v, g, beta, inplace_final_state=False)
+        else:
+            chunk_kda(q, k, v, g, beta)
+
+
+def test_kda_fused_recurrent_validates_gva_heads_once(monkeypatch):
+    import fla.ops.kda.fused_recurrent as kda_fr
+
+    calls = 0
+    orig_validate = kda_fr.validate_gva_tensors
+
+    def tracked_validate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_validate(*args, **kwargs)
+
+    fake_kernel = type('FakeKernel', (), {'__getitem__': lambda self, grid: (lambda *args, **kwargs: None)})()
+    monkeypatch.setattr(kda_fr, 'validate_gva_tensors', tracked_validate)
+    monkeypatch.setattr(kda_fr, 'fused_recurrent_kda_fwd_kernel', fake_kernel)
+    q = torch.empty(1, 2, 4, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, 8, 16, dtype=torch.bfloat16)
+    fused_recurrent_kda(q, q, v, torch.zeros(1, 2, 8, 16), torch.ones(1, 2, 8, dtype=torch.bfloat16))
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ('H_q', 'H_k', 'HV', 'expected_reason'),
+    [
+        (2, 4, 2, 'same number of heads'),
+        (0, 0, 0, 'non-positive heads'),
+        (4, 4, 8, 'GVA'),
+        (4, 4, 2, 'GVA'),
+        (2, 4, 4, 'same number of heads'),
+    ],
+)
+def test_flash_kda_verifier_rejects_invalid_gva_heads(H_q: int, H_k: int, HV: int, expected_reason: str):
+    q = torch.empty(1, 2, H_q, 128, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 128, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 128, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV, 128)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with torch.no_grad():
+        ok, reason = FlashKDABackend().chunk_kda_verifier(q, k, v, g, beta)
+        assert not ok and expected_reason in reason

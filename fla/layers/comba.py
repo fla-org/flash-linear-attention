@@ -19,6 +19,7 @@ from torch.nn import functional as F
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, ShortConvolution
 from fla.ops.comba import chunk_comba, fused_recurrent_comba
+from fla.utils import validate_gva_heads
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -128,10 +129,7 @@ class Comba(nn.Module):
                 f"expand_v={expand_v} does not produce an integer value when multiplied by key_dim={self.key_dim}. "
                 f"Resulting value_dim would be {self.num_v_heads * self.head_dim * expand_v}, which is invalid for nn.Linear.",
             )
-        if self.num_v_heads > self.num_heads and self.num_v_heads % self.num_heads != 0:
-            raise ValueError(
-                f"num_v_heads={self.num_v_heads} must be divisible by num_heads={self.num_heads}.",
-            )
+        validate_gva_heads(self.num_heads, self.num_v_heads, require_ge_msg=True)
 
         if not math.isclose(head_dim * expand_v, self.head_v_dim, rel_tol=1e-5):
             raise ValueError(

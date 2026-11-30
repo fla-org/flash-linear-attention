@@ -17,7 +17,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, input_guard, validate_gva_tensors
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -242,8 +242,8 @@ def fused_recurrent_kda_fwd_npu(
     out: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     if scale is None:
         scale = K ** -0.5

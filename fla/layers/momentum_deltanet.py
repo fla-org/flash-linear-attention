@@ -19,6 +19,7 @@ from fla.layers.utils import get_layer_cache, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, ShortConvolution
 from fla.modules.activations import elu_p1
 from fla.ops.momentum_delta_rule import chunk_momentum_delta_rule, fused_recurrent_momentum_delta_rule
+from fla.utils import validate_gva_heads
 
 
 def sum_norm(x):
@@ -97,8 +98,7 @@ class MomentumDeltaNet(nn.Module):
             raise ValueError("expand_k must produce an integer key head dimension.")
         if not math.isclose(self.num_v_heads * head_dim * expand_v, self.value_dim, rel_tol=1e-5):
             raise ValueError("expand_v must produce an integer value head dimension.")
-        if self.num_v_heads > self.num_heads and self.num_v_heads % self.num_heads != 0:
-            raise ValueError(f"num_v_heads={self.num_v_heads} must be divisible by num_heads={self.num_heads}.")
+        validate_gva_heads(self.num_heads, self.num_v_heads, require_ge_msg=True)
 
         self.q_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
         self.k_proj = nn.Linear(hidden_size, self.key_dim, bias=False)

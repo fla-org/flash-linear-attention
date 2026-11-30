@@ -18,7 +18,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
-from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard, validate_gva_tensors
 
 
 class ChunkKDAFunction(torch.autograd.Function):
@@ -492,13 +492,10 @@ def chunk_kda(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
 
-    B, T, H, K, HV = *q.shape, v.shape[2]
+    B, T, _, K, HV = *q.shape, v.shape[2]
+    validate_gva_tensors(q, k, v)
     assert q.shape == k.shape, f"q and k must have the same shape, got q={q.shape} vs k={k.shape}"
     assert K <= 256, f"Currently we only support key headdim <=256 for KDA, got {K}."
-    assert HV % H == 0, (
-        f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by num_qk_heads (H={H}), "
-        f"but got HV % H = {HV % H}"
-    )
     assert g.shape == (B, T, HV, K), f"g must have shape [B, T, HV, K]={[B, T, HV, K]}, got {list(g.shape)}"
     assert beta.shape == (B, T, HV), f"beta must have shape [B, T, HV]={[B, T, HV]}, got {list(beta.shape)}"
 
