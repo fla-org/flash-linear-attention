@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import inspect
+from math import ceil
 from unittest.mock import MagicMock
 
 import pytest
@@ -159,12 +160,19 @@ def causal_conv1d_ref(
 def test_conv_ascend_dx_grid_split(monkeypatch):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    if not triton_ascend._is_ascend_950():
-        pytest.skip('Ascend 950 dX tiling requires an Ascend 950 device')
+    if triton_ascend._is_ascend_950():
+        seq_bounds = (0, 1, 512, 1024)
+        expected_tile = (256, 32)
+        expected_chunks_by_launch = [[[0, 0]], [[1, 0]], [[1, 1]], [[2, 0]], [[2, 1]]]
+    elif triton_ascend.get_device_arch().lower().startswith('ascend910b'):
+        seq_bounds = (0, 1, 32, 64)
+        expected_tile = (64, 64)
+        expected_chunks_by_launch = [[[0, 0], [1, 0]], [[2, 0]]]
+    else:
+        pytest.skip('Ascend dX grid splitting requires an Ascend A2 or 950 device')
 
     torch.manual_seed(42)
-    B, T, D, W = 1, 1024, 80, 4
-    seq_bounds = (0, 1, 512, T)
+    B, T, D, W = 1, seq_bounds[-1], 80, 4
     dtype = torch.bfloat16
     x = torch.randn(B, T, D, dtype=dtype, device='cpu', requires_grad=True)
     weight = torch.randn(D, W, dtype=dtype, device='cpu')
@@ -206,8 +214,9 @@ def test_conv_ascend_dx_grid_split(monkeypatch):
         BT=64,
     ).cpu()
 
-    assert launches == [((3, 1, 1), (256, 32), 0)] * 5
-    assert [indices.tolist() for indices in chunk_indices] == [[[0, 0]], [[1, 0]], [[1, 1]], [[2, 0]], [[2, 1]]]
+    channel_tiles = ceil(D / expected_tile[1])
+    assert launches == [((channel_tiles, len(indices), B), expected_tile, 0) for indices in expected_chunks_by_launch]
+    assert [indices.tolist() for indices in chunk_indices] == expected_chunks_by_launch
     assert torch.isfinite(dx).all()
     assert_close('dx', ref_dx, dx, 1e-3)
 
