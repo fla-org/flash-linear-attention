@@ -48,10 +48,10 @@ Gluon switches apply to the `triton` path. They do not select the convolution ba
 
 ## Numerical precision
 
-| Variable             | Default | Options                    | Description                                                                    |
-| -------------------- | ------- | -------------------------- | ------------------------------------------------------------------------------ |
-| `FLA_TRIL_PRECISION` | `ieee`  | `ieee` / `tf32` / `tf32x3` | FP32 dot-product precision in `solve_tril`. TF32 modes require NVIDIA support. |
-| `FLA_USE_FAST_OPS`   | `0`     | `0` / `1`                  | Enable faster, less accurate math intrinsics in shared operator helpers.       |
+| Variable             | Default | Options                               | Description                                                                                                                         |
+| -------------------- | ------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `FLA_TRIL_PRECISION` | `ieee`  | `ieee` / `tf32` / `tf32x3` / `bf16x3` | FP32 dot-product precision in `solve_tril`; non-`ieee` modes also enable recursive doubling. Unsupported modes fall back to `ieee`. |
+| `FLA_USE_FAST_OPS`   | `0`     | `0` / `1`                             | Enable faster, less accurate math intrinsics in shared operator helpers.                                                            |
 
 ## Hardware acceleration
 
