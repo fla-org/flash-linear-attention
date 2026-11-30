@@ -632,7 +632,7 @@ def copy_last_chunk_kernel(
     restore_value=["dh", "dg_last"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_dhg(
     do,
     q,
@@ -651,7 +651,7 @@ def chunkwise_bwd_kernel_dhg(
     L: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
 ):
@@ -727,7 +727,7 @@ def chunkwise_bwd_kernel_dhg(
     restore_value=["dq", "dg"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_hdqgl(
     do,
     q,
@@ -748,7 +748,7 @@ def chunkwise_bwd_kernel_hdqgl(
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NUM_INTERVALS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
@@ -874,6 +874,8 @@ def chunkwise_bwd_kernel_dkg(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
@@ -954,6 +956,8 @@ def chunkwise_bwd_kernel_dv(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
@@ -1042,6 +1046,8 @@ def chunkwise_bwd_kernel_diag(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
