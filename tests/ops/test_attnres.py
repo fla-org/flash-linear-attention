@@ -34,6 +34,9 @@ from fla.utils import IS_NPU, assert_close, device, get_device_capability
             (29, 3, 63,   7186, 7186 ** -0.5,    False, torch.float16, 1),  # L=29 + D=7186 + T=63
             # fp32 sanity at a larger size
             (10, 2, 8000, 4096, 4096 ** -0.5,    False, torch.float32, 1),
+            # bf16 wide tiles with masked tails and checkpoint recomputation
+            (3,  1, 15,   4096, 4096 ** -0.5,    False, torch.bfloat16, 1),
+            (3,  1, 15,   7186, 7186 ** -0.5,    False, torch.bfloat16, 1),
             # output_rms_weight on: fold-in path (fwd + bwd dow)
             (3,  1, 1000, 4096, 4096 ** -0.5,    True,  torch.float16, 1),  # L=3
             (29, 5, 1000, 4096, 4096 ** -0.5,    True,  torch.float16, 0),  # L=29 + B=5
@@ -106,6 +109,7 @@ def test_attnres(
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend AttnRes backend routing is only exercised on NPU')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_triton_ascend_backend_routing(monkeypatch):
     candidate = backends._function_registries[inspect.unwrap(fused_attnres)]._backends['triton_ascend']
     implementation = candidate.implementation
