@@ -107,6 +107,10 @@ IS_NVIDIA_SM100 = (IS_NVIDIA and torch.cuda.get_device_capability()[0] == 10)
 IS_NVIDIA_SM120 = (IS_NVIDIA and torch.cuda.get_device_capability() == (12, 0))
 IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (10, 12))
 
+# ptxas gives a kernel that needs more than 255 registers only 32 of them and spills the rest
+# (triton-lang/triton#12846). Asking for 255 lifts that cap, for the kernels that run into it.
+maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
+
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
