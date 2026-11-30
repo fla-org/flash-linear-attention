@@ -232,3 +232,32 @@ def test_kl_div_kernel_neg_inf(case: str):
     )
     assert torch.isfinite(loss).all() and torch.isfinite(s).all()
     assert_close(case, ref, loss.sum(), 1e-5)
+
+
+@pytest.mark.parametrize('accumulate_grad_in_fp32', [True, False])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_retain_graph_repeated_backward(accumulate_grad_in_fp32: bool, dtype: torch.dtype):
+    """Repeated backward passes with retain_graph=True must not mutate saved gradients in-place."""
+    torch.manual_seed(42)
+    N, H, V = 16, 128, 1024
+    x = torch.randn(N, H, device=device, dtype=dtype, requires_grad=True)
+    w = torch.randn(V, H, device=device, dtype=dtype, requires_grad=True)
+    tx = torch.randn(N, H, device=device, dtype=dtype)
+    tw = torch.randn(V, H, device=device, dtype=dtype)
+
+    ref = F.kl_div(
+        F.linear(x.float(), w.float()).log_softmax(-1),
+        F.linear(tx.float(), tw.float()).log_softmax(-1),
+        reduction='batchmean',
+        log_target=True,
+    )
+    tri = FusedKLDivLoss(reduction='batchmean', accumulate_grad_in_fp32=accumulate_grad_in_fp32)(x, tx, w, tw)
+
+    for scale in (0.0, 2.5, -1.25):
+        do_tri = torch.full_like(tri, scale)
+        do_ref = torch.full_like(ref, scale)
+        ref_dx, ref_dw = torch.autograd.grad(ref, (x, w), grad_outputs=do_ref, retain_graph=True)
+        tri_dx, tri_dw = torch.autograd.grad(tri, (x, w), grad_outputs=do_tri, retain_graph=True)
+        assert_close('dx', ref_dx, tri_dx, 2e-2)
+        assert_close('dw', ref_dw, tri_dw, 2e-2)
