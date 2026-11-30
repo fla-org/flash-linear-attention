@@ -252,3 +252,9 @@ def test_solve_tril_precision_validation(monkeypatch):
 
     monkeypatch.setattr(solve_tril_mod, 'FLA_TRIL_PRECISION', 'ieee')
     assert solve_tril_mod._resolve_dot_precision(None) == 'ieee'
+
+    configs = solve_tril_mod.merge_16x16_to_64x64_inverse_kernel.fn.configs
+    pruned_rdb = solve_tril_mod._prune_solve_tril_configs(configs, {}, USE_RDOUBLE=True)
+    assert len(pruned_rdb) == 3
+    assert all(c.num_stages == 2 and c.num_warps <= 4 for c in pruned_rdb)
+    assert solve_tril_mod._prune_solve_tril_configs(configs, {}, USE_RDOUBLE=False) == configs

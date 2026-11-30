@@ -79,8 +79,9 @@ def _solve_tril_16x16_rdouble(
 
 
 def _prune_solve_tril_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
     # recursive block doubling has no loop to software-pipeline, so num_stages is invariant.
-    if named_args.get('USE_RDOUBLE'):
+    if args.get('USE_RDOUBLE'):
         return [c for c in configs if c.num_stages == 2 and c.num_warps <= 4]
     return configs
 
