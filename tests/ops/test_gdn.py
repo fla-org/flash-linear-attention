@@ -17,6 +17,7 @@ from einops import repeat
 from fla import backends
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+from fla.ops.gated_delta_rule.fused_recurrent import FusedRecurrentFunction, fused_recurrent_gated_delta_rule_fwd
 from fla.ops.gated_delta_rule.gate import fused_gdn_gate, naive_gdn_gate
 from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
@@ -149,6 +150,26 @@ def test_fused_recurrent(
             )
             assert_close(name, ref, tri2, 0.002)
             assert_close(f'{name}_ht', ref_ht, tri2_ht, 0.002)
+
+
+@pytest.mark.parametrize('beta_shape', [(1, 20, 2, 128), (1, 20, 3)])
+def test_chunk_rejects_non_headwise_beta(beta_shape):
+    q = torch.zeros(1, 20, 1, 128, dtype=torch.bfloat16, device=device)
+    v = torch.zeros(1, 20, 2, 128, dtype=q.dtype, device=device)
+    g = torch.zeros(1, 20, 2, device=device)
+    beta = torch.ones(beta_shape, device=device)
+    with pytest.raises(ValueError, match='beta must have shape'):
+        chunk_gated_delta_rule(q, q, v, g, beta)
+
+
+@pytest.mark.parametrize('HV', [2, 6], ids=['fewer-value-heads', 'uneven-groups'])
+def test_fused_recurrent_rejects_invalid_gva_heads(HV, monkeypatch):
+    H = 4
+    q = torch.empty(1, 2, H, 32, dtype=torch.bfloat16, device=device)
+    v = q.new_empty(1, 2, HV, 32)
+    monkeypatch.setattr(FusedRecurrentFunction, 'apply', lambda *args: pytest.fail('invalid GVA heads reached the kernel'))
+    with pytest.raises(ValueError, match=rf'HV={HV}\).*divisible by num_heads \(H={H}\)'):
+        fused_recurrent_gated_delta_rule(q=q, k=q, v=v)
 
 
 def test_fused_recurrent_default_beta_gva():
@@ -584,6 +605,49 @@ def test_fused_recurrent_state_v_first(
 
 
 @pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HV', 'D', 'cu_seqlens', 'state_v_first', 'dtype'),
+    [
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-D{}-cu_seqlens{}-state_v_first{}-{}".format(*test))
+        for test in [
+            (16, 1, 4, 4, 128, None, False, torch.bfloat16),
+            (2, 300, 2, 8, 64, None, False, torch.float),
+            (2, 300, 2, 4, 100, None, True, torch.float),
+            (1, 400, 4, 4, 64, [0, 15, 250, 400], False, torch.bfloat16),
+        ]
+    ],
+)
+def test_fused_recurrent_inplace_final_state(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    D: int,
+    cu_seqlens: list[int] | None,
+    state_v_first: bool,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    v = torch.randn(B, T, HV, D, dtype=dtype, device=device)
+    beta = torch.rand(B, T, HV, dtype=dtype, device=device).sigmoid()
+    g = F.logsigmoid(torch.rand(B, T, HV, dtype=torch.float32, device=device))
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    h0 = torch.randn(N, HV, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, scale=D ** -0.5, state_v_first=state_v_first, cu_seqlens=cu_seqlens)
+    ref, ref_ht = fused_recurrent_gated_delta_rule_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
+    state = h0.clone()
+    tri, tri_ht = fused_recurrent_gated_delta_rule_fwd(initial_state=state, inplace_final_state=True, **kwargs)
+
+    assert tri_ht.data_ptr() == state.data_ptr()
+    assert torch.equal(ref, tri)
+    assert torch.equal(ref_ht, state)
+
+
+@pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'scale', 'has_dt_bias', 'dtype'),
     [
         pytest.param(
@@ -868,6 +932,69 @@ def test_chunk_varlen(
     assert_close('db', ref_dbeta, tri_dbeta, 0.015)
     assert_close('dg', ref_dg, tri_dg, 0.015)
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
+
+
+@pytest.mark.parametrize(
+    ('T', 'H', 'HV', 'K', 'V', 'cu_seqlens', 'state_v_first', 'use_gate_in_kernel', 'chunk_size', 'dtype'),
+    [
+        pytest.param(*test, id="T{}-H{}-HV{}-K{}-V{}-cu_seqlens{}-v_first{}-gate{}-chunk_size{}-{}".format(*test))
+        for test in [
+            (1000, 4, 4, 64, 64, None, False, False, 64, torch.bfloat16),
+            (1024, 2, 4, 64, 32, None, True, False, 32, torch.float16),
+            (500, 4, 4, 60, 64, None, False, True, 64, torch.float16),
+            (1000, 2, 4, 64, 64, [0, 256, 500, 1000], False, False, 64, torch.bfloat16),
+            (1000, 4, 4, 64, 64, [0, 15, 100, 1000], True, True, 64, torch.float16),
+        ]
+    ],
+)
+def test_chunk_disable_recompute(T, H, HV, K, V, cu_seqlens, state_v_first, use_gate_in_kernel, chunk_size, dtype, monkeypatch):
+    """Saved forward intermediates must give the same outputs and gradients as recomputing them."""
+    import fla.ops.gated_delta_rule.chunk as chunk_module
+
+    torch.manual_seed(42)
+    B = 1 if cu_seqlens is not None else 2
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, device=device)
+    q = torch.randn(B, T, H, K, dtype=dtype)
+    k = torch.randn(B, T, H, K, dtype=dtype)
+    v = torch.randn(B, T, HV, V, dtype=dtype)
+    g = torch.randn(B, T, HV) if use_gate_in_kernel else F.logsigmoid(torch.randn(B, T, HV))
+    beta = torch.rand(B, T, HV).sigmoid()
+    h0 = torch.randn(N, HV, V, K) if state_v_first else torch.randn(N, HV, K, V)
+    A_log = torch.randn(HV) if use_gate_in_kernel else None
+    inputs = [x.to(device).requires_grad_() for x in (q, k, v, g, beta, h0, A_log) if x is not None]
+    do, dht = torch.randn_like(inputs[2]), torch.randn_like(inputs[5])
+
+    def run(disable_recompute):
+        q, k, v, g, beta, h0, *A_log = inputs
+        o, ht = chunk_gated_delta_rule(
+            q, k, v, g, beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            disable_recompute=disable_recompute,
+            **({'use_gate_in_kernel': True, 'A_log': A_log[0]} if A_log else {}),
+        )
+        return o, ht, *torch.autograd.grad((o * do).sum() + (ht * dht).sum(), inputs)
+
+    expected = run(False)
+
+    def fail(**kwargs):
+        raise AssertionError('disable_recompute=True must not recompute w and u')
+    monkeypatch.setattr(chunk_module, 'recompute_w_u_fwd', fail)
+    for name, ref, tri in zip(('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA_log'), expected, run(True)):
+        assert torch.equal(ref, tri), name
+
+
+def test_chunk_disable_recompute_rejects_intermediate_states():
+    x = torch.randn(1, 64, 2, 32, device=device, dtype=torch.bfloat16)
+    g = torch.zeros(1, 64, 2, device=device)
+    with torch.no_grad(), pytest.raises(AssertionError, match='disable_recompute'):
+        chunk_gated_delta_rule(x, x, x, g, g, return_intermediate_states=True, disable_recompute=True)
 
 
 @pytest.mark.parametrize(
@@ -1666,6 +1793,9 @@ def test_flash_qla_verifier_rejects(monkeypatch):
 
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, cp_context=object())
     assert not passed and "context parallel" in reason
+
+    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, return_intermediate_states=True)
+    assert not passed and "return_intermediate_states" in reason
 
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
