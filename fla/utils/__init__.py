@@ -32,6 +32,7 @@ from fla.utils.env import (
     check_transformers_version,
     find_spec_cached,
     has_usable_nvcc,
+    restore_cuda_stack,
     supports_transformers_next_sequence_length,
 )
 from fla.utils.hardware import (
