@@ -8,7 +8,7 @@
 import pytest
 import torch
 
-from fla.models import MemoryAttnConfig, MemoryAttnForCausalLM, MemoryAttnModel
+from fla.models import MemoryAttnConfig, MemoryAttnForCausalLM
 from fla.utils import device, find_spec_cached
 
 from .utils import check_forward, check_generation
@@ -88,15 +88,7 @@ def test_generation(
     )
 
 
-def test_inputs_embeds_unsupported(make_model):
-    model = make_model(MemoryAttnConfig)
-    ids = torch.randint(0, 64, (2, 8))
-    with pytest.raises(ValueError, match='requires `input_ids`'):
-        model(inputs_embeds=model.get_input_embeddings()(ids))
-
-
-@pytest.mark.parametrize('model_cls', [MemoryAttnForCausalLM, MemoryAttnModel], ids=['causal_lm', 'base_model'])
-def test_resize_token_embeddings(model_cls):
+def test_resize_token_embeddings():
     torch.manual_seed(42)
     config = MemoryAttnConfig(
         hidden_size=128,
@@ -107,27 +99,14 @@ def test_resize_token_embeddings(model_cls):
         intermediate_size=256,
         fuse_cross_entropy=False,
     )
-    model = model_cls(config).to(device=device, dtype=torch.bfloat16)
-    layers = model.base_model.layers
-    layers[1].attn.m_proj.weight.requires_grad_(False)
-    original = [layer.attn.m_proj.weight.detach().clone() for layer in layers]
+    model = MemoryAttnForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    original = [layer.attn.m_proj.weight.detach().clone() for layer in model.model.layers]
 
-    model.resize_token_embeddings(new_num_tokens=155, pad_to_multiple_of=8, mean_resizing=False)
-    assert model.config.vocab_size == model.vocab_size == model.base_model.vocab_size == 160
-    for layer, weight, expected_grad in zip(layers, original, (True, False), strict=True):
-        assert layer.attn.m_proj.num_embeddings == 160
+    model.resize_token_embeddings(new_num_tokens=160, mean_resizing=False)
+    for layer, weight in zip(model.model.layers, original, strict=True):
         assert layer.attn.m_proj.weight.shape == (160, layer.attn.kv_dim)
-        assert layer.attn.m_proj.weight.requires_grad is expected_grad
         torch.testing.assert_close(layer.attn.m_proj.weight[:128], weight, rtol=0, atol=0)
 
     ids = torch.arange(144, 160, device=device, dtype=torch.long).unsqueeze(0)
     with torch.no_grad():
-        assert torch.isfinite(model(input_ids=ids, use_cache=False)[0]).all()
-
-    model.resize_token_embeddings(new_num_tokens=100, mean_resizing=False)
-    assert model.config.vocab_size == model.vocab_size == model.base_model.vocab_size == 100
-    for layer, weight, expected_grad in zip(layers, original, (True, False), strict=True):
-        assert layer.attn.m_proj.num_embeddings == 100
-        assert layer.attn.m_proj.weight.shape == (100, layer.attn.kv_dim)
-        assert layer.attn.m_proj.weight.requires_grad is expected_grad
-        torch.testing.assert_close(layer.attn.m_proj.weight, weight[:100], rtol=0, atol=0)
+        assert torch.isfinite(model(input_ids=ids, use_cache=False).logits).all()

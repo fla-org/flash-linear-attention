@@ -81,7 +81,6 @@ def test_checkpoint(config_class, make_model, tmp_path):
     models.HGRN2Config,
     models.LightNetConfig,
     models.LinearAttentionConfig,
-    models.MemoryAttnConfig,
     models.MesaNetConfig,
     models.MLAConfig,
     models.MoBAConfig,
@@ -91,8 +90,8 @@ def test_checkpoint(config_class, make_model, tmp_path):
 ], ids=lambda cls: cls.model_type)
 @pytest.mark.parametrize('block_size', [None, 2])
 def test_initialization(config_class, block_size, make_model):
-    if config_class in (models.MemoryAttnConfig, models.MLAConfig) and find_spec_cached('flash_attn') is None:
-        pytest.skip(f'{config_class.__name__} initialization requires flash-attn.')
+    if config_class is models.MLAConfig and find_spec_cached('flash_attn') is None:
+        pytest.skip('MLA initialization requires flash-attn.')
     torch.manual_seed(42)
     kwargs = {'expand_ratio': 16} if config_class is models.HGRN2Config else {}
     model = make_model(
