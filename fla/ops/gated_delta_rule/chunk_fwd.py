@@ -69,9 +69,8 @@ def _prune_inter_solve_configs(configs, nargs, **kwargs):
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({'BK': BK}, num_warps=1, num_stages=num_stages)
         for BK in [32, 64]
-        for num_warps in [1, 2]
         for num_stages in [2, 3]
     ],
     key=['H', 'HV', 'K', 'BT', 'USE_G'],
