@@ -618,6 +618,7 @@ class YOCOForCausalLM(YOCOPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGe
         )
 
         if skip_cross_decoder is None:
+            past_key_values = model_inputs.get('past_key_values')
             has_cache = past_key_values is not None and hasattr(past_key_values, '__len__') and len(past_key_values) > 0
             model_input_ids = model_inputs.get('input_ids')
             model_inputs_embeds = model_inputs.get('inputs_embeds')

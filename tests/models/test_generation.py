@@ -140,6 +140,7 @@ def test_prepare_inputs_for_generation(
     torch.testing.assert_close(result[expected_key], expected[:, -expected_length:])
     assert result.get('input_ids' if expected_key == 'inputs_embeds' else 'inputs_embeds') is None
     assert result.get('past_key_values') is cache
+    assert 'cache' not in result
     assert result['attention_mask'] is attention_mask
     assert result['use_cache'] == (cache is not None)
     assert result['logits_to_keep'] == 1
