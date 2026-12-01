@@ -205,6 +205,8 @@ For tests that monkeypatch module globals, retain the module object and patch th
 | Constants       | UPPER_SNAKE_CASE   | `FLA_CI_ENV`, `SUPPORTS_AUTOTUNE_CACHE`   |
 | Private helpers | Leading underscore | `_guarded_empty`, `_is_called_from_fla`   |
 
+Use leading-underscore names (`_foo`) with restraint. Do not introduce ad hoc `_`-prefixed module temporaries, micro-helpers, or casual abbreviations when a standard inline expression, existing shared utility, or established convention from surrounding code suffices; reserve leading underscores for genuinely reusable private helpers and internal module state. Match existing symbol, index, and parameter naming across neighboring kernels rather than inventing new local spellings.
+
 ### Docstrings and Comments
 
 Comments and docstrings are hints for other readers, not a chain of thought. Give the reader what the code cannot say for itself, in as few words as possible — correct, simple, and with no narration of your reasoning.
