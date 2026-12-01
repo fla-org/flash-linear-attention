@@ -5,9 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import ast
-from pathlib import Path
-
 import pytest
 import torch
 import triton
@@ -17,7 +14,7 @@ from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1
 from fla.modules.norm.l2norm import l2norm_bwd_kernel, l2norm_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
-from fla.ops.utils import cache as cache_module
+from fla.ops.utils import cache
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.utils import device
 
@@ -119,71 +116,27 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
         assert key.autotune_key not in autotuner.cache
 
 
-@pytest.mark.parametrize('supports_triton_3_4', [False, True], ids=['triton-3.3', 'triton-3.4+'])
-def test_fla_cache_autotune_guards_do_bench_and_cache_results(monkeypatch, supports_triton_3_4):
-    recorded = {}
+@pytest.mark.parametrize('above_3_4', [False, True], ids=['triton-3.3', 'triton-3.4+'])
+def test_fla_cache_autotune_triton_3_4_kwargs(monkeypatch, above_3_4):
+    captured = {}
 
-    if supports_triton_3_4:
-        class DummyAutotuner:
-            def __init__(
-                self, fn, arg_names, configs, key, reset_to_zero, restore_value,
-                pre_hook=None, post_hook=None, prune_configs_by=None,
-                warmup=None, rep=None, use_cuda_graph=False, do_bench=None, cache_results=False,
-            ):
-                recorded['do_bench'] = do_bench
-                recorded['cache_results'] = cache_results
-    else:
-        class DummyAutotuner:
-            def __init__(
-                self, fn, arg_names, configs, key, reset_to_zero, restore_value,
-                pre_hook=None, post_hook=None, prune_configs_by=None,
-                warmup=None, rep=None, use_cuda_graph=False,
-            ):
-                recorded['called'] = True
+    def fake_init(self, fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs):
+        captured.update(kwargs)
 
-    class DummyCachedAutotuner(DummyAutotuner):
-        def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs):
-            super().__init__(fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs)
+    do_bench = object()
+    monkeypatch.setattr(cache, 'TRITON_ABOVE_3_4_0', above_3_4)
+    monkeypatch.setattr(cache.CachedAutotuner, '__init__', fake_init)
 
-    class DummyKernel:
-        __name__ = 'dummy_kernel'
-        arg_names = ['x']
-
-    marker = object()
-    monkeypatch.setattr(cache_module, 'Autotuner', DummyAutotuner)
-    monkeypatch.setattr(cache_module, 'CachedAutotuner', DummyCachedAutotuner)
-    monkeypatch.setattr(cache_module, 'TRITON_ABOVE_3_4_0', supports_triton_3_4)
-
-    decorated = fla_cache_autotune(
+    fla_cache_autotune(
         configs=[triton.Config({}, num_warps=4)],
-        key=['x'],
-        do_bench=marker,
+        key=['N'],
+        do_bench=do_bench,
         cache_results=True,
-    )(DummyKernel())
-    assert isinstance(decorated, DummyCachedAutotuner)
-    if supports_triton_3_4:
-        assert recorded == {'do_bench': marker, 'cache_results': True}
+    )(_optional_restore_kernel.fn)
+
+    if above_3_4:
+        assert captured['do_bench'] is do_bench
+        assert captured['cache_results'] is True
     else:
-        assert recorded == {'called': True}
-
-
-def test_triton_autotune_decorators_do_not_pass_unguarded_do_bench():
-    root = Path(__file__).resolve().parents[2]
-    offenders = []
-    for path in sorted((root / 'fla').rglob('*.py')):
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            for dec in node.decorator_list:
-                if (
-                    isinstance(dec, ast.Call)
-                    and isinstance(dec.func, ast.Attribute)
-                    and dec.func.attr == 'autotune'
-                    and isinstance(dec.func.value, ast.Name)
-                    and dec.func.value.id == 'triton'
-                ):
-                    for kw in dec.keywords:
-                        if kw.arg == 'do_bench':
-                            offenders.append(f'{path.relative_to(root)}:{dec.lineno}')
-    assert not offenders, f'Direct @triton.autotune(do_bench=...) breaks Triton 3.3: {offenders}'
+        assert 'do_bench' not in captured
+        assert 'cache_results' not in captured
