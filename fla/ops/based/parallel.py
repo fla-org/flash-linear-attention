@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
 from fla.ops.utils.op import unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -373,7 +374,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(q, k, v)
         ctx.scale = scale
-        return o.sum(0), z.sum(0)
+        return o[0], z[0]
 
     @staticmethod
     @input_guard
@@ -414,7 +415,7 @@ class ParallelBasedFunction(torch.autograd.Function):
             num_stages=num_stages,
         )
 
-        return dq.sum(0).to(q.dtype), dk.sum(0).to(k.dtype), dv.sum(0).to(v.dtype), None
+        return sum_splits(dq).to(q.dtype), sum_splits(dk).to(k.dtype), dv[0].to(v.dtype), None
 
 
 triton_parallel_based = ParallelBasedFunction.apply
@@ -433,6 +434,7 @@ def parallel_based(
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = triton_parallel_based(q, k, v, scale)
     if use_norm:
-        o = o / (z[..., None] + 1e-6)
-    o = o.transpose(1, 2)
-    return o.to(q.dtype)
+        o = BasedNormalizeFunction.apply(o, z, q.dtype)
+    else:
+        o = o.to(q.dtype)
+    return o.transpose(1, 2)
