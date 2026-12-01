@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -140,18 +141,22 @@ def test_prepare_inputs_for_generation(
     torch.testing.assert_close(result[expected_key], expected[:, -expected_length:])
     assert result.get('input_ids' if expected_key == 'inputs_embeds' else 'inputs_embeds') is None
     assert result.get('past_key_values') is cache
+    assert 'cache' not in result
     assert result['attention_mask'] is attention_mask
     assert result['use_cache'] == (cache is not None)
     assert result['logits_to_keep'] == 1
     if expected_key == 'input_ids':
         assert result['input_ids'].is_contiguous()
+    reference_arguments = dict(arguments)
+    if 'cache' in inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters:
+        reference_arguments['cache'] = reference_arguments.pop('past_key_values')
     reference = GenerationMixin.prepare_inputs_for_generation(
         SimpleNamespace(
             config=SimpleNamespace(is_encoder_decoder=False),
             device=torch.device('cpu'),
             is_remote_code=lambda: False,
         ),
-        **arguments,
+        **reference_arguments,
     )
     torch.testing.assert_close(result[expected_key], reference[expected_key])
 
@@ -167,8 +172,9 @@ def test_prepare_inputs_for_generation_decode_without_cache(preparation_model):
     assert result.get('inputs_embeds') is None
 
 
+@pytest.mark.parametrize('cache_kwarg', ['past_key_values', 'cache'])
 @pytest.mark.parametrize('first_iteration', [False, True])
-def test_prepare_inputs_cached(first_iteration):
+def test_prepare_inputs_cached(first_iteration, cache_kwarg):
     torch.manual_seed(42)
     model = GLAForCausalLM(GLAConfig(hidden_size=32, num_hidden_layers=0, vocab_size=32, fuse_norm=False))
     cache = Cache()
@@ -179,12 +185,12 @@ def test_prepare_inputs_cached(first_iteration):
     cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
     prepared = model.prepare_inputs_for_generation(
         input_ids=input_ids,
-        past_key_values=cache,
         attention_mask=attention_mask,
         inputs_embeds=inputs_embeds,
         next_sequence_length=3,
         is_first_iteration=first_iteration,
         cu_seqlens=cu_seqlens,
+        **{cache_kwarg: cache},
     )
     if first_iteration:
         assert prepared['input_ids'] is None
@@ -194,6 +200,7 @@ def test_prepare_inputs_cached(first_iteration):
         assert prepared.get('inputs_embeds') is None
     assert prepared['attention_mask'] is attention_mask
     assert prepared['past_key_values'] is cache
+    assert 'cache' not in prepared
     assert prepared['cu_seqlens'] is cu_seqlens
 
 
