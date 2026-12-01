@@ -1,14 +1,18 @@
-# This workflows will upload a Python Package using Twine when a release is created
+# This workflow builds, checks, and publishes split packages to PyPI when a GitHub release is published.
 # For more information see: https://help.github.com/en/actions/language-and-framework-guides/using-python-with-github-actions#publishing-to-package-registries
 
 name: release
 
 on:
   release:
-    types: [created]
+    types: [published]
+
+permissions:
+  contents: read
 
 jobs:
   deploy:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7.0.0
@@ -16,19 +20,41 @@ jobs:
       uses: actions/setup-python@v6.2.0
       with:
         python-version: '3.12'
+    - name: Verify release tag matches package version
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+      run: |
+        python - <<'EOF'
+        import os, re
+        from pathlib import Path
+
+        content = Path("fla/__init__.py").read_text(encoding="utf-8")
+        match = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]\s*$', content, re.MULTILINE)
+        if not match:
+            raise RuntimeError("Could not find __version__ in fla/__init__.py")
+        version = match.group(1)
+        expected_tag = f"v{version}"
+        actual_tag = os.environ["RELEASE_TAG"]
+        if actual_tag != expected_tag:
+            raise RuntimeError(f"Release tag {actual_tag!r} does not match fla/__version__ ({expected_tag!r})")
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+            f.write(f"VERSION={version}\n")
+        EOF
     - name: Install dependencies
       run: |
         python -m pip install -U pip
-        pip install setuptools wheel twine build
+        pip install 'setuptools>=77.0.3' wheel twine build packaging
     - name: Build packages
       run: |
         python scripts/build_packages.py
     - name: Check packages
       run: |
         twine check dist-packages/*
+        python scripts/smoke_test_split_packages.py dist-packages --version "$VERSION"
     - name: Publish packages
       env:
         TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
         TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
       run: |
-        twine upload dist-packages/*
+        twine upload dist-packages/fla_core-*
+        twine upload dist-packages/flash_linear_attention-*
