@@ -15,10 +15,9 @@ from fla.backends import dispatch
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import make_tensor_descriptor
 from fla.utils import (
-    IS_NPU,
+    IS_BF16X3_SUPPORTED,
     IS_TF32_SUPPORTED,
     IS_TMA_SUPPORTED,
-    TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     input_guard,
 )
@@ -29,6 +28,18 @@ FLA_TRIL_PRECISION = os.environ.get('FLA_TRIL_PRECISION', 'ieee')
 assert FLA_TRIL_PRECISION in TRIL_PRECISIONS, (
     f"FLA_TRIL_PRECISION must be one of {TRIL_PRECISIONS}, but got {FLA_TRIL_PRECISION}"
 )
+
+
+def resolve_tril_precision(dot_precision: str | None = None) -> str:
+    dot_precision = FLA_TRIL_PRECISION if dot_precision is None else dot_precision
+    if dot_precision not in TRIL_PRECISIONS:
+        raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
+    if (
+        (dot_precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
+        or (dot_precision == 'bf16x3' and not IS_BF16X3_SUPPORTED)
+    ):
+        return 'ieee'
+    return dot_precision
 
 
 @triton.jit
@@ -487,7 +498,7 @@ def solve_tril(
     Supported ``dot_precision`` modes (also configurable via ``FLA_TRIL_PRECISION``, default ``'ieee'``):
         - ``'ieee'``: Full FP32 IEEE 754 ``tl.dot`` (default).
         - ``'tf32x3'``: 3-pass TF32 emulation on NVIDIA Ampere+ Tensor Cores (FP32-level accuracy).
-        - ``'bf16x3'``: 3-pass BF16 emulation on Triton >= 3.6 non-NPU backends.
+        - ``'bf16x3'``: 3-pass BF16 emulation on native-BF16, non-NPU backends with Triton >= 3.6.
         - ``'tf32'``: Single-pass TF32 on NVIDIA Ampere+ Tensor Cores (fastest, 10-bit mantissa).
         Modes unsupported by the active hardware or Triton version fall back to ``'ieee'``.
 
@@ -515,14 +526,7 @@ def solve_tril(
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
-    dot_precision = FLA_TRIL_PRECISION if dot_precision is None else dot_precision
-    if dot_precision not in TRIL_PRECISIONS:
-        raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
-    if (
-        (dot_precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
-        or (dot_precision == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
-    ):
-        dot_precision = 'ieee'
+    dot_precision = resolve_tril_precision(dot_precision)
 
     if method is None:
         method = 'forward_substitution' if dot_precision == 'ieee' else 'recursive_doubling'

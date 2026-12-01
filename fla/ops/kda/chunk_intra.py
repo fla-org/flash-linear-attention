@@ -20,37 +20,31 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.ops.utils.solve_tril import (
-    FLA_TRIL_PRECISION,
     forward_substitution_16x16,
     recursive_doubling_16x16,
+    resolve_tril_precision,
 )
 from fla.utils import (
+    IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_NPU,
     IS_TF32_SUPPORTED,
-    TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
-    if (
-        (FLA_TRIL_PRECISION in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
-        or (FLA_TRIL_PRECISION == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
-    ):
-        SOLVE_TRIL_DOT_PRECISION = tl.constexpr('ieee')
-    else:
-        SOLVE_TRIL_DOT_PRECISION = tl.constexpr(FLA_TRIL_PRECISION)
+    SOLVE_TRIL_DOT_PRECISION = tl.constexpr(resolve_tril_precision())
     SOLVE_TRIL_DIAG_PRECISION = SOLVE_TRIL_DOT_PRECISION
-elif TRITON_ABOVE_3_6_0 and IS_TF32_SUPPORTED and not IS_NPU:
+elif IS_TF32_SUPPORTED and IS_BF16X3_SUPPORTED:
     SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('tf32x3')
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('bf16x3')
 else:
     SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('ieee')
-    SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32' if IS_TF32_SUPPORTED and not IS_NPU else 'ieee')
+    SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32' if IS_TF32_SUPPORTED else 'ieee')
 USE_RECURSIVE_DOUBLING = tl.constexpr(SOLVE_TRIL_DIAG_PRECISION.value != 'ieee')
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
-SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and IS_TF32_SUPPORTED and not IS_NPU else 'ieee')
+SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
 
 
 @triton.heuristics({

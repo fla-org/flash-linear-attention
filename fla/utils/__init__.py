@@ -39,6 +39,8 @@ from fla.utils.hardware import (
     IS_AMD,
     IS_AMD_TMA_ARCH,
     IS_ARM,
+    IS_BF16_SUPPORTED,
+    IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_INTEL,
     IS_INTEL_ALCHEMIST,
@@ -83,5 +85,7 @@ is_nvidia_hopper = IS_NVIDIA_HOPPER
 is_nvidia_sm100 = IS_NVIDIA_SM100
 is_nvidia_sm120 = IS_NVIDIA_SM120
 is_tf32_supported = IS_TF32_SUPPORTED
+is_bf16_supported = IS_BF16_SUPPORTED
+is_bf16x3_supported = IS_BF16X3_SUPPORTED
 is_gather_supported = IS_GATHER_SUPPORTED
 is_tma_supported = IS_TMA_SUPPORTED
