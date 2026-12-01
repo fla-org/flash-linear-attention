@@ -34,13 +34,14 @@ from fla.utils import (
 )
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
-    _tril_prec = FLA_TRIL_PRECISION
-    if (_tril_prec in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED) or (
-        _tril_prec == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU)
+    if (
+        (FLA_TRIL_PRECISION in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
+        or (FLA_TRIL_PRECISION == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
     ):
-        _tril_prec = 'ieee'
-    SOLVE_TRIL_DIAG_PRECISION = tl.constexpr(_tril_prec)
-    SOLVE_TRIL_DOT_PRECISION = tl.constexpr(_tril_prec)
+        SOLVE_TRIL_DOT_PRECISION = tl.constexpr('ieee')
+    else:
+        SOLVE_TRIL_DOT_PRECISION = tl.constexpr(FLA_TRIL_PRECISION)
+    SOLVE_TRIL_DIAG_PRECISION = SOLVE_TRIL_DOT_PRECISION
 elif TRITON_ABOVE_3_6_0 and IS_TF32_SUPPORTED and not IS_NPU:
     SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('tf32x3')
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('bf16x3')
@@ -111,8 +112,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    col_offset = i_i * (2 * BC)
-    i_tc0 = i_t * BT + col_offset
+    i_tc0 = i_t * BT + i_i * 2 * BC
     if i_tc0 >= T:
         return
     i_tc1 = i_tc0 + BC
@@ -196,13 +196,13 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             b_Akk10 = tl.dot(b_k1 * b_gqn1, b_kgt10, b_Akk10)
 
     if SAFE_GATE:
-        p_Aqk00 = Aqk + o_c0[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
+        p_Aqk00 = Aqk + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
         tl.store(p_Aqk00, tl.where(m_Aqk, b_Aqk00 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc0[:, None])
     if i_tc1 < T:
-        p_Aqk10 = Aqk + o_c1[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
+        p_Aqk10 = Aqk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
         tl.store(p_Aqk10, (b_Aqk10 * (scale * SHIFT_SCALE)).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
         if SAFE_GATE:
-            p_Aqk11 = Aqk + o_c1[:, None] * (HV * BT) + (col_offset + BC + o_i)[None, :]
+            p_Aqk11 = Aqk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
             tl.store(p_Aqk11, tl.where(m_Aqk, b_Aqk11 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
 
     if SAFE_GATE:
@@ -216,8 +216,8 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     else:
         b_Ai00 = forward_substitution_16x16(Akkd, b_Ai00, i_tc0, T, HV, BC) + m_I
 
-    p_Akk00 = Akk + o_c0[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
-    p_Akk01 = Akk + o_c0[:, None] * (HV * BT) + (col_offset + BC + o_i)[None, :]
+    p_Akk00 = Akk + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
+    p_Akk01 = Akk + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
     tl.store(p_Akk00, b_Ai00.to(Akk.dtype.element_ty), mask=m_tc0[:, None])
     tl.store(p_Akk01, tl.zeros([BC, BC], dtype=Akk.dtype.element_ty), mask=m_tc0[:, None])
     if BT > 2 * BC:
@@ -243,8 +243,8 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             b_Ai11 = forward_substitution_16x16(Akkd, b_Ai11, i_tc1, T, HV, BC) + m_I
         b_Ai10 = -tl.dot(b_Ai11, b_Akk10, input_precision=SOLVE_TRIL_DOT_PRECISION)
 
-        p_Akk10 = Akk + o_c1[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
-        p_Akk11 = Akk + o_c1[:, None] * (HV * BT) + (col_offset + BC + o_i)[None, :]
+        p_Akk10 = Akk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
+        p_Akk11 = Akk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
         tl.store(p_Akk10, b_Ai10.to(Akk.dtype.element_ty), mask=m_tc1[:, None])
         tl.store(p_Akk11, b_Ai11.to(Akk.dtype.element_ty), mask=m_tc1[:, None])
         if BT > 2 * BC:
