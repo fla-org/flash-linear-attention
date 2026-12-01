@@ -275,55 +275,26 @@ def test_chunk_summary_large_offsets():
     # chunk 128 starts at token 8192, so o_t * HV * K and last_idx * HV * K exceed 2**31 - 1
     torch.manual_seed(42)
     H, HV, K, V, BT = 1, 2048, 128, 128, 64
-    bos = 128 * BT
-    T = bos + 16
+    bos, T = 128 * BT, 128 * BT + 16
     assert bos * HV * K > 2**31 - 1
 
-    q, k = (torch.zeros(1, T, H, K, device=device, dtype=torch.bfloat16) for _ in range(2))
+    k = torch.zeros(1, T, H, K, device=device, dtype=torch.bfloat16)
     w, u = (torch.zeros(1, T, HV, K, device=device, dtype=torch.bfloat16) for _ in range(2))
     gk = torch.zeros(1, T, HV, K, device=device, dtype=torch.float32)
-    for x in (q, k, w, u):
-        x[:, bos:] = torch.randn_like(x[:, bos:]) * 0.1
-    gk[:, bos:] = -0.05 * torch.rand_like(gk[:, bos:]).cumsum(1)
+    ref_k = torch.randn(1, T - bos, H, K, device=device, dtype=torch.bfloat16) * 0.1
+    ref_w, ref_u = (torch.randn(1, T - bos, HV, K, device=device, dtype=torch.bfloat16) * 0.1 for _ in range(2))
+    ref_gk = -0.05 * torch.rand(1, T - bos, HV, K, device=device, dtype=torch.float32).cumsum(1)
+    k[:, bos:], w[:, bos:], u[:, bos:], gk[:, bos:] = ref_k, ref_w, ref_u, ref_gk
 
     cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
-    ref_cu_seqlens = torch.tensor([0, T - bos], device=device, dtype=torch.int32)
-    hm = torch.full((HV, K, V + K), float('nan'), device=device)
-    ref_hm = torch.full_like(hm, float('nan'))
-    chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, gk=gk, cu_seqlens=cu_seqlens, chunk_size=BT)
-    chunk_cp_fwd_h(
-        k=k[:, bos:].contiguous(),
-        w=w[:, bos:].contiguous(),
-        u=u[:, bos:].contiguous(),
-        hm=ref_hm,
-        gk=gk[:, bos:].contiguous(),
-        cu_seqlens=ref_cu_seqlens,
-        chunk_size=BT,
-    )
-    assert hm.isfinite().all()
-    assert_close('hm', ref_hm, hm, 0.0)
-    del u, hm, ref_hm
-
-    do, dv = (torch.zeros(1, T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(2))
-    for x in (do, dv):
-        x[:, bos:] = torch.randn_like(x[:, bos:]) * 0.1
-    dhm = torch.full((HV, K, V + K), float('nan'), device=device)
-    ref_dhm = torch.full_like(dhm, float('nan'))
+    hm, ref_hm, dhm, ref_dhm = (torch.full((HV, K, V + K), float('nan'), device=device) for _ in range(4))
     scale = K ** -0.5
-    chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dhm, gk=gk, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
-    chunk_cp_bwd_dh(
-        q=q[:, bos:].contiguous(),
-        k=k[:, bos:].contiguous(),
-        w=w[:, bos:].contiguous(),
-        do=do[:, bos:].contiguous(),
-        dv=dv[:, bos:].contiguous(),
-        dhm=ref_dhm,
-        gk=gk[:, bos:].contiguous(),
-        scale=scale,
-        cu_seqlens=ref_cu_seqlens,
-        chunk_size=BT,
-    )
-    assert dhm.isfinite().all()
+    chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, gk=gk, cu_seqlens=cu_seqlens, chunk_size=BT)
+    chunk_cp_fwd_h(k=ref_k, w=ref_w, u=ref_u, hm=ref_hm, gk=ref_gk, chunk_size=BT)
+    chunk_cp_bwd_dh(q=k, k=k, w=w, do=u, dv=w, dhm=dhm, gk=gk, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
+    chunk_cp_bwd_dh(q=ref_k, k=ref_k, w=ref_w, do=ref_u, dv=ref_w, dhm=ref_dhm, gk=ref_gk, scale=scale, chunk_size=BT)
+    assert hm.isfinite().all() and dhm.isfinite().all()
+    assert_close('hm', ref_hm, hm, 0.0)
     assert_close('dhm', ref_dhm, dhm, 0.0)
 
 
