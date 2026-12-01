@@ -129,7 +129,7 @@ def layer_norm_bwd_kernel(
     m_d = o_d < D
 
     if HAS_WEIGHT:
-        b_w = tl.load(w + i_g * D + o_d, mask=m_d).to(tl.float32)
+        b_w = tl.load(w + i_g * D + o_d, mask=m_d, other=0.0).to(tl.float32)
         b_dw = tl.zeros((BD,), dtype=tl.float32)
     if RECOMPUTE_OUTPUT and HAS_BIAS:
         b_b = tl.load(b + i_g * D + o_d, mask=m_d, other=0.0).to(tl.float32)
@@ -192,7 +192,6 @@ def layer_norm_fwd_npu(
     if residual is not None:
         residual_dtype = residual.dtype
     T, D, G = *x.shape, num_groups
-    assert T % G == 0, f"T ({T}) must be divisible by num_groups ({G})."
     assert G <= ASCEND_MAX_GRID_DIM, f"num_groups ({G}) exceeds Ascend grid limit ({ASCEND_MAX_GRID_DIM})."
     if residual is not None:
         assert residual.shape == (T, D)
@@ -211,9 +210,14 @@ def layer_norm_fwd_npu(
     BD = _get_layer_norm_bd(D=D, is_forward=True)
 
     # split along tokens when T exceeds the Ascend grid limit so each chunk stays aligned to G.
-    for start, length in iter_axis_launch_chunks(axis_size=T // G, other_grid_product=G):
-        row_start, row_end = start * G, (start + length) * G
-        layer_norm_fwd_kernel[(length * G,)](
+    for start, length in iter_axis_launch_chunks(
+        axis_size=triton.cdiv(T, G),
+        other_grid_product=G,
+        max_grid=ASCEND_MAX_GRID_DIM,
+    ):
+        row_start = start * G
+        row_end = min(row_start + length * G, T)
+        layer_norm_fwd_kernel[(row_end - row_start,)](
             x=x[row_start:row_end],
             y=y[row_start:row_end],
             w=weight,
@@ -251,7 +255,6 @@ def layer_norm_bwd_npu(
     num_groups: int = 1,
 ):
     T, D, G = *x.shape, num_groups
-    assert T % G == 0, f"T ({T}) must be divisible by num_groups ({G})."
     assert G <= ASCEND_MAX_GRID_DIM, f"num_groups ({G}) exceeds Ascend grid limit ({ASCEND_MAX_GRID_DIM})."
     assert dy.shape == (T, D)
     if dres is not None:
