@@ -10,6 +10,15 @@ from importlib import import_module
 from importlib.machinery import ModuleSpec
 from types import ModuleType
 
+from fla.modules.causal_conv1d import ShortConvolution
+from fla.modules.dynamic_conv import DynamicShortConvolution
+from fla.modules.fused_bitlinear import BitLinear, FusedBitLinear
+from fla.modules.fused_cross_entropy import FusedCrossEntropyLoss
+from fla.modules.fused_kl_div import FusedKLDivLoss
+from fla.modules.fused_linear_cross_entropy import FusedLinearCrossEntropyLoss
+from fla.modules.grouplinear import GroupLinear
+from fla.modules.long_conv import ImplicitLongConvolution, LongConvolution
+from fla.modules.mlp import GatedMLP
 from fla.modules.norm import (
     FusedLayerNormGated,
     FusedLayerNormSwishGate,
@@ -25,54 +34,15 @@ from fla.modules.norm import (
     RMSNorm,
     RMSNormLinear,
 )
+from fla.modules.residuals import AttentionResidual, StandardResidual
+from fla.modules.rotary import RotaryEmbedding
+from fla.modules.token_shift import TokenShift
 
-
-def _register_module_aliases(aliases: dict[str, tuple[str, ...]]) -> None:
-    for old, targets in aliases.items():
-        fullname = f'{__name__}.{old}'
-        if len(targets) == 1:
-            module = import_module(f'{__name__}.{targets[0]}')
-        else:
-            module = ModuleType(fullname)
-            module.__spec__ = ModuleSpec(fullname, loader=None, is_package=True)
-            module.__path__ = []
-            for target in targets:
-                source = import_module(f'{__name__}.{target}')
-                for symbol in getattr(source, '__all__', vars(source)):
-                    if not symbol.startswith('_'):
-                        vars(module).setdefault(symbol, getattr(source, symbol))
-            module.__all__ = [name for name in vars(module) if not name.startswith('_')]
-        sys.modules[fullname] = module
-        # conv.causal_conv1d is a function on the old package.
-        if old != 'conv.causal_conv1d':
-            parent, _, child = fullname.rpartition('.')
-            setattr(sys.modules[parent], child, module)
-
-
-# register norm aliases before importing submodules such as `causal_conv1d` that pull in `fla.ops`,
-# so legacy `fla.modules.{l2norm,layernorm,...}` imports resolve during package initialization
-_NORM_MODULE_ALIASES = {
+_MODULE_ALIASES = {
     'fused_norm_gate': ('norm.fused_norm_gate',),
     'l2norm': ('norm.l2norm',),
     'layernorm': ('norm.layernorm',),
     'layernorm_gated': ('norm.layernorm_gated',),
-}
-_register_module_aliases(_NORM_MODULE_ALIASES)
-
-from fla.modules.causal_conv1d import ShortConvolution  # noqa: E402
-from fla.modules.dynamic_conv import DynamicShortConvolution  # noqa: E402
-from fla.modules.fused_bitlinear import BitLinear, FusedBitLinear  # noqa: E402
-from fla.modules.fused_cross_entropy import FusedCrossEntropyLoss  # noqa: E402
-from fla.modules.fused_kl_div import FusedKLDivLoss  # noqa: E402
-from fla.modules.fused_linear_cross_entropy import FusedLinearCrossEntropyLoss  # noqa: E402
-from fla.modules.grouplinear import GroupLinear  # noqa: E402
-from fla.modules.long_conv import ImplicitLongConvolution, LongConvolution  # noqa: E402
-from fla.modules.mlp import GatedMLP  # noqa: E402
-from fla.modules.residuals import AttentionResidual, StandardResidual  # noqa: E402
-from fla.modules.rotary import RotaryEmbedding  # noqa: E402
-from fla.modules.token_shift import TokenShift  # noqa: E402
-
-_MODULE_ALIASES = {
     'convolution': ('causal_conv1d', 'long_conv', 'causal_conv1d.cp', 'causal_conv1d.backends.cuda'),
     'conv': ('causal_conv1d', 'long_conv'),
     'conv.causal_conv1d': ('causal_conv1d.ops',),
@@ -86,7 +56,26 @@ _MODULE_ALIASES = {
     'conv.triton.ops': ('causal_conv1d.ops',),
     'conv.triton.kernels': ('causal_conv1d.ops',),
 }
-_register_module_aliases(_MODULE_ALIASES)
+
+for _old, _targets in _MODULE_ALIASES.items():
+    _fullname = f'{__name__}.{_old}'
+    if len(_targets) == 1:
+        _module = import_module(f'{__name__}.{_targets[0]}')
+    else:
+        _module = ModuleType(_fullname)
+        _module.__spec__ = ModuleSpec(_fullname, loader=None, is_package=True)
+        _module.__path__ = []
+        for _target in _targets:
+            _source = import_module(f'{__name__}.{_target}')
+            for _symbol in getattr(_source, '__all__', vars(_source)):
+                if not _symbol.startswith('_'):
+                    vars(_module).setdefault(_symbol, getattr(_source, _symbol))
+        _module.__all__ = [name for name in vars(_module) if not name.startswith('_')]
+    sys.modules[_fullname] = _module
+    # conv.causal_conv1d is a function on the old package.
+    if _old != 'conv.causal_conv1d':
+        _parent, _, _child = _fullname.rpartition('.')
+        setattr(sys.modules[_parent], _child, _module)
 
 # defer GRPO's compile policy until it is explicitly imported
 for _name in ('activations', 'rotary', 'fused_cross_entropy', 'fused_kl_div', 'fused_linear_cross_entropy'):

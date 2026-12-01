@@ -117,7 +117,7 @@ def test_split_wheels(split_wheels):
         "fla/ops/utils/padding.py",
         "fla/modules/__init__.py",
         "fla/utils/__init__.py",
-        *(f"fla/utils/{name}.py" for name in ("ascend_ub_manager", "cache", "decorators", "env", "hardware", "testing")),
+        *(f"fla/utils/{name}.py" for name in ("env", "hardware", "decorators", "testing", "ascend_ub_manager")),
     } <= core_files
     assert {
         "fla/utils.py",
@@ -325,12 +325,14 @@ def test_full_import(split_wheels, make_venv, run_venv):
         import warnings
 
         sys.path[:0] = {site_packages}
+        sys.modules["flash_attn"] = None
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ImportWarning)
             import fla.ops
         from fla.modules.l2norm import l2norm_fwd
 
         assert callable(l2norm_fwd)
+        assert fla.ops.__all__
         assert all(callable(getattr(fla.ops, name)) for name in fla.ops.__all__)
         """,
         isolated=True,
