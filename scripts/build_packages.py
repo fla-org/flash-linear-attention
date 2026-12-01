@@ -31,14 +31,18 @@ def extract_dependencies():
     return list(project.get('dependencies', [])), dict(project.get('optional-dependencies', {}))
 
 
+def _normalize_dep_name(dep: str) -> str:
+    name = re.split(r'[<>=!~;\s\[@]', dep.strip(), maxsplit=1)[0]
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
 def categorize_dependencies(deps):
     """Split base deps: core runtime deps travel with fla-core, everything else with layers/models."""
     core_deps = []
     ext_deps = []
 
     for dep in deps:
-        dep_name = re.split(r'[<>=!~;\s\[]', dep.strip(), maxsplit=1)[0].lower()
-        if dep_name in CORE_DEPS:
+        if _normalize_dep_name(dep) in CORE_DEPS:
             core_deps.append(dep)
         else:
             ext_deps.append(dep)

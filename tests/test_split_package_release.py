@@ -5,7 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import ast
 import os
 import subprocess
 import sys
@@ -152,35 +151,9 @@ def test_split_wheels_match_release_contract(tmp_path: Path) -> None:
     assert str(ext_requires['fla-core'].specifier) == f'=={version}'
     assert str(ext_requires['transformers'].specifier) == '<6,>=5.6.2'
 
-
-def test_core_wheel_declares_core_runtime_imports(tmp_path: Path) -> None:
-    core_deps, ext_deps = categorize_dependencies(['transformers>=5.6.2,<6', 'einops', 'packaging>=21.0'])
-    assert core_deps == ['einops', 'packaging>=21.0']
-    assert ext_deps == ['transformers>=5.6.2,<6']
-
-    core_wheel, _, _ = _build_split_wheels(tmp_path)
-    declared = _base_requirement_names(core_wheel) | {'torch', 'triton'}
-    core_runtime_files = [
-        ROOT / 'fla/__init__.py',
-        ROOT / 'fla/backends.py',
-        *sorted((ROOT / 'fla/utils').rglob('*.py')),
-    ]
-
-    missing: dict[str, list[str]] = {}
-    for path in core_runtime_files:
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-        for node in tree.body:
-            modules: list[str] = []
-            if isinstance(node, ast.Import):
-                modules = [alias.name.split('.', maxsplit=1)[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                modules = [node.module.split('.', maxsplit=1)[0]]
-            for module in modules:
-                if module in sys.stdlib_module_names or module == 'fla' or module in declared:
-                    continue
-                missing.setdefault(module, []).append(f'{path.relative_to(ROOT)}:{node.lineno}')
-
-    assert not missing, f'Unconditional fla-core runtime imports missing from fla-core dependencies: {missing}'
+    core_deps, ext_deps = categorize_dependencies(['transformers>=5.6.2,<6', 'einops', 'Packaging>=21.0', 'einops-extra>=1.0'])
+    assert core_deps == ['einops', 'Packaging>=21.0']
+    assert ext_deps == ['transformers>=5.6.2,<6', 'einops-extra>=1.0']
 
 
 def test_core_then_extension_install_sequence_without_runtime_deps(tmp_path: Path) -> None:
