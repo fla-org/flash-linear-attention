@@ -5,8 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 import torch.nn as nn
@@ -472,21 +470,6 @@ def test_groupnorm_small_t(T: int, D: int, G: int, is_rms_norm: bool):
     ref_db = torch.autograd.grad(ref(ref_x).sum(), ref.bias)[0]
     tri_db = torch.autograd.grad(tri(x).sum(), tri.bias)[0]
     assert_close('db', ref_db, tri_db, 1e-3)
-
-
-def test_groupnorm_ascend_row_offset(monkeypatch):
-    from fla.modules.norm.triton_ascend import layernorm
-
-    launches = []
-    kernel = MagicMock()
-    kernel.__getitem__.side_effect = lambda grid: (
-        lambda **kwargs: launches.append((grid[0], kwargs['ROW_OFFSET']))
-    )
-    monkeypatch.setattr(layernorm, 'ASCEND_MAX_GRID_DIM', 7)
-    monkeypatch.setattr(layernorm, 'layer_norm_fwd_kernel1', kernel)
-
-    layernorm.layer_norm_fwd_npu(x=torch.randn(16, 8), weight=torch.randn(32), bias=torch.randn(32), num_groups=4)
-    assert launches == [(7, 0), (7, 7), (2, 14)]
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Ascend GroupNorm chunked launch is only exercised on NPU')
