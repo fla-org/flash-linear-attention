@@ -24,7 +24,9 @@ class IndexFirstAxis(torch.autograd.Function):
         second_dim = other_shape.numel()
         # torch.gather is faster than indexing along the first axis.
         return torch.gather(
-            rearrange(x, "b ... -> b (...)"), 0, repeat(indices, "z -> z d", d=second_dim),
+            input=rearrange(x, "b ... -> b (...)"),
+            dim=0,
+            index=repeat(indices, "z -> z d", d=second_dim),
         ).reshape(-1, *other_shape)
 
     @staticmethod
@@ -33,11 +35,7 @@ class IndexFirstAxis(torch.autograd.Function):
         assert do.ndim >= 2
         other_shape = do.shape[1:]
         do = rearrange(do, "b ... -> b (...)")
-        dx = torch.zeros(
-            [ctx.first_axis_dim, do.shape[1]],
-            device=do.device,
-            dtype=do.dtype,
-        )
+        dx = torch.zeros([ctx.first_axis_dim, do.shape[1]], device=do.device, dtype=do.dtype)
         # torch.scatter_ is faster than indexing along the first axis.
         dx.scatter_(0, repeat(indices, "z -> z d", d=do.shape[1]), do)
         return dx.reshape(ctx.first_axis_dim, *other_shape), None
@@ -72,20 +70,19 @@ def get_unpad_data(
     attention_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """
-    Retrieves indexing data required to repad unpadded (ragged) tensors.
+    Retrieves indexing metadata required to unpad and repad ragged sequences.
 
     Args:
-        attention_mask (`torch.Tensor`):
-            Boolean or int tensor of shape (batch_size, sequence_length), 1 means valid and 0 means not valid.
+        attention_mask (torch.Tensor):
+            Boolean or int tensor of shape `[batch_size, seq_len]`, where 1 indicates valid tokens.
 
-    Return:
-        indices (`torch.Tensor`):
-            The indices of non-masked tokens from the flattened input sequence.
-        cu_seqlens (`torch.Tensor`):
-            The cumulative sequence lengths, used to index into ragged (unpadded) tensors.
-            `cu_seqlens` shape is [batch_size + 1].
-        max_seqlen_in_batch (`int`):
-            Maximum sequence length in batch.
+    Returns:
+        indices (torch.Tensor):
+            Flat indices of non-masked tokens in `[batch_size * seq_len]`.
+        cu_seqlens (torch.Tensor):
+            Cumulative sequence lengths of shape `[batch_size + 1]`.
+        max_seqlen_in_batch (int):
+            Maximum sequence length in the batch.
     """
     lens = prepare_lens_from_mask(attention_mask)
     indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
@@ -96,54 +93,42 @@ def get_unpad_data(
 
 def unpad_input(
     q: torch.Tensor | tuple[torch.Tensor, ...],
-    states: tuple[torch.Tensor],
+    states: tuple[torch.Tensor, ...],
     attention_mask: torch.Tensor,
     q_len: int,
     keepdim: bool = False,
 ):
     """
-    Unpads query, key, and values tensors, using a single dimension for all tokens
-    even though they belong to different batches.
+    Unpads query and state tensors into ragged packed sequences along a single token dimension.
 
+    Args:
+        q (torch.Tensor | tuple[torch.Tensor, ...]):
+            Padded query tensor (or tuple of tensors) of shape `[batch_size, q_len, ...]`.
+        states (tuple[torch.Tensor, ...]):
+            Padded state tensors of shape `[batch_size, seq_len, ...]`.
+        attention_mask (torch.Tensor):
+            Boolean or int tensor of shape `[batch_size, seq_len]`, where 1 indicates valid tokens.
+        q_len (int):
+            Query sequence length (`q_len == seq_len` for prefilling or `q_len == 1` for decoding).
+        keepdim (bool, Optional):
+            Whether to keep a leading batch dimension of size 1. Default: `False`.
 
-    Arguments:
-        q (`torch.Tensor` or `Tuple[torch.Tensor]`):
-            Query state with padding. Shape: [batch_size, q_len, ...].
-            When it is a tuple, do unpadding for each tensor in the tuple.
-        states (`Tuple[torch.Tensor]`):
-            Attention state with padding. Shape: [batch_size, seq_len, ...].
-        attention_mask (`torch.Tensor`):
-            Boolean or int tensor of shape [batch_size, sequence_length], 1 means valid and 0 means not valid.
-        q_len (`int`):
-            Target length.
-        keepdim (`bool`):
-            Whether to keep the batch dimension. Default: `False`.
-
-    Return:
-        q (`torch.Tensor` or `Tuple[torch.Tensor]`):
-            Query state without padding.
-            Shape: [1, total_target_length, ...] if `keepdim=True` else [total_target_length, ...].
-            When the `q` passed in is a tuple, return a tuple of such unpadded tensors.
-        states (`Tuple[torch.Tensor]`):
-            Attention state without padding.
-            Shape: [1, total_source_length, ...] if `keepdim=True` else [total_source_length, ...].
-        indices_q (`torch.Tensor`):
-            The indices of non-masked tokens from the flattened input target sequence.
-        (cu_seqlens_q, cu_seqlens_k) (`Tuple[torch.LongTensor, torch.LongTensor]`):
-            The cumulative sequence lengths for the target (query) and source (key, value),
-            used to index into ragged (unpadded) tensors.
-            `cu_seqlens` shape is [batch_size + 1].
-        (max_seqlen_in_batch_q, max_seqlen_in_batch_k) (`Tuple[int, int]`):
-            Maximum sequence length in batch (`max_seqlen_in_batch_q` for the target sequence
-            i.e. query, `max_seqlen_in_batch_k` for the source sequence i.e. key/value).
+    Returns:
+        q (torch.Tensor | tuple[torch.Tensor, ...]):
+            Unpadded query tensor (or tuple), shaped `[1, total_q, ...]` if `keepdim=True` else `[total_q, ...]`.
+        states (tuple[torch.Tensor, ...]):
+            Unpadded state tensors, shaped `[1, total_k, ...]` if `keepdim=True` else `[total_k, ...]`.
+        indices_q (torch.Tensor):
+            Indices of non-masked query tokens in the flattened padded tensor.
+        cu_seqlens (tuple[torch.Tensor, torch.Tensor]):
+            `(cu_seqlens_q, cu_seqlens_k)`, each of shape `[batch_size + 1]`.
+        max_seqlens (tuple[int, int]):
+            `(max_seqlen_in_batch_q, max_seqlen_in_batch_k)`.
     """
     indices_k, cu_seqlens_k, max_seqlen_in_batch_k = get_unpad_data(attention_mask)
     batch_size, seq_len, *_ = states[0].shape
 
-    state = tuple(
-        index_first_axis(rearrange(s, "b s ... -> (b s) ..."), indices_k)
-        for s in states
-    )
+    state = tuple(index_first_axis(rearrange(s, "b s ... -> (b s) ..."), indices_k) for s in states)
     if isinstance(q, torch.Tensor):
         q = (q,)
         cast_tuple = True
@@ -169,13 +154,7 @@ def unpad_input(
     if cast_tuple:
         q = q[0]
 
-    return (
-        q,
-        state,
-        indices_q,
-        (cu_seqlens_q, cu_seqlens_k),
-        (max_seqlen_in_batch_q, max_seqlen_in_batch_k),
-    )
+    return q, state, indices_q, (cu_seqlens_q, cu_seqlens_k), (max_seqlen_in_batch_q, max_seqlen_in_batch_k)
 
 
 def pad_input(
@@ -185,18 +164,21 @@ def pad_input(
     seq_len: int,
 ) -> torch.Tensor:
     """
-    Args:
-        hidden_states ([total_tokens, ...]):
-            where total_tokens denotes the number of tokens in selected in attention_mask.
-        indices ([total_tokens]):
-            the indices that represent the non-masked tokens of the original padded input sequence.
-        batch_size (int):
-            batch_size size for the padded sequence.
-        seq_len (int):
-            maximum sequence length for the padded sequence.
+    Scatters packed non-masked tokens back into a zero-padded `[batch_size, seq_len, ...]` tensor.
 
-    Return:
-        hidden_states of shape [batch_size, seq_len, ...]
+    Args:
+        hidden_states (torch.Tensor):
+            Packed tensor of shape `[total_tokens, ...]`.
+        indices (torch.LongTensor):
+            Flat indices of shape `[total_tokens]` mapping packed tokens to padded positions.
+        batch_size (int):
+            Batch size of the padded output tensor.
+        seq_len (int):
+            Sequence length of the padded output tensor.
+
+    Returns:
+        output (torch.Tensor):
+            Padded tensor of shape `[batch_size, seq_len, ...]`.
     """
     output = index_put_first_axis(hidden_states, indices, batch_size * seq_len)
     return rearrange(output, "(b s) ... -> b s ...", b=batch_size)

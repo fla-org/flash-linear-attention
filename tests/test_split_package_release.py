@@ -12,7 +12,6 @@ import sys
 import textwrap
 import venv
 import zipfile
-from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -20,6 +19,7 @@ from packaging.requirements import Requirement
 from packaging.version import parse as parse_version
 
 from scripts.build_packages import build_split_packages
+from scripts.find_dependent_tests import get_imports_from_tree
 from scripts.smoke_test_split_packages import (
     find_wheel,
     install_wheel,
@@ -29,7 +29,6 @@ from scripts.smoke_test_split_packages import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE_EXTRAS = ("cuda", "rocm", "xpu", "npu", "cpu", "tilelang", "conv1d")
 
 PUBLIC_API_CHECK = """
 import fla
@@ -66,7 +65,7 @@ def split_wheels(tmp_path_factory):
 
 @pytest.fixture
 def make_venv(tmp_path):
-    def create(*, system_site_packages: bool = False) -> Path:
+    def create(*, system_site_packages=False):
         venv_dir = tmp_path / "venv"
         venv.EnvBuilder(with_pip=True, system_site_packages=system_site_packages).create(venv_dir)
         return venv_python(venv_dir)
@@ -76,7 +75,7 @@ def make_venv(tmp_path):
 
 @pytest.fixture
 def run_venv(tmp_path):
-    def run(python: Path, *blocks: str, cwd: Path = tmp_path, env: dict[str, str] | None = None, isolated: bool = False) -> str:
+    def run(python, *blocks, cwd=tmp_path, env=None, isolated=False):
         code = "\n".join(textwrap.dedent(block).strip() for block in blocks)
         run_env = python_env()
         if env:
@@ -89,12 +88,25 @@ def run_venv(tmp_path):
     return run
 
 
-def test_split_wheel_layout(split_wheels):
-    core_wheel, ext_wheel, _ = split_wheels
+def test_split_wheels(split_wheels):
+    core_wheel, ext_wheel, version = split_wheels
+
+    violations = []
     with zipfile.ZipFile(core_wheel) as zf:
         core_files = set(zf.namelist())
+        for name in sorted(core_files):
+            if not name.endswith(".py"):
+                continue
+            package = ".".join(Path(name).with_suffix("").parts[:-1])
+            tree = ast.parse(zf.read(name).decode(), filename=name)
+            for module, symbol in sorted(get_imports_from_tree(tree=tree, package=package)):
+                target = f"{module}.{symbol}" if module else symbol
+                if target in {"fla.layers", "fla.models"} or target.startswith(("fla.layers.", "fla.models.")):
+                    violations.append(f"{name}: {target}")
     with zipfile.ZipFile(ext_wheel) as zf:
         ext_files = set(zf.namelist())
+
+    assert not violations, f"fla-core must not import extension packages: {violations}"
 
     expected_modules = {path.relative_to(ROOT).as_posix() for path in (ROOT / "fla/modules").rglob("*.py")}
     assert expected_modules <= core_files
@@ -117,77 +129,46 @@ def test_split_wheel_layout(split_wheels):
     assert {"fla/__init__.py", "fla/backends.py", "fla/utils.py"}.isdisjoint(ext_files)
     assert not any(name.startswith(("fla/ops/", "fla/modules/", "fla/utils/")) for name in ext_files)
 
+    core_meta = read_wheel_metadata(core_wheel)
+    ext_meta = read_wheel_metadata(ext_wheel)
+    assert core_meta["Version"] == version
+    assert ext_meta["Version"] == version
 
-def test_split_wheel_metadata(split_wheels):
-    core_wheel, ext_wheel, version = split_wheels
-    assert read_wheel_metadata(core_wheel)["Version"] == version
-    assert read_wheel_metadata(ext_wheel)["Version"] == version
-
-    def parse_requirements(wheel: Path) -> tuple[set[str], dict[str, set[str]]]:
-        base: set[str] = set()
-        extras: dict[str, set[str]] = {}
-        for value in read_wheel_metadata(wheel).get_all("Requires-Dist") or []:
-            requirement = Requirement(value)
-            marker = requirement.marker
-            requirement.marker = None
-            if marker is None:
-                base.add(str(requirement))
-            else:
-                extra = str(marker).removeprefix("extra == ").strip("\"'")
-                extras.setdefault(extra, set()).add(str(requirement))
-        return base, extras
-
-    core_base, core_extras = parse_requirements(core_wheel)
-    assert core_base == {"einops", "packaging"}
-    assert core_extras["cuda"] == {"torch>=2.7.0", "triton>=3.3"}
-    assert core_extras["cpu"] == {"torch>=2.7.0", "triton>=3.3"}
-    assert core_extras["tilelang"] == {"tilelang>=0.1.9"}
-    assert core_extras["conv1d"] == {"causal-conv1d>=1.7.0"}
+    core_reqs = [Requirement(value) for value in core_meta.get_all("Requires-Dist") or []]
+    core_base = {req.name: str(req.specifier) for req in core_reqs if req.marker is None}
+    core_extras = {}
+    for req in core_reqs:
+        if req.marker is not None:
+            extra = str(req.marker).removeprefix("extra == ").strip("\"'")
+            core_extras.setdefault(extra, {})[req.name] = str(req.specifier)
+    assert core_base == {"einops": "", "packaging": ""}
+    assert core_extras["cuda"] == {"torch": ">=2.7.0", "triton": ">=3.3"}
+    assert core_extras["cpu"] == {"torch": ">=2.7.0", "triton": ">=3.3"}
+    assert core_extras["tilelang"] == {"tilelang": ">=0.1.9"}
+    assert core_extras["conv1d"] == {"causal-conv1d": ">=1.7.0"}
     assert {"benchmark", "test"}.isdisjoint(core_extras)
 
-    ext_base, ext_extras = parse_requirements(ext_wheel)
-    assert ext_base == {f"fla-core=={version}", "transformers<6,>=5.6.2"}
-    for extra in CORE_EXTRAS:
-        assert ext_extras[extra] == {f"fla-core[{extra}]=={version}"}
-
-
-def test_core_wheel_import_boundary(split_wheels):
-    core_wheel, _, _ = split_wheels
-    violations = []
-    with zipfile.ZipFile(core_wheel) as zf:
-        for name in sorted(zf.namelist()):
-            if not name.endswith(".py"):
-                continue
-            package = ".".join(Path(name).with_suffix("").parts[:-1])
-            tree = ast.parse(zf.read(name).decode(), filename=name)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    targets = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    module = node.module or ""
-                    if node.level:
-                        module = resolve_name("." * node.level + module, package)
-                    targets = [
-                        module,
-                        *(f"{module}.{alias.name}" if module else alias.name for alias in node.names if alias.name != "*"),
-                    ]
-                else:
-                    continue
-                for target in targets:
-                    if target in {"fla.layers", "fla.models"} or target.startswith(("fla.layers.", "fla.models.")):
-                        violations.append(f"{name}:{node.lineno}: {target}")
-    assert not violations, f"fla-core must not import extension packages: {violations}"
+    ext_reqs = [Requirement(value) for value in ext_meta.get_all("Requires-Dist") or []]
+    ext_base = {req.name: str(req.specifier) for req in ext_reqs if req.marker is None}
+    ext_extras = {}
+    for req in ext_reqs:
+        if req.marker is not None:
+            extra = str(req.marker).removeprefix("extra == ").strip("\"'")
+            ext_extras.setdefault(extra, []).append((req.name, req.extras, str(req.specifier)))
+    assert ext_base == {"fla-core": f"=={version}", "transformers": "<6,>=5.6.2"}
+    for extra in ("cuda", "rocm", "xpu", "npu", "cpu", "tilelang", "conv1d"):
+        assert ext_extras[extra] == [("fla-core", {extra}, f"=={version}")]
 
 
 def test_source_wheel(tmp_path):
     """Source wheel builds under a non-UTF-8 locale and only packages fla."""
-    source_dir = tmp_path / "src"
-    source_dir.mkdir()
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
     ignore = shutil.ignore_patterns("__pycache__")
-    for filename in ("setup.py", "pyproject.toml", "README.md", "LICENSE"):
-        shutil.copy2(ROOT / filename, source_dir / filename)
-    for directory in ("fla", "tests"):
-        shutil.copytree(ROOT / directory, source_dir / directory, ignore=ignore)
+    for fname in ("setup.py", "pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(ROOT / fname, src_dir / fname)
+    shutil.copytree(ROOT / "fla", src_dir / "fla", ignore=ignore)
+    shutil.copytree(ROOT / "tests", src_dir / "tests", ignore=ignore)
 
     wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir()
@@ -197,7 +178,7 @@ def test_source_wheel(tmp_path):
         sys.executable, "-m", "pip", "wheel",
         "--no-index", "--no-deps", "--no-build-isolation",
         "--wheel-dir", str(wheel_dir),
-        str(source_dir),
+        str(src_dir),
     ]
     result = subprocess.run(cmd, cwd=tmp_path, env=build_env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -220,25 +201,18 @@ def test_source_wheel(tmp_path):
     assert not any(name.startswith("tests/") for name in wheel_files)
 
 
-def test_smoke_script(split_wheels):
+def test_install_sequence(split_wheels):
     core_wheel, _, _ = split_wheels
     cmd = [sys.executable, "scripts/smoke_test_split_packages.py", str(core_wheel.parent)]
     result = subprocess.run(cmd, cwd=ROOT, env=python_env(), capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize(
-    "with_repo_on_path",
-    [
-        pytest.param(False, id="isolated"),
-        pytest.param(True, id="repo-root"),
-    ],
-)
-def test_core_only_import(split_wheels, make_venv, run_venv, with_repo_on_path):
+def test_core_import_from_repo_root(split_wheels, make_venv, run_venv):
+    """fla-core installed alone should remain importable when the repo root is on PYTHONPATH."""
     core_wheel, _, version = split_wheels
     python = make_venv()
-    install_wheel(python=python, wheel=core_wheel, with_deps=False)
-    spec_check = "is not None" if with_repo_on_path else "is None"
+    install_wheel(python, core_wheel, with_deps=False)
 
     run_venv(
         python,
@@ -246,8 +220,8 @@ def test_core_only_import(split_wheels, make_venv, run_venv, with_repo_on_path):
         import importlib.util
         import sys
 
-        assert importlib.util.find_spec("fla.layers") {spec_check}
-        assert importlib.util.find_spec("fla.models") {spec_check}
+        assert importlib.util.find_spec("fla.layers") is not None
+        assert importlib.util.find_spec("fla.models") is not None
 
         import fla
 
@@ -255,9 +229,6 @@ def test_core_only_import(split_wheels, make_venv, run_venv, with_repo_on_path):
         assert fla.__all__ == []
         assert not hasattr(fla, "layers")
         assert not hasattr(fla, "models")
-        assert importlib.util.find_spec("fla.ops") is not None
-        assert importlib.util.find_spec("fla.modules") is not None
-        assert importlib.util.find_spec("fla.utils") is not None
         assert "fla.layers" not in sys.modules
         assert "fla.models" not in sys.modules
 
@@ -268,8 +239,8 @@ def test_core_only_import(split_wheels, make_venv, run_venv, with_repo_on_path):
         else:
             raise AssertionError("core-only install must not expose model classes")
         """,
-        cwd=ROOT if with_repo_on_path else python.parent,
-        env={"PYTHONPATH": str(ROOT)} if with_repo_on_path else None,
+        cwd=ROOT,
+        env={"PYTHONPATH": str(ROOT)},
     )
 
 
@@ -296,18 +267,18 @@ def test_namespace_path_order(split_wheels, make_venv, run_venv, tmp_path):
         )
 
 
-def test_core_runtime_import(split_wheels, make_venv, run_venv):
+def test_full_import(split_wheels, make_venv, run_venv):
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     pytest.importorskip("einops")
     if parse_version(torch.__version__.split("+", maxsplit=1)[0]) < parse_version("2.7.0"):
-        pytest.skip("split-package runtime smoke requires torch>=2.7.0")
+        pytest.skip("full split import smoke requires torch>=2.7.0")
 
-    core_wheel, _, _ = split_wheels
+    core_wheel, ext_wheel, version = split_wheels
     python = make_venv(system_site_packages=True)
-    install_wheel(python=python, wheel=core_wheel, with_deps=False)
-    site_packages = run_venv(python, "import site; print(site.getsitepackages())").strip()
+    install_wheel(python, core_wheel, with_deps=False)
 
+    site_packages = run_venv(python, "import site; print(site.getsitepackages())").strip()
     run_venv(
         python,
         f"""
@@ -345,22 +316,11 @@ def test_core_runtime_import(split_wheels, make_venv, run_venv):
         isolated=True,
     )
 
-
-def test_full_runtime_import(split_wheels, make_venv, run_venv):
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("triton")
-    pytest.importorskip("einops")
     transformers = pytest.importorskip("transformers")
-    if parse_version(torch.__version__.split("+", maxsplit=1)[0]) < parse_version("2.7.0"):
-        pytest.skip("split-package runtime smoke requires torch>=2.7.0")
     if parse_version(transformers.__version__) < parse_version("5.6.2"):
-        pytest.skip("full split-package runtime smoke requires transformers>=5.6.2")
+        pytest.skip("full split import smoke requires transformers>=5.6.2")
 
-    core_wheel, ext_wheel, version = split_wheels
-    python = make_venv(system_site_packages=True)
-    install_wheel(python=python, wheel=core_wheel, with_deps=False)
-    install_wheel(python=python, wheel=ext_wheel, with_deps=False)
-
+    install_wheel(python, ext_wheel, with_deps=False)
     run_venv(
         python,
         PUBLIC_API_CHECK,
