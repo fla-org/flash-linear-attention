@@ -7,6 +7,7 @@
 
 import dataclasses
 import enum
+import inspect
 import json
 import logging
 import os
@@ -428,14 +429,17 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
         key = []
 
     def decorator(fn):
+        autotuner_params = inspect.signature(Autotuner.__init__).parameters
         kwargs = {}
-        if TRITON_ABOVE_3_4_0:
-            kwargs = {"cache_results": cache_results}
+        if TRITON_ABOVE_3_4_0 and "cache_results" in autotuner_params:
+            kwargs["cache_results"] = cache_results
+        if "do_bench" in autotuner_params:
+            kwargs["do_bench"] = do_bench
 
         return CachedAutotuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value,
                                pre_hook=pre_hook, post_hook=post_hook,
                                prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
-                               use_cuda_graph=use_cuda_graph, do_bench=do_bench,
+                               use_cuda_graph=use_cuda_graph,
                                **kwargs,
                                )
 
