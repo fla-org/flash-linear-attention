@@ -67,6 +67,11 @@ class FLACPContext:
     is_first_by_part: tuple[bool, bool] | None = None
     is_last_by_part: tuple[bool, bool] | None = None
     pre_num_conv_tokens_by_part: tuple[int, int] | None = None
+    # global communication and transition-matrix pruning flags derived from global cu_seqlens
+    needs_comm: bool = True
+    any_needs_m: bool = True
+    needs_m: bool | None = None
+    needs_m_by_part: tuple[bool, bool] | None = None
 
     def __init__(
         self,
@@ -90,6 +95,10 @@ class FLACPContext:
         is_first_by_part: tuple[bool, bool] | None = None,
         is_last_by_part: tuple[bool, bool] | None = None,
         pre_num_conv_tokens_by_part: tuple[int, int] | None = None,
+        needs_comm: bool | None = None,
+        any_needs_m: bool | None = None,
+        needs_m: bool | None = None,
+        needs_m_by_part: tuple[bool, bool] | None = None,
         **kwargs,
     ):
         _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -112,6 +121,35 @@ class FLACPContext:
         self.is_first_by_part = is_first_by_part
         self.is_last_by_part = is_last_by_part
         self.pre_num_conv_tokens_by_part = pre_num_conv_tokens_by_part
+        self.needs_comm = True if needs_comm is None else needs_comm
+        self.any_needs_m = True if any_needs_m is None else any_needs_m
+        if needs_m is not None:
+            self.needs_m = needs_m
+        elif layout == 'contiguous':
+            if is_first_rank is not None and is_last_rank is not None and cu_seqlens is not None:
+                self.needs_m = (not is_first_rank) and (not is_last_rank) and (len(cu_seqlens) == 2)
+            else:
+                self.needs_m = True
+        else:
+            self.needs_m = None
+        if needs_m_by_part is not None:
+            self.needs_m_by_part = needs_m_by_part
+        elif layout == 'zigzag':
+            if (
+                is_first_by_part is not None
+                and is_last_by_part is not None
+                and front_num_seqs is not None
+                and cu_seqlens is not None
+            ):
+                back_num_seqs = len(cu_seqlens) - 1 - front_num_seqs
+                self.needs_m_by_part = (
+                    (not is_first_by_part[0]) and (not is_last_by_part[0]) and (front_num_seqs == 1),
+                    (not is_first_by_part[1]) and (not is_last_by_part[1]) and (back_num_seqs == 1),
+                )
+            else:
+                self.needs_m_by_part = (True, True)
+        else:
+            self.needs_m_by_part = None
 
     def copy_for_backward(self) -> FLACPContext:
         """Create a copy for backward pass (useful when PP_SIZE > 1)."""
@@ -207,6 +245,19 @@ def get_cp_cu_seqlens(
         )
     part_len = total_tokens // num_parts
 
+    # a sequence crossing >= 2 intervals requires communication; >= 3 requires an interior transition matrix M
+    starts = cu_seqlens_cpu[:-1]
+    ends = cu_seqlens_cpu[1:]
+    non_empty = ends > starts
+    if non_empty.any():
+        first_parts = starts[non_empty] // part_len
+        last_parts = (ends[non_empty] - 1) // part_len
+        max_span = int((last_parts - first_parts + 1).max().item())
+    else:
+        max_span = 0
+    needs_comm = max_span >= 2
+    any_needs_m = max_span >= 3
+
     if layout == 'contiguous':
         cu_seqlens_local, pre_num_conv_tokens, pre_num_ranks, is_first_rank, post_num_ranks, is_last_rank = _interval_cp_meta(
             cu_seqlens_cpu=cu_seqlens_cpu,
@@ -215,6 +266,8 @@ def get_cp_cu_seqlens(
             chain_pos=rank,
             part_len=part_len,
         )
+        # M is only needed when a single sequence spans strictly across this interval
+        needs_m = (not is_first_rank) and (not is_last_rank) and (len(cu_seqlens_local) == 2)
         return FLACPContext(
             group=group,
             cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
@@ -225,6 +278,9 @@ def get_cp_cu_seqlens(
             post_num_ranks=post_num_ranks,
             conv1d_kernel_size=conv1d_kernel_size,
             pre_num_conv_tokens=pre_num_conv_tokens,
+            needs_comm=needs_comm,
+            any_needs_m=any_needs_m,
+            needs_m=needs_m,
         )
 
     # zigzag: local buffer = [front part; back part], each part_len tokens
@@ -258,6 +314,8 @@ def get_cp_cu_seqlens(
         part_len=part_len,
     )
     cu_seqlens_local = torch.cat([cu_seqlens_front, cu_seqlens_back[1:] + part_len])
+    front_needs_m = (not is_front_first) and (not is_front_last) and (len(cu_seqlens_front) == 2)
+    back_needs_m = (not is_back_first) and (not is_back_last) and (len(cu_seqlens_back) == 2)
     return FLACPContext(
         group=group,
         cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
@@ -271,6 +329,9 @@ def get_cp_cu_seqlens(
         is_first_by_part=(is_front_first, is_back_first),
         is_last_by_part=(is_front_last, is_back_last),
         pre_num_conv_tokens_by_part=(front_num_conv_tokens, back_num_conv_tokens),
+        needs_comm=needs_comm,
+        any_needs_m=any_needs_m,
+        needs_m_by_part=(front_needs_m, back_needs_m),
     )
 
 

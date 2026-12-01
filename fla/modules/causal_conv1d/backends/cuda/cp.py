@@ -66,7 +66,7 @@ def causal_conv1d_cuda_cp(
         raise NotImplementedError("activation must be None, silu, or swish")
 
     initial_state = None
-    if cp_context.group is not None:
+    if cp_context.group is not None and cp_context.needs_comm:
         tails = x[0, -(width - 1):].contiguous()
         heads = ConvBoundaryExchangeFunction.apply(tails, cp_context.group)
         valid_len = min(width - 1, cp_context.pre_num_conv_tokens or 0)
