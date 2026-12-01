@@ -290,8 +290,8 @@ def test_full_import(split_wheels, make_venv, run_venv):
         sys.modules["flash_attn"] = None
         import fla
         from fla.modules import BitLinear, RMSNorm, ShortConvolution
-        from fla.modules.convolution import causal_conv1d
-        from fla.modules.l2norm import l2norm_fwd
+        from fla.modules.causal_conv1d import causal_conv1d
+        from fla.modules.norm.l2norm import l2norm_fwd
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ImportWarning)
             import fla.ops
@@ -329,7 +329,7 @@ def test_full_import(split_wheels, make_venv, run_venv):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ImportWarning)
             import fla.ops
-        from fla.modules.l2norm import l2norm_fwd
+        from fla.modules.norm.l2norm import l2norm_fwd
 
         assert callable(l2norm_fwd)
         assert fla.ops.__all__
@@ -354,7 +354,7 @@ def test_full_import(split_wheels, make_venv, run_venv):
         from fla.backends import BackendRegistry, BaseBackend, dispatch, register
         from fla.models import GLAConfig, GLAForCausalLM, GLAModel as ModelsGLAModel
         from fla.modules.grpo import fused_grpo_loss
-        from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+        from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
         from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
 
         assert fla.__version__ == {version!r}
