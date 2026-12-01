@@ -12,10 +12,9 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.deltaformer import invcum
 from fla.ops.utils.padding import pad_input, unpad_input
 from fla.utils import autotune_cache_kwargs
-
-from . import invcum
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
