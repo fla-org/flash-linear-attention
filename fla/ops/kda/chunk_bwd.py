@@ -286,7 +286,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 # [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                b_dgk += tl.sum(b_h * b_dh, axis=0)
+                b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             else:
                 m_h = m_k[:, None] & m_v[None, :]
                 p_h = h + o_k[:, None] * V + o_v[None, :]
@@ -294,7 +294,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 # [BK, BV] -> [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                b_dgk += tl.sum(b_h * b_dh, axis=1)
+                b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
                 b_h = tl.trans(b_h)
                 b_dh = tl.trans(b_dh)
 
