@@ -31,6 +31,32 @@ def test_top_level_exports_layers_and_non_config_models():
     assert not any(name in fla.__dict__ for name in config_exports)
 
 
+def test_ops_public_exports_and_imports():
+    from fla import ops
+    from fla.ops import gated_oja_rule2, gka, stickbreaking_attn
+    from fla.ops.delta_rule import parallel as delta_rule_parallel
+    from fla.ops.stickbreaking_attn import decoding as stickbreaking_decoding
+
+    assert callable(delta_rule_parallel.parallel_delta_rule)
+
+    assert 'stickbreaking_attn_decoding' in stickbreaking_attn.__all__
+    assert 'stickbreaking_attn_decoding' in ops.__all__
+    assert (
+        ops.stickbreaking_attn_decoding
+        is stickbreaking_attn.stickbreaking_attn_decoding
+        is stickbreaking_decoding.stickbreaking_attn_decoding
+    )
+
+    for module, name in [
+        (gka, 'chunk_gka'),
+        (gka, 'fused_recurrent_gka'),
+        (gated_oja_rule2, 'chunk_gated_oja_rule2'),
+        (gated_oja_rule2, 'fused_recurrent_gated_oja_rule2'),
+    ]:
+        assert name in ops.__all__
+        assert getattr(ops, name) is getattr(module, name)
+
+
 @pytest.mark.parametrize('disabled', ['0', '1'], ids=['dispatch-enabled', 'dispatch-disabled'])
 def test_public_imports_preserve_callables(run_python, disabled):
     run_python(

@@ -8,6 +8,8 @@
 import importlib.util
 import inspect
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1796,6 +1798,40 @@ def test_flash_qla_verifier_rejects(monkeypatch):
 
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, return_intermediate_states=True)
     assert not passed and "return_intermediate_states" in reason
+
+    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, disable_recompute=True)
+    assert not passed and "disable_recompute" in reason
+
+    positional_args = (
+        q128, k128, v128, g, beta,
+        None, None, False, False, False, False, False,
+        None, None, None, None, False, False,
+    )
+    passed, reason = be.verify("chunk_gated_delta_rule", *positional_args)
+    assert passed and reason is None
+
+    passed, reason = be.verify("chunk_gated_delta_rule", *positional_args[:-1], True)
+    assert not passed and "disable_recompute" in reason
+
+    forwarded = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_qla",
+        SimpleNamespace(chunk_gated_delta_rule=lambda **kw: forwarded.update(kw) or "ok"),
+    )
+    assert be.chunk_gated_delta_rule(*positional_args) == "ok"
+    assert forwarded["q"] is q128 and forwarded["auto_cp"] is True
+
+    expected_params = [
+        (p.name, p.kind, p.default)
+        for p in inspect.signature(chunk_gated_delta_rule).parameters.values()
+    ]
+    for method in (be.chunk_gated_delta_rule_verifier, be.chunk_gated_delta_rule):
+        actual_params = [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(method).parameters.values()
+        ]
+        assert actual_params == expected_params
 
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
