@@ -513,12 +513,12 @@ def chunk_kda_bwd_kernel_intra(
 
         b_q_exp_diag = b_q * b_gq_diag
         b_kb_exp_diag = b_k * b_b[:, None] * b_gq_diag
-        b_dkt_diag = (
+        b_dkt = (
             tl.dot(tl.trans(b_dAqk_diag), b_q_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
             + tl.dot(tl.trans(b_dAkk_diag), b_kb_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
         ) * b_gk_diag
     else:
-        b_dkt_diag = tl.zeros([BC, BK], dtype=tl.float32)
+        b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
         o_dAt = i_ti * HV * BT + i_i * BC + o_i
         p_qj = q + i_ti * H * K + o_k
         p_bj = beta + i_ti * HV
@@ -540,7 +540,7 @@ def chunk_kda_bwd_kernel_intra(
             b_dq += b_dAqk[:, None] * b_kj[None, :] * b_gqk
             b_dk += b_dAkk[:, None] * b_kj[None, :] * b_gqk
             b_gkq = tl.where(m_it[:, None], exp2(tl.where(m_it[:, None], b_gkj[None, :] - b_g, 0.0)), 0.0)
-            b_dkt_diag += (b_dAqkt[:, None] * b_qj[None, :] + b_dAkkt[:, None] * (b_kj * b_bj)[None, :]) * b_gkq
+            b_dkt += (b_dAqkt[:, None] * b_qj[None, :] + b_dAkkt[:, None] * (b_kj * b_bj)[None, :]) * b_gkq
 
             p_qj += H * K
             p_kj += H * K
@@ -559,10 +559,9 @@ def chunk_kda_bwd_kernel_intra(
     tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
 
-    b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
-
     NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
+        b_dkt2 = tl.zeros([BC, BK], dtype=tl.float32)
         # [1, BK]
         b_gn = tl.load(g + (min(i_ti + BC, T) - 1) * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
@@ -592,10 +591,9 @@ def chunk_kda_bwd_kernel_intra(
             b_kbg = b_kb * tl.where(m_j[:, None], b_gkn, 0)
             # [BC, BK]
             # (SY 09/17) important to not use bf16 here to have a good precision.
-            b_dkt = tl.dot(b_dAqk, b_qg, b_dkt)
-            b_dkt = tl.dot(b_dAkk, b_kbg, b_dkt)
-        b_dkt *= exp2(b_gn - b_g)
-    b_dkt += b_dkt_diag
+            b_dkt2 = tl.dot(b_dAqk, b_qg, b_dkt2)
+            b_dkt2 = tl.dot(b_dAkk, b_kbg, b_dkt2)
+        b_dkt += b_dkt2 * exp2(b_gn - b_g)
     p_dk = dk + o_c[:, None] * (HV*K) + o_k[None, :]
     p_dk2 = dk2 + o_c[:, None] * (HV*K) + o_k[None, :]
     p_dg = dg + o_c[:, None] * (HV*K) + o_k[None, :]
