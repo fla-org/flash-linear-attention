@@ -295,24 +295,26 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
     m_tc01 = o_c01 < T
     m_tc23 = o_c23 < T
 
-    b_b01 = tl.load(beta + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+    b_b01 = tl.load(beta + o_c01 * HV, mask=m_tc01, other=0.0)
     p_Ai01 = Ai + o_c01[:, None] * (HV * BC) + o_i[None, :]
     b_Ai01 = tl.load(p_Ai01, mask=m_tc01[:, None], other=0.0)
     if USE_G:
-        b_g01 = tl.load(g + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
-        b_bg01 = b_b01 * exp2(b_g01)
-    else:
-        b_bg01 = b_b01
+        b_g01 = tl.load(g + o_c01 * HV, mask=m_tc01, other=0.0)
 
     if i_tc2 >= T:
         b_A01 = b_Ai01.to(k.dtype.element_ty)
+        if USE_G:
+            b_g01_exp = exp2(b_g01)
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
             m_ck01 = m_tc01[:, None] & (o_k[None, :] < K)
             p_k01 = k + o_c01[:, None] * (H * K) + o_k[None, :]
             p_w01 = w + o_c01[:, None] * (HV * K) + o_k[None, :]
             b_k01 = tl.load(p_k01, mask=m_ck01, other=0.0)
-            b_w01 = tl.dot(b_A01, (b_k01 * b_bg01[:, None]).to(b_k01.dtype))
+            b_kb01 = b_k01 * b_b01[:, None]
+            if USE_G:
+                b_kb01 *= b_g01_exp[:, None]
+            b_w01 = tl.dot(b_A01, b_kb01.to(b_k01.dtype))
             tl.store(p_w01, b_w01.to(p_w01.dtype.element_ty), mask=m_ck01)
         for i_v in range(tl.cdiv(V, BV)):
             o_v = i_v * BV + tl.arange(0, BV)
@@ -324,12 +326,9 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
             tl.store(p_u01, b_u01.to(p_u01.dtype.element_ty), mask=m_cv01)
         return
 
-    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
+    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0)
     if USE_G:
-        b_g23 = tl.load(g + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
-        b_bg23 = b_b23 * exp2(b_g23)
-    else:
-        b_bg23 = b_b23
+        b_g23 = tl.load(g + o_c23 * HV, mask=m_tc23, other=0.0)
 
     if K <= BK:
         o_k = tl.arange(0, BK)
@@ -355,10 +354,14 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
             b_A20 = tl.dot(b_k23, tl.trans(b_k01), b_A20)
 
     if USE_G:
-        b_A20 *= tl.where(m_tc23[:, None] & m_tc01[None, :], exp2(b_g23[:, None] - b_g01[None, :]), 0.0)
+        b_A20 *= tl.where(
+            m_tc23[:, None] & m_tc01[None, :],
+            exp2(b_g23.to(tl.float32)[:, None] - b_g01.to(tl.float32)[None, :]),
+            0.0,
+        )
     else:
         b_A20 = tl.where(m_tc23[:, None] & m_tc01[None, :], b_A20, 0.0)
-    b_A20 = b_A20 * b_b23[:, None]
+    b_A20 = b_A20 * b_b23.to(tl.float32)[:, None]
 
     p_Ai23 = Ai + o_c23[:, None] * (HV * BC) + o_i[None, :]
     b_Ai23 = tl.load(p_Ai23, mask=m_tc23[:, None], other=0.0)
@@ -370,12 +373,20 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
     b_A01 = b_Ai01.to(k.dtype.element_ty)
     b_A23 = b_Ai23.to(k.dtype.element_ty)
     b_A20 = b_Ai20.to(k.dtype.element_ty)
+    if USE_G:
+        b_g01_exp = exp2(b_g01)
+        b_g23_exp = exp2(b_g23)
 
     if K <= BK:
         p_w01 = w + o_c01[:, None] * (HV * K) + o_k[None, :]
         p_w23 = w + o_c23[:, None] * (HV * K) + o_k[None, :]
-        b_kb01 = (b_k01 * b_bg01[:, None]).to(b_k01.dtype)
-        b_kb23 = (b_k23 * b_bg23[:, None]).to(b_k23.dtype)
+        b_kb01 = b_k01 * b_b01[:, None]
+        b_kb23 = b_k23 * b_b23[:, None]
+        if USE_G:
+            b_kb01 *= b_g01_exp[:, None]
+            b_kb23 *= b_g23_exp[:, None]
+        b_kb01 = b_kb01.to(b_k01.dtype)
+        b_kb23 = b_kb23.to(b_k23.dtype)
         b_w01 = tl.dot(b_A01, b_kb01)
         b_w23 = tl.dot(b_A23, b_kb23, tl.dot(b_A20, b_kb01))
         tl.store(p_w01, b_w01.to(p_w01.dtype.element_ty), mask=m_ck01)
@@ -392,8 +403,13 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
             p_w23 = w + o_c23[:, None] * (HV * K) + o_k[None, :]
             b_k01 = tl.load(p_k01, mask=m_ck01, other=0.0)
             b_k23 = tl.load(p_k23, mask=m_ck23, other=0.0)
-            b_kb01 = (b_k01 * b_bg01[:, None]).to(b_k01.dtype)
-            b_kb23 = (b_k23 * b_bg23[:, None]).to(b_k23.dtype)
+            b_kb01 = b_k01 * b_b01[:, None]
+            b_kb23 = b_k23 * b_b23[:, None]
+            if USE_G:
+                b_kb01 *= b_g01_exp[:, None]
+                b_kb23 *= b_g23_exp[:, None]
+            b_kb01 = b_kb01.to(b_k01.dtype)
+            b_kb23 = b_kb23.to(b_k23.dtype)
             b_w01 = tl.dot(b_A01, b_kb01)
             b_w23 = tl.dot(b_A23, b_kb23, tl.dot(b_A20, b_kb01))
             tl.store(p_w01, b_w01.to(p_w01.dtype.element_ty), mask=m_ck01)
