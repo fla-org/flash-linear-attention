@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from fla.layers import MemoryAttention
-from fla.models import MemoryAttnConfig, MemoryAttnForCausalLM
+from fla.models import MemoryAttnConfig, MemoryAttnForCausalLM, MemoryAttnModel
 from fla.utils import assert_close, device, find_spec_cached
 
 pytestmark = pytest.mark.skipif(find_spec_cached('flash_attn') is None, reason='MemoryAttention requires flash-attn.')
@@ -145,3 +145,65 @@ def test_cached_continuation(continuation_length):
         use_cache=True,
     ).logits
     assert_close('cached continuation', full[:, 24:24 + continuation_length], cached, 0.006)
+
+
+@pytest.mark.parametrize('tie_word_embeddings', [False, True], ids=['untied', 'tied'])
+def test_resize_token_embeddings(tie_word_embeddings):
+    torch.manual_seed(42)
+    config = MemoryAttnConfig(
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_heads=2,
+        num_kv_heads=1,
+        vocab_size=128,
+        intermediate_size=256,
+        tie_word_embeddings=tie_word_embeddings,
+        fuse_cross_entropy=False,
+    )
+    model = MemoryAttnForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    model.model.layers[1].attn.m_proj.weight.requires_grad_(False)
+    orig_m_projs = [layer.attn.m_proj.weight.detach().clone() for layer in model.model.layers]
+
+    model.resize_token_embeddings()
+    assert [layer.attn.m_proj.weight.shape[0] for layer in model.model.layers] == [128, 128]
+
+    model.resize_token_embeddings(155, pad_to_multiple_of=8, mean_resizing=False)
+    assert model.config.vocab_size == 160
+    assert model.vocab_size == 160
+    assert model.model.vocab_size == 160
+    assert model.get_input_embeddings().weight.shape == (160, 128)
+    assert model.get_output_embeddings().weight.shape == (160, 128)
+    assert (model.get_input_embeddings().weight is model.get_output_embeddings().weight) == tie_word_embeddings
+    for layer, orig, expected_grad in zip(model.model.layers, orig_m_projs, (True, False), strict=True):
+        assert layer.attn.m_proj.num_embeddings == 160
+        assert layer.attn.m_proj.weight.shape[0] == 160
+        assert layer.attn.m_proj.weight.requires_grad is expected_grad
+        torch.testing.assert_close(layer.attn.m_proj.weight[:128], orig, rtol=0, atol=0)
+
+    ids = torch.arange(144, 160, device=device, dtype=torch.long).unsqueeze(0)
+    with torch.no_grad():
+        logits = model(input_ids=ids, use_cache=False).logits
+    assert logits.shape == (1, 16, 160)
+    assert torch.isfinite(logits).all()
+
+    model.resize_token_embeddings(100, mean_resizing=False)
+    for layer, orig in zip(model.model.layers, orig_m_projs, strict=True):
+        assert layer.attn.m_proj.num_embeddings == 100
+        assert layer.attn.m_proj.weight.shape[0] == 100
+        torch.testing.assert_close(layer.attn.m_proj.weight, orig[:100], rtol=0, atol=0)
+
+    base = MemoryAttnModel(MemoryAttnConfig(
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_heads=2,
+        num_kv_heads=1,
+        vocab_size=128,
+        intermediate_size=256,
+    )).to(device=device, dtype=torch.bfloat16)
+    base_orig = [layer.attn.m_proj.weight.detach().clone() for layer in base.layers]
+    base.resize_token_embeddings(144, mean_resizing=False)
+    assert base.vocab_size == 144
+    for layer, orig in zip(base.layers, base_orig, strict=True):
+        assert layer.attn.m_proj.num_embeddings == 144
+        assert layer.attn.m_proj.weight.shape[0] == 144
+        torch.testing.assert_close(layer.attn.m_proj.weight[:128], orig, rtol=0, atol=0)

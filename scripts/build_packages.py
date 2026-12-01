@@ -69,7 +69,7 @@ def create_pyproject_toml(package_dir, name, version, dependencies, extras=None)
         desc_text = 'Fast linear attention models and layers'
 
     content = f"""[build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -77,7 +77,17 @@ name = "{name}"
 version = "{version}"
 description = "{desc_text}"
 readme = "README.md"
-license = {{file = "LICENSE"}}
+authors = [
+    {{ name = "Songlin Yang", email = "yangsl66@mit.edu" }},
+    {{ name = "Yu Zhang", email = "yzhang.cs@outlook.com" }},
+]
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.10"
 dependencies = [{deps_content}]
 
@@ -267,9 +277,11 @@ def copy_packages_to_output(dist_dir):
     script_dir = Path(__file__).parent
     root_dir = script_dir.parent
 
-    # create output directory (relative to root)
+    # create clean output directory (relative to root)
     output_dir = root_dir / 'dist-packages'
-    output_dir.mkdir(exist_ok=True)
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir()
 
     # find wheels and source distributions
     core_wheels = list((dist_dir / 'fla-core' / 'dist').glob('*.whl'))

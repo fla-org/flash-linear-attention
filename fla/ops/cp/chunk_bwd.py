@@ -12,7 +12,10 @@ import triton.language as tl
 from fla.ops.cp.chunk_merge import CP_DOT_PRECISION, _prune_cp_configs
 from fla.ops.cp.context import _check_cp_device
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, check_shared_mem
+
+# TODO: re-validate num_warps=4 on Blackwell with Triton >= 3.8 (#945).
+NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 
 @triton.heuristics({
@@ -23,7 +26,7 @@ from fla.utils import autotune_cache_kwargs, check_shared_mem
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
+        for num_warps in NUM_WARPS
         for num_stages in ([4, 3, 2, 1] if check_shared_mem('ampere') else [1])
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN'],
