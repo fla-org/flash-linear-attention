@@ -24,7 +24,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     time_axis_needs_mask,
 )
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg
-from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkwg
+from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkg_fused
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
@@ -1134,8 +1134,8 @@ def prepare_wy_repr_bwd_npu(
     return dk, dv, db, dg
 
 
-@register(chunk_gated_delta_rule_bwd_wy_dqkwg, backend=TritonAscendBackend)
-def chunk_gated_delta_rule_bwd_wy_dqkwg_npu(
+@register(chunk_gated_delta_rule_bwd_wy_dqkg_fused, backend=TritonAscendBackend)
+def chunk_gated_delta_rule_bwd_wy_dqkg_fused_npu(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1153,11 +1153,13 @@ def chunk_gated_delta_rule_bwd_wy_dqkwg_npu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    B, T, _, K = k.shape
+    HV = v.shape[2]
     dq, dk, dw, dg = chunk_bwd_dqkwg(
         q=q,
         k=k,
         v=v_new,
-        w=k.new_empty(k.shape[0], k.shape[1], v.shape[2], k.shape[-1]),
+        w=k.new_empty(B, T, HV, K),
         g=g,
         h=h,
         dv=dv,
@@ -1169,7 +1171,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkwg_npu(
         state_v_first=state_v_first,
         chunk_size=chunk_size,
     )
-    dk2, dv_out, db, dg2 = prepare_wy_repr_bwd(
+    dk2, dv2, db, dg2 = prepare_wy_repr_bwd(
         k=k,
         v=v,
         beta=beta,
@@ -1183,4 +1185,4 @@ def chunk_gated_delta_rule_bwd_wy_dqkwg_npu(
     dk.add_(dk2)
     if dg is not None:
         dg.add_(dg2)
-    return dq, dk, dv_out, db, dg
+    return dq, dk, dv2, db, dg

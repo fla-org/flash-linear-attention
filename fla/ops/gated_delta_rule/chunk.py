@@ -26,7 +26,7 @@ from fla.ops.cp.chunk_delta_h import (
     compress_h0,
     expand_h0,
 )
-from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkwg
+from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkg_fused
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
@@ -220,7 +220,7 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
         chunk_size=chunk_size,
     )
-    dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkwg(
+    dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg_fused(
         q=q,
         k=k,
         v=v,
