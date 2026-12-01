@@ -138,7 +138,8 @@ def chunk_kda_bwd_kernel_dAv(
         for BK in BK_LIST
         for BV in BV_LIST
         for num_warps in NUM_WARPS
-        for num_stages in [2, 3, 4]
+        for num_stages in [1, 2, 3, 4]
+        if not (num_stages == 1 and not (BK == 64 and BV == 128 and num_warps == 4))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
@@ -247,11 +248,10 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
 
         b_dvb = tl.dot(b_A, b_dv)
         b_dv2 = b_dvb * b_beta[:, None]
+        tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
         b_db = tl.sum(b_dvb * b_v, 1)
         b_dvb = b_dvb.to(b_v_new.dtype)
         b_dA = tl.dot(b_dvb, tl.trans(b_v_new))
-
-        tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
     else:
         b_dA = tl.zeros([BT, BT], dtype=tl.float32)
         b_db = tl.zeros([BT], dtype=tl.float32)
@@ -271,11 +271,11 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
 
             b_dvb = tl.dot(b_A, b_dv)
             b_dv2 = b_dvb * b_beta[:, None]
+            tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
             b_db += tl.sum(b_dvb * b_v, 1)
             b_dvb = b_dvb.to(b_v_new.dtype)
             b_dA = tl.dot(b_dvb, tl.trans(b_v_new), b_dA)
 
-            tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
             # reuse the dead dv buffer to pass dvb = T^T @ dv to the K-loop
             tl.store(p_dv, b_dvb.to(p_dv.dtype.element_ty), mask=m_tv)
 
@@ -301,6 +301,9 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 # [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
+                b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
+                b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
                 b_dgk = tl.sum((b_h * b_dh).to(tl.float32), axis=0)
             else:
                 m_h = m_k[:, None] & m_v[None, :]
@@ -309,13 +312,12 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 # [BK, BV] -> [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_ht = tl.trans(b_h)
+                b_dht = tl.trans(b_dh)
+                b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
+                b_dkgb = tl.dot(b_dvb, b_ht.to(b_v_new.dtype))
+                b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype))
                 b_dgk = tl.sum((b_h * b_dh).to(tl.float32), axis=1)
-                b_h = tl.trans(b_h)
-                b_dh = tl.trans(b_dh)
-
-            b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
-            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
-            b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
         else:
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
@@ -340,6 +342,9 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     # [BV, BK]
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
+                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
+                    b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
                     b_dgk += tl.sum(b_h * b_dh, axis=0)
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
@@ -348,13 +353,12 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     # [BK, BV] -> [BV, BK]
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_ht = tl.trans(b_h)
+                    b_dht = tl.trans(b_dh)
+                    b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
+                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
+                    b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
                     b_dgk += tl.sum(b_h * b_dh, axis=1)
-                    b_h = tl.trans(b_h)
-                    b_dh = tl.trans(b_dh)
-
-                b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-                b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-                b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
@@ -366,26 +370,25 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
         b_gn = tl.load(p_gn, mask=m_k, other=0.0).to(tl.float32)
 
         b_gk_exp = exp2(b_g)
-        b_gb = b_gk_exp * b_beta[:, None]
-        b_dgk *= exp2(b_gn)
         b_dq = b_dq * b_gk_exp * scale
+        p_dq = dq + o_t[:, None] * (HV*K) + o_k[None, :]
+        tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
+
+        b_dg = b_q * b_dq
         b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0.0)
+        b_kdk = b_k * b_dk
+        b_dgk = b_dgk * exp2(b_gn) + tl.sum(b_kdk, axis=0)
+        b_dg = b_dg - b_kdk + m_last[:, None] * b_dgk
 
         b_kg = b_k * b_gk_exp
-        b_dkgb = -b_dkgb
-        b_db += tl.sum(b_dkgb * b_kg, 1)
-
-        b_kdk = b_k * b_dk
-        b_dgk += tl.sum(b_kdk, axis=0)
-        b_dg = b_q * b_dq - b_kdk + m_last[:, None] * b_dgk + b_kg * b_dkgb * b_beta[:, None]
-        b_dk = b_dk + b_dkgb * b_gb
-
-        p_dq = dq + o_t[:, None] * (HV*K) + o_k[None, :]
-        p_dk = dk + o_t[:, None] * (HV*K) + o_k[None, :]
+        b_db -= tl.sum(b_dkgb * b_kg, 1)
+        b_dg = b_dg - b_kg * b_dkgb * b_beta[:, None]
         p_dg = dg + o_t[:, None] * (HV*K) + o_k[None, :]
-        tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
+
+        b_dk = b_dk - b_dkgb * (b_gk_exp * b_beta[:, None])
+        p_dk = dk + o_t[:, None] * (HV*K) + o_k[None, :]
+        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
 
     p_db = db + o_t * HV
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
