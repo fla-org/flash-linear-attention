@@ -16,7 +16,11 @@ try:
 except ModuleNotFoundError:
     import tomli as tomllib
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 BACKEND_EXTRAS = {'cuda', 'rocm', 'xpu', 'npu', 'cpu'}
+CORE_DEPS = {'einops', 'packaging'}
 
 
 def extract_dependencies():
@@ -31,12 +35,12 @@ def extract_dependencies():
 
 
 def categorize_dependencies(deps):
-    """Split base deps: einops travels with the kernels, everything else with layers/models."""
+    """Split base deps: core runtime deps travel with fla-core, everything else with layers/models."""
     core_deps = []
     ext_deps = []
 
     for dep in deps:
-        if 'einops' in dep:
+        if canonicalize_name(Requirement(dep).name) in CORE_DEPS:
             core_deps.append(dep)
         else:
             ext_deps.append(dep)
