@@ -17,7 +17,13 @@ from packaging.requirements import Requirement
 from packaging.version import parse as parse_version
 
 from scripts.build_packages import build_split_packages
-from scripts.smoke_test_split_packages import find_wheel, python_env, read_wheel_metadata, venv_python
+from scripts.smoke_test_split_packages import (
+    find_wheel,
+    install_wheel,
+    python_env,
+    read_wheel_metadata,
+    venv_python,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,68 +41,51 @@ if exported:
 """
 
 
-class IsolatedVenv:
-    def __init__(self, root: Path, *, system_site_packages: bool = False) -> None:
-        self.root = root
-        venv.EnvBuilder(with_pip=True, system_site_packages=system_site_packages).create(root)
-        self.python = venv_python(root)
-
-    def run(self, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        run_env = python_env()
-        if env:
-            run_env.update(env)
-        result = subprocess.run(
-            [str(self.python), *args],
-            cwd=cwd or self.root.parent,
-            env=run_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return result
-
-    def install(self, wheel: Path, *extra_args: str) -> None:
-        self.run("-m", "pip", "install", "--no-index", "--no-deps", *extra_args, str(wheel))
-
-    def check(self, *blocks: str, cwd: Path | None = None, env: dict[str, str] | None = None, isolated: bool = False) -> None:
-        code = "\n".join(textwrap.dedent(block).strip() for block in blocks)
-        flags = ("-S", "-c") if isolated else ("-c",)
-        self.run(*flags, code, cwd=cwd, env=env)
-
-
 @pytest.fixture(scope="module")
-def split_wheels(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, str]:
+def split_wheels(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp("split-wheels")
     dist_dir, version = build_split_packages(tmp_path / "split")
     wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir()
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-index",
-            "--no-deps",
-            "--no-build-isolation",
-            "--wheel-dir",
-            str(wheel_dir),
-            str(dist_dir / "fla-core"),
-            str(dist_dir / "flash-linear-attention"),
-        ],
-        cwd=ROOT,
-        env=python_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd = [
+        sys.executable, "-m", "pip", "wheel",
+        "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", str(wheel_dir),
+        str(dist_dir / "fla-core"),
+        str(dist_dir / "flash-linear-attention"),
+    ]
+    result = subprocess.run(cmd, cwd=ROOT, env=python_env(), capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     return find_wheel(wheel_dir, "fla_core"), find_wheel(wheel_dir, "flash_linear_attention"), version
 
 
-def test_split_wheels_match_release_contract(split_wheels: tuple[Path, Path, str]) -> None:
+@pytest.fixture
+def make_venv(tmp_path):
+    def create(*, system_site_packages=False):
+        venv_dir = tmp_path / "venv"
+        venv.EnvBuilder(with_pip=True, system_site_packages=system_site_packages).create(venv_dir)
+        return venv_python(venv_dir)
+
+    return create
+
+
+@pytest.fixture
+def run_venv(tmp_path):
+    def run(python, *blocks, cwd=tmp_path, env=None, isolated=False):
+        code = "\n".join(textwrap.dedent(block).strip() for block in blocks)
+        run_env = python_env()
+        if env:
+            run_env.update(env)
+        flags = ("-S", "-c") if isolated else ("-c",)
+        result = subprocess.run([str(python), *flags, code], cwd=cwd, env=run_env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    return run
+
+
+def test_split_wheels(split_wheels):
     core_wheel, ext_wheel, version = split_wheels
 
     with zipfile.ZipFile(core_wheel) as zf:
@@ -131,7 +120,7 @@ def test_split_wheels_match_release_contract(split_wheels: tuple[Path, Path, str
 
     core_reqs = [Requirement(value) for value in core_meta.get_all("Requires-Dist") or []]
     core_base = {req.name: str(req.specifier) for req in core_reqs if req.marker is None}
-    core_extras: dict[str, dict[str, str]] = {}
+    core_extras = {}
     for req in core_reqs:
         if req.marker is not None:
             extra = str(req.marker).removeprefix("extra == ").strip("\"'")
@@ -145,10 +134,7 @@ def test_split_wheels_match_release_contract(split_wheels: tuple[Path, Path, str
     assert ext_base == {"fla-core": f"=={version}", "transformers": "<6,>=5.6.2"}
 
 
-def test_core_then_extension_install_sequence_without_runtime_deps(
-    split_wheels: tuple[Path, Path, str],
-    tmp_path: Path,
-) -> None:
+def test_install_sequence(split_wheels, make_venv, run_venv):
     core_wheel, ext_wheel, version = split_wheels
 
     smoke = subprocess.run(
@@ -157,13 +143,13 @@ def test_core_then_extension_install_sequence_without_runtime_deps(
         env=python_env(),
         capture_output=True,
         text=True,
-        check=False,
     )
     assert smoke.returncode == 0, smoke.stdout + smoke.stderr
 
-    env = IsolatedVenv(tmp_path / "venv")
-    env.install(core_wheel)
-    env.check(
+    python = make_venv()
+    install_wheel(python, core_wheel, with_deps=False)
+    run_venv(
+        python,
         f"""
         import importlib.util
         import sys
@@ -188,11 +174,12 @@ def test_core_then_extension_install_sequence_without_runtime_deps(
             pass
         else:
             raise AssertionError("core-only install must not expose model classes")
-        """
+        """,
     )
 
-    env.install(ext_wheel)
-    env.check(
+    install_wheel(python, ext_wheel, with_deps=False)
+    run_venv(
+        python,
         """
         import importlib.metadata as metadata
 
@@ -206,18 +193,14 @@ def test_core_then_extension_install_sequence_without_runtime_deps(
     )
 
 
-def test_core_only_import_with_repo_root_on_path(split_wheels: tuple[Path, Path, str], tmp_path: Path) -> None:
-    """fla-core installed alone should still be importable from the repo root.
-
-    When the source tree is on sys.path without the extension package or its runtime dependencies,
-    importing fla must skip the optional extension without surfacing an import error from fla.layers.
-    """
+def test_core_import_from_repo_root(split_wheels, make_venv, run_venv):
+    """fla-core installed alone should remain importable when the repo root is on PYTHONPATH."""
     core_wheel, _, version = split_wheels
-    env = IsolatedVenv(tmp_path / "venv")
-    env.install(core_wheel)
+    python = make_venv()
+    install_wheel(python, core_wheel, with_deps=False)
 
-    # putting the repo root on PYTHONPATH simulates an editable checkout without torch/triton.
-    env.check(
+    run_venv(
+        python,
         f"""
         import importlib.util
         import sys
@@ -246,20 +229,20 @@ def test_core_only_import_with_repo_root_on_path(split_wheels: tuple[Path, Path,
     )
 
 
-def test_split_namespace_across_sys_path_entries_without_runtime_deps(
-    split_wheels: tuple[Path, Path, str],
-    tmp_path: Path,
-) -> None:
+def test_namespace_path_order(split_wheels, make_venv, run_venv, tmp_path):
     core_wheel, ext_wheel, _ = split_wheels
-    env = IsolatedVenv(tmp_path / "venv")
+    python = make_venv()
     core_target = tmp_path / "core-target"
     ext_target = tmp_path / "ext-target"
 
-    env.install(core_wheel, "--target", str(core_target))
-    env.install(ext_wheel, "--target", str(ext_target))
+    for target, wheel in ((core_target, core_wheel), (ext_target, ext_wheel)):
+        cmd = [str(python), "-m", "pip", "install", "--no-index", "--no-deps", "--target", str(target), str(wheel)]
+        result = subprocess.run(cmd, cwd=tmp_path, env=python_env(), capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
 
     for first, second in ((core_target, ext_target), (ext_target, core_target)):
-        env.check(
+        run_venv(
+            python,
             f"""
             import sys
 
@@ -269,10 +252,7 @@ def test_split_namespace_across_sys_path_entries_without_runtime_deps(
         )
 
 
-def test_full_split_import_contract_when_runtime_dependencies_available(
-    split_wheels: tuple[Path, Path, str],
-    tmp_path: Path,
-) -> None:
+def test_full_import(split_wheels, make_venv, run_venv):
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     pytest.importorskip("transformers")
@@ -281,11 +261,12 @@ def test_full_split_import_contract_when_runtime_dependencies_available(
         pytest.skip("full split import smoke requires torch>=2.7.0")
 
     core_wheel, ext_wheel, version = split_wheels
-    env = IsolatedVenv(tmp_path / "venv", system_site_packages=True)
-    env.install(core_wheel)
+    python = make_venv(system_site_packages=True)
+    install_wheel(python, core_wheel, with_deps=False)
 
-    site_packages = env.run("-c", "import site; print(site.getsitepackages())").stdout.strip()
-    env.check(
+    site_packages = run_venv(python, "import site; print(site.getsitepackages())").strip()
+    run_venv(
+        python,
         f"""
         import sys
 
@@ -303,8 +284,9 @@ def test_full_split_import_contract_when_runtime_dependencies_available(
         isolated=True,
     )
 
-    env.install(ext_wheel)
-    env.check(
+    install_wheel(python, ext_wheel, with_deps=False)
+    run_venv(
+        python,
         f"""
         import fla
         import fla.layers
@@ -329,5 +311,5 @@ def test_full_split_import_contract_when_runtime_dependencies_available(
         config = GLAConfig(hidden_size=16, hidden_ratio=1, num_hidden_layers=1)
         assert isinstance(AutoModel.from_config(config), ModelsGLAModel)
         assert isinstance(AutoModelForCausalLM.from_config(config), GLAForCausalLM)
-        """
+        """,
     )
