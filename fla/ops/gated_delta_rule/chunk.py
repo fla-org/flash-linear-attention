@@ -29,7 +29,7 @@ from fla.ops.cp.chunk_delta_h import (
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
-from fla.ops.utils.index import prepare_chunk_indices
+from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -52,6 +52,8 @@ def chunk_gated_delta_rule_fwd(
     chunk_size: int = 64,
     return_intermediate_states: bool = False,
     disable_recompute: bool = False,
+    use_graph: bool = False,
+    chunk_offsets: torch.LongTensor | None = None,
 ):
     g_input = g if use_gate_in_kernel else None
     g = chunk_gate_cumsum_fwd(
@@ -63,6 +65,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
+        use_graph=use_graph,
     )
     # obtain WY representation. u is actually the new v.
     # fused kkt + solve_tril + recompute_w_u
@@ -74,6 +77,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
+        use_graph=use_graph,
     )
 
     if cp_context is not None:
@@ -100,6 +104,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
         chunk_size=chunk_size,
+        chunk_offsets=chunk_offsets,
     )
 
     if cp_context is not None:
@@ -116,6 +121,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
         chunk_size=chunk_size,
+        use_graph=use_graph,
     )
     if disable_recompute:
         return g, o, A, final_state, initial_state, g_input, h, w, v_new
@@ -290,6 +296,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         chunk_size: int = 64,
         return_intermediate_states: bool = False,
         disable_recompute: bool = False,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -300,7 +308,22 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         if use_beta_sigmoid_in_kernel:
             beta = fused_beta_sigmoid(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
-        if chunk_indices is None and cu_seqlens is not None:
+        chunk_offsets = None
+        if use_graph and cu_seqlens is not None:
+            if max_num_seqs is None:
+                max_num_seqs = cu_seqlens.shape[0] - 1
+            assert cu_seqlens.shape[0] - 1 == max_num_seqs, (
+                f"cu_seqlens must be padded with zero-length tail sequences to exactly "
+                f"max_num_seqs + 1 entries, got {cu_seqlens.shape[0] - 1} sequences "
+                f"with max_num_seqs={max_num_seqs}"
+            )
+            nt_max = (q.shape[1] + chunk_size - 1) // chunk_size + max_num_seqs - 1
+            chunk_indices, chunk_offsets = prepare_chunk_indices_static(
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                nt_max=nt_max,
+            )
+        elif chunk_indices is None and cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
         g, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q,
@@ -321,6 +344,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
+            use_graph=use_graph,
+            chunk_offsets=chunk_offsets,
         )
         if return_intermediate_states:
             return o.to(q.dtype), final_state, h
@@ -416,7 +441,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         return (
             dq.to(q), dk.to(k), dv.to(v), dg.to(g), db.to(beta_raw),
             None, dh0, None, None, None, None, None, None, None, dA_log, ddt_bias,
-            None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
         )
 
 
@@ -441,6 +466,8 @@ def chunk_gated_delta_rule(
     cp_context: FLACPContext | None = None,
     return_intermediate_states: bool = False,
     disable_recompute: bool = False,
+    use_graph: bool = False,
+    max_num_seqs: int | None = None,
     **kwargs,
 ):
     r"""
@@ -510,6 +537,21 @@ def chunk_gated_delta_rule(
             the kernel will save all intermediate activations for backward pass,
             which is beneficial for training small models at the cost of increased memory usage.
             Only the Triton path recomputes; fused backends such as FlashQLA ignore it. Default: `False`.
+        use_graph (bool, Optional):
+            Whether to build a fixed-shape varlen chunk list on-device for CUDA graph capture.
+            The forward pass can then be replayed after only the contents of ``cu_seqlens`` change. Requires:
+
+            - Pad ``cu_seqlens`` with zero-length tail sequences to exactly ``max_num_seqs + 1`` entries;
+              kernels return immediately on sentinel rows (segment id < 0),
+              so output rows not covered by real tokens are left undefined.
+            - Shape ``initial_state`` as ``[max_num_seqs, ...]``.
+            - Warm up the captured step eagerly so kernel autotuning runs outside the graph.
+
+            Graph mode runs the Triton path and supports the forward pass only, on CUDA/HIP, with ``chunk_size=64``,
+            without ``cp_context`` or precomputed ``chunk_indices``. Default: ``False``.
+        max_num_seqs (int, Optional):
+            Static upper bound of the sequence count used together with ``use_graph``.
+            Uses ``cu_seqlens.shape[0] - 1`` when omitted. Default: ``None``.
 
     Returns:
         o (torch.Tensor):
@@ -524,6 +566,8 @@ def chunk_gated_delta_rule(
             `NT = ceil(T / chunk_size)`, where `chunk_size` defaults to 64.
             For variable-length inputs, `B=1` and `NT` is the sum of per-sequence chunk counts,
             with entries ordered by sequence and then chunk. The final state is returned separately.
+            With `use_graph=True`, `NT` is the static chunk capacity;
+            only entries corresponding to actual chunks contain valid states.
 
     Examples::
         >>> import torch
@@ -618,6 +662,15 @@ def chunk_gated_delta_rule(
         assert A_log is not None, "A_log must be provided when use_gate_in_kernel=True."
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
+    if use_graph:
+        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None or chunk_size != 64:
+            raise NotImplementedError(
+                "GDN graph mode supports CUDA/HIP with chunk_size=64, without context parallelism or precomputed chunk_indices."
+            )
+        if torch.is_grad_enabled() and any(
+            t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state, A_log, dt_bias)
+        ):
+            raise NotImplementedError("GDN graph mode supports the forward pass only.")
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
@@ -644,6 +697,8 @@ def chunk_gated_delta_rule(
         chunk_size,
         return_intermediate_states,
         disable_recompute,
+        use_graph,
+        max_num_seqs,
     )
 
 

@@ -70,6 +70,8 @@ class FlashQLABackend(BaseBackend):
         cp_context: FLACPContext | None = None,
         return_intermediate_states: bool = False,
         disable_recompute: bool = False,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
         **kwargs,
     ) -> tuple[bool, str | None]:
         if not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
@@ -92,6 +94,8 @@ class FlashQLABackend(BaseBackend):
             return False, f"FlashQLA requires V=128, got {v.shape[-1]}"
         if kwargs.get('use_gate_in_kernel'):
             return False, "FlashQLA does not support use_gate_in_kernel"
+        if use_graph:
+            return False, "FlashQLA does not support use_graph"
         if use_beta_sigmoid_in_kernel:
             return False, "FlashQLA does not support use_beta_sigmoid_in_kernel"
         if allow_neg_eigval:
@@ -126,6 +130,8 @@ class FlashQLABackend(BaseBackend):
         cp_context: FLACPContext | None = None,
         return_intermediate_states: bool = False,
         disable_recompute: bool = False,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
         **kwargs,
     ):
         import flash_qla

@@ -367,7 +367,10 @@ def chunk_fwd_o_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
+    if use_graph:
+        raise NotImplementedError("GDN graph mode is not supported on Ascend.")
     B, T, H, K, V, HV = *q.shape, v.shape[-1], v.shape[2]
     BT = chunk_size
     if scale is None:

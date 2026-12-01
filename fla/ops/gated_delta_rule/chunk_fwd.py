@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -71,7 +72,10 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
@@ -337,6 +341,7 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused or unfused kkt + solve_tril + recompute_w_u.
@@ -360,6 +365,10 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
+        use_graph (bool):
+            Whether `chunk_indices` is a fixed-shape table from `prepare_chunk_indices_static`,
+            whose sentinel rows the kernels skip. Only the fused `chunk_size == 64` path supports it.
+            Default: `False`.
 
     Returns:
         w (torch.Tensor): shape `[B, T, HV, K]`
@@ -396,8 +405,11 @@ def chunk_gated_delta_rule_fwd_intra(
             K=K,
             BT=BT,
             BC=BC,
+            USE_GRAPH=use_graph,
         )
     else:
+        if use_graph:
+            raise NotImplementedError("use_graph supports only the fused chunk_size=64 intra path.")
         # Step 1: mathematically equivalent unfused kkt + solve_tril
         A = chunk_scaled_dot_kkt_fwd(
             k=k,
@@ -424,5 +436,6 @@ def chunk_gated_delta_rule_fwd_intra(
         g=g,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     return w, u, A
