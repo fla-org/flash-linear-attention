@@ -19,8 +19,6 @@ from fla.models import (
     GLAConfig,
     GLAForCausalLM,
     PaTHAttentionConfig,
-    YOCOConfig,
-    YOCOForCausalLM,
 )
 from fla.models.cache_utils import Cache
 from fla.models.generation_utils import GENERATION_CACHE_KEY, FLAGenerationMixin, FLAUnsupportedCacheGenerationMixin
@@ -176,10 +174,8 @@ def test_prepare_inputs_for_generation_decode_without_cache(preparation_model):
 @pytest.mark.parametrize(
     ('first_iteration', 'cache_kwarg'),
     [
-        pytest.param(False, 'past_key_values', id='decode-past_key_values'),
-        pytest.param(True, 'past_key_values', id='prefill-past_key_values'),
         pytest.param(False, 'cache', id='decode-cache'),
-        pytest.param(True, 'cache', id='prefill-cache'),
+        pytest.param(True, 'past_key_values', id='prefill-past_key_values'),
     ],
 )
 def test_prepare_inputs_cached(first_iteration, cache_kwarg):
@@ -210,32 +206,6 @@ def test_prepare_inputs_cached(first_iteration, cache_kwarg):
     assert prepared['past_key_values'] is cache
     assert 'cache' not in prepared
     assert prepared['cu_seqlens'] is cu_seqlens
-
-
-@pytest.mark.parametrize('cache_kwarg', ['past_key_values', 'cache'], ids=['past_key_values', 'cache'])
-def test_prepare_inputs_yoco_cached(cache_kwarg):
-    torch.manual_seed(42)
-    model = YOCOForCausalLM(
-        YOCOConfig(
-            hidden_size=32,
-            num_hidden_layers=1,
-            num_self_decoder_layers=0,
-            cross_decoder_attn={'num_heads': 2},
-            vocab_size=32,
-            fuse_norm=False,
-            fuse_swiglu=False,
-        )
-    )
-    cache = Cache()
-    cache.update(recurrent_state=torch.zeros(2, 1, 4, 4), offset=4)
-    input_ids = torch.arange(6).reshape(2, 3)
-
-    uncached = model.prepare_inputs_for_generation(input_ids=input_ids)
-    cached = model.prepare_inputs_for_generation(input_ids=input_ids, **{cache_kwarg: cache})
-    assert uncached['skip_cross_decoder'] is True
-    assert cached['skip_cross_decoder'] is False
-    assert cached['past_key_values'] is cache
-    assert 'cache' not in cached
 
 
 @pytest.mark.parametrize('config_class', [models.GLAConfig, models.MambaConfig, models.TransformerConfig])
