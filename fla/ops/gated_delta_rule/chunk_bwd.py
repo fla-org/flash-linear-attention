@@ -110,7 +110,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
-    last_idx = min(i_t * BT + BT, T) - 1
+    m_last = (o_t == min(T, i_t * BT + BT) - 1)
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
@@ -130,14 +130,15 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
         g += bos * HV + i_hv
         dg += bos * HV + i_hv
 
-    b_beta = tl.load(beta + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
+    p_beta = beta + o_t * HV
+    b_beta = tl.load(p_beta, mask=m_t, other=0.0).to(tl.float32)
 
     o_A = tl.arange(0, BT)
-    m_ds = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t[None, :])
-    m_dL = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
+    m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
+    m_dA = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     p_A = A + o_t[:, None] * (HV * BT) + o_A[None, :]
     b_A = tl.load(p_A, mask=m_t[:, None], other=0.0)
-    b_A = tl.where(m_ds, b_A, 0.0)
+    b_A = tl.where(m_A, b_A, 0.0)
     b_A = tl.trans(b_A).to(dv.dtype.element_ty)
 
     if V <= BV:
@@ -145,8 +146,11 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
         m_v = o_v < V
         m_tv = m_t[:, None] & m_v[None, :]
         p_v = v + o_t[:, None] * (HV * V) + o_v[None, :]
+        p_v_new = v_new + o_t[:, None] * (HV * V) + o_v[None, :]
+        p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
         p_dv = dv + o_t[:, None] * (HV * V) + o_v[None, :]
         p_dv2 = dv2 + o_t[:, None] * (HV * V) + o_v[None, :]
+        # [BT, BV]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
 
@@ -155,16 +159,14 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
         tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
         b_db = tl.sum(b_dvb * b_v, axis=1)
 
-        p_v_new = v_new + o_t[:, None] * (HV * V) + o_v[None, :]
-        p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
         b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
         b_dvb = b_dvb.to(b_v_new.dtype)
-        b_v_new_t = tl.trans(b_v_new)
-        b_dL = tl.dot(b_dvb, b_v_new_t)
+        # [BT, BT] WY lower-triangular gradient dA and intra-chunk attention score gradient ds
+        b_dA = tl.dot(b_dvb, tl.trans(b_v_new))
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
-        b_ds = tl.dot(b_do, b_v_new_t)
+        b_ds = tl.dot(b_do, tl.trans(b_v_new))
     else:
-        b_dL = tl.zeros([BT, BT], dtype=tl.float32)
+        b_dA = tl.zeros([BT, BT], dtype=tl.float32)
         b_ds = tl.zeros([BT, BT], dtype=tl.float32)
         b_db = tl.zeros([BT], dtype=tl.float32)
         for i_v in range(tl.cdiv(V, BV)):
@@ -176,7 +178,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
             p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
             p_dv = dv + o_t[:, None] * (HV * V) + o_v[None, :]
             p_dv2 = dv2 + o_t[:, None] * (HV * V) + o_v[None, :]
-
+            # [BT, BV]
             b_v = tl.load(p_v, mask=m_tv, other=0.0)
             b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
             b_dvb = tl.dot(b_A, b_dv)
@@ -187,9 +189,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
             b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
             b_do = tl.load(p_do, mask=m_tv, other=0.0)
             b_dvb = b_dvb.to(b_v_new.dtype)
-            b_v_new_t = tl.trans(b_v_new)
-            b_dL = tl.dot(b_dvb, b_v_new_t, b_dL)
-            b_ds = tl.dot(b_do, b_v_new_t, b_ds)
+            b_dA = tl.dot(b_dvb, tl.trans(b_v_new), b_dA)
+            b_ds = tl.dot(b_do, tl.trans(b_v_new), b_ds)
 
             # reuse the dead dv buffer to pass dvb = A^T @ dv into the K-loop
             tl.store(p_dv, b_dvb.to(p_dv.dtype.element_ty), mask=m_tv)
@@ -197,18 +198,17 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
 
     if USE_G:
         b_g = tl.load(g + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
-        b_g_last = tl.load(g + last_idx.to(tl.int64) * HV).to(tl.float32)
+        b_g_last = tl.load(g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV).to(tl.float32)
         b_g_exp = tl.where(m_t, exp2(b_g), 0.0)
-        b_g_inv_exp = tl.where(m_t, exp2(b_g_last - b_g), 0.0)
-        b_g_diff_exp = exp2(tl.where(m_ds, b_g[:, None] - b_g[None, :], 0.0))
-        b_ds = tl.where(m_ds, b_ds * b_g_diff_exp * scale, 0.0).to(k.dtype.element_ty)
-        b_dL = tl.where(m_dL, -b_dL * b_g_diff_exp, 0.0).to(k.dtype.element_ty)
+        b_g_last_exp = exp2(b_g_last)
+        b_g_diff = exp2(tl.where(m_A, b_g[:, None] - b_g[None, :], 0.0))
+        b_ds = tl.where(m_A, b_ds * b_g_diff * scale, 0.0).to(k.dtype.element_ty)
+        b_dA = tl.where(m_dA, -b_dA * b_g_diff, 0.0).to(k.dtype.element_ty)
         b_dg = tl.zeros([BT], dtype=tl.float32)
-        b_dg_last_h = tl.zeros([1], dtype=tl.float32)
-        b_dg_last_k = tl.zeros([1], dtype=tl.float32)
+        b_dg_last = tl.zeros([1], dtype=tl.float32)
     else:
-        b_ds = tl.where(m_ds, b_ds * scale, 0.0).to(k.dtype.element_ty)
-        b_dL = tl.where(m_dL, -b_dL, 0.0).to(k.dtype.element_ty)
+        b_ds = tl.where(m_A, b_ds * scale, 0.0).to(k.dtype.element_ty)
+        b_dA = tl.where(m_dA, -b_dA, 0.0).to(k.dtype.element_ty)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -220,26 +220,28 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
                 m_h = m_v[:, None] & m_k[None, :]
                 p_h = h + o_v[:, None] * K + o_k[None, :]
                 p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                # [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                if USE_G:
-                    b_dg_last_h += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
                 b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
                 b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
                 b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
+                if USE_G:
+                    b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_g_last_exp
             else:
                 m_h = m_k[:, None] & m_v[None, :]
                 p_h = h + o_k[:, None] * V + o_v[None, :]
                 p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                # [BK, BV] -> [BV, BK]
                 b_h = tl.load(p_h, mask=m_h, other=0.0)
                 b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                if USE_G:
-                    b_dg_last_h += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
                 b_ht = tl.trans(b_h)
                 b_dht = tl.trans(b_dh)
                 b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
                 b_dkgb = tl.dot(b_dvb, b_ht.to(b_v_new.dtype))
                 b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype))
+                if USE_G:
+                    b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_g_last_exp
         else:
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
@@ -251,6 +253,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
                 p_v_new = v_new + o_t[:, None] * (HV * V) + o_v[None, :]
                 p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
                 p_dv = dv + o_t[:, None] * (HV * V) + o_v[None, :]
+                # [BT, BV]
                 b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
                 b_do = tl.load(p_do, mask=m_tv, other=0.0)
                 b_dvb = tl.load(p_dv, mask=m_tv, other=0.0)
@@ -258,26 +261,28 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
                     m_h = m_v[:, None] & m_k[None, :]
                     p_h = h + o_v[:, None] * K + o_k[None, :]
                     p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                    # [BV, BK]
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                    if USE_G:
-                        b_dg_last_h += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
                     b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
+                    if USE_G:
+                        b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_g_last_exp
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
                     p_h = h + o_k[:, None] * V + o_v[None, :]
                     p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                    # [BK, BV] -> [BV, BK]
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-                    if USE_G:
-                        b_dg_last_h += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
                     b_ht = tl.trans(b_h)
                     b_dht = tl.trans(b_dh)
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
                     b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
                     b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
+                    if USE_G:
+                        b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)) * b_g_last_exp
 
         p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
@@ -286,8 +291,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
 
         if USE_G:
             b_dq = b_dq * b_g_exp[:, None] * scale
-            b_dk = b_dk * b_g_inv_exp[:, None]
-            b_dg_last_k += tl.sum(b_dk * b_k)
+            b_dk = b_dk * tl.where(m_t, exp2(b_g_last - b_g), 0.0)[:, None]
+            b_dg_last += tl.sum(b_dk * b_k)
         else:
             b_dq = b_dq * scale
 
@@ -298,27 +303,28 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkwg(
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
         b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk)
-        b_dkb = tl.dot(b_dL, b_k)
-        b_kb = (b_k * b_beta[:, None]).to(b_dL.dtype)
-        b_dk = tl.dot(tl.trans(b_dL), b_kb, b_dk)
+        b_dkb = tl.dot(b_dA, b_k)
+        b_kb = (b_k * b_beta[:, None]).to(b_dA.dtype)
+        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk)
 
         if USE_G:
-            b_dk_plus_u = b_dkb - b_dkgb * b_g_exp[:, None]
+            b_dkb -= b_dkgb * b_g_exp[:, None]
         else:
-            b_dk_plus_u = b_dkb - b_dkgb
-        b_db_k = tl.sum(b_dk_plus_u * b_k, axis=1)
+            b_dkb -= b_dkgb
+        b_db_k = tl.sum(b_dkb * b_k, axis=1)
         b_db += b_db_k
         if USE_G:
             b_dg += b_db_k * b_beta - tl.sum(b_dk * b_k, axis=1)
-        b_dk = b_dk + b_dk_plus_u * b_beta[:, None]
+        b_dk += b_dkb * b_beta[:, None]
         p_dk = dk + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
 
-    tl.store(db + o_t * HV, b_db.to(db.dtype.element_ty), mask=m_t)
+    p_db = db + o_t * HV
+    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
     if USE_G:
-        b_dg_last = b_dg_last_h * exp2(b_g_last) + b_dg_last_k
-        b_dg = tl.where(o_t == last_idx, b_dg + b_dg_last, b_dg)
-        tl.store(dg + o_t * HV, b_dg.to(dg.dtype.element_ty), mask=m_t)
+        b_dg = tl.where(m_last, b_dg + b_dg_last, b_dg)
+        p_dg = dg + o_t * HV
+        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
 
 
 @dispatch
