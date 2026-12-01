@@ -46,7 +46,7 @@ from fla.ops.rwkv7 import chunk_rwkv7, fused_recurrent_rwkv7
 from fla.ops.simple_gla import chunk_simple_gla, fused_chunk_simple_gla, fused_recurrent_simple_gla, parallel_simple_gla
 from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn, stickbreaking_attn_decoding
 from fla.ops.triadic_gdn import chunk_triadic_gdn
-from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decoding
 
 __all__ = [
     'chunk_abc',
@@ -115,6 +115,6 @@ __all__ = [
     'parallel_simple_gla',
     'parallel_stickbreaking_attn',
     'parallel_wall_attn',
-    'parallel_wall_attn_decode',
+    'parallel_wall_attn_decoding',
     'stickbreaking_attn_decoding',
 ]
