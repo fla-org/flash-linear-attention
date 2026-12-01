@@ -64,11 +64,11 @@ def chunk_cp_bwd_kernel_dh(
     i_n = 0
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
-        NT = tl.cdiv(T, BT)
+        T = eos - bos
     else:
-        bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
-        NT = tl.cdiv(T, BT)
+        T = T.to(tl.int64)
+        bos, eos = i_n * T, i_n * T + T
+    NT = tl.cdiv(T, BT)
 
     is_dh_part = i_c * BV < V
 
@@ -114,8 +114,8 @@ def chunk_cp_bwd_kernel_dh(
         m_k4 = o_k4 < K
 
         for i_t in range(NT - 1, -1, -1):
-            last_idx = min((i_t + 1) * BT, T) - 1
-            o_t = i_t * BT + tl.arange(0, BT)
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
 
             if USE_G:
@@ -173,9 +173,9 @@ def chunk_cp_bwd_kernel_dh(
                 b_dh1 *= exp2(b_gk_last1[:, None])
             if USE_BG:
                 # the DPLR recurrence adds w.T @ dv; the delta-rule recurrence below subtracts it
-                b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh1 += tl.dot(b_q, b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
             else:
-                b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                b_dh1 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
             if K > 64:
                 p_q = q + o_k2[:, None] + o_t[None, :] * stride_qk
@@ -188,9 +188,9 @@ def chunk_cp_bwd_kernel_dh(
                 if USE_GK:
                     b_dh2 *= exp2(b_gk_last2[:, None])
                 if USE_BG:
-                    b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh2 += tl.dot(b_q, b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
                 else:
-                    b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh2 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
             if K > 128:
                 p_q = q + o_k3[:, None] + o_t[None, :] * stride_qk
@@ -203,9 +203,9 @@ def chunk_cp_bwd_kernel_dh(
                 if USE_GK:
                     b_dh3 *= exp2(b_gk_last3[:, None])
                 if USE_BG:
-                    b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh3 += tl.dot(b_q, b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
                 else:
-                    b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh3 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
             if K > 192:
                 p_q = q + o_k4[:, None] + o_t[None, :] * stride_qk
@@ -218,9 +218,9 @@ def chunk_cp_bwd_kernel_dh(
                 if USE_GK:
                     b_dh4 *= exp2(b_gk_last4[:, None])
                 if USE_BG:
-                    b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh4 += tl.dot(b_q, b_do.to(b_q.dtype)) + tl.dot(b_w, b_dv.to(b_w.dtype))
                 else:
-                    b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+                    b_dh4 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
         p_dh1 = dhm + o_k1[:, None] * (V + K) + o_v[None, :]
         tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
@@ -243,7 +243,7 @@ def chunk_cp_bwd_kernel_dh(
         b_m = tl.where(o_k[:, None] == o_kc[None, :], 1.0, 0.0)
 
         for _i_t in range(NT):
-            i_t = NT - 1 - _i_t
+            i_t = (NT - 1 - _i_t).to(tl.int64)
             o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
 
@@ -302,7 +302,7 @@ def chunk_cp_bwd_kernel_dh(
             b_m4 = tl.where(o_k4[:, None] == o_kc[None, :], 1.0, 0.0)
 
         for _i_t in range(NT):
-            i_t = NT - 1 - _i_t
+            i_t = (NT - 1 - _i_t).to(tl.int64)
             o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
             # (diag - w.T @ k) @ dM = diag * dM - w.T @ (k @ dM); both products keep dM in fp32 at CP_DOT_PRECISION
