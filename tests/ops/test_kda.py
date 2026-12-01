@@ -99,24 +99,41 @@ def test_chunk_invalid_chunk_size():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 def test_chunk_graph_grad_accumulation(dtype):
     torch.manual_seed(42)
-    q = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
-    q[..., 0] = 1
-    q.requires_grad_()
-    k = q.detach().clone().requires_grad_()
-    v = torch.ones_like(q, requires_grad=True)
-    g = torch.full_like(q, -0.1, dtype=torch.float32)
-    beta = torch.ones((1, 1, 1), device=device, dtype=torch.float32)
-    cu_seqlens = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    q = torch.randn((1, 16, 2, 32), device=device, dtype=dtype, requires_grad=True)
+    k = F.normalize(torch.randn((1, 16, 2, 32), device=device, dtype=torch.float32), p=2, dim=-1).to(dtype).requires_grad_()
+    v = torch.randn((1, 16, 2, 32), device=device, dtype=dtype, requires_grad=True)
+    g = F.logsigmoid(torch.randn((1, 16, 2, 32), device=device, dtype=torch.float32))
+    beta = torch.rand((1, 16, 2), device=device, dtype=torch.float32)
+    h0 = torch.randn((1, 2, 32, 32), device=device, dtype=torch.float32, requires_grad=True)
+    cu_seqlens = torch.tensor([0, 16], device=device, dtype=torch.int32)
 
-    outputs = [
-        chunk_kda(q=q, k=k, v=v, g=g, beta=beta, scale=scale, cu_seqlens=cu_seqlens, use_graph=True)[0]
-        for scale in (2.0, 3.0)
-    ]
-    sum(o.float().sum() for o in outputs).backward()
+    def run(use_graph: bool):
+        for tensor in (q, k, v, h0):
+            tensor.grad = None
+        outputs = [
+            chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=h0,
+                cu_seqlens=cu_seqlens,
+                use_graph=use_graph,
+            )[0]
+            for scale in (2.0, 3.0)
+        ]
+        sum(o.float().sum() for o in outputs).backward()
+        return tuple(tensor.grad.clone() for tensor in (q, k, v, h0))
 
-    assert_close("dq", q.detach() * 160, q.grad, 0)
-    assert_close("dk", k.detach() * 160, k.grad, 0)
-    assert_close("dv", torch.full_like(v, 5), v.grad, 0)
+    ref_dq, ref_dk, ref_dv, ref_dh0 = run(use_graph=False)
+    tri_dq, tri_dk, tri_dv, tri_dh0 = run(use_graph=True)
+
+    assert_close("dq", ref_dq, tri_dq, 0)
+    assert_close("dk", ref_dk, tri_dk, 0)
+    assert_close("dv", ref_dv, tri_dv, 0)
+    assert_close("dh0", ref_dh0, tri_dh0, 0)
 
 
 @pytest.mark.parametrize(
