@@ -61,10 +61,10 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS
         for BK in [32, 64]
         for num_stages in [2, 3]
     ],
-    key=["K", "BT", "SAFE_GATE"],
+    key=['H', 'HV', 'K', 'BT', 'SAFE_GATE'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['B', 'T'])
+@triton.jit(do_not_specialize=['T'])
 def chunk_kda_fwd_kernel_intra_sub_chunk(
     q,
     k,
@@ -77,8 +77,8 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     scale,
     cu_seqlens,
     chunk_indices,
-    B,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -97,13 +97,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     For ``BT == 2*BC`` this completes the solve in one launch; for ``BT == 4*BC`` it also writes FP32 diagonal inverses
     to ``Ai`` and zeros the upper-right quadrant of ``Akk`` for ``chunk_kda_fwd_kernel_inter_solve_fused``.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    BH = B.to(tl.int64) * HV
-    NB: tl.constexpr = BT // (2 * BC)
-    i_bh = pid % BH
-    i_it = pid // BH
-    i_i = i_it % NB
-    i_t = i_it // NB
+    i_bh, i_i, i_t = unflatten_program_id(B * HV, BT // (2 * BC))
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -122,7 +116,6 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     if i_tc0 >= T:
         return
     i_tc1 = i_tc0 + BC
-    has_c1 = i_tc1 < T
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
@@ -144,10 +137,10 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     m_Aqk = o_i[:, None] >= o_i[None, :]
     m_Akk = o_i[:, None] > o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
-    half_shift: tl.constexpr = 0.5 * (BC - 1) * GATE_SHIFT
-    # reuse shifted block-00/11 operands for block 10 when exp2(half_shift) <= 2^25 stays within FP32 range
-    REUSE_SHIFT: tl.constexpr = SAFE_GATE and (half_shift <= 25.0)
-    inv_shift: tl.constexpr = 2.0 ** (-half_shift) if REUSE_SHIFT else 1.0
+    HALF_SHIFT: tl.constexpr = 0.5 * (BC - 1) * GATE_SHIFT
+    # reuse shifted block-00/11 operands for block 10 when exp2(HALF_SHIFT) <= 2^25 stays within FP32 range
+    REUSE_SHIFT: tl.constexpr = SAFE_GATE and (HALF_SHIFT <= 25.0)
+    SHIFT_SCALE: tl.constexpr = 2.0 ** (-HALF_SHIFT) if REUSE_SHIFT else 1.0
 
     if SAFE_GATE:
         b_Aqk00 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -165,11 +158,11 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
         b_k0 = tl.load(k + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
         b_g0 = tl.load(g + o_c0[:, None] * (HV * K) + o_k[None, :], mask=m_ck0, other=0.0)
-        b_gn1 = tl.load(g + i_tc1 * HV * K + o_k, mask=m_k & has_c1, other=0.0)[None, :]
+        b_gn1 = tl.load(g + i_tc1 * HV * K + o_k, mask=m_k & (i_tc1 < T), other=0.0)[None, :]
 
         if SAFE_GATE:
             b_gn0 = tl.load(g + i_tc0 * HV * K + o_k, mask=m_k, other=0.0)[None, :]
-            b_gm0 = (b_g0 - (b_gn0 - half_shift)).to(tl.float32)
+            b_gm0 = (b_g0 - (b_gn0 - HALF_SHIFT)).to(tl.float32)
             b_gq0 = tl.where(m_tc0[:, None], exp2(b_gm0), 0.0)
             b_kgt0 = tl.trans(b_k0 * tl.where(m_tc0[:, None], exp2(-b_gm0), 0.0))
             b_q0 = tl.load(q + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
@@ -177,16 +170,16 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             b_Akk00 = tl.dot(b_k0 * b_gq0, b_kgt0, b_Akk00)
 
         if REUSE_SHIFT:
-            b_kgt10 = b_kgt0 * tl.trans(exp2(tl.where(has_c1, (b_gn1 - b_gn0 + half_shift).to(tl.float32), 0.0)))
+            b_kgt10 = b_kgt0 * tl.trans(exp2(tl.where(i_tc1 < T, (b_gn1 - b_gn0 + HALF_SHIFT).to(tl.float32), 0.0)))
         else:
-            b_kgt10 = tl.trans(b_k0 * tl.where(m_tc0[:, None] & has_c1, exp2((b_gn1 - b_g0).to(tl.float32)), 0.0))
+            b_kgt10 = tl.trans(b_k0 * tl.where(m_tc0[:, None] & (i_tc1 < T), exp2((b_gn1 - b_g0).to(tl.float32)), 0.0))
 
         b_k1 = tl.load(k + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
         b_g1 = tl.load(g + o_c1[:, None] * (HV * K) + o_k[None, :], mask=m_ck1, other=0.0)
         b_q1 = tl.load(q + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
 
         if SAFE_GATE:
-            b_gm1 = (b_g1 - (b_gn1 - half_shift)).to(tl.float32)
+            b_gm1 = (b_g1 - (b_gn1 - HALF_SHIFT)).to(tl.float32)
             b_gq1 = tl.where(m_tc1[:, None], exp2(b_gm1), 0.0)
             b_kgt1 = tl.trans(b_k1 * tl.where(m_tc1[:, None], exp2(-b_gm1), 0.0))
             b_qg1 = b_q1 * b_gq1
@@ -205,9 +198,9 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     if SAFE_GATE:
         p_Aqk00 = Aqk + o_c0[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
         tl.store(p_Aqk00, tl.where(m_Aqk, b_Aqk00 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc0[:, None])
-    if has_c1:
+    if i_tc1 < T:
         p_Aqk10 = Aqk + o_c1[:, None] * (HV * BT) + (col_offset + o_i)[None, :]
-        tl.store(p_Aqk10, (b_Aqk10 * (scale * inv_shift)).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
+        tl.store(p_Aqk10, (b_Aqk10 * (scale * SHIFT_SCALE)).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
         if SAFE_GATE:
             p_Aqk11 = Aqk + o_c1[:, None] * (HV * BT) + (col_offset + BC + o_i)[None, :]
             tl.store(p_Aqk11, tl.where(m_Aqk, b_Aqk11 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
@@ -233,9 +226,9 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
         tl.store(p_Ai00, b_Ai00, mask=m_tc0[:, None])
         tl.store(p_Ai01, tl.zeros([BC, BC], dtype=tl.float32), mask=m_tc0[:, None])
 
-    if has_c1:
+    if i_tc1 < T:
         b_b1 = tl.load(beta + o_c1 * HV, mask=m_tc1, other=0.0).to(tl.float32)
-        b_Akk10 = b_Akk10 * (b_b1 * inv_shift)[:, None]
+        b_Akk10 = b_Akk10 * (b_b1 * SHIFT_SCALE)[:, None]
         # absorb b_Ai00 before inverting b_Ai11 so the two 16x16 inverses do not overlap in registers
         b_Akk10 = tl.dot(b_Akk10, b_Ai00, input_precision=SOLVE_TRIL_DOT_PRECISION)
 
@@ -263,8 +256,8 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     if BT > 2 * BC and i_i == 0:
         o_s = tl.arange(0, 2 * BC)
         o_c01 = i_tc0 + o_s
-        p_Akk_ur = Akk + o_c01[:, None] * (HV * BT) + (2 * BC + o_s)[None, :]
-        tl.store(p_Akk_ur, tl.zeros([2 * BC, 2 * BC], dtype=Akk.dtype.element_ty), mask=(o_c01 < T)[:, None])
+        p_Akk = Akk + o_c01[:, None] * (HV * BT) + (2 * BC + o_s)[None, :]
+        tl.store(p_Akk, tl.zeros([2 * BC, 2 * BC], dtype=Akk.dtype.element_ty), mask=(o_c01 < T)[:, None])
 
 
 @triton.heuristics({
@@ -276,23 +269,23 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
         for BK, num_warps in [(32, 1), (32, 2), (64, 2)]
         for num_stages in [2, 3]
     ],
-    key=["K"],
+    key=['H', 'HV', 'K', 'BT'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['B', 'T'])
+@triton.jit(do_not_specialize=['T'])
 def chunk_kda_fwd_kernel_inter_solve_fused(
     q,
     k,
     g,
     beta,
     Aqk,
-    Ai,
     Akk,
+    Ai,
     scale,
     cu_seqlens,
     chunk_indices,
-    B,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -306,11 +299,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     Anchors at ``G[i_tc2]`` (strictly causal, both ``exp2`` factors in ``(0, 1]`` for non-increasing ``G``),
     then merges ``-(Ai23 @ Akk) @ Ai01`` using FP32 ``Ai`` from ``chunk_kda_fwd_kernel_intra_sub_chunk``.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    BH = B.to(tl.int64) * HV
-    BS: tl.constexpr = BT // 2
-    i_bh = pid % BH
-    i_t = pid // BH
+    i_bh, i_t = unflatten_program_id(B * HV)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
@@ -324,6 +313,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     else:
         bos, eos = i_b * T, i_b * T + T
 
+    BS: tl.constexpr = BT // 2
     i_tc0 = i_t * BT
     i_tc2 = i_tc0 + BS
     if i_tc2 >= T:
@@ -728,7 +718,8 @@ def chunk_kda_fwd_intra(
         )
 
     Ai = torch.empty(B, T, HV, 2 * BC, device=k.device, dtype=torch.float32) if BT > 2 * BC else None
-    chunk_kda_fwd_kernel_intra_sub_chunk[(B * HV * NB * NT,)](
+    grid = (B * HV * NB * NT,)
+    chunk_kda_fwd_kernel_intra_sub_chunk[grid](
         q=q,
         k=k,
         g=gk,
@@ -740,8 +731,8 @@ def chunk_kda_fwd_intra(
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        B=B,
         T=T,
+        B=B,
         H=H,
         HV=HV,
         K=K,
@@ -752,19 +743,20 @@ def chunk_kda_fwd_intra(
         USE_GRAPH=use_graph,
     )
     if BT > 2 * BC:
-        chunk_kda_fwd_kernel_inter_solve_fused[(B * HV * NT,)](
+        grid = (B * HV * NT,)
+        chunk_kda_fwd_kernel_inter_solve_fused[grid](
             q=q,
             k=k,
             g=gk,
             beta=beta,
             Aqk=Aqk,
-            Ai=Ai,
             Akk=Akk,
+            Ai=Ai,
             scale=scale,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            B=B,
             T=T,
+            B=B,
             H=H,
             HV=HV,
             K=K,

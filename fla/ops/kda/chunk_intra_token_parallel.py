@@ -51,7 +51,7 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_hg, i_tg = unflatten_program_id(triton.cdiv(HV, BH))
+    i_hg, i_tg = unflatten_program_id(tl.cdiv(HV, BH))
 
     if IS_VARLEN:
         # static T may exceed the covered tokens; i_n would converge to N and read OOB
