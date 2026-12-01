@@ -188,7 +188,10 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
 
 if check_pytorch_version('2.4'):
     if device == 'cpu':
-        device = 'cuda'
+        # Triton reported cpu (e.g. detection failed);
+        # only take an accelerator torch can actually use,
+        # since `torch.cuda.device(i)` raises on builds without CUDA (e.g. XPU or CPU-only wheels).
+        device = next((d for d in ('cuda', 'xpu') if getattr(torch, d).is_available()), 'cpu')
         device_torch_lib = getattr(torch, device)
     autocast_custom_fwd = functools.partial(torch.amp.custom_fwd, device_type=device)
     autocast_custom_bwd = functools.partial(torch.amp.custom_bwd, device_type=device)
