@@ -111,24 +111,10 @@ IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (1
 # (triton-lang/triton#12846). Asking for 255 lifts that cap, for the kernels that run into it.
 maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
 
-
-def _check_bf16_supported() -> bool:
-    fn = getattr(device_torch_lib, 'is_bf16_supported', None)
-    if fn is None:
-        return False
-    try:
-        # require native hardware BF16 (excludes pre-Ampere emulation on CUDA)
-        return bool(fn(including_emulation=False))
-    except TypeError:
-        # older torch_npu builds expose is_bf16_supported() without kwargs
-        return bool(fn())
-
-
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
-IS_BF16_SUPPORTED = _check_bf16_supported()
-# triton >= 3.6 lowers 'bf16x3' to native BF16 MMA; unsupported on Ascend NPU
-IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and IS_BF16_SUPPORTED and not IS_NPU
+# pre-Ampere CUDA lacks BF16 MMA for Triton's bf16x3 lowering; Triton-Ascend only accepts ieee/hf32
+IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and (IS_TF32_SUPPORTED or IS_AMD or IS_INTEL)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
 # AMD architectures whose Triton backend lowers `tl.make_tensor_descriptor` onto real
 # hardware tensor-descriptor loads/stores. gfx1250 is the first one; gfx942/gfx950 are not.
