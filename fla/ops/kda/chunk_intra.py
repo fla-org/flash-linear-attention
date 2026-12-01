@@ -368,6 +368,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         for num_stages in [2, 3, 4]
     ],
     key=['BK', 'NC', 'BT', 'HV', 'SAFE_GATE'],
+    restore_value=['dq', 'dk', 'dg'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -379,11 +380,8 @@ def chunk_kda_bwd_kernel_intra(
     dAqk,
     dAkk,
     dq,
-    dq2,
     dk,
-    dk2,
     dg,
-    dg2,
     db,
     cu_seqlens,
     chunk_indices,
@@ -434,11 +432,8 @@ def chunk_kda_bwd_kernel_intra(
     dAqk += (bos * HV + i_hv) * BT
     dAkk += (bos * HV + i_hv) * BT
     dq += (bos * HV + i_hv) * K
-    dq2 += (bos * HV + i_hv) * K
     dk += (bos * HV + i_hv) * K
-    dk2 += (bos * HV + i_hv) * K
     dg += (bos * HV + i_hv) * K
-    dg2 += (bos * HV + i_hv) * K
     db += (i_k * total_tokens + bos) * HV + i_hv
 
     o_i = tl.arange(0, BC)
@@ -452,8 +447,8 @@ def chunk_kda_bwd_kernel_intra(
     p_b = beta + o_c * HV
     b_b = tl.load(p_b, mask=m_c, other=0.0)
 
-    b_dq2 = tl.zeros([BC, BK], dtype=tl.float32)
-    b_dk2 = tl.zeros([BC, BK], dtype=tl.float32)
+    b_dq = tl.zeros([BC, BK], dtype=tl.float32)
+    b_dk = tl.zeros([BC, BK], dtype=tl.float32)
     if i_i > 0:
         # [1, BK]
         b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
@@ -472,11 +467,11 @@ def chunk_kda_bwd_kernel_intra(
             b_dAqk = tl.load(p_dAqk, mask=m_dAf, other=0.0)
             b_dAkk = tl.load(p_dAkk, mask=m_dAf, other=0.0)
             # [BC, BK]
-            b_dq2 = tl.dot(b_dAqk, b_kg, b_dq2)
-            b_dk2 = tl.dot(b_dAkk, b_kg, b_dk2)
+            b_dq = tl.dot(b_dAqk, b_kg, b_dq)
+            b_dk = tl.dot(b_dAkk, b_kg, b_dk)
         b_gqn = exp2(b_g - b_gn)
-        b_dq2 *= b_gqn
-        b_dk2 *= b_gqn
+        b_dq *= b_gqn
+        b_dk *= b_gqn
 
     o_i = tl.arange(0, BC)
     m_dA = (i_ti + o_i) < T
@@ -509,8 +504,8 @@ def chunk_kda_bwd_kernel_intra(
         b_gk_diag = tl.where(m_c[:, None], exp2(-b_g_diag), 0.)
 
         b_k_exp_diag = b_k * b_gk_diag
-        b_dq2 += tl.dot(b_dAqk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
-        b_dk2 += tl.dot(b_dAkk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
+        b_dq += tl.dot(b_dAqk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
+        b_dk += tl.dot(b_dAkk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
         b_q_exp_diag = b_q * b_gq_diag
         b_kb_exp_diag = b_k * b_b[:, None] * b_gq_diag
@@ -530,22 +525,21 @@ def chunk_kda_bwd_kernel_intra(
             m_i = o_i[:, None] >= j
             # [BC, BK]
             b_gqk = exp2(b_g - b_gkj[None, :])
-            b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
-            b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+            b_dq += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+            b_dk += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
 
             p_kj += H*K
             p_gkj += HV*K
 
-    b_db = tl.sum(b_dk2 * b_k, 1)
-    b_dk2 *= b_b[:, None]
+    b_db = tl.sum(b_dk * b_k, 1)
+    b_dk *= b_b[:, None]
 
     p_dq = dq + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dq2 = dq2 + o_c[:, None] * (HV*K) + o_k[None, :]
     p_db = db + o_c * HV
 
-    b_dg2 = b_q * b_dq2
-    b_dq2 = b_dq2 + tl.load(p_dq, mask=m_ck, other=0.0)
-    tl.store(p_dq2, b_dq2.to(p_dq2.dtype.element_ty), mask=m_ck)
+    b_dg = b_q * b_dq
+    b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
+    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_ck)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
 
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
@@ -611,16 +605,14 @@ def chunk_kda_bwd_kernel_intra(
             p_gkj += HV*K
             p_bj += HV
     p_dk = dk + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dk2 = dk2 + o_c[:, None] * (HV*K) + o_k[None, :]
     p_dg = dg + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dg2 = dg2 + o_c[:, None] * (HV*K) + o_k[None, :]
 
-    b_dg2 += (b_dk2 - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
-    b_dk2 += tl.load(p_dk, mask=m_ck, other=0.0)
-    b_dk2 += b_dkt
+    b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
+    b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
+    b_dk += b_dkt
 
-    tl.store(p_dk2, b_dk2.to(p_dk2.dtype.element_ty), mask=m_ck)
-    tl.store(p_dg2, b_dg2.to(p_dg2.dtype.element_ty), mask=m_ck)
+    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_ck)
+    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
 
 
 @dispatch
@@ -795,16 +787,12 @@ def chunk_kda_bwd_intra(
     NC = triton.cdiv(BT, BC)
     NK = triton.cdiv(K, BK)
 
+    if dg.dtype != torch.float:
+        dg = dg.float()
     if use_graph:
-        dq2 = get_static_buffer("intra_dq2", tuple(dq.shape), dq.dtype, dq.device, zero=IS_NPU)
-        dk2 = get_static_buffer("intra_dk2", tuple(dk.shape), dk.dtype, dk.device, zero=IS_NPU)
         db2 = get_static_buffer("intra_db2", (NK, *beta.shape), torch.float, beta.device, zero=IS_NPU)
-        dg2 = get_static_buffer("intra_dg2", tuple(dg.shape), torch.float, dg.device)
     else:
-        dq2 = torch.empty_like(dq)
-        dk2 = torch.empty_like(dk)
         db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
-        dg2 = torch.empty_like(dg, dtype=torch.float)
     grid = (NK * NC * NT, B * HV)
     chunk_kda_bwd_kernel_intra[grid](
         q=q,
@@ -814,11 +802,8 @@ def chunk_kda_bwd_intra(
         dAqk=dAqk,
         dAkk=dAkk,
         dq=dq,
-        dq2=dq2,
         dk=dk,
-        dk2=dk2,
         dg=dg,
-        dg2=dg2,
         db=db2,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -836,9 +821,6 @@ def chunk_kda_bwd_intra(
         USE_GATHER=IS_GATHER_SUPPORTED,
         USE_GRAPH=use_graph,
     )
-    dq = dq2
-    dk = dk2
     db = db2.sum(0).add_(db)
-    dg = dg2
 
     return dq, dk, db, dg

@@ -483,8 +483,8 @@ def chunk_kda_bwd_wy_dqkg_fused(
 
     # dq, dk are allocated at HV dimension; caller reduces to H if GVA
     if use_graph:
-        dq = get_static_buffer("wy_dq", (B, T, HV, K), torch.float, q.device)
-        dk = get_static_buffer("wy_dk", (B, T, HV, K), torch.float, q.device)
+        dq = get_static_buffer("wy_dq", (B, T, HV, K), torch.float, q.device, zero=IS_NPU)
+        dk = get_static_buffer("wy_dk", (B, T, HV, K), torch.float, q.device, zero=IS_NPU)
         dv2 = get_static_buffer("wy_dv2", tuple(v.shape), v.dtype, v.device, zero=IS_NPU)
         dg = get_static_buffer("wy_dg", tuple(g.shape), torch.float, g.device)
         db = get_static_buffer("wy_db", tuple(beta.shape), torch.float, beta.device, zero=IS_NPU)
