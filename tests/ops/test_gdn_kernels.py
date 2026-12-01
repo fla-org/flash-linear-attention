@@ -497,8 +497,7 @@ def chunk_gated_delta_rule_fwd_h_ref(
         v_new[t]       = u[t] - w[t] @ h_state
         b_v[t]         = v_new[t] * exp2(g_last - g[t])  (if g is not None)
         h_state        = h_state * exp2(g_last) [* exp2(gk_last)] + k^T @ b_v
-    With `state_v_first=True`, `h`/`initial_state`/`final_state` are `[..., V, K]`
-    and contractions are transposed accordingly.
+    With `state_v_first=True`, `h`/`initial_state`/`final_state` use `[..., V, K]` layout.
     The final `h_state` is the returned final state (fp32).
     """
     B, T, H, K = k.shape
@@ -516,7 +515,7 @@ def chunk_gated_delta_rule_fwd_h_ref(
     if state_v_first:
         h_all = torch.zeros(B, NT, HV, V, K, dtype=k.dtype, device=k.device)
         h_shape = (B, HV, V, K)
-        wh_eq, kv_eq = 'bthk,bhvk->bthv', 'bthv,bthk->bhvk'
+        wh_eq, kv_eq = 'bthk,bhvk->bthv', 'bthk,bthv->bhvk'
     else:
         h_all = torch.zeros(B, NT, HV, K, V, dtype=k.dtype, device=k.device)
         h_shape = (B, HV, K, V)
@@ -548,7 +547,7 @@ def chunk_gated_delta_rule_fwd_h_ref(
                 h_state = h_state * gk_last[:, :, None, :]
             else:
                 h_state = h_state * gk_last[:, :, :, None]
-        h_state = h_state + torch.einsum(kv_eq, b_v, k_c) if state_v_first else h_state + torch.einsum(kv_eq, k_c, b_v)
+        h_state = h_state + torch.einsum(kv_eq, k_c, b_v)
 
     return h_all, v_new, h_state
 
@@ -556,21 +555,18 @@ def chunk_gated_delta_rule_fwd_h_ref(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'K', 'V', 'use_h0', 'use_g', 'use_gk', 'state_v_first', 'dtype'),
     [
-        pytest.param(
-            B, T, H, HV, K, V, use_h0, use_g, use_gk, state_v_first, dtype,
-            id=f"B{B}-T{T}-H{H}-HV{HV}-K{K}-V{V}-h0{use_h0}-g{use_g}-gk{use_gk}-svf{state_v_first}-{dtype}",
-        )
-        for (B, T, H, HV, K, V, use_h0, use_g, use_gk, state_v_first, dtype) in [
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-use_h0{}-use_g{}-use_gk{}-state_v_first{}-{}".format(*test))
+        for test in [
             (2, 128, 2, 2, 64, 64, True, True, False, False, torch.bfloat16),
             (2, 128, 2, 4, 64, 64, False, True, False, False, torch.bfloat16),
             (1, 256, 4, 4, 32, 32, True, True, False, False, torch.float16),
-            # K=V=256 + state_v_first + USE_GK exercises all 4 K-slabs
+            # all four K-slabs with per-key gate and state_v_first
             (1, 128, 1, 1, 256, 256, True, False, True, True, torch.bfloat16),
-            # K=V=192 fp32 + state_v_first exercises 3 K-slabs in fp32
+            # three K-slabs in fp32 with state_v_first
             (1, 128, 1, 1, 192, 192, True, True, False, True, torch.float32),
-            # asymmetric non-power-of-2 K > V + GVA + state_v_first + USE_G
+            # asymmetric K > V with GVA and scalar gate
             (2, 128, 2, 4, 100, 60, True, True, False, True, torch.bfloat16),
-            # asymmetric non-power-of-2 K < V + state_v_first + USE_GK + no h0
+            # asymmetric K < V with per-key gate and no initial state
             (2, 128, 2, 2, 60, 100, False, False, True, True, torch.float16),
         ]
     ],
@@ -599,7 +595,14 @@ def test_chunk_gated_delta_rule_fwd_h(
     h0 = torch.randn(*h0_shape, dtype=torch.float32, device=device) if use_h0 else None
 
     h_ref, vn_ref, fs_ref = chunk_gated_delta_rule_fwd_h_ref(
-        k, w, u, g, h0, BT, gk=gk, state_v_first=state_v_first,
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=h0,
+        chunk_size=BT,
+        gk=gk,
+        state_v_first=state_v_first,
     )
     h_tri, vn_tri, fs_tri = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -1474,23 +1477,20 @@ def test_chunk_gated_delta_rule_bwd_dhu(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'K', 'V', 'use_g', 'use_gk', 'dtype'),
     [
-        pytest.param(
-            B, T, H, HV, K, V, use_g, use_gk, dtype,
-            id=f"B{B}-T{T}-H{H}-HV{HV}-K{K}-V{V}-g{use_g}-gk{use_gk}-{dtype}",
-        )
-        for (B, T, H, HV, K, V, use_g, use_gk, dtype) in [
-            # K=V=256 + state_v_first + USE_GK so K-slabs 3/4 actually run
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-use_g{}-use_gk{}-{}".format(*test))
+        for test in [
+            # all four K-slabs with per-key gate
             (1, 128, 1, 1, 256, 256, False, True, torch.bfloat16),
-            # K=V=192 fp32 + state_v_first exercises 3 K-slabs in fp32
+            # three K-slabs in fp32 with scalar gate
             (1, 128, 1, 1, 192, 192, True, False, torch.float32),
-            # asymmetric non-power-of-2 K > V + GVA + state_v_first + USE_G
+            # asymmetric K > V with GVA and scalar gate
             (2, 128, 2, 4, 100, 60, True, False, torch.bfloat16),
-            # asymmetric non-power-of-2 K < V + state_v_first + USE_GK
+            # asymmetric K < V with per-key gate in fp16
             (2, 128, 2, 2, 60, 100, False, True, torch.float16),
         ]
     ],
 )
-def test_chunk_gated_delta_rule_bwd_dhu_k256_state_v_first_gk(
+def test_chunk_gated_delta_rule_bwd_dhu_state_v_first(
     B: int,
     T: int,
     H: int,
@@ -1501,7 +1501,6 @@ def test_chunk_gated_delta_rule_bwd_dhu_k256_state_v_first_gk(
     use_gk: bool,
     dtype: torch.dtype,
 ):
-    """Exercise state_v_first=True across K-slabs 3/4, asymmetric K != V, and both g/gk gates."""
     torch.manual_seed(42)
     BT = 64
     scale = K ** -0.5
@@ -1517,12 +1516,33 @@ def test_chunk_gated_delta_rule_bwd_dhu_k256_state_v_first_gk(
 
     dv_local = torch.randn(B, T, HV, V, dtype=dtype, device=device)
     dh_ref, dh0_ref, dv2_ref = chunk_gated_delta_rule_bwd_dhu_ref(
-        q, k, w, u, g, h0, do, dht, dv_local, scale, BT,
-        gk=gk, state_v_first=True,
+        q=q,
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        h0=h0,
+        do=do,
+        dht=dht,
+        dv_local=dv_local,
+        scale=scale,
+        chunk_size=BT,
+        gk=gk,
+        state_v_first=True,
     )
     dh_tri, dh0_tri, dv2_tri = chunk_gated_delta_rule_bwd_dhu(
-        q=q, k=k, w=w, g=g, gk=gk, h0=h0, dht=dht, do=do, dv=dv_local,
-        scale=scale, chunk_size=BT, state_v_first=True,
+        q=q,
+        k=k,
+        w=w,
+        do=do,
+        dv=dv_local,
+        g=g,
+        gk=gk,
+        h0=h0,
+        dht=dht,
+        scale=scale,
+        state_v_first=True,
+        chunk_size=BT,
     )
 
     assert_close('dh', dh_ref.to(dtype), dh_tri, 0.006)
