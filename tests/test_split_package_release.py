@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import ast
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -130,10 +131,61 @@ def test_split_wheels(split_wheels):
     assert core_base == {"einops": "", "packaging": ""}
     assert core_extras["cuda"] == {"torch": ">=2.7.0", "triton": ">=3.3"}
     assert core_extras["cpu"] == {"torch": ">=2.7.0", "triton": ">=3.3"}
+    assert core_extras["tilelang"] == {"tilelang": ">=0.1.9"}
+    assert core_extras["conv1d"] == {"causal-conv1d": ">=1.7.0"}
+    assert {"benchmark", "test"}.isdisjoint(core_extras)
 
     ext_reqs = [Requirement(value) for value in ext_meta.get_all("Requires-Dist") or []]
     ext_base = {req.name: str(req.specifier) for req in ext_reqs if req.marker is None}
+    ext_extras = {}
+    for req in ext_reqs:
+        if req.marker is not None:
+            extra = str(req.marker).removeprefix("extra == ").strip("\"'")
+            ext_extras.setdefault(extra, []).append((req.name, req.extras, str(req.specifier)))
     assert ext_base == {"fla-core": f"=={version}", "transformers": "<6,>=5.6.2"}
+    for extra in ("cuda", "rocm", "xpu", "npu", "cpu", "tilelang", "conv1d"):
+        assert ext_extras[extra] == [("fla-core", {extra}, f"=={version}")]
+
+
+def test_source_wheel(tmp_path):
+    """Source wheel builds under a non-UTF-8 locale and only packages fla."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    ignore = shutil.ignore_patterns("__pycache__")
+    for fname in ("setup.py", "pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(ROOT / fname, src_dir / fname)
+    shutil.copytree(ROOT / "fla", src_dir / "fla", ignore=ignore)
+    shutil.copytree(ROOT / "tests", src_dir / "tests", ignore=ignore)
+
+    wheel_dir = tmp_path / "wheelhouse"
+    wheel_dir.mkdir()
+    build_env = python_env()
+    build_env.update({"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
+    cmd = [
+        sys.executable, "-m", "pip", "wheel",
+        "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", str(wheel_dir),
+        str(src_dir),
+    ]
+    result = subprocess.run(cmd, cwd=tmp_path, env=build_env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    wheel = find_wheel(wheel_dir, "flash_linear_attention")
+    with zipfile.ZipFile(wheel) as zf:
+        wheel_files = set(zf.namelist())
+
+    top_level_dirs = {name.split("/", 1)[0] for name in wheel_files if not name.split("/", 1)[0].endswith(".dist-info")}
+    assert top_level_dirs == {"fla"}
+    assert {
+        "fla/__init__.py",
+        "fla/backends.py",
+        "fla/ops/__init__.py",
+        "fla/modules/__init__.py",
+        "fla/utils/__init__.py",
+        "fla/layers/__init__.py",
+        "fla/models/__init__.py",
+    } <= wheel_files
+    assert not any(name.startswith("tests/") for name in wheel_files)
 
 
 def test_core_wheel_has_no_extension_imports(split_wheels):
