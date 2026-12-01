@@ -15,10 +15,9 @@ from fla.backends import dispatch
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import make_tensor_descriptor
 from fla.utils import (
-    IS_NPU,
+    IS_BF16X3_SUPPORTED,
     IS_TF32_SUPPORTED,
     IS_TMA_SUPPORTED,
-    TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     input_guard,
 )
@@ -500,7 +499,7 @@ def solve_tril(
     Supported ``dot_precision`` modes (also configurable via ``FLA_TRIL_PRECISION``, default ``'ieee'``):
         - ``'ieee'``: Full FP32 IEEE 754 ``tl.dot`` (default).
         - ``'tf32x3'``: 3-pass TF32 emulation on NVIDIA Ampere+ Tensor Cores (FP32-level accuracy).
-        - ``'bf16x3'``: 3-pass BF16 emulation on Triton >= 3.6 non-NPU backends.
+        - ``'bf16x3'``: 3-pass BF16 emulation on Triton >= 3.6 (NVIDIA Ampere+, AMD, and Intel backends).
         - ``'tf32'``: Single-pass TF32 on NVIDIA Ampere+ Tensor Cores (fastest, 10-bit mantissa).
         Modes unsupported by the active hardware or Triton version fall back to ``'ieee'``.
 
@@ -535,7 +534,7 @@ def solve_tril(
         raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
     if (
         (dot_precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
-        or (dot_precision == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
+        or (dot_precision == 'bf16x3' and not IS_BF16X3_SUPPORTED)
     ):
         dot_precision = 'ieee'
 
