@@ -406,3 +406,21 @@ def test_gate_output_correction(
     assert_close("drk", r_k.grad, tri_dr_k, 0.002)
     assert_close("dv", v.grad, tri_dv, 0.002)
     assert_close("dg", g.grad, tri_dg, 0.002)
+
+
+def test_fused_addcmul_preserves_input_in_backward():
+    """Backward must not overwrite the caller's hidden_states tensor in-place."""
+    torch.manual_seed(42)
+    B, T, D = 2, 16, 64
+    h = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
+    h_orig = h.detach().clone()
+    d = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
+    xs = [torch.randn(1, 1, D, device=device, dtype=torch.float16, requires_grad=True) for _ in range(6)]
+
+    outs = fused_addcmul_rwkv7(h, d, *xs)
+    loss = sum(o.sum() for o in outs)
+    g1 = torch.autograd.grad(loss, (h, d, *xs), retain_graph=True)
+    assert torch.equal(h.detach(), h_orig)
+    g2 = torch.autograd.grad(loss, (h, d, *xs))
+    for a, b in zip(g1, g2):
+        assert torch.equal(a, b)
