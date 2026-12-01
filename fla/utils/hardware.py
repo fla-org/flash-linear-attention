@@ -107,6 +107,10 @@ IS_NVIDIA_SM100 = (IS_NVIDIA and torch.cuda.get_device_capability()[0] == 10)
 IS_NVIDIA_SM120 = (IS_NVIDIA and torch.cuda.get_device_capability() == (12, 0))
 IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (10, 12))
 
+# ptxas gives a kernel that needs more than 255 registers only 32 of them and spills the rest
+# (triton-lang/triton#12846). Asking for 255 lifts that cap, for the kernels that run into it.
+maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
+
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
@@ -214,7 +218,7 @@ def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_mu
     """Return NPU Triton launch kwargs that disable auto-multi-buffer.
 
     Empty on non-NPU devices. When ``blacklist_auto_blockify`` is set, also
-    disable AutoBlockify if the installed compiler exposes that option.
+    disable AutoBlockify if the installed compiler accepts that override.
     """
     if not IS_NPU:
         return {}
@@ -227,7 +231,8 @@ def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_mu
     # BiShengIR 2.0 pipelines CV workspaces 4 slots deep by default, overflowing the 192KB UB.
     if 'set_workspace_multibuffer' in fields:
         kwargs['set_workspace_multibuffer'] = workspace_multibuffer
-    if blacklist_auto_blockify and 'has_auto_blockify_blacklist_op' in fields:
+    blacklist_field = fields.get('has_auto_blockify_blacklist_op')
+    if blacklist_auto_blockify and blacklist_field is not None and blacklist_field.init:
         kwargs['has_auto_blockify_blacklist_op'] = True
     return kwargs
 

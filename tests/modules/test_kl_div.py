@@ -62,6 +62,7 @@ def test_fused(
     assert_close(" dw", ref_dw, tri_dw, 1e-2)
 
 
+@pytest.mark.parametrize('n', [1, 13])
 @pytest.mark.parametrize(
     ('x_grad', 'weight_grad', 'context'),
     [(True, False, torch.enable_grad), (False, True, torch.enable_grad), (False, False, torch.enable_grad),
@@ -69,9 +70,9 @@ def test_fused(
     ids=['input', 'weight', 'frozen', 'no_grad', 'inference'],
 )
 @pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
-def test_fused_grad_requirements(x_grad, weight_grad, context):
+def test_fused_grad_requirements(n, x_grad, weight_grad, context):
     torch.manual_seed(42)
-    x = torch.randn(13, 64, device=device)[:, ::2].requires_grad_(x_grad)
+    x = torch.randn(n, 64, device=device)[:, ::2].requires_grad_(x_grad)
     weight = torch.randn(128, 64, device=device)[:, ::2].requires_grad_(weight_grad)
     target_x, target_weight = torch.randn_like(x), torch.randn_like(weight)
     ref = F.kl_div(
@@ -115,3 +116,148 @@ def test_fused_rejects_trainable_teacher():
     target_weight = target_weight.requires_grad_()
     with pytest.raises(RuntimeError, match="frozen teacher"):
         FusedKLDivLoss()(x, target_x, weight, target_weight)
+
+
+@pytest.mark.parametrize(('N', 'H', 'V'), [(4096, 128, 32000), (4096, 128, 65536)])
+@pytest.mark.parametrize('accumulate_grad_in_fp32', [True, False])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_fp16_large_batch_no_grad_underflow(N: int, H: int, V: int, accumulate_grad_in_fp32: bool):
+    """Realistic fp16 batch sizes must not underflow per-logit gradients to zero before GEMM."""
+    torch.manual_seed(42)
+    x = (torch.randn(N, H, device=device, dtype=torch.float16) * 0.25).detach().requires_grad_(True)
+    tx = (torch.randn(N, H, device=device, dtype=torch.float16) * 0.25).detach()
+    w = (torch.randn(V, H, device=device, dtype=torch.float16) * 0.05).detach().requires_grad_(True)
+    tw = (torch.randn(V, H, device=device, dtype=torch.float16) * 0.05).detach()
+    do = torch.tensor(1024.0, device=device, dtype=torch.float32)
+
+    loss = FusedKLDivLoss(reduction='batchmean', accumulate_grad_in_fp32=accumulate_grad_in_fp32)(x, tx, w, tw)
+    loss.backward(do)
+    tri_dx, tri_dw = x.grad[:256].detach().float(), w.grad.detach().float()
+
+    ref_loss = 0.0
+    ref_dx = None
+    ref_dw = torch.zeros(V, H, device=device, dtype=torch.float32)
+    for start in range(0, N, 512):
+        end = min(start + 512, N)
+        xr = x[start:end].detach().float().requires_grad_(True)
+        wr = w.detach().float().requires_grad_(True)
+        chunk_loss = (
+            F.kl_div(
+                F.linear(xr, wr).log_softmax(-1),
+                F.linear(tx[start:end].float(), tw.float()).log_softmax(-1),
+                reduction='sum',
+                log_target=True,
+            )
+            / N
+        )
+        ref_loss += chunk_loss.item()
+        chunk_loss.backward(do)
+        if start == 0:
+            ref_dx = xr.grad[:256].detach()
+        ref_dw += wr.grad.detach()
+
+    tol = 1e-2 if accumulate_grad_in_fp32 else 5e-2
+    assert_close('loss', torch.tensor(ref_loss, device=device), loss.detach().float(), 1e-3)
+    assert_close('dx', ref_dx, tri_dx, 1e-2)
+    assert_close('dw', ref_dw, tri_dw, tol)
+
+
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_direct_fwd_bwd_compat():
+    """Direct calls to `fused_kl_div_fwd` / `fused_kl_div_bwd` preserve their scaled-gradient contract."""
+    from fla.modules.fused_kl_div.ops import fused_kl_div_bwd, fused_kl_div_fwd
+
+    torch.manual_seed(42)
+    N, H, V = 1024, 64, 8192
+    x = torch.randn(N, H, device=device, dtype=torch.float16) * 0.5
+    tx = torch.randn(N, H, device=device, dtype=torch.float16) * 0.5
+    w = torch.randn(V, H, device=device, dtype=torch.float16) * 0.2
+    tw = torch.randn(V, H, device=device, dtype=torch.float16) * 0.2
+
+    loss, dx, dw = fused_kl_div_fwd(x, tx, w, tw, reduction='batchmean')
+    assert dx.dtype == x.dtype
+    assert dw.dtype == w.dtype
+    do = torch.tensor(100.0, device=device, dtype=torch.float32)
+    dx_bwd, dw_bwd = fused_kl_div_bwd(do, dx.clone(), dw.clone())
+
+    xr = x.float().requires_grad_(True)
+    wr = w.float().requires_grad_(True)
+    ref_loss = F.kl_div(
+        F.linear(xr, wr).log_softmax(-1),
+        F.linear(tx.float(), tw.float()).log_softmax(-1),
+        reduction='batchmean',
+        log_target=True,
+    )
+    ref_loss.backward(do)
+    assert_close('loss', ref_loss, loss.float(), 1e-3, err_atol=0.0)
+    assert_close('dx', xr.grad, dx_bwd.float(), 2e-2, err_atol=0.0)
+    assert_close('dw', wr.grad, dw_bwd.float(), 2e-2, err_atol=0.0)
+
+
+@pytest.mark.parametrize('case', ['leading_neg_inf', 'masked_token'])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_kl_div_kernel_neg_inf(case: str):
+    """Leading -inf vocab blocks and jointly masked -inf tokens must not produce NaN."""
+    from fla.modules.fused_kl_div.ops import kl_div_kernel
+
+    torch.manual_seed(42)
+    N = 2
+    if case == 'leading_neg_inf':
+        V, BV = 2048, 1024
+        s = torch.randn(N, V, device=device, dtype=torch.float32)
+        t = torch.randn(N, V, device=device, dtype=torch.float32)
+        s[:, :BV] = float('-inf')
+        t[:, :BV] = float('-inf')
+        ref = F.kl_div(s[:, BV:].log_softmax(-1), t[:, BV:].log_softmax(-1), reduction='batchmean', log_target=True)
+    else:
+        V, BV = 256, 256
+        s = torch.randn(N, V, device=device, dtype=torch.float32)
+        t = torch.randn(N, V, device=device, dtype=torch.float32)
+        s[:, 0] = float('-inf')
+        t[:, 0] = float('-inf')
+        ref = F.kl_div(s[:, 1:].log_softmax(-1), t[:, 1:].log_softmax(-1), reduction='batchmean', log_target=True)
+
+    loss = torch.empty(N, device=device, dtype=torch.float32)
+    kl_div_kernel[(N,)](
+        logits=s,
+        target_logits=t,
+        loss=loss,
+        s_logits=s.stride(-2),
+        s_loss=loss.stride(-1),
+        reduction='batchmean',
+        N=N,
+        V=V,
+        BV=BV,
+        num_warps=4,
+    )
+    assert torch.isfinite(loss).all() and torch.isfinite(s).all()
+    assert_close(case, ref, loss.sum(), 1e-5)
+
+
+@pytest.mark.parametrize('accumulate_grad_in_fp32', [True, False])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_retain_graph_repeated_backward(accumulate_grad_in_fp32: bool, dtype: torch.dtype):
+    """Repeated backward passes with retain_graph=True must not mutate saved gradients in-place."""
+    torch.manual_seed(42)
+    N, H, V = 16, 128, 1024
+    x = torch.randn(N, H, device=device, dtype=dtype, requires_grad=True)
+    w = torch.randn(V, H, device=device, dtype=dtype, requires_grad=True)
+    tx = torch.randn(N, H, device=device, dtype=dtype)
+    tw = torch.randn(V, H, device=device, dtype=dtype)
+
+    ref = F.kl_div(
+        F.linear(x.float(), w.float()).log_softmax(-1),
+        F.linear(tx.float(), tw.float()).log_softmax(-1),
+        reduction='batchmean',
+        log_target=True,
+    )
+    tri = FusedKLDivLoss(reduction='batchmean', accumulate_grad_in_fp32=accumulate_grad_in_fp32)(x, tx, w, tw)
+
+    for scale in (0.0, 2.5, -1.25):
+        do_tri = torch.full_like(tri, scale)
+        do_ref = torch.full_like(ref, scale)
+        ref_dx, ref_dw = torch.autograd.grad(ref, (x, w), grad_outputs=do_ref, retain_graph=True)
+        tri_dx, tri_dw = torch.autograd.grad(tri, (x, w), grad_outputs=do_tri, retain_graph=True)
+        assert_close('dx', ref_dx, tri_dx, 2e-2)
+        assert_close('dw', ref_dw, tri_dw, 2e-2)

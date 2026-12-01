@@ -38,8 +38,8 @@ from fla.utils import IS_NVIDIA_HOPPER, assert_close, device
 @pytest.mark.parametrize("inplace", [True, False])
 @pytest.mark.parametrize("xprevdim", [2, 3])
 @pytest.mark.skipif(
-    os.getenv("SKIP_TEST_CHUNK_VARLEN") == "0",
-    reason="Skipping test because TEST_CHUNK_VARLEN is enabled",
+    os.getenv("SKIP_TEST_CHUNK_VARLEN") == "1",
+    reason="Skipping test because SKIP_TEST_CHUNK_VARLEN is set",
 )
 def test_channel_mixing_gradients(B, T, n_embd, dim_ffn, dtype, inplace, xprevdim):
     torch.manual_seed(42)
@@ -66,19 +66,33 @@ def test_channel_mixing_gradients(B, T, n_embd, dim_ffn, dtype, inplace, xprevdi
     K_2 = K_.clone().detach().requires_grad_(True)
     V_2 = V_.clone().detach().requires_grad_(True)
 
+    x_ref = x.to(torch.float32)
     o1, last1 = channel_mixing_rwkv7_torch(
-        x.to(torch.float32),
+        x_ref,
         x_prev.to(torch.float32),
         x_k.to(torch.float32),
         K_.to(torch.float32),
         V_.to(torch.float32),
     )
-    loss1 = o1.mean() + last1.mean()
-    loss1.backward()
-
     o2, last2 = channel_mixing_rwkv7(x2, x_prev2, x_k2, K_2, V_2, inplace)
+
+    expected_last1 = x_ref[:, -1, :].detach().clone()
+    expected_last2 = x2[:, -1, :].detach().clone()
+    assert torch.equal(last1, expected_last1)
+    assert torch.equal(last2, expected_last2)
+    assert last1.untyped_storage().data_ptr() != x_ref.untyped_storage().data_ptr()
+    assert last2.untyped_storage().data_ptr() != x2.untyped_storage().data_ptr()
+
+    expected_state_grad = torch.zeros_like(x)
+    expected_state_grad[:, -1, :] = 1
+    assert torch.equal(torch.autograd.grad(last1.sum(), x, retain_graph=True)[0], expected_state_grad)
+    assert torch.equal(torch.autograd.grad(last2.sum(), x2, retain_graph=True)[0], expected_state_grad)
+
+    loss1 = o1.mean() + last1.mean()
     loss2 = o2.mean() + last2.mean()
+    loss1.backward()
     loss2.backward()
+    assert torch.equal(last2, expected_last2)
 
     assert_close(" dx", x.grad, x2.grad, ratio=5e-3)
     assert_close(" dxprev", x_prev.grad, x_prev2.grad, ratio=5e-3)
@@ -132,8 +146,8 @@ def test_channel_mixing_no_out_of_bounds_writes():
 @pytest.mark.parametrize('scale', [None, 1])
 @pytest.mark.parametrize('dtype', [torch.float32])
 @pytest.mark.skipif(
-    os.getenv('SKIP_TEST_CHUNK_VARLEN') == '0',
-    reason='Skipping test because TEST_CHUNK_VARLEN is enabled',
+    os.getenv('SKIP_TEST_CHUNK_VARLEN') == '1',
+    reason='Skipping test because SKIP_TEST_CHUNK_VARLEN is set',
 )
 def test_fused_mul_recurrent_fwd(
     B: int,
@@ -230,8 +244,8 @@ def test_chunk_wrapper_chunk_size(chunk_size: int):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("use_g", [True, False])
 @pytest.mark.skipif(
-    os.getenv("SKIP_TEST_CHUNK_VARLEN") == "0",
-    reason="Skipping test because TEST_CHUNK_VARLEN is enabled",
+    os.getenv("SKIP_TEST_CHUNK_VARLEN") == "1",
+    reason="Skipping test because SKIP_TEST_CHUNK_VARLEN is set",
 )
 def test_fused_rwkv7_addcmul(
     B: int,
@@ -392,3 +406,25 @@ def test_gate_output_correction(
     assert_close("drk", r_k.grad, tri_dr_k, 0.002)
     assert_close("dv", v.grad, tri_dv, 0.002)
     assert_close("dg", g.grad, tri_dg, 0.002)
+
+
+def test_channel_mixing_default_preserves_inputs_and_repeated_backward():
+    """Default channel_mixing_rwkv7 must not mutate x/x_prev in-place or corrupt repeated backward."""
+    torch.manual_seed(42)
+    B, T, D = 2, 16, 64
+    x = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_prev = torch.randn(B, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_orig, xp_orig = x.detach().clone(), x_prev.detach().clone()
+    x_k = torch.randn(1, 1, D, device=device, dtype=torch.float16, requires_grad=True)
+    K = torch.randn(D, D * 2, device=device, dtype=torch.float16, requires_grad=True)
+    V = torch.randn(D * 2, D, device=device, dtype=torch.float16, requires_grad=True)
+
+    o, _ = channel_mixing_rwkv7(x, x_prev, x_k, K, V)
+    do = torch.randn_like(o)
+    g1 = torch.autograd.grad(o, (x, x_prev, x_k, K, V), do, retain_graph=True)
+    assert torch.equal(x.detach(), x_orig)
+    assert torch.equal(x_prev.detach(), xp_orig)
+    g2 = torch.autograd.grad(o, (x, x_prev, x_k, K, V), do)
+    for a, b in zip(g1, g2):
+        assert torch.isfinite(b).all()
+        assert torch.equal(a, b)
