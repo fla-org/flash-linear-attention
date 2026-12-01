@@ -137,10 +137,6 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     m_Aqk = o_i[:, None] >= o_i[None, :]
     m_Akk = o_i[:, None] > o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
-    HALF_SHIFT: tl.constexpr = 0.5 * (BC - 1) * GATE_SHIFT
-    # reuse shifted block-00/11 operands for block 10 when exp2(HALF_SHIFT) <= 2^25 stays within FP32 range
-    REUSE_SHIFT: tl.constexpr = SAFE_GATE and (HALF_SHIFT <= 25.0)
-    SHIFT_SCALE: tl.constexpr = 2.0 ** (-HALF_SHIFT) if REUSE_SHIFT else 1.0
 
     if SAFE_GATE:
         b_Aqk00 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -162,45 +158,36 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
         if SAFE_GATE:
             b_gn0 = tl.load(g + i_tc0 * HV * K + o_k, mask=m_k, other=0.0)[None, :]
-            b_gm0 = (b_g0 - (b_gn0 - HALF_SHIFT)).to(tl.float32)
+            b_gm0 = (b_g0 - (b_gn0 - 0.5 * (BC - 1) * GATE_SHIFT)).to(tl.float32)
             b_gq0 = tl.where(m_tc0[:, None], exp2(b_gm0), 0.0)
             b_kgt0 = tl.trans(b_k0 * tl.where(m_tc0[:, None], exp2(-b_gm0), 0.0))
             b_q0 = tl.load(q + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
             b_Aqk00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_Aqk00)
             b_Akk00 = tl.dot(b_k0 * b_gq0, b_kgt0, b_Akk00)
 
-        if REUSE_SHIFT:
-            b_kgt10 = b_kgt0 * tl.trans(exp2(tl.where(i_tc1 < T, (b_gn1 - b_gn0 + HALF_SHIFT).to(tl.float32), 0.0)))
-        else:
-            b_kgt10 = tl.trans(b_k0 * tl.where(m_tc0[:, None] & (i_tc1 < T), exp2((b_gn1 - b_g0).to(tl.float32)), 0.0))
+        b_kgt10 = tl.trans(b_k0 * tl.where(m_tc0[:, None] & (i_tc1 < T), exp2((b_gn1 - b_g0).to(tl.float32)), 0.0))
 
         b_k1 = tl.load(k + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
         b_g1 = tl.load(g + o_c1[:, None] * (HV * K) + o_k[None, :], mask=m_ck1, other=0.0)
         b_q1 = tl.load(q + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
 
         if SAFE_GATE:
-            b_gm1 = (b_g1 - (b_gn1 - HALF_SHIFT)).to(tl.float32)
+            b_gm1 = (b_g1 - (b_gn1 - 0.5 * (BC - 1) * GATE_SHIFT)).to(tl.float32)
             b_gq1 = tl.where(m_tc1[:, None], exp2(b_gm1), 0.0)
             b_kgt1 = tl.trans(b_k1 * tl.where(m_tc1[:, None], exp2(-b_gm1), 0.0))
-            b_qg1 = b_q1 * b_gq1
-            b_kg1 = b_k1 * b_gq1
-            b_Aqk11 = tl.dot(b_qg1, b_kgt1, b_Aqk11)
-            b_Akk11 = tl.dot(b_kg1, b_kgt1, b_Akk11)
+            b_Aqk11 = tl.dot(b_q1 * b_gq1, b_kgt1, b_Aqk11)
+            b_Akk11 = tl.dot(b_k1 * b_gq1, b_kgt1, b_Akk11)
 
-        if REUSE_SHIFT:
-            b_Aqk10 = tl.dot(b_qg1, b_kgt10, b_Aqk10)
-            b_Akk10 = tl.dot(b_kg1, b_kgt10, b_Akk10)
-        else:
-            b_gqn1 = tl.where(m_tc1[:, None], exp2((b_g1 - b_gn1).to(tl.float32)), 0.0)
-            b_Aqk10 = tl.dot(b_q1 * b_gqn1, b_kgt10, b_Aqk10)
-            b_Akk10 = tl.dot(b_k1 * b_gqn1, b_kgt10, b_Akk10)
+        b_gqn1 = tl.where(m_tc1[:, None], exp2((b_g1 - b_gn1).to(tl.float32)), 0.0)
+        b_Aqk10 = tl.dot(b_q1 * b_gqn1, b_kgt10, b_Aqk10)
+        b_Akk10 = tl.dot(b_k1 * b_gqn1, b_kgt10, b_Akk10)
 
     if SAFE_GATE:
         p_Aqk00 = Aqk + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
         tl.store(p_Aqk00, tl.where(m_Aqk, b_Aqk00 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc0[:, None])
     if i_tc1 < T:
         p_Aqk10 = Aqk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
-        tl.store(p_Aqk10, (b_Aqk10 * (scale * SHIFT_SCALE)).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
+        tl.store(p_Aqk10, (b_Aqk10 * scale).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
         if SAFE_GATE:
             p_Aqk11 = Aqk + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
             tl.store(p_Aqk11, tl.where(m_Aqk, b_Aqk11 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc1[:, None])
@@ -228,7 +215,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
     if i_tc1 < T:
         b_b1 = tl.load(beta + o_c1 * HV, mask=m_tc1, other=0.0).to(tl.float32)
-        b_Akk10 = b_Akk10 * (b_b1 * SHIFT_SCALE)[:, None]
+        b_Akk10 = b_Akk10 * b_b1[:, None]
         # absorb b_Ai00 before inverting b_Ai11 so the two 16x16 inverses do not overlap in registers
         b_Akk10 = tl.dot(b_Akk10, b_Ai00, input_precision=SOLVE_TRIL_DOT_PRECISION)
 
