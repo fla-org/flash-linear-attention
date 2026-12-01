@@ -64,8 +64,10 @@ class StandardResidual(BaseResidual[StandardResidualState, torch.Tensor]):
 
     @classmethod
     def from_config(cls, config: 'PretrainedConfig', **kwargs) -> 'StandardResidual':
+        kwargs.setdefault('norm_eps', config.norm_eps)
+        kwargs.setdefault('fuse_norm', config.fuse_norm)
         kwargs.setdefault('fuse_residual', True)
-        return cls(hidden_size=config.hidden_size, norm_eps=config.norm_eps, fuse_norm=config.fuse_norm, **kwargs)
+        return cls(hidden_size=config.hidden_size, **kwargs)
 
     def reset_parameters(self) -> None:
         self.norm.reset_parameters()

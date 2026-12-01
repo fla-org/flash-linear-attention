@@ -29,6 +29,8 @@ from .utils import check_forward, check_generation, create_model_and_config
             (4, 4, 1024, 4, 128, False, None, torch.bfloat16, True),
             (4, 4, 1024, 4, 64,  False, 1,    torch.bfloat16, True),
             (4, 4, 1024, 4, 64,  False, 4,    torch.bfloat16, True),
+            (4, 4, 1024, 4, 64,  True,  None, torch.bfloat16, False),
+            (4, 4, 1024, 4, 64,  False, 1,    torch.bfloat16, False),
             (2, 2, 65,   2, 64,  False, None, torch.float16,  False),
             (3, 2, 129,  2, 64,  False, 4,    torch.bfloat16, False),
         ]

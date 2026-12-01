@@ -89,7 +89,8 @@ class AttentionResidual(BaseResidual[AttentionResidualState, AttentionResidualSt
     @classmethod
     def from_config(cls, config: 'PretrainedConfig', **kwargs) -> 'AttentionResidual':
         kwargs.setdefault('block_size', config.attnres_block_size if config.attnres_block_size is not None else 1)
-        return cls(hidden_size=config.hidden_size, norm_eps=config.norm_eps, **kwargs)
+        kwargs.setdefault('norm_eps', config.norm_eps)
+        return cls(hidden_size=config.hidden_size, **kwargs)
 
     def reset_parameters(self) -> None:
         self.norm.reset_parameters()

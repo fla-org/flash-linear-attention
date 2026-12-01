@@ -106,6 +106,26 @@ def test_decoder_checkpointing(block_size, use_reentrant, make_model, monkeypatc
             torch.testing.assert_close(parameter.grad, ref_parameter.grad, rtol=0, atol=0, msg=name)
 
 
+@pytest.mark.parametrize('checkpointing_args', [
+    pytest.param((), id='omitted'),
+    pytest.param((None,), id='none'),
+    pytest.param(({'use_reentrant': None},), id='use-reentrant-none'),
+])
+def test_gla_checkpointing_defaults_to_non_reentrant(checkpointing_args, make_model):
+    model = make_model(GLAConfig, num_hidden_layers=1, attnres_block_size=4)
+    model.gradient_checkpointing_enable(*checkpointing_args)
+    layer = model.model.layers[0]
+    assert layer.gradient_checkpointing
+    assert layer._gradient_checkpointing_func.keywords['use_reentrant'] is False
+
+
+def test_gla_attnres_rejects_reentrant_checkpointing(make_model):
+    model = make_model(GLAConfig, num_hidden_layers=1, attnres_block_size=4)
+    with pytest.raises(ValueError, match='AttentionResidual requires gradient checkpointing with use_reentrant=False'):
+        model.gradient_checkpointing_enable({'use_reentrant': True})
+    assert not model.is_gradient_checkpointing
+
+
 @pytest.mark.parametrize('config_class', [GLAConfig, models.GSA2Config, KDAConfig, MemoryAttnConfig, TransformerConfig])
 @pytest.mark.parametrize('num_items', [None, 11, torch.tensor(11)])
 @pytest.mark.parametrize('custom_criterion', [None, 'mean', 'sum'])

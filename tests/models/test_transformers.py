@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import json
 import re
 
 import pytest
@@ -17,7 +18,7 @@ from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from fla import models
 from fla.models.gla.modeling_gla import GLAForCausalLM, GLAModel
 from fla.models.modeling_utils import FLAPreTrainedModel
-from fla.modules.residuals import AttentionResidual, BaseResidual
+from fla.modules.residuals import AttentionResidual, BaseResidual, StandardResidual
 from fla.utils import find_spec_cached
 
 CONFIG_CLASSES = [getattr(models, name) for name in models.__all__ if name.endswith('Config')]
@@ -144,6 +145,49 @@ def test_initialization(config_class, block_size, make_model):
             assert bool(expected.count_nonzero()) == (strategy == 'rescale')
         with pytest.raises(ValueError, match='Invalid prenorm_residual_strategy'):
             model._init_weights(module, prenorm_residual_strategy='invalid')
+
+
+@pytest.mark.parametrize(('residual_type', 'overrides'), [
+    pytest.param('standard', {'fuse_norm': False}, id='standard'),
+    pytest.param('attnres', {}, id='attnres'),
+])
+def test_gla_residual_from_config_overrides(residual_type, overrides):
+    config = models.GLAConfig(hidden_size=64, norm_eps=1e-5, fuse_norm=True, residual_type=residual_type)
+    residual = BaseResidual.from_config(config, norm_eps=2e-5, **overrides)
+    assert residual.norm.eps == 2e-5
+    assert isinstance(residual.norm, nn.RMSNorm)
+
+
+@pytest.mark.parametrize(('residual_type', 'attnres_block_size', 'residual_class', 'expected_block_size'), [
+    pytest.param('attnres', None, AttentionResidual, 1, id='full-attnres-default'),
+    pytest.param('standard', 4, StandardResidual, None, id='explicit-standard'),
+])
+def test_gla_residual_selection(residual_type, attnres_block_size, residual_class, expected_block_size, make_model):
+    model = make_model(
+        models.GLAConfig,
+        num_hidden_layers=1,
+        residual_type=residual_type,
+        attnres_block_size=attnres_block_size,
+    ).model
+    layer = model.layers[0]
+    for residual in (layer.attn_residual, layer.mlp_residual, model.output_residual):
+        assert isinstance(residual, residual_class)
+        assert getattr(residual, 'block_size', None) == expected_block_size
+
+
+def test_gla_rejects_unknown_residual_type():
+    config = models.GLAConfig(hidden_size=64, num_hidden_layers=0, vocab_size=64, residual_type='attnress')
+    with pytest.raises(ValueError, match='Unknown residual type: attnress'):
+        AutoModelForCausalLM.from_config(config)
+
+
+@pytest.mark.parametrize(('attnres_block_size', 'residual_type'), [(None, 'standard'), (4, 'attnres')])
+def test_gla_loads_legacy_residual_config(attnres_block_size, residual_type, tmp_path):
+    (tmp_path / 'config.json').write_text(json.dumps({'model_type': 'gla', 'attnres_block_size': attnres_block_size}))
+    config = AutoConfig.from_pretrained(tmp_path, local_files_only=True)
+    assert isinstance(config, models.GLAConfig)
+    assert config.residual_type == residual_type
+    assert config.attnres_block_size == attnres_block_size
 
 
 @pytest.mark.parametrize(('model_class', 'block_size', 'fuse_norm', 'save_original_format'), [
