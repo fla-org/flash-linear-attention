@@ -658,32 +658,33 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
-    o_a = i_i * BC + o_i
+    o_Ai = i_i * BC + o_i
     m_c = o_c < T
-    m_a = o_a < BT
+    m_Ai = o_Ai < BT
     m_ck = m_c[:, None] & m_k[None, :]
+    i_te = min(i_ti + BC, T) - 1
 
     # run the future-block dkt loop first while only b_dkt is live to cut peak register pressure
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
     NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
-        b_gn = tl.load(g + (min(i_ti + BC, T) - 1) * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
             m_j = o_j < T
             m_jk = m_j[:, None] & m_k[None, :]
-            m_dAj = m_j[:, None] & m_a[None, :]
+            m_dAj = m_j[:, None] & m_Ai[None, :]
 
             b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_jk, other=0.0).to(tl.float32)
-            b_gkn = tl.where(m_j[:, None], exp2(b_gk - b_gn), 0.0)
+            b_gkn = tl.where(m_j[:, None], exp2(b_gk - b_gn_end), 0.0)
             b_q = tl.load(q + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
             # load row-contiguous tiles and transpose in registers to keep dA loads coalesced
-            b_dAqk = tl.trans(tl.load(dAqk + o_j[:, None] * (HV * BT) + o_a[None, :], mask=m_dAj, other=0.0))
+            b_dAqk = tl.trans(tl.load(dAqk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAqk, b_q * b_gkn, b_dkt)
 
             b_b = tl.load(beta + o_j * HV, mask=m_j, other=0.0)
             b_kb = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_b[:, None]
-            b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_a[None, :], mask=m_dAj, other=0.0))
+            b_dAkk = tl.trans(tl.load(dAkk + o_j[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAj, other=0.0))
             b_dkt = tl.dot(b_dAkk, b_kb * b_gkn, b_dkt)
 
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
@@ -692,21 +693,21 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     if i_i > 0:
         for i_j in range(0, i_i):
             o_j = i_t * BT + i_j * BC + o_i
-            o_aj = i_j * BC + o_i
-            m_dAf = m_c[:, None] & (o_aj[None, :] < BT)
+            o_Aj = i_j * BC + o_i
+            m_dAf = m_c[:, None] & (o_Aj[None, :] < BT)
 
             # prior sub-chunks (i_j < i_i) are strictly within T since i_ti < T
             b_k = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
             b_gk = tl.load(g + o_j[:, None] * (HV * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
             b_kg = b_k * exp2(b_gn - b_gk)
-            b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_aj[None, :], mask=m_dAf, other=0.0)
-            b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_aj[None, :], mask=m_dAf, other=0.0)
+            b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
+            b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Aj[None, :], mask=m_dAf, other=0.0)
             b_dq = tl.dot(b_dAqk, b_kg, b_dq)
             b_dk = tl.dot(b_dAkk, b_kg, b_dk)
 
     b_g = tl.load(g + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0).to(tl.float32)
     if i_i < NC - 1:
-        b_gn_end = tl.load(g + (min(i_ti + BC, T) - 1) * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        b_gn_end = tl.load(g + i_te * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_dkt *= exp2(b_gn_end - b_g)
     if i_i > 0:
         b_gqn = exp2(b_g - b_gn)
@@ -719,46 +720,53 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
 
     # match the forward anchor so shared query/key diagonal gate factors cancel
     b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
-    m_dAf = m_c[:, None] & m_a[None, :]
-    b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_a[None, :], mask=m_dAf, other=0.0).to(tl.float32)
-    b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_a[None, :], mask=m_dAf, other=0.0).to(tl.float32)
+    m_dAf = m_c[:, None] & m_Ai[None, :]
+    b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
+    b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
 
     m_i = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
     b_dAkk = tl.where(m_i, b_dAkk, 0.0)
     b_g_diag = tl.where(m_c[:, None], b_g - b_gn, 0.0)
-    b_gq = tl.where(m_c[:, None], exp2(b_g_diag), 0.0)
-    b_gk = tl.where(m_c[:, None], exp2(-b_g_diag), 0.0)
+    b_gq_diag = tl.where(m_c[:, None], exp2(b_g_diag), 0.0)
+    b_gk_diag = tl.where(m_c[:, None], exp2(-b_g_diag), 0.0)
 
-    b_k_exp = b_k * b_gk
-    b_dq += tl.dot(b_dAqk, b_k_exp, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq
-    b_dk += tl.dot(b_dAkk, b_k_exp, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq
+    b_kg = b_k * b_gk_diag
+    b_dq += tl.dot(b_dAqk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
+    b_dk += tl.dot(b_dAkk, b_kg, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
 
     # finish and store dq before diagonal dkt dots to keep b_dq out of the peak live set
+    p_dq = dq + o_c[:, None] * (HV * K) + o_k[None, :]
+    p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
+    p_db = db + o_c * HV
+
     b_dg = b_q * b_dq
-    b_dq += tl.load(dq + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0)
-    tl.store(dq2 + o_c[:, None] * (HV * K) + o_k[None, :], b_dq.to(dq2.dtype.element_ty), mask=m_ck)
+    b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
+    tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
 
     b_db = tl.sum(b_dk * b_k, axis=1)
-    tl.store(db + o_c * HV, b_db.to(db.dtype.element_ty), mask=m_c)
+    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
     b_dk *= b_b[:, None]
 
-    b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq, input_precision=SAFE_GATE_DOT_PRECISION)
+    b_dkt_diag = tl.dot(tl.trans(b_dAqk), b_q * b_gq_diag, input_precision=SAFE_GATE_DOT_PRECISION)
     b_dkt_diag = tl.dot(
         tl.trans(b_dAkk),
-        b_k * b_b[:, None] * b_gq,
+        b_k * b_b[:, None] * b_gq_diag,
         acc=b_dkt_diag,
         input_precision=SAFE_GATE_DOT_PRECISION,
     )
-    b_dkt += b_dkt_diag * b_gk
+    b_dkt += b_dkt_diag * b_gk_diag
 
+    p_dk = dk + o_c[:, None] * (HV * K) + o_k[None, :]
+    p_dk2 = dk2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
+
     b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
-    b_dk += tl.load(dk + o_c[:, None] * (HV * K) + o_k[None, :], mask=m_ck, other=0.0)
+    b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
     b_dk += b_dkt
 
-    tl.store(dk2 + o_c[:, None] * (HV * K) + o_k[None, :], b_dk.to(dk2.dtype.element_ty), mask=m_ck)
-    tl.store(p_dg, b_dg.to(dg.dtype.element_ty), mask=m_ck)
+    tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
+    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
 
 
 @dispatch
