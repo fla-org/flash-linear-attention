@@ -20,9 +20,9 @@ Issue #1611 的报告已经包含更强的 `2+2`、`2+3`、后续单 token decod
 
 当前计划阶段：
 
-- `plans/prs/mom-short-continuation-cache/README.md`
-- `plans/prs/mom-short-continuation-cache/evidence/repro.py`
-- `plans/prs/mom-short-continuation-cache/evidence/repro.log`
+- `plans/experiments/mom-short-continuation-cache/README.md`
+- `plans/experiments/mom-short-continuation-cache/evidence/repro.py`
+- `plans/experiments/mom-short-continuation-cache/evidence/repro.log`
 
 若 issue 修复需要补测试，候选文件是：
 

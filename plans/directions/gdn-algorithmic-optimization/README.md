@@ -4,7 +4,7 @@
 
 ## Context
 
-`chunk_bwd_dqkwg` 的分块调参实验已归档为 killed：A800 上 `V=256` 稳态收益 3.2–4.3%，但首次 autotune 多 1.06 秒，且结论依赖 Ampere 的 shared-memory 预算。[调参实验](../gdn-bwd-dqkwg-tiling-a800/README.md)
+`chunk_bwd_dqkwg` 的分块调参实验已归档为 killed：A800 上 `V=256` 稳态收益 3.2–4.3%，但首次 autotune 多 1.06 秒，且结论依赖 Ampere 的 shared-memory 预算。[调参实验](../../experiments/gdn-wy-vtile-a800/README.md)
 
 本计划换一个方向：找数学上等价、不依赖具体架构的改动。先总结社区已合并的算法类性能 PR 的做法，再把同样的手法逐条对照 GDN chunk 前反向，挑出一个约 100 行的候选。分支 `perf/gdn-backward-vtile-autotune`，基于 `main@399504c6`，后续按最终候选改名。
 
@@ -22,7 +22,7 @@
 
 ## GDN `fwdbwd` 的时间分布
 
-来自已有 A800 trace，BF16，`B=2,T=8192,H=HV=16,K=128,V=256`，一次前向加反向共 6.08 ms。[trace 日志](../gdn-wy-vtile-a800/trace.log)，原始文件 `profile/gdn-wy-vtile/v256.json`。
+来自已有 A800 trace，BF16，`B=2,T=8192,H=HV=16,K=128,V=256`，一次前向加反向共 6.08 ms。[trace 日志](../../experiments/gdn-wy-vtile-a800/trace.log)，原始文件 `profile/gdn-wy-vtile/v256.json`。
 
 | kernel | 占比 | 调用次数 | 说明 |
 | --- | ---: | ---: | --- |
@@ -73,8 +73,8 @@ D、E、F 不做，原因记录在上表。
 
 - `disable_recompute` 的接口和保存逻辑：`fla/ops/precond_kda/chunk.py`、`fla/ops/kda/`
 - #1048 的 `ds` 复用结构：`fla/ops/common/backends/triton_ascend/chunk_o.py`
-- 配对计时脚本：`plans/prs/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py`
-- trace 采集：`plans/prs/gdn-wy-vtile-a800/bench.py`
+- 配对计时脚本：`plans/experiments/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py`
+- trace 采集：`plans/experiments/gdn-wy-vtile-a800/bench.py`
 - 参考实现：`tests/ops/test_gdn_kernels.py::chunk_bwd_dqkwg_ref`，公开入口测试 `tests/ops/test_gdn.py`
 
 ## Steps

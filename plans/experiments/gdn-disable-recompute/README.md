@@ -4,7 +4,7 @@
 
 ## Context
 
-[算法优化研讨](../gdn-algorithmic-optimization/README.md)筛出的主要候选。`chunk_gated_delta_rule_bwd` 开头会重算两样前向已经算过的东西：`recompute_w_u_fwd` 得到 `w/u`，`chunk_gated_delta_rule_fwd_h` 得到 `h/v_new`。把前向结果存进 `save_for_backward`，反向就可以跳过这两个 kernel。
+[算法优化研讨](../../directions/gdn-algorithmic-optimization/README.md)筛出的主要候选。`chunk_gated_delta_rule_bwd` 开头会重算两样前向已经算过的东西：`recompute_w_u_fwd` 得到 `w/u`，`chunk_gated_delta_rule_fwd_h` 得到 `h/v_new`。把前向结果存进 `save_for_backward`，反向就可以跳过这两个 kernel。
 
 ## 是否值得做：纸面判断
 
@@ -12,7 +12,7 @@
 
 | 依据 | 数据 | 来源 |
 | --- | --- | --- |
-| 可省时间上限，`V=256` | (545/2 + 1080/2) / 6076 µs = **13.4%** | [A800 trace](../gdn-wy-vtile-a800/trace.log) |
+| 可省时间上限，`V=256` | (545/2 + 1080/2) / 6076 µs = **13.4%** | [A800 trace](../../experiments/gdn-wy-vtile-a800/trace.log) |
 | 可省时间上限，`V=128` | (364/2 + 709/2) / 4105 µs = **13.1%** | 同上 |
 | 仓库先例 | KDA、precond KDA、GDN2、Triadic GDN、DPLR、RWKV7 的 chunk 入口都有同名公开参数 `disable_recompute`，默认 `False` | `grep -rl disable_recompute fla/ops` |
 | 既有测试写法 | `tests/ops/test_gdn2.py::test_chunk_varlen`、`tests/ops/test_kda.py` 把 `disable_recompute` 作为参数化维度 | 同上 |
@@ -105,7 +105,7 @@ A800-SXM4-80GB，`6511ea3e`，PyTorch 2.10.0+cu130，seed 42。仍通过实验�
 - registry 基准五个形状为 0.99–1.00x。`B=8,T=1024,H=8,D=64` 的 `fwdbwd` 读数为 0.97x，四轮交错复测 base 中位数 1.753–1.813 ms，候选 1.773–1.809 ms，区间重叠，但候选在四轮中有三轮更高。
 - 未跑：cp4、cp8，依赖扫描列出的其余测试文件，SM90 及以上设备。
 
-PR 描述见 [pr.md](pr.md)。
+[PR 草稿](../../prs/gdn-disable-recompute/pr.md)。
 
 
 ## Approach
@@ -147,8 +147,8 @@ PR 描述见 [pr.md](pr.md)。
 
 - 接口、保存逻辑和文档措辞：`fla/ops/kda/chunk.py`（`save_for_backward` 段）、`fla/ops/kda/chunk_bwd.py`（`if disable_recompute is False:` 段）
 - 测试参数化写法：`tests/ops/test_gdn2.py::test_chunk_varlen`
-- 配对计时的 `timed/compare`：`plans/prs/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py`
-- trace 采集：`plans/prs/gdn-wy-vtile-a800/bench.py`
+- 配对计时的 `timed/compare`：`plans/experiments/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py`
+- trace 采集：`plans/experiments/gdn-wy-vtile-a800/bench.py`
 - 标准负载：`benchmarks/ops/registry.py` 的 `chunk_gdn`
 
 ## Steps

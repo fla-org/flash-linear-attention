@@ -33,9 +33,9 @@ None. Public APIs, cache structures, checkpoint compatibility, routing behavior,
 
 ## Checklist
 
-- [x] I have read [CONTRIBUTING.md](../CONTRIBUTING.md) and follow its conventions (code style, docstrings, commit prefixes).
-- [x] I have read [AGENTS.md](../AGENTS.md) and, where my change matches its scope, the relevant skill under [.agents/skills](../.agents/skills).
+- [x] I have read [CONTRIBUTING.md](https://github.com/fla-org/flash-linear-attention/blob/main/CONTRIBUTING.md) and follow its conventions (code style, docstrings, commit prefixes).
+- [x] I have read [AGENTS.md](https://github.com/fla-org/flash-linear-attention/blob/main/AGENTS.md) and, where my change matches its scope, the relevant skill under [.agents/skills](https://github.com/fla-org/flash-linear-attention/tree/main/.agents/skills).
 - [x] Dependent tests pass locally or in CI, and new behavior is covered by tests where applicable (tick as N/A for changes with no testable code, e.g. docs-only).
-- [ ] Kernel changes include same-hardware before/after benchmark numbers, dense + varlen where applicable (not applicable because this PR changes a layer cache guard and tests, not a kernel).
+- [x] Kernel changes include same-hardware before/after benchmark numbers, dense + varlen where applicable (N/A: this PR changes a layer cache guard and tests, not a kernel).
 - [ ] This PR is minor/cosmetic-only (typo, formatting, style-only tweaks) — tick only if it is, and justify below.
 - [ ] I understand this PR exceeds 500 changed lines and have explained its single purpose and why it should stay together below.

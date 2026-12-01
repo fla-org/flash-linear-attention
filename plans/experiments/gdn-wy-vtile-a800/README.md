@@ -15,7 +15,7 @@
 
 正确性门槛为 `FLA_CI_ENV=0 python -m pytest -q tests/ops/test_gdn_kernels.py -k recompute_w_u_fwd`，8 passed。seed 42 的两个主负载、三个 tile 的 `w/u` 均通过原有 0.005 容差。第 4 步以更快候选为前提，本轮在微基准结束后归档。目标负载 trace 中累计耗时最高的是 `chunk_bwd_kernel_dqkwg`，约 1.23 ms，占 20.2%。
 
-从仓库根目录分别执行 `bash plans/prs/gdn-wy-vtile-a800/run.sh baseline`、`trace`、`tiles` 三个模式。原始 trace 在 `profile/gdn-wy-vtile/v{128,256}.json`。[基线](baseline.log) · [稳态计时与 trace 摘要](trace.log) · [逐轮结果与 autotune 配置](tiles.log) · [测试输出](tests.log)
+从仓库根目录分别执行 `bash plans/experiments/gdn-wy-vtile-a800/run.sh baseline`、`trace`、`tiles` 三个模式。原始 trace 在 `profile/gdn-wy-vtile/v{128,256}.json`。[基线](baseline.log) · [稳态计时与 trace 摘要](trace.log) · [逐轮结果与 autotune 配置](tiles.log) · [测试输出](tests.log)
 
 ## 实验问题
 

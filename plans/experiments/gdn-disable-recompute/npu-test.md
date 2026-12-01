@@ -176,8 +176,8 @@ run('dense-V256', 2, 8192, 16, 16, 128, 256, bf)
 每次测试前先用 `evidence/wait-npu.sh` 取空闲卡，再通过 `ASCEND_RT_VISIBLE_DEVICES` 绑定。不设这个变量时默认用 NPU 0，而 NPU 0 可能被别人占用。
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=$(plans/prs/gdn-disable-recompute/evidence/wait-npu.sh)     # 1 张
-export ASCEND_RT_VISIBLE_DEVICES=$(plans/prs/gdn-disable-recompute/evidence/wait-npu.sh 2)   # CP 两卡
+export ASCEND_RT_VISIBLE_DEVICES=$(plans/experiments/gdn-disable-recompute/evidence/wait-npu.sh)     # 1 张
+export ASCEND_RT_VISIBLE_DEVICES=$(plans/experiments/gdn-disable-recompute/evidence/wait-npu.sh 2)   # CP 两卡
 ```
 
 空闲的判定是该卡没有进程且 AICore 利用率不高于 5%。HBM 占用不作为条件，910B3 空闲时也有约 3.4 GB 读数。空闲卡不够时脚本每 10 分钟重查一次，设 `ONCE=1` 则直接失败。

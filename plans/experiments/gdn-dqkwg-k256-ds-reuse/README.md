@@ -56,7 +56,7 @@ b_ds = do @ vᵀ
 
 ## Precheck
 
-在实验目录写一个 launch-level 脚本，复用 `plans/prs/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py` 的 CUDA event 配对和 kernel launch capture，不修改生产模块。
+在实验目录写一个 launch-level 脚本，复用 `plans/experiments/gdn-bwd-dqkwg-tiling-a800/evidence/paired-shapes.py` 的 CUDA event 配对和 kernel launch capture，不修改生产模块。
 
 脚本记录：
 
@@ -108,7 +108,7 @@ b_ds = do @ vᵀ
 预检命令从仓库根目录运行：
 
 ```bash
-FLA_CI_ENV=0 .venv/bin/python plans/prs/gdn-dqkwg-k256/evidence/precheck.py
+FLA_CI_ENV=0 .venv/bin/python evidence/precheck.py
 ```
 
 晋级后的最小检查：

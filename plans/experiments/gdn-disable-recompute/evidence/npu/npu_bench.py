@@ -3,6 +3,7 @@ import statistics
 import time
 
 import torch
+
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import device
 
@@ -62,7 +63,7 @@ def run(name, B, T, H, HV, K, V, dtype, cu=None, layers=(1, 4)):
     for label, other in (('saved_vs_recompute', grads[True]), ('recompute_twice', again)):
         equal = [torch.equal(a, b) for a, b in zip(grads[False], other)]
         err = [((a.float() - b.float()).norm() / a.float().norm()).item() for a, b in zip(grads[False], other)]
-        print(label, name, equal, ['%.2e' % e for e in err], flush=True)
+        print(label, name, equal, [f"{e:.2e}" for e in err], flush=True)
 
     for _ in range(16):
         step(False)

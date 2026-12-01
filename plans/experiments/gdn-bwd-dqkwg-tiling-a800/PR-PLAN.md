@@ -32,9 +32,9 @@ Focused coverage, only where current cases do not exercise the new selection bou
 
 Validation-only files in the experiment directory:
 
-- `plans/prs/gdn-bwd-dqkwg-tiling-a800/evidence/`
+- `experiments/gdn-bwd-dqkwg-tiling-a800/evidence/`
   - Keep benchmark scripts and raw logs untracked.
-- `plans/prs/gdn-bwd-dqkwg-tiling-a800/README.md`
+- `experiments/gdn-bwd-dqkwg-tiling-a800/README.md`
   - Record final scope, measured timings, selected configs, and platform limits.
 
 Do not modify `fla/ops/common/backends/triton_ascend/chunk_o.py`, TileLang backends, or public API definitions in this PR.
