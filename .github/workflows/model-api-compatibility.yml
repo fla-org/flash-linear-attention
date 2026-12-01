@@ -3,10 +3,13 @@ name: Model API compatibility
 on:
   pull_request:
     paths:
-      - 'fla/models/**'
-      - 'fla/layers/**'
-      - 'tests/models/**'
+      - 'fla/**'
+      - 'setup.py'
       - 'pyproject.toml'
+      - 'scripts/build_packages.py'
+      - 'scripts/smoke_test_split_packages.py'
+      - 'tests/models/**'
+      - 'tests/test_split_package_release.py'
       - '.github/workflows/model-api-compatibility.yml'
   workflow_dispatch:
 

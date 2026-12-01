@@ -294,10 +294,13 @@ def test_full_import(split_wheels, make_venv, run_venv):
         from fla.modules.l2norm import l2norm_fwd
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ImportWarning)
+            import fla.ops
             from fla.ops.deltaformer import deltaformer_attn, naive_deltaformer_attn, parallel
         from fla.ops.utils import pad_input, unpad_input
 
         assert not fla.__all__
+        assert fla.ops.__all__
+        assert all(callable(getattr(fla.ops, name)) for name in fla.ops.__all__)
         core_symbols = (
             RMSNorm,
             ShortConvolution,
@@ -312,6 +315,23 @@ def test_full_import(split_wheels, make_venv, run_venv):
         assert parallel.flash_attn_func is None
         assert parallel.flash_attn_varlen_func is None
         assert isinstance(BitLinear(4, 4).norm, RMSNorm)
+        """,
+        isolated=True,
+    )
+    run_venv(
+        python,
+        f"""
+        import sys
+        import warnings
+
+        sys.path[:0] = {site_packages}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ImportWarning)
+            import fla.ops
+        from fla.modules.l2norm import l2norm_fwd
+
+        assert callable(l2norm_fwd)
+        assert all(callable(getattr(fla.ops, name)) for name in fla.ops.__all__)
         """,
         isolated=True,
     )
