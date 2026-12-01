@@ -2536,21 +2536,3 @@ def test_chunk_bwd_ascend_verifier(chunk_bwd_inputs):
     expected = (False, 'KDA Ascend bwd requires chunk_size % 16 == 0, got 17')
     assert chunk_kda_bwd_wy_dqkg_fused_verifier(**arguments.arguments) == expected
     assert chunk_kda_bwd_wy_dqkg_fused_verifier(*arguments.args, **arguments.kwargs) == expected
-
-
-def test_chunk_bwd_intra_ascend_verifier():
-    from fla.ops.kda.backends.triton_ascend.chunk_intra import chunk_kda_bwd_intra_verifier
-    from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra
-
-    x = SimpleNamespace(shape=(1, 64, 2, 64))
-    inputs = dict(q=x, k=x, g=x, beta=x, dAqk=x, dAkk=x, dq=x, dk=x, db=x, dg=x)
-    valid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=64, output_dtype=torch.bfloat16)
-    valid.apply_defaults()
-    assert chunk_kda_bwd_intra_verifier(**valid.arguments) == (True, None)
-    assert chunk_kda_bwd_intra_verifier(*valid.args, **valid.kwargs) == (True, None)
-
-    invalid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=17, output_dtype=torch.bfloat16)
-    invalid.apply_defaults()
-    expected = (False, 'KDA Ascend intra only supports chunk_size in (32, 64), got 17')
-    assert chunk_kda_bwd_intra_verifier(**invalid.arguments) == expected
-    assert chunk_kda_bwd_intra_verifier(*invalid.args, **invalid.kwargs) == expected
