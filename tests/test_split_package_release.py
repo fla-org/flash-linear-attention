@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import ast
 import os
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import parse as parse_version
 
-from scripts.build_packages import build_split_packages
+from scripts.build_packages import build_split_packages, categorize_dependencies
 from scripts.smoke_test_split_packages import find_wheel, read_wheel_metadata, venv_python
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,15 +141,46 @@ def test_split_wheels_match_release_contract(tmp_path: Path) -> None:
     assert read_wheel_metadata(ext_wheel)["Version"] == version
     core_requires = _requires_by_name(core_wheel)
     ext_requires = _requires_by_name(ext_wheel)
-    assert _base_requirement_names(core_wheel) == {'einops'}
+    assert _base_requirement_names(core_wheel) == {'einops', 'packaging'}
     assert str(core_requires['torch'].specifier) == '>=2.7.0'
     assert core_requires['torch'].marker is not None
     assert str(core_requires['triton'].specifier) == '>=3.3'
     assert core_requires['triton'].marker is not None
     assert str(core_requires['einops'].specifier) == ''
+    assert str(core_requires['packaging'].specifier) == ''
     assert _base_requirement_names(ext_wheel) == {'fla-core', 'transformers'}
     assert str(ext_requires['fla-core'].specifier) == f'=={version}'
     assert str(ext_requires['transformers'].specifier) == '<6,>=5.6.2'
+
+
+def test_core_wheel_declares_core_runtime_imports(tmp_path: Path) -> None:
+    core_deps, ext_deps = categorize_dependencies(['transformers>=5.6.2,<6', 'einops', 'packaging>=21.0'])
+    assert core_deps == ['einops', 'packaging>=21.0']
+    assert ext_deps == ['transformers>=5.6.2,<6']
+
+    core_wheel, _, _ = _build_split_wheels(tmp_path)
+    declared = _base_requirement_names(core_wheel) | {'torch', 'triton'}
+    core_runtime_files = [
+        ROOT / 'fla/__init__.py',
+        ROOT / 'fla/backends.py',
+        *sorted((ROOT / 'fla/utils').rglob('*.py')),
+    ]
+
+    missing: dict[str, list[str]] = {}
+    for path in core_runtime_files:
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        for node in tree.body:
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name.split('.', maxsplit=1)[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules = [node.module.split('.', maxsplit=1)[0]]
+            for module in modules:
+                if module in sys.stdlib_module_names or module == 'fla' or module in declared:
+                    continue
+                missing.setdefault(module, []).append(f'{path.relative_to(ROOT)}:{node.lineno}')
+
+    assert not missing, f'Unconditional fla-core runtime imports missing from fla-core dependencies: {missing}'
 
 
 def test_core_then_extension_install_sequence_without_runtime_deps(tmp_path: Path) -> None:

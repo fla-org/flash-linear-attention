@@ -53,7 +53,7 @@ def python_env() -> dict[str, str]:
     return env
 
 
-def assert_core_only_import(python: Path, version: str) -> None:
+def assert_core_only_import(python: Path, version: str, *, with_deps: bool = False) -> None:
     code = textwrap.dedent(
         f"""
         import importlib.util
@@ -74,6 +74,16 @@ def assert_core_only_import(python: Path, version: str) -> None:
         assert "fla.models" not in sys.modules
         """
     )
+    if with_deps:
+        code += textwrap.dedent(
+            """
+            import einops
+            import packaging.version
+
+            assert hasattr(einops, "rearrange")
+            assert packaging.version.parse("3.5.0") > packaging.version.parse("3.4.0")
+            """
+        )
     run([str(python), "-c", code], cwd=tempfile.gettempdir(), env=python_env())
 
 
@@ -164,7 +174,7 @@ def main() -> int:
         python = venv_python(venv_dir)
 
         install_wheel(python, core_wheel, with_deps=args.with_deps)
-        assert_core_only_import(python, version)
+        assert_core_only_import(python, version, with_deps=args.with_deps)
 
         install_wheel(python, ext_wheel, with_deps=args.with_deps)
         assert_split_namespace_installed(python)
