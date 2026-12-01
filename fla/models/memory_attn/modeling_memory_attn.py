@@ -229,30 +229,25 @@ class MemoryAttnPreTrainedModel(FLAPreTrainedModel):
         new_num_tokens: int | None = None,
         pad_to_multiple_of: int | None = None,
         mean_resizing: bool = True,
-        **kwargs,
     ) -> nn.Embedding:
-        model_embeds = super().resize_token_embeddings(
+        embeddings = super().resize_token_embeddings(
             new_num_tokens=new_num_tokens,
             pad_to_multiple_of=pad_to_multiple_of,
             mean_resizing=mean_resizing,
-            **kwargs,
         )
         if new_num_tokens is None and pad_to_multiple_of is None:
-            return model_embeds
+            return embeddings
 
-        vocab_size = self.config.get_text_config().vocab_size
-        decoder = self.model if hasattr(self, 'model') else self
-        decoder.vocab_size = vocab_size
-        for layer in decoder.layers:
-            old_m_proj = layer.attn.m_proj
-            requires_grad = old_m_proj.weight.requires_grad
+        self.base_model.vocab_size = self.vocab_size
+        for layer in self.base_model.layers:
+            requires_grad = layer.attn.m_proj.weight.requires_grad
             layer.attn.m_proj = self._get_resized_embeddings(
-                old_m_proj,
-                new_num_tokens=vocab_size,
+                old_embeddings=layer.attn.m_proj,
+                new_num_tokens=self.vocab_size,
                 mean_resizing=mean_resizing,
             )
-            layer.attn.m_proj.weight.requires_grad_(requires_grad)
-        return model_embeds
+            layer.attn.m_proj.requires_grad_(requires_grad)
+        return embeddings
 
 
 class MemoryAttnModel(MemoryAttnPreTrainedModel):
