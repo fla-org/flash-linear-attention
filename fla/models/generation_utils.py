@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,6 +16,10 @@ from transformers.utils.deprecation import deprecate_kwarg
 
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
+
+GENERATION_CACHE_KEY = (
+    "cache" if "cache" in inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters else "past_key_values"
+)
 
 
 class FLAGenerationMixin(GenerationMixin):
@@ -43,16 +48,23 @@ class FLAGenerationMixin(GenerationMixin):
             next_sequence_length = len(cache_position)
         if logits_to_keep is not None:
             kwargs["logits_to_keep"] = logits_to_keep
-        return super().prepare_inputs_for_generation(
+        cache = kwargs.pop("cache", None)
+        if cache is not None:
+            past_key_values = cache
+        model_inputs = super().prepare_inputs_for_generation(
             input_ids=input_ids,
             next_sequence_length=next_sequence_length,
-            past_key_values=past_key_values,
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
             is_first_iteration=is_first_iteration,
             use_cache=use_cache,
+            **{GENERATION_CACHE_KEY: past_key_values},
             **kwargs,
         )
+        # normalize transformers' `cache` key back to `past_key_values` for FLA forwards
+        if "cache" in model_inputs:
+            model_inputs["past_key_values"] = model_inputs.pop("cache")
+        return model_inputs
 
 
 class FLAUnsupportedCacheGenerationMixin(FLAGenerationMixin):

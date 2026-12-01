@@ -5,20 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""TileLang implementation of chunk_kda_bwd_wy_dqkg_fused.
-
-Ported from the Triton kernel in fla/ops/kda/chunk_bwd.py.
-Key structural differences from the common chunk_bwd_dqkwg kernel:
-  - K-loop is INTERNAL (no NK grid dimension): grid is (NT, B*H) or (NT, H) for varlen
-  - Gate g is 2D: (B, T, H, K), not (B, T, H)
-  - Extra inputs: v_new, beta, A (attention matrix)
-  - Extra outputs: dv2, db, dA
-  - dgk is per-K accumulator (BK,), not scalar
-  - dA post-processing: causal mask -> dA@A -> A@(dA@A) -> negate
-  - exp2 is always used (no exp/exp2 option)
-"""
-
-
 import tilelang
 import tilelang.language as T
 import torch
@@ -32,409 +18,302 @@ from fla.utils import check_shared_mem
     tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
     tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
 })
-def _build_kda_bwd_kernel(
-    B, H, K, V, BT, BK, BV,
-    hD1, hD2,
-    dtype_str,
-    STATE_V_FIRST, IS_VARLEN=False,
-    num_warps=4,
+def chunk_kda_bwd_wy_dqkg_fused_kernel(
+    B: int,
+    H: int,
+    K: int,
+    V: int,
+    BT: int,
+    BK: int,
+    BV: int,
+    dtype: torch.dtype,
+    scale: float,
+    STATE_V_FIRST: bool,
+    IS_VARLEN: bool = False,
+    num_warps: int = 4,
 ):
-    dtype_map = {'float16': T.float16, 'bfloat16': T.bfloat16, 'float32': T.float32}
-    dtype = dtype_map[dtype_str]
+    accum_dtype = T.float32
     NK = tilelang.cdiv(K, BK)
     NV = tilelang.cdiv(V, BV)
-    threads = num_warps * 32
-    tile_hD1, tile_hD2 = (BV, BK) if STATE_V_FIRST else (BK, BV)
+    H1, H2 = (V, K) if STATE_V_FIRST else (K, V)
+    BH1, BH2 = (BV, BK) if STATE_V_FIRST else (BK, BV)
+    CACHE_DVB = (NV * BV <= 128) and (dtype != torch.float32)
+    dtype = getattr(T, str(dtype).removeprefix('torch.'))
 
-    # Rebind to underscore-prefixed locals for closure capture
-    _B, _H, _K, _V = B, H, K, V
-    _BT, _BK, _BV, _NK, _NV = BT, BK, BV, NK, NV
-    _hD1, _hD2, _thD1, _thD2 = hD1, hD2, tile_hD1, tile_hD2
-    _dtype = dtype
-    _threads = threads
-    _TS = STATE_V_FIRST
-    _VAR = IS_VARLEN
+    seq_len = T.dynamic("seq_len")
+    total_h = T.dynamic("total_h")
+    num_chunks = T.dynamic("num_chunks") if IS_VARLEN else 0
+    num_offsets = T.dynamic("num_offsets") if IS_VARLEN else 0
 
-    T_d, NT_d, total_h_d, N_seqs_d = T.dynamic("T, NT, total_h, N_seqs")
-
-    qk_s = (_B, T_d, _H, _K)
-    v_s = (_B, T_d, _H, _V)
-    g_s = (_B, T_d, _H, _K)       # 2D gate: per-K dimension
-    beta_s = (_B, T_d, _H)
-    A_s = (_B, T_d, _H, _BT)      # attention matrix: (B, T, H, BT)
-    h_s = (total_h_d, _hD1, _hD2)
-    db_s = (_B, T_d, _H)
-    dA_s = (_B, T_d, _H, _BT)
-
-    @T.macro
-    def kernel_body(q, k, v, v_new, g, beta, A, h, do, dh, dq, dk, dv, dv2, dg, db, dA, scale,
-                    i_b, i_h, t_s, T_seq, i_t_local, h_idx):
-        # ========== 1. Load beta and A for this chunk ==========
-        s_beta = T.alloc_shared((_BT,), T.float32)
-        T.copy(beta[i_b, t_s:t_s + _BT, i_h], s_beta, disable_tma=True)
-        # Zero OOB positions for varlen safety
-        for _i in T.Parallel(_BT):
-            if (i_t_local * _BT + _i) >= T_seq:
-                s_beta[_i] = 0.0
-
-        # A in Triton is loaded transposed: b_A[bt, t] = A[i_b, t_s+t, i_h, bt]
-        # Load, transpose, and zero OOB rows/cols for varlen safety
-        s_A = T.alloc_shared((_BT, _BT), _dtype)
-        T.copy(A[i_b, t_s:t_s + _BT, i_h, 0:_BT], s_A)
-        f_A_tmp = T.alloc_fragment((_BT, _BT), _dtype)
-        for _i, _j in T.Parallel(_BT, _BT):
-            valid = ((i_t_local * _BT + _i) < T_seq) & ((i_t_local * _BT + _j) < T_seq)
-            f_A_tmp[_i, _j] = T.if_then_else(valid, s_A[_j, _i], T.cast(0, _dtype))
-        T.copy(f_A_tmp, s_A)
-
-        # ========== 2. Init dA, db accumulators ==========
-        b_dA = T.alloc_fragment((_BT, _BT), T.float32)
-        T.clear(b_dA)
-        b_db = T.alloc_fragment((_BT,), T.float32)
-        T.clear(b_db)
-
-        # ========== 3. Pre-K V-loop (dA_v contribution, dv2, db_v) ==========
-        # These computations are K-independent: dA += dv@v^T, dv2 = A@dv*beta, db += sum((A@dv)*v)
-        s_dv_pre = T.alloc_shared((_BT, _BV), _dtype)
-        s_v_orig = T.alloc_shared((_BT, _BV), _dtype)
-        b_dvb = T.alloc_fragment((_BT, _BV), T.float32)
-        s_dv2 = T.alloc_shared((_BT, _BV), _dtype)
-        f_dvv = T.alloc_fragment((_BT, _BV), T.float32)
-        f_dvv_row = T.alloc_fragment((_BT,), T.float32)
-
-        for i_v in T.serial(_NV):
-            v_off = i_v * _BV
-
-            T.copy(dv[i_b, t_s:t_s + _BT, i_h, v_off:v_off + _BV], s_dv_pre)
-            T.copy(v[i_b, t_s:t_s + _BT, i_h, v_off:v_off + _BV], s_v_orig)
-
-            # b_dA += dv @ v^T (BT, BT)
-            T.gemm(s_dv_pre, s_v_orig, b_dA, transpose_B=True)
-
-            # b_dvb = A @ dv (BT, BV)
-            T.clear(b_dvb)
-            T.gemm(s_A, s_dv_pre, b_dvb)
-
-            # Store dv2 = dvb * beta[:, None]
-            for _i, _j in T.Parallel(_BT, _BV):
-                s_dv2[_i, _j] = T.cast(b_dvb[_i, _j] * s_beta[_i], _dtype)
-            for _i, _j in T.Parallel(_BT, _BV):
-                if (i_t_local * _BT + _i) < T_seq:
-                    dv2[i_b, t_s + _i, i_h, v_off + _j] = s_dv2[_i, _j]
-
-            # db += sum(dvb * v, dim=1)
-            for _i, _j in T.Parallel(_BT, _BV):
-                f_dvv[_i, _j] = b_dvb[_i, _j] * T.cast(s_v_orig[_i, _j], T.float32)
-            T.reduce_sum(f_dvv, f_dvv_row, dim=1)
-            for _i in T.Parallel(_BT):
-                b_db[_i] = b_db[_i] + f_dvv_row[_i]
-
-        # ========== 4. K-loop ==========
-        for i_k in T.serial(_NK):
-            k_off = i_k * _BK
-
-            # Load k, g for this K-block (zero OOB rows for varlen cross-row safety)
-            s_k = T.alloc_shared((_BT, _BK), _dtype)
-            T.copy(k[i_b, t_s:t_s + _BT, i_h, k_off:k_off + _BK], s_k)
-            for _i, _j in T.Parallel(_BT, _BK):
-                if (i_t_local * _BT + _i) >= T_seq:
-                    s_k[_i, _j] = T.cast(0, _dtype)
-
-            s_g = T.alloc_shared((_BT, _BK), T.float32)
-            T.copy(g[i_b, t_s:t_s + _BT, i_h, k_off:k_off + _BK], s_g)
-            for _i, _j in T.Parallel(_BT, _BK):
-                if (i_t_local * _BT + _i) >= T_seq:
-                    s_g[_i, _j] = 0.0
-
-            # g at last valid position: (BK,)
-            last_pos = T.max(0, T.min(_BT, T_seq - i_t_local * _BT) - 1)
-            s_gn = T.alloc_shared((_BK,), T.float32)
-            for _j in T.Parallel(_BK):
-                s_gn[_j] = s_g[last_pos, _j]
-
-            # Per-K accumulators
-            b_dq = T.alloc_fragment((_BT, _BK), T.float32)
-            b_dk = T.alloc_fragment((_BT, _BK), T.float32)
-            b_dw = T.alloc_fragment((_BT, _BK), T.float32)
-            T.clear(b_dq)
-            T.clear(b_dk)
-            T.clear(b_dw)
-
-            # dgk: per-K accumulator for sum(h*dh, axis=0) -- shape (BK,)
-            # Use shared memory (avoid 1D fragment/reducer issues)
-            s_dgk = T.alloc_shared((_BK,), T.float32)
-            for _j in T.Parallel(_BK):
-                s_dgk[_j] = 0.0
-
-            # ========== 4a. V-loop (dq, dk, dw, dgk) ==========
-            s_v_new = T.alloc_shared((_BT, _BV), _dtype)
-            s_do = T.alloc_shared((_BT, _BV), _dtype)
-            s_h = T.alloc_shared((_thD1, _thD2), _dtype)
-            s_dh = T.alloc_shared((_thD1, _thD2), _dtype)
-            s_dv_tile = T.alloc_shared((_BT, _BV), _dtype)
-            f_hdh = T.alloc_fragment((_thD1, _thD2), T.float32)
-            f_hdh_k_nots = T.alloc_fragment((_thD1,), T.float32)
-            f_hdh_t = T.alloc_fragment((_thD2, _thD1), T.float32)
-            f_hdh_k_ts = T.alloc_fragment((_thD2,), T.float32)
-
-            for i_v in T.serial(_NV):
-                v_off = i_v * _BV
-
-                T.copy(v_new[i_b, t_s:t_s + _BT, i_h, v_off:v_off + _BV], s_v_new)
-                T.copy(do[i_b, t_s:t_s + _BT, i_h, v_off:v_off + _BV], s_do)
-
-                if _TS:
-                    T.copy(h[h_idx, v_off:v_off + _BV, k_off:k_off + _BK], s_h)
-                    T.copy(dh[h_idx, v_off:v_off + _BV, k_off:k_off + _BK], s_dh)
-                else:
-                    T.copy(h[h_idx, k_off:k_off + _BK, v_off:v_off + _BV], s_h)
-                    T.copy(dh[h_idx, k_off:k_off + _BK, v_off:v_off + _BV], s_dh)
-
-                # GEMMs first (consume s_h/s_dh before any alloc might reuse their memory)
-                # b_dq += do @ h, b_dk += v_new @ dh
-                if _TS:
-                    T.gemm(s_do, s_h, b_dq)
-                    T.gemm(s_v_new, s_dh, b_dk)
-                else:
-                    T.gemm(s_do, s_h, b_dq, transpose_B=True)
-                    T.gemm(s_v_new, s_dh, b_dk, transpose_B=True)
-
-                # b_dw += dv @ h (dv feeds into dw → cross-row dA/dkgb, needs OOB mask)
-                T.copy(dv[i_b, t_s:t_s + _BT, i_h, v_off:v_off + _BV], s_dv_tile)
-
-                if _TS:
-                    T.gemm(s_dv_tile, s_h, b_dw)
-                else:
-                    T.gemm(s_dv_tile, s_h, b_dw, transpose_B=True)
-
-                # dgk += sum(h * dh, axis=0) -- per-column sum -> (BK,)
-                for _i, _j in T.Parallel(_thD1, _thD2):
-                    f_hdh[_i, _j] = T.cast(s_h[_i, _j], T.float32) * T.cast(s_dh[_i, _j], T.float32)
-
-                if not _TS:
-                    T.reduce_sum(f_hdh, f_hdh_k_nots, dim=1)
-                    for _j in T.Parallel(_BK):
-                        s_dgk[_j] = s_dgk[_j] + f_hdh_k_nots[_j]
-
-                else:
-                    for _i, _j in T.Parallel(_thD2, _thD1):
-                        f_hdh_t[_i, _j] = f_hdh[_j, _i]
-
-                    T.reduce_sum(f_hdh_t, f_hdh_k_ts, dim=1)
-                    for _j in T.Parallel(_BK):
-                        s_dgk[_j] = s_dgk[_j] + f_hdh_k_ts[_j]
-
-            # ========== 4b. Gate dq, dk ==========
-            # b_dq = b_dq * exp2(g) * scale
-            s_dq = T.alloc_shared((_BT, _BK), T.float32)
-            T.copy(b_dq, s_dq)
-            for _i, _j in T.Parallel(_BT, _BK):
-                s_dq[_i, _j] = s_dq[_i, _j] * T.exp2(s_g[_i, _j]) * scale
-
-            # b_dk = b_dk * where(m_t, exp2(gn - g), 0)
-            s_dk = T.alloc_shared((_BT, _BK), T.float32)
-            T.copy(b_dk, s_dk)
-            for _i, _j in T.Parallel(_BT, _BK):
-                m_t = (i_t_local * _BT + _i) < T_seq
-                s_dk[_i, _j] = T.if_then_else(
-                    m_t,
-                    s_dk[_i, _j] * T.exp2(s_gn[_j] - s_g[_i, _j]),
-                    0.0)
-
-            # ========== 4c. kg = k * exp2(g), dgk *= exp2(gn) ==========
-            s_kg = T.alloc_shared((_BT, _BK), _dtype)
-            for _i, _j in T.Parallel(_BT, _BK):
-                s_kg[_i, _j] = T.cast(T.cast(s_k[_i, _j], T.float32) * T.exp2(s_g[_i, _j]), _dtype)
-
-            for _j in T.Parallel(_BK):
-                s_dgk[_j] = s_dgk[_j] * T.exp2(s_gn[_j])
-
-            # ========== 4d. dw = -dw ==========
-            s_dw = T.alloc_shared((_BT, _BK), _dtype)
-            T.copy(b_dw, s_dw)
-            for _i, _j in T.Parallel(_BT, _BK):
-                s_dw[_i, _j] = T.cast(-T.cast(s_dw[_i, _j], T.float32), _dtype)
-
-            # ========== 4e. dA += dw @ kg^T ==========
-            T.gemm(s_dw, s_kg, b_dA, transpose_B=True)
-
-            # ========== 4f. dkgb = A @ dw ==========
-            b_dkgb = T.alloc_fragment((_BT, _BK), T.float32)
-            T.clear(b_dkgb)
-            T.gemm(s_A, s_dw, b_dkgb)
-
-            # ========== 4g. db += sum(dkgb * kg, dim=1) ==========
-            f_dkgb_kg = T.alloc_fragment((_BT, _BK), T.float32)
-            for _i, _j in T.Parallel(_BT, _BK):
-                f_dkgb_kg[_i, _j] = b_dkgb[_i, _j] * T.cast(s_kg[_i, _j], T.float32)
-            f_db_row = T.alloc_fragment((_BT,), T.float32)
-            T.reduce_sum(f_dkgb_kg, f_db_row, dim=1)
-            for _i in T.Parallel(_BT):
-                b_db[_i] = b_db[_i] + f_db_row[_i]
-
-            # ========== 4h. dgk += col_sum(k * dk) ==========
-            f_kdk = T.alloc_fragment((_BT, _BK), T.float32)
-            for _i, _j in T.Parallel(_BT, _BK):
-                f_kdk[_i, _j] = T.cast(s_k[_i, _j], T.float32) * s_dk[_i, _j]
-            # Column sum of kdk -> (BK,) via transpose then row-reduce
-            f_kdk_t = T.alloc_fragment((_BK, _BT), T.float32)
-            for _i, _j in T.Parallel(_BK, _BT):
-                f_kdk_t[_i, _j] = f_kdk[_j, _i]
-            f_kdk_col = T.alloc_fragment((_BK,), T.float32)
-            T.reduce_sum(f_kdk_t, f_kdk_col, dim=1)
-            s_kdk_col = T.alloc_shared((_BK,), T.float32)
-            T.copy(f_kdk_col, s_kdk_col)
-            for _j in T.Parallel(_BK):
-                s_dgk[_j] = s_dgk[_j] + s_kdk_col[_j]
-
-            # ========== 4i. dg = q*dq - kdk + m_last*dgk + kg*dkgb*beta ==========
-            s_dg_out = T.alloc_shared((_BT, _BK), T.float32)
-            m_last_pos = T.max(0, T.min(_BT, T_seq - i_t_local * _BT) - 1)
-            for _i, _j in T.Parallel(_BT, _BK):
-                q_dq = T.cast(q[i_b, t_s + _i, i_h, k_off + _j], T.float32) * s_dq[_i, _j]
-                last_term = T.if_then_else(_i == m_last_pos, s_dgk[_j], 0.0)
-                beta_term = T.cast(s_kg[_i, _j], T.float32) * b_dkgb[_i, _j] * s_beta[_i]
-                s_dg_out[_i, _j] = q_dq - f_kdk[_i, _j] + last_term + beta_term
-
-            # ========== 4j. dk += dkgb * gb where gb = exp2(g) * beta ==========
-            for _i, _j in T.Parallel(_BT, _BK):
-                s_dk[_i, _j] = s_dk[_i, _j] + b_dkgb[_i, _j] * T.exp2(s_g[_i, _j]) * s_beta[_i]
-
-            # ========== 4k. Store dq, dk, dg for this K-block ==========
-            for _i, _j in T.Parallel(_BT, _BK):
-                if (i_t_local * _BT + _i) < T_seq:
-                    dq[i_b, t_s + _i, i_h, k_off + _j] = s_dq[_i, _j]
-            for _i, _j in T.Parallel(_BT, _BK):
-                if (i_t_local * _BT + _i) < T_seq:
-                    dk[i_b, t_s + _i, i_h, k_off + _j] = s_dk[_i, _j]
-            for _i, _j in T.Parallel(_BT, _BK):
-                if (i_t_local * _BT + _i) < T_seq:
-                    dg[i_b, t_s + _i, i_h, k_off + _j] = s_dg_out[_i, _j]
-
-        # ========== 5. dA post-processing ==========
-        # m_A = (i > j) & valid
-        # b_dA = where(m_A, b_dA * beta[j], 0)
-        # b_dA = b_dA @ A
-        # b_dA = A @ b_dA
-        # b_dA = where(m_A, -b_dA, 0)
-
-        s_dA = T.alloc_shared((_BT, _BT), T.float32)
-        T.copy(b_dA, s_dA)
-
-        # Apply causal mask and beta weighting
-        for _i, _j in T.Parallel(_BT, _BT):
-            m_valid = ((i_t_local * _BT + _i) < T_seq) & ((i_t_local * _BT + _j) < T_seq)
-            m_upper = (_i > _j) & m_valid
-            s_dA[_i, _j] = T.if_then_else(m_upper, s_dA[_i, _j] * s_beta[_j], 0.0)
-
-        # dA = dA @ A
-        s_dA_dtype = T.alloc_shared((_BT, _BT), _dtype)
-        for _i, _j in T.Parallel(_BT, _BT):
-            s_dA_dtype[_i, _j] = T.cast(s_dA[_i, _j], _dtype)
-
-        b_dA2 = T.alloc_fragment((_BT, _BT), T.float32)
-        T.clear(b_dA2)
-        T.gemm(s_dA_dtype, s_A, b_dA2)
-
-        # dA = A @ dA
-        # Reuse s_dA_dtype for the second cast
-        for _i, _j in T.Parallel(_BT, _BT):
-            s_dA_dtype[_i, _j] = T.cast(b_dA2[_i, _j], _dtype)
-
-        b_dA3 = T.alloc_fragment((_BT, _BT), T.float32)
-        T.clear(b_dA3)
-        T.gemm(s_A, s_dA_dtype, b_dA3)
-
-        # Apply mask and negate, reuse s_dA buffer
-        for _i, _j in T.Parallel(_BT, _BT):
-            m_valid = ((i_t_local * _BT + _i) < T_seq) & ((i_t_local * _BT + _j) < T_seq)
-            m_upper = (_i > _j) & m_valid
-            s_dA[_i, _j] = T.if_then_else(m_upper, -b_dA3[_i, _j], 0.0)
-
-        for _i, _j in T.Parallel(_BT, _BT):
-            if (i_t_local * _BT + _i) < T_seq:
-                dA[i_b, t_s + _i, i_h, _j] = s_dA[_i, _j]
-
-        # ========== 6. Store db ==========
-        for _i in T.Parallel(_BT):
-            if (i_t_local * _BT + _i) < T_seq:
-                db[i_b, t_s + _i, i_h] = b_db[_i]
-
-    # ========== Kernel entry points ==========
-    if _VAR:
-        @T.prim_func
-        def kernel(
-            q: T.Tensor(qk_s, _dtype), k: T.Tensor(qk_s, _dtype),
-            v: T.Tensor(v_s, _dtype), v_new: T.Tensor(v_s, _dtype),
-            g: T.Tensor(g_s, T.float32), beta: T.Tensor(beta_s, T.float32),
-            A: T.Tensor(A_s, _dtype),
-            h: T.Tensor(h_s, _dtype), do: T.Tensor(v_s, _dtype),
-            dh: T.Tensor(h_s, _dtype),
-            dq: T.Tensor(qk_s, T.float32), dk: T.Tensor(qk_s, T.float32),
-            dv: T.Tensor(v_s, _dtype), dv2: T.Tensor(v_s, _dtype),
-            dg: T.Tensor(g_s, T.float32), db: T.Tensor(db_s, T.float32),
-            dA: T.Tensor(dA_s, T.float32),
-            cu_seqlens: T.Tensor((N_seqs_d,), T.int32),
-            chunk_indices: T.Tensor((NT_d, 2), T.int32),
-            scale: T.float32,
-        ):
-            with T.Kernel(NT_d, _H, threads=_threads) as (i_t, i_h):
+    @T.prim_func
+    def main(
+        q: T.Tensor((B, seq_len, H, K), dtype),
+        k: T.Tensor((B, seq_len, H, K), dtype),
+        v: T.Tensor((B, seq_len, H, V), dtype),
+        v_new: T.Tensor((B, seq_len, H, V), dtype),
+        g: T.Tensor((B, seq_len, H, K), accum_dtype),
+        beta: T.Tensor((B, seq_len, H), accum_dtype),
+        A: T.Tensor((B, seq_len, H, BT), dtype),
+        h: T.Tensor((total_h, H1, H2), dtype),
+        do: T.Tensor((B, seq_len, H, V), dtype),
+        dh: T.Tensor((total_h, H1, H2), dtype),
+        dq: T.Tensor((B, seq_len, H, K), accum_dtype),
+        dk: T.Tensor((B, seq_len, H, K), accum_dtype),
+        dv: T.Tensor((B, seq_len, H, V), dtype),
+        dv2: T.Tensor((B, seq_len, H, V), dtype),
+        dg: T.Tensor((B, seq_len, H, K), accum_dtype),
+        db: T.Tensor((B, seq_len, H), accum_dtype),
+        dA: T.Tensor((B, seq_len, H, BT), accum_dtype),
+        cu_seqlens: T.Tensor((num_offsets,), T.int32),
+        chunk_indices: T.Tensor((num_chunks, 2), T.int32),
+    ):
+        with T.Kernel(num_chunks if IS_VARLEN else T.ceildiv(seq_len, BT), H, B, threads=num_warps * 32) as (i_t, i_h, i_b):
+            if IS_VARLEN:
                 i_n = chunk_indices[i_t, 0]
-                i_t_local = chunk_indices[i_t, 1]
                 bos = cu_seqlens[i_n]
-                T_seq = cu_seqlens[i_n + 1] - bos
-                h_idx = i_t * _H + i_h
-                t_s = bos + i_t_local * _BT
-                kernel_body(q, k, v, v_new, g, beta, A, h, do, dh,
-                            dq, dk, dv, dv2, dg, db, dA,
-                            scale, 0, i_h, t_s, T_seq, i_t_local, h_idx)
-    else:
-        @T.prim_func
-        def kernel(
-            q: T.Tensor(qk_s, _dtype), k: T.Tensor(qk_s, _dtype),
-            v: T.Tensor(v_s, _dtype), v_new: T.Tensor(v_s, _dtype),
-            g: T.Tensor(g_s, T.float32), beta: T.Tensor(beta_s, T.float32),
-            A: T.Tensor(A_s, _dtype),
-            h: T.Tensor(h_s, _dtype), do: T.Tensor(v_s, _dtype),
-            dh: T.Tensor(h_s, _dtype),
-            dq: T.Tensor(qk_s, T.float32), dk: T.Tensor(qk_s, T.float32),
-            dv: T.Tensor(v_s, _dtype), dv2: T.Tensor(v_s, _dtype),
-            dg: T.Tensor(g_s, T.float32), db: T.Tensor(db_s, T.float32),
-            dA: T.Tensor(dA_s, T.float32),
-            scale: T.float32,
-        ):
-            with T.Kernel(T.ceildiv(T_d, _BT), _B * _H, threads=_threads) as (i_t, i_bh):
-                i_b = i_bh // _H
-                i_h = i_bh % _H
-                NT_local = T.ceildiv(T_d, _BT)
-                h_idx = (i_b * NT_local + i_t) * _H + i_h
-                t_s = i_t * _BT
-                kernel_body(q, k, v, v_new, g, beta, A, h, do, dh,
-                            dq, dk, dv, dv2, dg, db, dA,
-                            scale, i_b, i_h, t_s, T_d, i_t, h_idx)
+                eos = cu_seqlens[i_n + 1]
+                t_start = bos + chunk_indices[i_t, 1] * BT
+                h_idx = i_t * H + i_h
+            else:
+                eos = seq_len
+                t_start = i_t * BT
+                h_idx = (i_b * T.ceildiv(seq_len, BT) + i_t) * H + i_h
 
-    return kernel
+            s_beta = T.alloc_shared((BT,), accum_dtype)
+            T.copy(beta[i_b, t_start:t_start + BT, i_h], s_beta, disable_tma=True)
+            for i in T.Parallel(BT):
+                if t_start + i >= eos:
+                    s_beta[i] = 0.0
+
+            # transpose lower-triangular A to upper-triangular A^T and zero OOB entries
+            s_A = T.alloc_shared((BT, BT), dtype)
+            T.copy(A[i_b, t_start:t_start + BT, i_h, 0:BT], s_A)
+            b_A = T.alloc_fragment((BT, BT), dtype)
+            for i, j in T.Parallel(BT, BT):
+                m_valid = (t_start + i < eos) & (t_start + j < eos) & (i <= j)
+                b_A[i, j] = T.if_then_else(m_valid, s_A[j, i], T.cast(0, dtype))
+            T.copy(b_A, s_A)
+
+            b_dA = T.alloc_fragment((BT, BT), accum_dtype)
+            b_db = T.alloc_fragment((BT,), accum_dtype)
+            T.clear(b_dA)
+            T.clear(b_db)
+
+            s_dv = T.alloc_shared((BT, BV), dtype)
+            s_v = T.alloc_shared((BT, BV), dtype)
+            s_v_new = T.alloc_shared((BT, BV), dtype)
+            s_dvb = T.alloc_shared((BT, BV), dtype)
+            s_dv2 = T.alloc_shared((BT, BV), dtype)
+            if CACHE_DVB:
+                s_dvb_cache = T.alloc_shared((NV, BT, BV), dtype)
+
+            b_dvb = T.alloc_fragment((BT, BV), accum_dtype)
+            b_dvv = T.alloc_fragment((BT, BV), accum_dtype)
+            b_dvv_row = T.alloc_fragment((BT,), accum_dtype)
+
+            for i_v in T.serial(NV):
+                v_start = i_v * BV
+
+                T.copy(dv[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_dv)
+                for i, j in T.Parallel(BT, BV):
+                    if t_start + i >= eos:
+                        s_dv[i, j] = T.cast(0, dtype)
+                T.copy(v[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_v)
+                T.copy(v_new[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_v_new)
+
+                T.clear(b_dvb)
+                T.gemm(s_A, s_dv, b_dvb)
+
+                T.copy(b_dvb, s_dvb)
+                T.gemm(s_dvb, s_v_new, b_dA, transpose_B=True)
+
+                # cache dvb in shared memory when small; otherwise reuse the dead dv buffer
+                if CACHE_DVB:
+                    for i, j in T.Parallel(BT, BV):
+                        s_dvb_cache[i_v, i, j] = s_dvb[i, j]
+                else:
+                    for i, j in T.Parallel(BT, BV):
+                        if t_start + i < eos and v_start + j < V:
+                            dv[i_b, t_start + i, i_h, v_start + j] = s_dvb[i, j]
+
+                for i, j in T.Parallel(BT, BV):
+                    s_dv2[i, j] = T.cast(b_dvb[i, j] * s_beta[i], dtype)
+                for i, j in T.Parallel(BT, BV):
+                    if t_start + i < eos and v_start + j < V:
+                        dv2[i_b, t_start + i, i_h, v_start + j] = s_dv2[i, j]
+
+                for i, j in T.Parallel(BT, BV):
+                    b_dvv[i, j] = b_dvb[i, j] * T.cast(s_v[i, j], accum_dtype)
+                T.reduce_sum(b_dvv, b_dvv_row, dim=1)
+                for i in T.Parallel(BT):
+                    b_db[i] += b_dvv_row[i]
+
+            s_dA = T.alloc_shared((BT, BT), accum_dtype)
+            for i, j in T.Parallel(BT, BT):
+                m_lower = (i > j) & (t_start + i < eos) & (t_start + j < eos)
+                s_dA[i, j] = T.if_then_else(m_lower, -b_dA[i, j], 0.0)
+            for i, j in T.Parallel(BT, BT):
+                if t_start + i < eos:
+                    dA[i_b, t_start + i, i_h, j] = s_dA[i, j]
+
+            s_q = T.alloc_shared((BT, BK), dtype)
+            s_k = T.alloc_shared((BT, BK), dtype)
+            s_g = T.alloc_shared((BT, BK), accum_dtype)
+            s_gn = T.alloc_shared((BK,), accum_dtype)
+            s_dgk = T.alloc_shared((BK,), accum_dtype)
+            s_do = T.alloc_shared((BT, BV), dtype)
+            s_h = T.alloc_shared((BH1, BH2), dtype)
+            s_dh = T.alloc_shared((BH1, BH2), dtype)
+            s_gk_exp = T.alloc_shared((BT, BK), accum_dtype)
+            s_dq = T.alloc_shared((BT, BK), accum_dtype)
+            s_dk = T.alloc_shared((BT, BK), accum_dtype)
+            s_dg = T.alloc_shared((BT, BK), accum_dtype)
+
+            b_dq = T.alloc_fragment((BT, BK), accum_dtype)
+            b_dk = T.alloc_fragment((BT, BK), accum_dtype)
+            b_dkgb = T.alloc_fragment((BT, BK), accum_dtype)
+            b_hdh = T.alloc_fragment((BH1, BH2), accum_dtype)
+            if STATE_V_FIRST:
+                b_hdh_t = T.alloc_fragment((BH2, BH1), accum_dtype)
+            b_hdh_k = T.alloc_fragment((BK,), accum_dtype)
+            b_dkgb_kg = T.alloc_fragment((BT, BK), accum_dtype)
+            b_db_row = T.alloc_fragment((BT,), accum_dtype)
+            b_kdk = T.alloc_fragment((BT, BK), accum_dtype)
+            b_kdk_t = T.alloc_fragment((BK, BT), accum_dtype)
+            b_kdk_col = T.alloc_fragment((BK,), accum_dtype)
+
+            last_pos = T.max(0, T.min(BT, eos - t_start) - 1)
+
+            for i_k in T.serial(NK):
+                k_start = i_k * BK
+
+                T.copy(q[i_b, t_start:t_start + BT, i_h, k_start:k_start + BK], s_q)
+                T.copy(k[i_b, t_start:t_start + BT, i_h, k_start:k_start + BK], s_k)
+                T.copy(g[i_b, t_start:t_start + BT, i_h, k_start:k_start + BK], s_g)
+                for i, j in T.Parallel(BT, BK):
+                    if t_start + i >= eos:
+                        s_k[i, j] = T.cast(0, dtype)
+                        s_g[i, j] = 0.0
+
+                for j in T.Parallel(BK):
+                    s_gn[j] = s_g[last_pos, j]
+                    s_dgk[j] = 0.0
+
+                T.clear(b_dq)
+                T.clear(b_dk)
+                T.clear(b_dkgb)
+
+                for i_v in T.serial(NV):
+                    v_start = i_v * BV
+
+                    T.copy(v_new[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_v_new)
+                    T.copy(do[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_do)
+
+                    if STATE_V_FIRST:
+                        T.copy(h[h_idx, v_start:v_start + BV, k_start:k_start + BK], s_h)
+                        T.copy(dh[h_idx, v_start:v_start + BV, k_start:k_start + BK], s_dh)
+                    else:
+                        T.copy(h[h_idx, k_start:k_start + BK, v_start:v_start + BV], s_h)
+                        T.copy(dh[h_idx, k_start:k_start + BK, v_start:v_start + BV], s_dh)
+
+                    if CACHE_DVB:
+                        for i, j in T.Parallel(BT, BV):
+                            s_dvb[i, j] = s_dvb_cache[i_v, i, j]
+                    else:
+                        T.copy(dv[i_b, t_start:t_start + BT, i_h, v_start:v_start + BV], s_dvb)
+
+                    T.gemm(s_do, s_h, b_dq, transpose_B=not STATE_V_FIRST)
+                    T.gemm(s_dvb, s_h, b_dkgb, transpose_B=not STATE_V_FIRST)
+                    T.gemm(s_v_new, s_dh, b_dk, transpose_B=not STATE_V_FIRST)
+
+                    for i, j in T.Parallel(BH1, BH2):
+                        b_hdh[i, j] = T.cast(s_h[i, j], accum_dtype) * T.cast(s_dh[i, j], accum_dtype)
+                    if STATE_V_FIRST:
+                        for i, j in T.Parallel(BH2, BH1):
+                            b_hdh_t[i, j] = b_hdh[j, i]
+                        T.reduce_sum(b_hdh_t, b_hdh_k, dim=1)
+                    else:
+                        T.reduce_sum(b_hdh, b_hdh_k, dim=1)
+                    for j in T.Parallel(BK):
+                        s_dgk[j] += b_hdh_k[j]
+
+                for i, j in T.Parallel(BT, BK):
+                    s_gk_exp[i, j] = T.exp2(s_g[i, j])
+
+                T.copy(b_dq, s_dq)
+                T.copy(b_dk, s_dk)
+                for i, j in T.Parallel(BT, BK):
+                    s_dq[i, j] = s_dq[i, j] * s_gk_exp[i, j] * scale
+                    s_dk[i, j] = T.if_then_else(t_start + i < eos, s_dk[i, j] * T.exp2(s_gn[j] - s_g[i, j]), 0.0)
+
+                for j in T.Parallel(BK):
+                    s_dgk[j] *= T.exp2(s_gn[j])
+
+                for i, j in T.Parallel(BT, BK):
+                    b_dkgb[i, j] = -b_dkgb[i, j]
+                    b_dkgb_kg[i, j] = b_dkgb[i, j] * (T.cast(s_k[i, j], accum_dtype) * s_gk_exp[i, j])
+                T.reduce_sum(b_dkgb_kg, b_db_row, dim=1)
+                for i in T.Parallel(BT):
+                    b_db[i] += b_db_row[i]
+
+                for i, j in T.Parallel(BT, BK):
+                    b_kdk[i, j] = T.cast(s_k[i, j], accum_dtype) * s_dk[i, j]
+                for i, j in T.Parallel(BK, BT):
+                    b_kdk_t[i, j] = b_kdk[j, i]
+                T.reduce_sum(b_kdk_t, b_kdk_col, dim=1)
+                for j in T.Parallel(BK):
+                    s_dgk[j] += b_kdk_col[j]
+
+                for i, j in T.Parallel(BT, BK):
+                    q_dq = T.cast(s_q[i, j], accum_dtype) * s_dq[i, j]
+                    last_term = T.if_then_else(i == last_pos, s_dgk[j], 0.0)
+                    s_dg[i, j] = q_dq - b_kdk[i, j] + last_term + b_dkgb_kg[i, j] * s_beta[i]
+                    s_dk[i, j] += b_dkgb[i, j] * s_gk_exp[i, j] * s_beta[i]
+
+                for i, j in T.Parallel(BT, BK):
+                    if t_start + i < eos and k_start + j < K:
+                        dq[i_b, t_start + i, i_h, k_start + j] = s_dq[i, j]
+                        dk[i_b, t_start + i, i_h, k_start + j] = s_dk[i, j]
+                        dg[i_b, t_start + i, i_h, k_start + j] = s_dg[i, j]
+
+            for i in T.Parallel(BT):
+                if t_start + i < eos:
+                    db[i_b, t_start + i, i_h] = b_db[i]
+
+    return main
 
 
 def chunk_kda_bwd_wy_dqkg_fused_tilelang(
-    q, k, v, v_new, g, beta, A, h, do, dh, dv,
-    scale=None, cu_seqlens=None, chunk_size=64,
-    chunk_indices=None, state_v_first=False,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    v_new: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    h: torch.Tensor,
+    do: torch.Tensor,
+    dh: torch.Tensor,
+    dv: torch.Tensor,
+    scale: float | None = None,
+    state_v_first: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    chunk_indices: torch.LongTensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, _, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
-    # Ensure float32 inputs match kernel signature
+    IS_VARLEN = cu_seqlens is not None
+    if chunk_indices is None and IS_VARLEN:
+        chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=BT)
+
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported dtype {q.dtype} for TileLang backend")
+
     g = g.float()
     beta = beta.float()
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    IS_VARLEN = cu_seqlens is not None
+    scale = scale if scale is not None else K ** -0.5
 
-    CONST_TILING = 64 if check_shared_mem() else 32
-    if scale is None:
-        scale = K ** -0.5
-
-    # Outputs
     dq = torch.empty_like(q, dtype=torch.float)
     dk = torch.empty_like(k, dtype=torch.float)
     dv2 = torch.empty_like(v)
@@ -444,28 +323,29 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
 
     h_flat = h.reshape(-1, h.shape[-2], h.shape[-1])
     dh_flat = dh.reshape(-1, dh.shape[-2], dh.shape[-1])
-    hD1, hD2 = h_flat.shape[-2], h_flat.shape[-1]
-    dtype_str = {torch.float16: 'float16', torch.bfloat16: 'bfloat16', torch.float32: 'float32'}[q.dtype]
 
-    # Static tiling config
+    CONST_TILING = 64 if check_shared_mem() else 32
     BK = min(max(triton.next_power_of_2(K), 16), CONST_TILING)
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
     num_warps = 8 if K <= 64 else 4
 
-    kernel = _build_kda_bwd_kernel(
-        B, H, K, V, BT, BK, BV,
-        hD1, hD2, dtype_str,
-        state_v_first, IS_VARLEN,
+    kernel = chunk_kda_bwd_wy_dqkg_fused_kernel(
+        B=B,
+        H=H,
+        K=K,
+        V=V,
+        BT=BT,
+        BK=BK,
+        BV=BV,
+        dtype=q.dtype,
+        scale=scale,
+        STATE_V_FIRST=state_v_first,
+        IS_VARLEN=IS_VARLEN,
         num_warps=num_warps,
     )
-
-    if IS_VARLEN:
-        kernel(q, k, v, v_new, g, beta, A, h_flat, do, dh_flat,
-               dq, dk, dv, dv2, dg, db, dA,
-               cu_seqlens.int(), chunk_indices.int(), scale)
-    else:
-        kernel(q, k, v, v_new, g, beta, A, h_flat, do, dh_flat,
-               dq, dk, dv, dv2, dg, db, dA, scale)
-
-    dv = dv2
-    return dq, dk, dv, db, dg, dA
+    kernel(
+        q, k, v, v_new, g, beta, A, h_flat, do, dh_flat, dq, dk, dv, dv2, dg, db, dA,
+        cu_seqlens.int() if IS_VARLEN else None,
+        chunk_indices.int() if IS_VARLEN else None,
+    )
+    return dq, dk, dv2, db, dg, dA

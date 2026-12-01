@@ -8,8 +8,11 @@
 import pytest
 import torch
 
-from fla.ops.stickbreaking_attn import naive_stickbreaking_attn, parallel_stickbreaking_attn
-from fla.ops.stickbreaking_attn.decoding import stickbreaking_attn_decoding
+from fla.ops.stickbreaking_attn import (
+    naive_stickbreaking_attn,
+    parallel_stickbreaking_attn,
+    parallel_stickbreaking_attn_decoding,
+)
 from fla.utils import FLA_DISABLE_TENSOR_CACHE, IS_AMD, IS_INTEL_ALCHEMIST, IS_NVIDIA, assert_close, check_shared_mem, device
 
 TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
@@ -396,7 +399,7 @@ def test_decoding(
         ref = _naive_varlen(q=q.double(), k=k.double(), v=v.double(), cu_seqlens=cu_seqlens, **kwargs)
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
 
-    tri = stickbreaking_attn_decoding(
+    tri = parallel_stickbreaking_attn_decoding(
         q=q[:, rows].requires_grad_(),
         k=k,
         v=v,
@@ -433,7 +436,7 @@ def test_decoding(
 def test_decoding_rejects_invalid_shapes(q_shape, k_shape, v_shape, cu_seqlens, match):
     cu_seqlens_q, cu_seqlens_k = cu_seqlens or (None, None)
     with pytest.raises(ValueError, match=match):
-        stickbreaking_attn_decoding(
+        parallel_stickbreaking_attn_decoding(
             q=torch.empty(q_shape),
             k=torch.empty(k_shape),
             v=torch.empty(v_shape),
@@ -444,7 +447,7 @@ def test_decoding_rejects_invalid_shapes(q_shape, k_shape, v_shape, cu_seqlens, 
 
 @pytest.mark.parametrize(
     "op",
-    [naive_stickbreaking_attn, parallel_stickbreaking_attn, stickbreaking_attn_decoding],
+    [naive_stickbreaking_attn, parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding],
     ids=["naive", "parallel", "decoding"],
 )
 @pytest.mark.parametrize(("HQ", "H"), [(3, 2), (1, 2), (2, 0)], ids=["remainder", "fewer-query-heads", "zero-kv-heads"])

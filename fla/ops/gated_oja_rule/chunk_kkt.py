@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp
-from fla.utils import restore_cuda_stack
+from fla.utils import autotune_cache_kwargs
 
 
 @triton.heuristics({
@@ -26,7 +26,7 @@ from fla.utils import restore_cuda_stack
         for num_stages in [2, 3, 4]
     ],
     key=['H', 'K', 'BT', 'IS_VARLEN'],
-    do_bench=restore_cuda_stack(),
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_scaled_dot_kkt_fwd_kernel(
@@ -92,7 +92,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         for num_stages in [2, 3, 4]
     ],
     key=["BC"],
-    do_bench=restore_cuda_stack(),
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
@@ -175,7 +175,7 @@ def chunk_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
         triton.Config({}, num_warps=8),
     ],
     key=["BK", "BT"],
-    do_bench=restore_cuda_stack(),
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
@@ -242,7 +242,7 @@ def chunk_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
         for num_warps in [1, 2, 4, 8]
     ],
     key=['BK', 'NC', 'BT'],
-    do_bench=restore_cuda_stack(),
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
 def chunk_scaled_dot_kkt_bwd_kernel_gk(

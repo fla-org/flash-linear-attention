@@ -66,9 +66,12 @@ def forward_substitution_16x16(
     o_i = tl.arange(0, 16)
     for i in range(BLOCK_OFFSET + 2, min(BLOCK_OFFSET + 16, T - row_base)):
         # [16]
-        b_a = -tl.load(A + (row_base + i) * H * BT + o_i + BLOCK_OFFSET + col_offset)
-        if MASK_ROW:
-            b_a = tl.where(o_i < i - BLOCK_OFFSET, b_a, 0.)
+        if A is None:
+            b_a = tl.sum(tl.where((o_i == i - BLOCK_OFFSET)[:, None], b_A, 0.), 0)
+        else:
+            b_a = -tl.load(A + (row_base + i) * H * BT + o_i + BLOCK_OFFSET + col_offset)
+            if MASK_ROW:
+                b_a = tl.where(o_i < i - BLOCK_OFFSET, b_a, 0.)
         b_a += tl.sum(b_a[:, None] * b_A, 0)
         b_A = tl.where((o_i == i - BLOCK_OFFSET)[:, None], b_a, b_A)
     return b_A

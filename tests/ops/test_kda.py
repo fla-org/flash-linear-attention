@@ -99,24 +99,41 @@ def test_chunk_invalid_chunk_size():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 def test_chunk_graph_grad_accumulation(dtype):
     torch.manual_seed(42)
-    q = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
-    q[..., 0] = 1
-    q.requires_grad_()
-    k = q.detach().clone().requires_grad_()
-    v = torch.ones_like(q, requires_grad=True)
-    g = torch.full_like(q, -0.1, dtype=torch.float32)
-    beta = torch.ones((1, 1, 1), device=device, dtype=torch.float32)
-    cu_seqlens = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    q = torch.randn((1, 16, 2, 32), device=device, dtype=dtype, requires_grad=True)
+    k = F.normalize(torch.randn((1, 16, 2, 32), device=device, dtype=torch.float32), p=2, dim=-1).to(dtype).requires_grad_()
+    v = torch.randn((1, 16, 2, 32), device=device, dtype=dtype, requires_grad=True)
+    g = F.logsigmoid(torch.randn((1, 16, 2, 32), device=device, dtype=torch.float32))
+    beta = torch.rand((1, 16, 2), device=device, dtype=torch.float32)
+    h0 = torch.randn((1, 2, 32, 32), device=device, dtype=torch.float32, requires_grad=True)
+    cu_seqlens = torch.tensor([0, 16], device=device, dtype=torch.int32)
 
-    outputs = [
-        chunk_kda(q=q, k=k, v=v, g=g, beta=beta, scale=scale, cu_seqlens=cu_seqlens, use_graph=True)[0]
-        for scale in (2.0, 3.0)
-    ]
-    sum(o.float().sum() for o in outputs).backward()
+    def run(use_graph: bool):
+        for tensor in (q, k, v, h0):
+            tensor.grad = None
+        outputs = [
+            chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=h0,
+                cu_seqlens=cu_seqlens,
+                use_graph=use_graph,
+            )[0]
+            for scale in (2.0, 3.0)
+        ]
+        sum(o.float().sum() for o in outputs).backward()
+        return tuple(tensor.grad.clone() for tensor in (q, k, v, h0))
 
-    assert_close("dq", q.detach() * 160, q.grad, 0)
-    assert_close("dk", k.detach() * 160, k.grad, 0)
-    assert_close("dv", torch.full_like(v, 5), v.grad, 0)
+    ref_dq, ref_dk, ref_dv, ref_dh0 = run(use_graph=False)
+    tri_dq, tri_dk, tri_dv, tri_dh0 = run(use_graph=True)
+
+    assert_close("dq", ref_dq, tri_dq, 0)
+    assert_close("dk", ref_dk, tri_dk, 0)
+    assert_close("dv", ref_dv, tri_dv, 0)
+    assert_close("dh0", ref_dh0, tri_dh0, 0)
 
 
 @pytest.mark.parametrize(
@@ -842,6 +859,8 @@ def _check_fused_recurrent_indexed_state(state_v_first, packed, index_stride, ac
             (2, 160, 2, 4, 64, 0.1, 1, 0, False, True, True, torch.bfloat16, True, True, 32),
             (2, 1024, 2, 8, 128, 0.1, 1, 0, True, True, True, torch.bfloat16, False, False, 64),
             (1, 65, 1, 1, 64, 1, 1, 0, False, True, False, torch.float16, False, False, 64),
+            (2, 130, 4, 4, 64, 0.1, 1, 0, False, False, False, torch.bfloat16, True, False, 64),
+            (2, 130, 4, 4, 128, 0.1, 1, 0.5, False, False, False, torch.bfloat16, False, False, 32),
         ]
     ],
 )
@@ -1135,30 +1154,44 @@ def test_chunk_lower_bound(
 
 
 @pytest.mark.parametrize(
-    ("B", "T", "H", "D", "scale", "gate_logit_normalizer", "dtype"),
+    ("B", "T", "H", "HV", "K", "V", "scale", "gate_logit_normalizer", "dtype"),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, 1, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, torch.float16),
+            (1, 63, 1, 1, 64, 64, 1, 1, torch.float16),
+            (2, 500, 3, 3, 60, 60, 1, 1, torch.float16),
+            (3, 1024, 4, 4, 128, 128, 0.1, 1, torch.float16),
+            (4, 2048, 8, 8, 64, 64, 0.1, 1, torch.float16),
+            # all four K-slabs
+            (1, 128, 2, 2, 256, 256, 0.1, 1, torch.bfloat16),
+            # asymmetric K != V with GVA
+            (2, 128, 2, 4, 60, 100, 0.1, 1, torch.float16),
         ]
     ],
 )
-def test_chunk_state_v_first(B: int, T: int, H: int, D: int, scale: float, gate_logit_normalizer: float, dtype: torch.dtype):
+def test_chunk_state_v_first(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    scale: float,
+    gate_logit_normalizer: float,
+    dtype: torch.dtype,
+):
     torch.manual_seed(42)
-    q = torch.rand(B, T, H, D, dtype=dtype)
-    k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
-    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float)) / gate_logit_normalizer
-    beta = torch.randn(B, T, H, dtype=dtype).sigmoid()
-    h0_kv = torch.randn(B, H, D, D, dtype=torch.float32)
+    q = torch.rand(B, T, H, K, dtype=dtype)
+    k = torch.rand(B, T, H, K, dtype=dtype)
+    v = torch.rand(B, T, HV, V, dtype=dtype)
+    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float)) / gate_logit_normalizer
+    beta = torch.randn(B, T, HV, dtype=dtype).sigmoid()
+    h0_kv = torch.randn(B, HV, K, V, dtype=torch.float32)
     h0_vk = h0_kv.transpose(-1, -2).contiguous()
     q, k, v, g, beta, h0_kv, h0_vk = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, g, beta, h0_kv, h0_vk))
 
     do = torch.randn_like(v)
-    dht_vk = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    dht_vk = torch.randn(B, HV, V, K, dtype=torch.float32, device=device)
     dht_kv = dht_vk.transpose(-1, -2).contiguous()
 
     tri, tri_ht = chunk_kda(
@@ -1288,6 +1321,7 @@ def test_chunk_use_beta_sigmoid_in_kernel(B: int, T: int, H: int, D: int, allow_
             (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16, True, False, False, 64),
             (4, 256, 0, [0, 100, 300, 1200, 3000, 4096], torch.float16, False, True, True, 64),
             (4, 60, 0.1, [0, 31, 96, 160], torch.float16, True, False, True, 32),
+            (4, 60, 0.5, [0, 15, 80, 145], torch.bfloat16, False, False, False, 64),
         ]
     ],
 )
