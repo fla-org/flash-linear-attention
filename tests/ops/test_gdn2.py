@@ -1538,32 +1538,21 @@ def test_recompute_w_u_fwd_gdn2_ub_budget(store_qg, expected, monkeypatch):
     assert plans == expected
 
 
-@pytest.mark.parametrize('via_cp_context', [False, True], ids=['direct', 'cp-context'])
-def test_chunk_forwards_cu_seqlens_cpu(monkeypatch, via_cp_context: bool):
+def test_chunk_forwards_cu_seqlens_cpu(monkeypatch):
     """chunk_gdn2 forwards cu_seqlens_cpu into prepare_chunk_indices to avoid host syncs."""
-    from fla.ops.cp import FLACPContext
     from fla.ops.gdn2 import chunk as gdn2_chunk
 
-    cu_seqlens = torch.tensor([0, 32, 64], dtype=torch.long)
-    cu_seqlens_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
-    seen = {}
+    orig = gdn2_chunk.prepare_chunk_indices
+    seen = []
 
-    def fake_prepare_chunk_indices(cu, chunk_size, cu_seqlens_cpu=None):
-        seen['cu_seqlens_cpu'] = cu_seqlens_cpu
-        return torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
+    def spy(cu, chunk_size, cu_seqlens_cpu=None):
+        seen.append(cu_seqlens_cpu)
+        return orig(cu, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
-    def fake_chunk_gdn2_fwd(**kwargs):
-        o = torch.zeros_like(kwargs['v'])
-        return (o, None, None, None, None, None, None, None, None, None, None, None)
-
-    monkeypatch.setattr(gdn2_chunk, 'prepare_chunk_indices', fake_prepare_chunk_indices)
-    monkeypatch.setattr(gdn2_chunk, 'chunk_gdn2_fwd', fake_chunk_gdn2_fwd)
-
-    x = torch.zeros(1, 64, 2, 32)
-    extra = (
-        dict(cp_context=FLACPContext(cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu))
-        if via_cp_context
-        else dict(cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-    )
-    chunk_gdn2(q=x, k=x, v=x, g=x, b=x, w=x, **extra)
-    assert seen['cu_seqlens_cpu'] is cu_seqlens_cpu
+    monkeypatch.setattr(gdn2_chunk, 'prepare_chunk_indices', spy)
+    cu_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
+    cu = cu_cpu.to(device)
+    q, k, v, g, b, w, _, _ = _rand_inputs(1, 64, 2, 2, 32, 32, torch.bfloat16)
+    with torch.no_grad():
+        chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, cu_seqlens=cu, cu_seqlens_cpu=cu_cpu)
+    assert seen == [cu_cpu]

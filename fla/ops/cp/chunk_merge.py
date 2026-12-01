@@ -10,12 +10,9 @@ import triton
 import triton.language as tl
 
 from fla.ops.cp.context import _check_cp_device
-from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, autotune_cache_kwargs
+from fla.utils import IS_NPU, autotune_cache_kwargs
 
 CP_DOT_PRECISION = tl.constexpr('ieee' if IS_NPU else 'tf32x3')
-# TODO: drop once Triton 3.8 is released and Blackwell tl.dot recurrence configs are re-validated
-# (fla-org/flash-linear-attention#945, triton-lang/triton#12555).
-CP_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 
 @triton.jit
@@ -78,7 +75,7 @@ def _prune_cp_configs(configs, nargs, **kwargs):
 @triton.autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in CP_NUM_WARPS
+        for num_warps in [2, 4]
         for num_stages in [1, 2, 3, 4]
         for BV in [32, 64]
     ],

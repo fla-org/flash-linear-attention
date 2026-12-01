@@ -9,10 +9,14 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.cp.chunk_merge import CP_DOT_PRECISION, CP_NUM_WARPS, _prune_cp_configs
+from fla.ops.cp.chunk_merge import CP_DOT_PRECISION, _prune_cp_configs
 from fla.ops.cp.context import _check_cp_device
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs
+
+# TODO: drop once Triton 3.8 is released and Blackwell tl.dot recurrence configs are re-validated
+# (fla-org/flash-linear-attention#945, triton-lang/triton#12555).
+CP_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 
 @triton.heuristics({
@@ -24,7 +28,7 @@ from fla.utils import autotune_cache_kwargs
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in CP_NUM_WARPS
+        for num_warps in CP_FWD_H_NUM_WARPS
         for num_stages in [1, 2, 3, 4]
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS'],

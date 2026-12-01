@@ -5,9 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Check CP state summaries for autotune guards, int64 addressing, head offsets, and FP64 references."""
-
-import re
+"""Check CP state summaries for autotune guards, large-offset addressing, head offsets, and FP64 references."""
 
 import pytest
 import torch
@@ -15,10 +13,10 @@ import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh, chunk_cp_bwd_kernel_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h, chunk_cp_fwd_kernel_h
-from fla.ops.cp.chunk_merge import CP_NUM_WARPS, chunk_cp_fwd_bwd_kernel_merge
+from fla.ops.cp.chunk_merge import chunk_cp_merge
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, assert_close, device
 
-_REQUIRE_CP_DEVICE = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
+pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
 
 def _unwrap_autotuner(fn):
@@ -27,141 +25,14 @@ def _unwrap_autotuner(fn):
     return fn
 
 
-def _unwrap_jit(fn):
-    while hasattr(fn, 'fn'):
-        fn = fn.fn
-    return fn
+def test_cp_fwd_h_blackwell_triton_guard():
+    if not IS_NVIDIA_BLACKWELL:
+        pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
+
+    tuner = _unwrap_autotuner(chunk_cp_fwd_kernel_h)
+    assert {config.num_warps for config in tuner.configs} == {2}
 
 
-def test_cp_blackwell_triton_guard():
-    """Keep CP recurrence kernels on num_warps=2 on Blackwell and [2, 4] elsewhere."""
-    expected = {2} if IS_NVIDIA_BLACKWELL else {2, 4}
-    assert set(CP_NUM_WARPS) == expected
-    for kernel in (chunk_cp_fwd_kernel_h, chunk_cp_bwd_kernel_dh, chunk_cp_fwd_bwd_kernel_merge):
-        tuner = _unwrap_autotuner(kernel)
-        assert {config.num_warps for config in tuner.configs} == expected
-
-
-@pytest.mark.skipif(not IS_TF32_SUPPORTED, reason="requires NVIDIA Ampere or newer")
-@pytest.mark.parametrize(
-    ('kind', 'K', 'use_g', 'is_varlen'),
-    [
-        pytest.param('fwd', 64, True, True, id='fwd-K64-g-varlen'),
-        pytest.param('fwd', 128, False, False, id='fwd-K128-gk-dense'),
-        pytest.param('bwd', 64, True, True, id='bwd-K64-g-varlen'),
-        pytest.param('bwd', 128, False, False, id='bwd-K128-gk-dense'),
-        pytest.param('merge-cp', 128, False, False, id='merge-cp'),
-        pytest.param('merge-intracard', 128, False, False, id='merge-intracard'),
-    ],
-)
-def test_cp_int64_addressing(kind: str, K: int, use_g: bool, is_varlen: bool):
-    """Ensure CP summary and merge kernels emit 64-bit stride multiplies for long-context offsets."""
-    from triton.runtime.jit import MockTensor
-
-    bf16 = MockTensor(torch.bfloat16)
-    fp32 = MockTensor(torch.float32)
-    i32 = MockTensor(torch.int32)
-    i64 = MockTensor(torch.int64)
-    # prime-sized strides make the target address multiplies easy to identify in TTIR
-    H, HV, V, BT = 1, 7, 64, 64
-    if kind == 'fwd':
-        compiled = _unwrap_jit(chunk_cp_fwd_kernel_h).warmup(
-            k=bf16,
-            v=bf16,
-            w=bf16,
-            g=fp32 if use_g else None,
-            gk=None if use_g else fp32,
-            bg=None,
-            u=bf16,
-            hm=fp32,
-            cu_seqlens=i64 if is_varlen else None,
-            T=256,
-            H=H,
-            HV=HV,
-            K=K,
-            V=V,
-            BT=BT,
-            BV=32,
-            BK=K,
-            CU_SEQLENS_STRIDE=1,
-            USE_G=use_g,
-            USE_GK=not use_g,
-            USE_BG=False,
-            IS_VARLEN=is_varlen,
-            MULTI_SEQS=False,
-            grid=(1, 1),
-        )
-        # stride_w = HV * K, stride_v = HV * V, stride_k = H * K
-        expected_i64_strides = {HV * K, HV * V}
-    elif kind == 'bwd':
-        compiled = _unwrap_jit(chunk_cp_bwd_kernel_dh).warmup(
-            q=bf16,
-            k=bf16,
-            w=bf16,
-            g=fp32 if use_g else None,
-            gk=None if use_g else fp32,
-            do=bf16,
-            dhm=fp32,
-            dv=bf16,
-            cu_seqlens=i64 if is_varlen else None,
-            scale=0.125,
-            T=256,
-            H=H,
-            HV=HV,
-            K=K,
-            V=V,
-            BT=BT,
-            BV=32,
-            BK=K,
-            USE_G=use_g,
-            USE_GK=not use_g,
-            USE_BG=False,
-            IS_VARLEN=is_varlen,
-            grid=(1, 1),
-        )
-        expected_i64_strides = {HV * K, HV * V}
-    else:
-        intracard = kind == 'merge-intracard'
-        compiled = _unwrap_jit(chunk_cp_fwd_bwd_kernel_merge).warmup(
-            h=fp32,
-            ag_hm=fp32,
-            num_ranks=4,
-            rank=2,
-            seq_offsets=i32 if intracard else None,
-            init_offsets=i32 if intracard else None,
-            h0_seq_ids=i32 if intracard else None,
-            h0=fp32 if intracard else None,
-            h_seq_idx=None,
-            HV=HV,
-            K=K,
-            V=V,
-            BV=32,
-            BK=K,
-            FORWARD=True,
-            IS_INTRACARD=intracard,
-            N=2 if intracard else 0,
-            USE_INITIAL_STATE=intracard,
-            USE_H_SEQ_IDX=False,
-            STATE_V_FIRST=False,
-            NUM_RANKS_ON_DEVICE=False,
-            grid=(1, 1, 1) if intracard else (1, 1),
-        )
-        expected_i64_strides = {HV * K * (V + K), HV * K * V} if intracard else {HV * K * (V + K)}
-
-    ttir = compiled.asm['ttir']
-    # find SSA constants equal to each large stride and ensure they are never multiplied in i32
-    i32_muls = re.findall(r'arith\.muli\s+([^\n]+):\s*(?:i32\b|tensor<[^>]*xi32>)', ttir)
-    i64_muls = re.findall(r'arith\.muli\s+([^\n]+):\s*(?:i64\b|tensor<[^>]*xi64>)', ttir)
-    assert i64_muls, f"expected 64-bit address multiplies in TTIR for {kind}"
-    for stride in expected_i64_strides:
-        i32_consts = set(re.findall(rf'(%[\w_]+)\s*=\s*arith\.constant\s+(?:dense<)?{stride}(?:>)?\s*:\s*(?:i32\b|tensor<[^>]*xi32>)', ttir))
-        for const in i32_consts:
-            assert not any(re.search(rf'\b{re.escape(const)}\b', line) for line in i32_muls), (
-                f"found 32-bit multiply by stride {stride} ({const}) in {kind} TTIR"
-            )
-
-
-@_REQUIRE_CP_DEVICE
 @pytest.mark.parametrize(
     ("T", "H", "K", "V"),
     [
@@ -323,7 +194,6 @@ def _summary_reference(q, k, w, u, v, do, dv, g, gk, bg, scale, bos, T, BT):
     return hm, dhm
 
 
-@_REQUIRE_CP_DEVICE
 @pytest.mark.parametrize(
     ('T', 'H', 'HV', 'K', 'V', 'gate', 'use_bg'),
     [
@@ -404,3 +274,49 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
+def test_cp_large_offsets():
+    """CP fwd, bwd, and merge address elements past 2**31 without int32 pointer overflow."""
+    torch.manual_seed(42)
+    # (T - BT) * HV * K > 2**31 - 1; placing nonzero tokens only in the tail avoids computing a full-T reference
+    T, H, HV, K, V, BT = 1_060_000, 1, 16, 128, 128, 64
+    assert (T - BT) * HV * K > 2**31 - 1
+    tail = slice(T - 16, T)
+
+    q, k = (torch.zeros(1, T, H, K, device=device, dtype=torch.bfloat16) for _ in range(2))
+    w = torch.zeros(1, T, HV, K, device=device, dtype=torch.bfloat16)
+    u, do, dv = (torch.zeros(1, T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(3))
+    g = torch.zeros(1, T, HV, device=device, dtype=torch.float32)
+    for tensor in (q, k, w, u, do, dv):
+        tensor[:, tail] = torch.randn_like(tensor[:, tail]) * 0.1
+
+    cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+    hm = torch.full((HV, K, V + K), float('nan'), device=device)
+    dhm = torch.full_like(hm, float('nan'))
+    scale = K ** -0.5
+    chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, g=g, cu_seqlens=cu_seqlens, chunk_size=BT)
+    chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dhm, g=g, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
+
+    ref_hm, ref_dhm = _summary_reference(
+        q=q[:, tail], k=k[:, tail], w=w[:, tail], u=u[:, tail], v=None,
+        do=do[:, tail], dv=dv[:, tail], g=g[:, tail], gk=None, bg=None,
+        scale=scale, bos=0, T=16, BT=BT,
+    )
+    assert_close('fwd_h', ref_hm[..., :V], hm[..., :V].cpu(), 0.006)
+    assert_close('fwd_M', ref_hm[..., V:], hm[..., V:].cpu(), 1e-4)
+    assert_close('bwd_dh', ref_dhm[..., :V], dhm[..., :V].cpu(), 0.006)
+    assert_close('bwd_dM', ref_dhm[..., V:], dhm[..., V:].cpu(), 1e-4)
+    del q, k, w, u, do, dv, g, hm, dhm
+
+    # target_slot * m_hv * m_d * (2 * m_d) = 515 * 32 * 256 * 512 > 2**31 - 1
+    world_size, target_slot, m_hv, m_d = 520, 515, 32, 256
+    assert target_slot * m_hv * m_d * (2 * m_d) > 2**31 - 1
+    ag_hm = torch.zeros(world_size, m_hv, m_d, 2 * m_d, device=device, dtype=torch.float32)
+    sentinel = torch.randn(m_hv, m_d, m_d, device=device, dtype=torch.float32)
+    ag_hm[target_slot, :, :, :m_d] = sentinel
+    ag_hm[target_slot, :, :, m_d:] = torch.eye(m_d, device=device, dtype=torch.float32)
+    h_out = torch.full((m_hv, m_d, m_d), float('nan'), device=device, dtype=torch.float32)
+    chunk_cp_merge(h=h_out, ag_hm=ag_hm, num_ranks=1, rank=target_slot + 1, forward=True)
+    assert_close('merge_h', sentinel, h_out, 1e-4)

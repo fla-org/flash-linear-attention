@@ -98,78 +98,39 @@ def test_chunk_invalid_chunk_size():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 def test_chunk_graph_grad_accumulation(dtype):
+    from fla.ops.utils import graph as graph_utils
+
     torch.manual_seed(42)
     q = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
-    q[..., :2] = 1
+    q[..., 0] = 1
     q.requires_grad_()
-    k = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
-    k[..., 0] = 1
-    k.requires_grad_()
+    k = q.detach().clone().requires_grad_()
     v = torch.ones_like(q, requires_grad=True)
     g = torch.full_like(q, -0.1, dtype=torch.float32)
     beta = torch.ones((1, 1, 1), device=device, dtype=torch.float32)
     h0 = torch.zeros((1, 1, 32, 32), device=device, dtype=torch.float32, requires_grad=True)
     cu_seqlens = torch.tensor([0, 1], device=device, dtype=torch.int32)
 
-    outputs = [
-        chunk_kda(q=q, k=k, v=v, g=g, beta=beta, scale=scale, initial_state=h0, cu_seqlens=cu_seqlens, use_graph=True)[0]
-        for scale in (2.0, 3.0)
-    ]
-    sum(o.float().sum() for o in outputs).backward()
+    def run(use_graph: bool):
+        for t in (q, k, v, h0):
+            t.grad = None
+        outputs = [
+            chunk_kda(q=q, k=k, v=v, g=g, beta=beta, scale=scale, initial_state=h0, cu_seqlens=cu_seqlens, use_graph=use_graph)[0]
+            for scale in (2.0, 3.0)
+        ]
+        sum(o.float().sum() for o in outputs).backward()
+        return q.grad.clone(), k.grad.clone(), v.grad.clone(), h0.grad.clone()
 
-    expected_dh0 = torch.zeros_like(h0)
-    expected_dh0[..., 1, :] = 5.0 * math.exp(-0.1)
-    assert_close("dq", k.detach() * 160, q.grad, 0)
-    assert_close("dk", q.detach() * 160, k.grad, 0)
-    assert_close("dv", torch.full_like(v, 5), v.grad, 0)
-    assert_close("dh0", expected_dh0, h0.grad, 1e-5)
+    _, _, _, ref_dh0 = run(use_graph=False)
+    graph_utils._BUFFERS.clear()
+    dq, dk, dv, dh0 = run(use_graph=True)
 
-
-def test_chunk_bwd_forwards_use_graph_to_dhu(monkeypatch):
-    """chunk_kda_bwd must forward use_graph to chunk_gated_delta_rule_bwd_dhu and all its backends must accept it."""
-    from fla.ops.common.backends.triton_ascend.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_npu
-    from fla.ops.kda import chunk_bwd as kda_chunk_bwd
-
-    assert inspect.signature(chunk_gated_delta_rule_bwd_dhu_npu).parameters['use_graph'].default is False
-
-    x = torch.zeros(1, 64, 2, 32)
-    beta = torch.zeros(1, 64, 2)
-    A = torch.zeros(1, 64, 2, 64)
-    h = torch.zeros(1, 1, 2, 32, 32)
-    seen = {}
-
-    def fake_dhu(**kwargs):
-        seen['use_graph'] = kwargs.get('use_graph')
-        return h, None, x
-
-    monkeypatch.setattr(kda_chunk_bwd, 'chunk_kda_bwd_dAv', lambda **kwargs: (A, x))
-    monkeypatch.setattr(kda_chunk_bwd, 'chunk_gated_delta_rule_bwd_dhu', fake_dhu)
-    monkeypatch.setattr(kda_chunk_bwd, 'chunk_kda_bwd_wy_dqkg_fused', lambda **kwargs: (x, x, x, beta, x, A))
-    monkeypatch.setattr(kda_chunk_bwd, 'chunk_kda_bwd_intra', lambda **kwargs: (x, x, beta, x))
-    monkeypatch.setattr(kda_chunk_bwd, 'chunk_gate_cumsum_bwd', lambda **kwargs: (x, None, None))
-
-    kda_chunk_bwd.chunk_kda_bwd(
-        q=x,
-        k=x,
-        v=x,
-        beta=beta,
-        Aqk=A,
-        Akk=A,
-        scale=1.0,
-        initial_state=None,
-        do=x,
-        dht=None,
-        g=x,
-        disable_recompute=True,
-        use_graph=True,
-        w=x,
-        u=x,
-        qg=x,
-        kg=x,
-        v_new=x,
-        h=h,
-    )
-    assert seen == {'use_graph': True}
+    # clearing _BUFFERS before the graph run verifies chunk_kda_bwd forwards use_graph=True into bwd_dhu
+    assert any(name == "dhu_dh0" for name, *_ in graph_utils._BUFFERS)
+    assert_close("dq", q.detach() * 160, dq, 0)
+    assert_close("dk", k.detach() * 160, dk, 0)
+    assert_close("dv", torch.full_like(v, 5), dv, 0)
+    assert_close("dh0", ref_dh0, dh0, 0)
 
 
 @pytest.mark.parametrize(
@@ -2555,3 +2516,15 @@ def test_chunk_bwd_ascend_verifier(chunk_bwd_inputs):
     expected = (False, 'KDA Ascend bwd requires chunk_size % 16 == 0, got 17')
     assert chunk_kda_bwd_wy_dqkg_fused_verifier(**arguments.arguments) == expected
     assert chunk_kda_bwd_wy_dqkg_fused_verifier(*arguments.args, **arguments.kwargs) == expected
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+def test_chunk_bwd_dhu_backends_accept_use_graph():
+    importlib.import_module('fla.ops.common.backends.triton_ascend.chunk_delta_h')
+    from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu
+
+    registry = backends._function_registries[inspect.unwrap(chunk_gated_delta_rule_bwd_dhu)]
+    assert registry._backends
+    for name, backend in registry._backends.items():
+        param = inspect.signature(backend.implementation).parameters.get('use_graph')
+        assert param is not None and param.default is False, f'{name} backend must accept use_graph=False'
