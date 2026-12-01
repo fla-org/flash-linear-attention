@@ -474,7 +474,6 @@ def _dhu_peak_bytes(
     gate_inline: bool = False,
 ) -> int:
     # dh slabs stay live. Non-v-first keeps dv, do, and the dot acc as [BT, BV] fp32.
-    # The extra do/dv copies are v-first only (lhs clobber), so they are not charged here.
     # +512 B is the address tile. D256 / BV=128 / 4 slabs is ~230 KiB and relies on ubuf_saving.
     # Ragged K/V keeps one more [BK, BV] fp32 tile. D100 / 2 slabs / BV=128 asks for
     # 197120 B, 512 B over 192 KiB, and ubuf_saving does not reclaim it.
@@ -1756,10 +1755,6 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                     ).to(tl.float32)
                     mstore(p_dv2,  b_dv.to(p_dv2.dtype.element_ty), m_p_dv,
                            (MASK_DMA and phase == 0) or MASK_KV)
-                    # v-first uses dv as lhs of the subtract dot, which clobbers it.
-                    if STATE_V_FIRST:
-                        b_dv_pristine = b_dv + 0.0
-
                     if USE_G:
                         b_dh1 *= bg_last_exp
                         if K > 64:
@@ -1771,15 +1766,6 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                         b_do = b_do * (b_g_exp * scale)[:, None]
                     else:
                         b_do = b_do * scale
-                    # v-first feeds do as lhs, so each K-slab needs its own copy.
-                    # Non-v-first uses do only as rhs; one buffer is enough.
-                    if STATE_V_FIRST:
-                        b_do_c = b_do + 0.0
-                        if K > 128:
-                            b_do_c2 = b_do + 0.0
-                        if K > 192:
-                            b_do_c3 = b_do + 0.0
-
                     m_p_w = m_i[:, None] & m_rows[None, :]
                     p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i[:, None]
                     p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
@@ -1792,8 +1778,7 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             b_dh1 *= exp2(b_gk_last1[:, None])
                     if STATE_V_FIRST:
                         b_dh1 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh1, allow_tf32=False)
-                        b_dv_i = b_dv_pristine + 0.0
-                        b_dh1 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                        b_dh1 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                     else:
                         b_dh1 += (
                             tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False)
@@ -1814,9 +1799,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh2 *= exp2(b_gk_last2[:, None])
                         if STATE_V_FIRST:
-                            b_dh2 = tl.dot(tl.trans(b_do_c.to(b_q.dtype)), tl.trans(b_q), b_dh2, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh2 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh2 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh2, allow_tf32=False)
+                            b_dh2 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False
@@ -1836,9 +1820,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh3 *= exp2(b_gk_last3[:, None])
                         if STATE_V_FIRST:
-                            b_dh3 = tl.dot(tl.trans(b_do_c2.to(b_q.dtype)), tl.trans(b_q), b_dh3, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh3 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh3 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh3, allow_tf32=False)
+                            b_dh3 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False
@@ -1858,9 +1841,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh4 *= exp2(b_gk_last4[:, None])
                         if STATE_V_FIRST:
-                            b_dh4 = tl.dot(tl.trans(b_do_c3.to(b_q.dtype)), tl.trans(b_q), b_dh4, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh4 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh4 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh4, allow_tf32=False)
+                            b_dh4 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False

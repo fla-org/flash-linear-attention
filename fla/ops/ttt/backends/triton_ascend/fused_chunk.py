@@ -81,8 +81,7 @@ def fused_chunk_ttt_linear_bwd_kernel_dh_part1(
     b_do = tl.load(p_do, mask=m_v, other=0.0)
     b_v2 = tl.load(p_v2, mask=m_v, other=0.0)
 
-    b_k_lhs = b_k + 0.0
-    b_A = tl.dot(b_k_lhs, b_q)
+    b_A = tl.dot(b_k, b_q)
     b_A = - tl.where(m_A_t, b_A * scale * b_e[None, :], 0).to(do.dtype.element_ty)
     b_Ae = - tl.where(m_A_t, b_e[None, :], 0).to(do.dtype.element_ty)
     b_dvnl = tl.dot(b_A.to(b_do.dtype), b_do) + tl.dot(b_Ae.to(b_do.dtype), b_do)
@@ -92,10 +91,9 @@ def fused_chunk_ttt_linear_bwd_kernel_dh_part1(
     b_ds = tl.where(m_A, b_ds, 0)
     b_ds = b_ds.to(b_k.dtype)
     b_qs = (b_q * scale).to(b_q.dtype)
-    b_ds_lhs = b_ds + 0.0
-    b_dkdsp = tl.dot(tl.trans(b_ds_lhs), tl.trans(b_qs) * b_e[:, None])
+    b_dkdsp = tl.dot(tl.trans(b_ds), tl.trans(b_qs) * b_e[:, None])
     tl.store(p_dkdsp, b_dkdsp.to(p_dkdsp.dtype.element_ty), mask=m_k)
-    b_de_loc = tl.sum(tl.dot(b_ds_lhs, b_k) * tl.trans(b_qs).to(b_k.dtype), axis=1) + tl.sum(b_ds, axis=1)
+    b_de_loc = tl.sum(tl.dot(b_ds, b_k) * tl.trans(b_qs).to(b_k.dtype), axis=1) + tl.sum(b_ds, axis=1)
     tl.store(p_de_loc, b_de_loc.to(p_de_loc.dtype.element_ty), mask=m_t)
 
 

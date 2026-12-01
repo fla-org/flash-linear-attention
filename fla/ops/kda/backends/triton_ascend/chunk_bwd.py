@@ -225,10 +225,9 @@ def chunk_kda_bwd_kernel_dAv_npu(
         p_dv = add_token_rows(dv, row_base, rows[:, None], HV * V, True) + o_v[None, :]
         b_v = mload(p_v, m_p_do, MASK_DMA).to(tl.float32)
         b_do = mload(p_do, m_p_do, MASK_DMA).to(tl.float32)
-        b_do_c = b_do + 0.0
         b_dA = tl.dot(b_do, tl.trans(b_v), b_dA, allow_tf32=False)
-        b_A_i = (b_A + 0.0).to(tl.float32)
-        b_dv = tl.dot(b_A_i, b_do_c, allow_tf32=False)
+        b_A_i = b_A.to(tl.float32)
+        b_dv = tl.dot(b_A_i, b_do, allow_tf32=False)
         mstore(p_dv, b_dv.to(p_dv.dtype.element_ty), m_p_do, MASK_DMA)
 
     m_p_dA = m_t[:, None]
@@ -546,9 +545,7 @@ def chunk_kda_bwd_kernel_wy_v_part_npu(
                 b_dv = mload(p_dv, m_p_dv, MASK_DMA)
                 b_v = mload(p_v, m_p_dv, MASK_DMA)
                 b_dA = tl.dot(b_dv, tl.trans(b_v), b_dA, allow_tf32=False)
-                # Ascend tl.dot clobbers lhs; copy A before every V-slab use.
-                b_A_c = b_A + 0.0
-                b_dvb = tl.dot(b_A_c, b_dv, allow_tf32=False)
+                b_dvb = tl.dot(b_A, b_dv, allow_tf32=False)
                 b_db += tl.sum(b_dvb * b_v, 1)
                 p_dv2 = add_token_rows(dv2_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
                 mstore(p_dv2,  (b_dvb * b_beta[:, None]).to(p_dv2.dtype.element_ty), m_p_dv, MASK_DMA)
@@ -1005,7 +1002,6 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
 
     Fuses the old mask kernel into mid+finalize so dA_acc stays in UB.
     TAIL_MODE 0 = aligned bulk (tile is in bounds, no mask). TAIL_MODE 1 = tail/varlen.
-    First tl.dot clobbers masked dA (dead). Second uses b_A as lhs (dead after store).
     """
     core_id = tl.program_id(0)
     T_seq = T
@@ -1077,7 +1073,6 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
                 m_A = (rows[:, None] > rows[None, :]) & (m_rows[:, None] & m_rows[None, :])
 
             b_dA = tl.where(m_A, b_dA * b_beta[None, :], 0)
-            # mid: (mask * dA_acc * beta) @ A. lhs clobbers b_dA; A is rhs then lhs.
             b_mid = tl.dot(b_dA.to(b_A.dtype), b_A, allow_tf32=False)
             b_fin = tl.dot(b_A, b_mid.to(b_A.dtype), allow_tf32=False)
             b_fin = tl.where(m_A, -b_fin, 0)

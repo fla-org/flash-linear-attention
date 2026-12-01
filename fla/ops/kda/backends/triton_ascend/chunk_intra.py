@@ -511,14 +511,12 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
             b_gqn2 = tl.where(m_tc2[:, None], exp2(b_g2 - b_gn2[None, :]), 0)
             b_qg2 = b_q2 * b_gqn2
             b_kg2 = b_k2 * b_gqn2
-            b_qg2_c = b_qg2 + 0.0
-            b_kg2_c = b_kg2 + 0.0
             b_kgt = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0))
             b_Aqk20 = tl.dot(b_qg2, b_kgt, b_Aqk20, allow_tf32=False)
             b_Akk20 = tl.dot(b_kg2, b_kgt, b_Akk20, allow_tf32=False)
             b_kgt = tl.trans(b_k1 * exp2(b_gn2[None, :] - b_g1))
-            b_Aqk21 = tl.dot(b_qg2_c, b_kgt, b_Aqk21, allow_tf32=False)
-            b_Akk21 = tl.dot(b_kg2_c, b_kgt, b_Akk21, allow_tf32=False)
+            b_Aqk21 = tl.dot(b_qg2, b_kgt, b_Aqk21, allow_tf32=False)
+            b_Akk21 = tl.dot(b_kg2, b_kgt, b_Akk21, allow_tf32=False)
 
             if NC >= 4:
                 p_q3 = q + tl.cast(i_tc3, tl.int64) * (H * K)
@@ -534,19 +532,15 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
                 b_gqn3 = tl.where(m_tc3[:, None], exp2(b_g3 - b_gn3[None, :]), 0)
                 b_qg3 = b_q3 * b_gqn3
                 b_kg3 = b_k3 * b_gqn3
-                b_qg3_c1 = b_qg3 + 0.0
-                b_kg3_c1 = b_kg3 + 0.0
-                b_qg3_c2 = b_qg3 + 0.0
-                b_kg3_c2 = b_kg3 + 0.0
                 b_kgt = tl.trans(b_k0 * exp2(b_gn3[None, :] - b_g0))
                 b_Aqk30 = tl.dot(b_qg3, b_kgt, b_Aqk30, allow_tf32=False)
                 b_Akk30 = tl.dot(b_kg3, b_kgt, b_Akk30, allow_tf32=False)
                 b_kgt = tl.trans(b_k1 * exp2(b_gn3[None, :] - b_g1))
-                b_Aqk31 = tl.dot(b_qg3_c1, b_kgt, b_Aqk31, allow_tf32=False)
-                b_Akk31 = tl.dot(b_kg3_c1, b_kgt, b_Akk31, allow_tf32=False)
+                b_Aqk31 = tl.dot(b_qg3, b_kgt, b_Aqk31, allow_tf32=False)
+                b_Akk31 = tl.dot(b_kg3, b_kgt, b_Akk31, allow_tf32=False)
                 b_kgt = tl.trans(b_k2 * exp2(b_gn3[None, :] - b_g2))
-                b_Aqk32 = tl.dot(b_qg3_c2, b_kgt, b_Aqk32, allow_tf32=False)
-                b_Akk32 = tl.dot(b_kg3_c2, b_kgt, b_Akk32, allow_tf32=False)
+                b_Aqk32 = tl.dot(b_qg3, b_kgt, b_Aqk32, allow_tf32=False)
+                b_Akk32 = tl.dot(b_kg3, b_kgt, b_Akk32, allow_tf32=False)
 
     p_Aqk1 = dma_rows(Aqk, i_tc1, o_i[:, None], HV * BT, MASK_DMA)
     mstore(p_Aqk1 + o_i[None, :], (b_Aqk10 * scale).to(Aqk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
@@ -585,17 +579,6 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
         p_Akkd3 = dma_rows(Akkd, i_tc3, o_i[:, None], HV * BC, MASK_DMA)
         b_Ai33 = mload(p_Akkd3 + o_i[None, :], m_tc3[:, None], MASK_DMA).to(tl.float32)
 
-    b_Ai11_c = b_Ai11 + 0.0
-    if NC >= 3:
-        b_Ai22_c = b_Ai22 + 0.0
-        b_Ai22_c2 = b_Ai22 + 0.0
-    if NC >= 4:
-        b_Ai33_c = b_Ai33 + 0.0
-        b_Ai33_c2 = b_Ai33 + 0.0
-        b_Ai33_c3 = b_Ai33 + 0.0
-        b_Akk31_c = b_Akk31 + 0.0
-        b_Akk32_c = b_Akk32 + 0.0
-
     b_Ai10 = -tl.dot(
         tl.dot(b_Ai11, b_Akk10, allow_tf32=False),
         b_Ai00,
@@ -605,11 +588,11 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
     if NC >= 3:
         b_Ai21 = -tl.dot(
             tl.dot(b_Ai22, b_Akk21, allow_tf32=False),
-            b_Ai11_c,
+            b_Ai11,
             allow_tf32=False,
         )
         b_Ai20 = -tl.dot(
-            b_Ai22_c2,
+            b_Ai22,
             tl.dot(b_Akk20, b_Ai00, allow_tf32=False) +
             tl.dot(b_Akk21, b_Ai10, allow_tf32=False),
             allow_tf32=False,
@@ -617,20 +600,20 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
     if NC >= 4:
         b_Ai32 = -tl.dot(
             tl.dot(b_Ai33, b_Akk32, allow_tf32=False),
-            b_Ai22_c,
+            b_Ai22,
             allow_tf32=False,
         )
         b_Ai31 = -tl.dot(
-            b_Ai33_c2,
-            tl.dot(b_Akk31, b_Ai11_c, allow_tf32=False) +
+            b_Ai33,
+            tl.dot(b_Akk31, b_Ai11, allow_tf32=False) +
             tl.dot(b_Akk32, b_Ai21, allow_tf32=False),
             allow_tf32=False,
         )
         b_Ai30 = -tl.dot(
-            b_Ai33_c3,
+            b_Ai33,
             tl.dot(b_Akk30, b_Ai00, allow_tf32=False) +
-            tl.dot(b_Akk31_c, b_Ai10, allow_tf32=False) +
-            tl.dot(b_Akk32_c, b_Ai20, allow_tf32=False),
+            tl.dot(b_Akk31, b_Ai10, allow_tf32=False) +
+            tl.dot(b_Akk32, b_Ai20, allow_tf32=False),
             allow_tf32=False,
         )
 
@@ -641,16 +624,16 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
 
     mstore(p_Akk0 + o_i[None, :], b_Ai00.to(Akk.dtype.element_ty), m_tc0[:, None], MASK_DMA)
     mstore(p_Akk1 + o_i[None, :], b_Ai10.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
-    mstore(p_Akk1 + BC + o_i[None, :], b_Ai11_c.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
+    mstore(p_Akk1 + BC + o_i[None, :], b_Ai11.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
     if NC >= 3:
         mstore(p_Akk2 + o_i[None, :], b_Ai20.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
         mstore(p_Akk2 + BC + o_i[None, :], b_Ai21.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
-        mstore(p_Akk2 + 2 * BC + o_i[None, :], b_Ai22_c.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
+        mstore(p_Akk2 + 2 * BC + o_i[None, :], b_Ai22.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
     if NC >= 4:
         mstore(p_Akk3 + o_i[None, :], b_Ai30.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
         mstore(p_Akk3 + BC + o_i[None, :], b_Ai31.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
         mstore(p_Akk3 + 2 * BC + o_i[None, :], b_Ai32.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
-        mstore(p_Akk3 + 3 * BC + o_i[None, :], b_Ai33_c.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
+        mstore(p_Akk3 + 3 * BC + o_i[None, :], b_Ai33.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
 
 
 @input_guard
