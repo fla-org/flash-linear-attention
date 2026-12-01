@@ -241,10 +241,10 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             tl.store(p_Ai11, b_Ai11, mask=m_tc1[:, None])
 
     if BT > 2 * BC and i_i == 0:
-        o_s = tl.arange(0, 2 * BC)
-        o_c01 = i_tc0 + o_s
-        p_Akk = Akk + o_c01[:, None] * (HV * BT) + (2 * BC + o_s)[None, :]
-        tl.store(p_Akk, tl.zeros([2 * BC, 2 * BC], dtype=Akk.dtype.element_ty), mask=(o_c01 < T)[:, None])
+        o_j = tl.arange(0, 2 * BC)
+        o_c = i_tc0 + o_j
+        p_Akk = Akk + o_c[:, None] * (HV * BT) + (2 * BC + o_j)[None, :]
+        tl.store(p_Akk, tl.zeros([2 * BC, 2 * BC], dtype=Akk.dtype.element_ty), mask=(o_c < T)[:, None])
 
 
 @triton.heuristics({
@@ -300,9 +300,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    BS: tl.constexpr = BT // 2
+    BC: tl.constexpr = BT // 2
     i_tc0 = i_t * BT
-    i_tc2 = i_tc0 + BS
+    i_tc2 = i_tc0 + BC
     if i_tc2 >= T:
         return
 
@@ -312,16 +312,16 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     beta += bos * HV + i_hv
     Aqk += (bos * HV + i_hv) * BT
     Akk += (bos * HV + i_hv) * BT
-    Ai += (bos * HV + i_hv) * BS
+    Ai += (bos * HV + i_hv) * BC
 
-    o_s = tl.arange(0, BS)
-    o_c01 = i_tc0 + o_s
-    o_c23 = i_tc2 + o_s
+    o_i = tl.arange(0, BC)
+    o_c01 = i_tc0 + o_i
+    o_c23 = i_tc2 + o_i
     m_tc01 = o_c01 < T
     m_tc23 = o_c23 < T
 
-    b_Aqk = tl.zeros([BS, BS], dtype=tl.float32)
-    b_Akk = tl.zeros([BS, BS], dtype=tl.float32)
+    b_Aqk = tl.zeros([BC, BC], dtype=tl.float32)
+    b_Akk = tl.zeros([BC, BC], dtype=tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -341,20 +341,20 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
         b_Akk = tl.dot(b_k23 * b_gqn23, b_kgt01, b_Akk)
 
-    p_Aqk = Aqk + o_c23[:, None] * (HV * BT) + o_s[None, :]
+    p_Aqk = Aqk + o_c23[:, None] * (HV * BT) + o_i[None, :]
     tl.store(p_Aqk, (b_Aqk * scale).to(Aqk.dtype.element_ty), mask=m_tc23[:, None])
 
     b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
     b_Akk = b_Akk * b_b23[:, None]
 
     # multiply b_Ai23 first so b_Ai23 and b_Ai01 do not overlap in registers
-    p_Ai23 = Ai + o_c23[:, None] * (HV * BS) + o_s[None, :]
+    p_Ai23 = Ai + o_c23[:, None] * (HV * BC) + o_i[None, :]
     b_Ai23 = tl.load(p_Ai23, mask=m_tc23[:, None], other=0.0)
     b_Akk = tl.dot(b_Ai23, b_Akk, input_precision=SOLVE_TRIL_DOT_PRECISION)
-    p_Ai01 = Ai + o_c01[:, None] * (HV * BS) + o_s[None, :]
+    p_Ai01 = Ai + o_c01[:, None] * (HV * BC) + o_i[None, :]
     b_Ai01 = tl.load(p_Ai01, mask=m_tc01[:, None], other=0.0)
     b_Ai = -tl.dot(b_Akk, b_Ai01, input_precision=SOLVE_TRIL_DOT_PRECISION)
-    p_Akk = Akk + o_c23[:, None] * (HV * BT) + o_s[None, :]
+    p_Akk = Akk + o_c23[:, None] * (HV * BT) + o_i[None, :]
     tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_tc23[:, None])
 
 
@@ -683,7 +683,7 @@ def chunk_kda_fwd_intra(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    NB = BT // (2 * BC)
+    NC = BT // (2 * BC)
 
     Aqk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
     Akk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
@@ -705,7 +705,7 @@ def chunk_kda_fwd_intra(
         )
 
     Ai = torch.empty(B, T, HV, 2 * BC, device=k.device, dtype=torch.float32) if BT > 2 * BC else None
-    grid = (B * HV * NB * NT,)
+    grid = (B * HV * NC * NT,)
     chunk_kda_fwd_kernel_intra_sub_chunk[grid](
         q=q,
         k=k,
