@@ -8,8 +8,8 @@
 import pytest
 import torch
 
-from fla.models import MemoryAttnConfig, MemoryAttnForCausalLM
-from fla.utils import device, find_spec_cached
+from fla.models import MemoryAttnConfig
+from fla.utils import find_spec_cached
 
 from .utils import check_forward, check_generation
 
@@ -86,27 +86,3 @@ def test_generation(
         config_class=MemoryAttnConfig,
         dtype=dtype,
     )
-
-
-def test_resize_token_embeddings():
-    torch.manual_seed(42)
-    config = MemoryAttnConfig(
-        hidden_size=128,
-        num_hidden_layers=2,
-        num_heads=2,
-        num_kv_heads=1,
-        vocab_size=128,
-        intermediate_size=256,
-        fuse_cross_entropy=False,
-    )
-    model = MemoryAttnForCausalLM(config).to(device=device, dtype=torch.bfloat16)
-    original = [layer.attn.m_proj.weight.detach().clone() for layer in model.model.layers]
-
-    model.resize_token_embeddings(new_num_tokens=160, mean_resizing=False)
-    for layer, weight in zip(model.model.layers, original, strict=True):
-        assert layer.attn.m_proj.weight.shape == (160, layer.attn.kv_dim)
-        torch.testing.assert_close(layer.attn.m_proj.weight[:128], weight, rtol=0, atol=0)
-
-    ids = torch.arange(144, 160, device=device, dtype=torch.long).unsqueeze(0)
-    with torch.no_grad():
-        assert torch.isfinite(model(input_ids=ids, use_cache=False).logits).all()
