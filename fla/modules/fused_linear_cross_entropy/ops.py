@@ -76,19 +76,21 @@ def logsumexp_fwd_kernel(
 @triton.jit
 def elementwise_mul_kernel(
     x,  # [N]
+    out,  # [N]
     g,  # scalar
     N: tl.constexpr,
     BN: tl.constexpr,
+    INPLACE: tl.constexpr,
 ):
     i_x = tl.program_id(0).to(tl.int64)
     o_x = i_x * BN + tl.arange(0, BN)
 
     b_g = tl.load(g)
-    if b_g == 1.0:
+    if INPLACE and b_g == 1.0:
         return
     # [BN]
     b_x = tl.load(x + o_x, mask=o_x < N)
-    tl.store(x + o_x, b_x * b_g, mask=o_x < N)
+    tl.store(out + o_x, b_x * b_g, mask=o_x < N)
 
 
 @dispatch
@@ -231,21 +233,38 @@ def fused_linear_cross_entropy_fwd(
 
 
 @dispatch
-def fused_linear_cross_entropy_bwd(do: torch.Tensor, dx: torch.Tensor, dw: torch.Tensor, db: torch.Tensor | None):
-    # in-place gradient storage across repeated backward calls causes PyTorch anomalies; use Triton.
+def fused_linear_cross_entropy_bwd(
+    do: torch.Tensor,
+    dx: torch.Tensor,
+    dw: torch.Tensor | None,
+    db: torch.Tensor | None,
+    inplace: bool = True,
+):
+    # callers holding saved_tensors pass inplace=False so repeated backward calls do not overwrite grad
     N, H = dx.shape
     BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
 
-    elementwise_mul_kernel[(triton.cdiv(N * H, BN),)](x=dx, g=do, N=N*H, BN=BN, num_warps=STATIC_WARPS)
+    out_dx = dx if inplace else torch.empty_like(dx)
+    elementwise_mul_kernel[(triton.cdiv(N * H, BN),)](
+        x=dx, out=out_dx, g=do, N=N * H, BN=BN, INPLACE=inplace, num_warps=STATIC_WARPS,
+    )
 
+    out_dw = None
     if dw is not None:
         V, H = dw.shape
-        elementwise_mul_kernel[(triton.cdiv(V * H, BN),)](x=dw, g=do, N=V*H, BN=BN, num_warps=STATIC_WARPS)
+        out_dw = dw if inplace else torch.empty_like(dw)
+        elementwise_mul_kernel[(triton.cdiv(V * H, BN),)](
+            x=dw, out=out_dw, g=do, N=V * H, BN=BN, INPLACE=inplace, num_warps=STATIC_WARPS,
+        )
 
+    out_db = None
     if db is not None:
         V = db.shape[0]
-        elementwise_mul_kernel[(triton.cdiv(V, BN),)](x=db, g=do, N=V, BN=BN, num_warps=STATIC_WARPS)
-    return dx, dw, db
+        out_db = db if inplace else torch.empty_like(db)
+        elementwise_mul_kernel[(triton.cdiv(V, BN),)](
+            x=db, out=out_db, g=do, N=V, BN=BN, INPLACE=inplace, num_warps=STATIC_WARPS,
+        )
+    return out_dx, out_dw, out_db
 
 
 fused_linear_cross_entropy_forward = fused_linear_cross_entropy_fwd
@@ -303,7 +322,7 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
     @input_guard
     def backward(ctx, do):
         dx, dw, db = ctx.saved_tensors
-        dx, dw, db = fused_linear_cross_entropy_bwd(do=do, dx=dx, dw=dw, db=db)
+        dx, dw, db = fused_linear_cross_entropy_bwd(do=do, dx=dx, dw=dw, db=db, inplace=False)
         return dx, None, dw, db, None, None, None, None, None, None, None, None, None, None
 
 
