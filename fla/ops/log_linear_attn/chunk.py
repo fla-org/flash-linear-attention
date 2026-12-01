@@ -17,7 +17,7 @@ from einops import reduce
 
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.op import exp, unflatten_program_id
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
 
 BLOCK_K = 64
 
@@ -719,7 +719,7 @@ def chunkwise_bwd_kernel_dhg(
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],

@@ -15,7 +15,7 @@ from triton.testing import do_bench_cudagraph
 from fla.backends import GluonBackend, register
 from fla.ops.hc.fused import hc_post, hc_pre
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, restore_cuda_stack
 
 
 def _prune_hc_layouts(configs, named_args, **kwargs):
@@ -32,8 +32,7 @@ def _prune_hc_layouts(configs, named_args, **kwargs):
     ],
     key=['T', 'N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
     prune_configs_by={'early_config_prune': _prune_hc_layouts},
-    do_bench=do_bench_cudagraph,
-    **autotune_cache_kwargs,
+    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
 )
 @gluon.jit(do_not_specialize=['T'])
 def hc_fwd_kernel_gluon(
@@ -94,8 +93,7 @@ def hc_fwd_kernel_gluon(
     ],
     key=['T', 'N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
     prune_configs_by={'early_config_prune': _prune_hc_layouts},
-    do_bench=do_bench_cudagraph,
-    **autotune_cache_kwargs,
+    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
 )
 @gluon.jit(do_not_specialize=['T'])
 def hc_bwd_kernel_gluon(
@@ -175,8 +173,7 @@ def hc_bwd_kernel_gluon(
         for num_warps in [2, 4, 8]
     ],
     key=['T', 'C', 'S'],
-    do_bench=do_bench_cudagraph,
-    **autotune_cache_kwargs,
+    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
 )
 @gluon.jit(do_not_specialize=['T'])
 def hc_bwd_kernel_reduce_gluon(

@@ -32,6 +32,7 @@ from fla.utils.env import (
     check_transformers_version,
     find_spec_cached,
     has_usable_nvcc,
+    restore_cuda_stack,
     supports_transformers_next_sequence_length,
 )
 from fla.utils.hardware import (
@@ -66,6 +67,7 @@ from fla.utils.hardware import (
     get_device_smem_optin,
     get_multiprocessor_count,
     map_triton_backend_to_torch_device,
+    maxnreg_kwargs,
 )
 from fla.utils.testing import assert_close, get_abs_err, get_err_ratio
 

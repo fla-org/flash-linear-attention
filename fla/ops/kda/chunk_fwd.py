@@ -8,12 +8,11 @@
 import torch
 
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
-from fla.ops.kda.gate import kda_gate_chunk_cumsum
-from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 
 
@@ -42,30 +41,18 @@ def chunk_kda_fwd(
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
 ):
-    # Apply gate activation
-    g_org = None
-    if use_gate_in_kernel:
-        g_org = g
-        g = kda_gate_chunk_cumsum(
-            g=g_org,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            lower_bound=lower_bound,
-            use_graph=use_graph,
-        )
-    else:
-        g = chunk_local_cumsum(
-            g=g,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            use_graph=use_graph,
-        )
+    g = chunk_gate_cumsum_fwd(
+        g=g,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        scale=RCP_LN2,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
+        use_graph=use_graph,
+    )
 
     # qg = None if disable_recompute is False
     w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_intra(

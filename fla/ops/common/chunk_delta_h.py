@@ -27,14 +27,19 @@ NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 # TODO: Triton mainline fixes a Blackwell tl.dot recurrence race.
 # Keep this kernel on num_warps=2 for Blackwell until Triton 3.8 is released
 # and we re-validate the wider config space.
-# Intel needs more warps than NVIDIA here: 8 warps is ~1.5x faster than the best
-# config reachable under the [2, 4] cap.
+# Intel includes 16 warps in addition to the [2, 4, 8] non-Blackwell config space.
 if IS_NVIDIA_BLACKWELL:
     GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2]
 elif IS_INTEL:
     GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2, 4, 8, 16]
 else:
-    GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2, 4]
+    GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2, 4, 8]
+
+
+def _prune_fwd_h_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    max_bv = max(16, triton.next_power_of_2(args['V']))
+    return [config for config in configs if config.kwargs['BV'] <= max_bv]
 
 
 @triton.heuristics({
@@ -50,9 +55,10 @@ else:
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS
         for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [2, 1])
-        for BV in ([32, 64] if check_shared_mem('ada') else [32])
+        for BV in ([16, 32, 64] if check_shared_mem('ada') else [16, 32])
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -121,6 +127,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     w += (bos * HV + i_h).to(tl.int64) * K
     if SAVE_NEW_VALUE:
         v_new += (bos * HV + i_h).to(tl.int64) * V
+    if USE_G:
+        g += (bos * HV + i_h).to(tl.int64)
+    if USE_GK:
+        gk += (bos * HV + i_h).to(tl.int64) * K
 
     if USE_INITIAL_STATE:
         h0 = h0 + i_nh * K*V
@@ -244,51 +254,26 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         last_idx = min((i_t + 1) * BT, T) - 1
         if USE_G:
-            b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
-            p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
+            b_g_last = tl.load(g + last_idx.to(tl.int64) * HV).to(tl.float32)
+            p_g = g + o_t * HV
             b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
             b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
             b_g_last = exp2(b_g_last)
-            b_h1 *= b_g_last
-            if K > 64:
-                b_h2 *= b_g_last
-            if K > 128:
-                b_h3 *= b_g_last
-            if K > 192:
-                b_h4 *= b_g_last
-
         if USE_GK:
-            o_k1 = tl.arange(0, 64)
-            b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+            p_gk_last = gk + last_idx.to(tl.int64) * HV * K
+        b_v = b_v.to(k.dtype.element_ty)
+
+        # Interleave per-slice state decay with k loads so gate scaling overlaps key fetch latency
+        p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
+        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        if USE_G:
+            b_h1 *= b_g_last
+        if USE_GK:
+            b_gk_last1 = tl.load(p_gk_last + o_k1, mask=m_k1, other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_h1 *= exp2(b_gk_last1)[None, :]
             else:
                 b_h1 *= exp2(b_gk_last1)[:, None]
-            if K > 64:
-                o_k2 = 64 + o_k1
-                b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h2 *= exp2(b_gk_last2)[None, :]
-                else:
-                    b_h2 *= exp2(b_gk_last2)[:, None]
-            if K > 128:
-                o_k3 = 128 + o_k1
-                b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h3 *= exp2(b_gk_last3)[None, :]
-                else:
-                    b_h3 *= exp2(b_gk_last3)[:, None]
-            if K > 192:
-                o_k4 = 192 + o_k1
-                b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
-                if STATE_V_FIRST:
-                    b_h4 *= exp2(b_gk_last4)[None, :]
-                else:
-                    b_h4 *= exp2(b_gk_last4)[:, None]
-        b_v = b_v.to(k.dtype.element_ty)
-
-        p_k = k + o_k1[:, None] + o_t[None, :] * (H*K)
-        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if STATE_V_FIRST:
             b_h1 += tl.trans(tl.dot(b_k, b_v))
         else:
@@ -296,6 +281,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 64:
             p_k = k + o_k2[:, None] + o_t[None, :] * (H*K)
             b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+            if USE_G:
+                b_h2 *= b_g_last
+            if USE_GK:
+                b_gk_last2 = tl.load(p_gk_last + o_k2, mask=m_k2, other=0.).to(tl.float32)
+                if STATE_V_FIRST:
+                    b_h2 *= exp2(b_gk_last2)[None, :]
+                else:
+                    b_h2 *= exp2(b_gk_last2)[:, None]
             if STATE_V_FIRST:
                 b_h2 += tl.trans(tl.dot(b_k, b_v))
             else:
@@ -303,6 +296,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 128:
             p_k = k + o_k3[:, None] + o_t[None, :] * (H*K)
             b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
+            if USE_G:
+                b_h3 *= b_g_last
+            if USE_GK:
+                b_gk_last3 = tl.load(p_gk_last + o_k3, mask=m_k3, other=0.).to(tl.float32)
+                if STATE_V_FIRST:
+                    b_h3 *= exp2(b_gk_last3)[None, :]
+                else:
+                    b_h3 *= exp2(b_gk_last3)[:, None]
             if STATE_V_FIRST:
                 b_h3 += tl.trans(tl.dot(b_k, b_v))
             else:
@@ -310,6 +311,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 192:
             p_k = k + o_k4[:, None] + o_t[None, :] * (H*K)
             b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
+            if USE_G:
+                b_h4 *= b_g_last
+            if USE_GK:
+                b_gk_last4 = tl.load(p_gk_last + o_k4, mask=m_k4, other=0.).to(tl.float32)
+                if STATE_V_FIRST:
+                    b_h4 *= exp2(b_gk_last4)[None, :]
+                else:
+                    b_h4 *= exp2(b_gk_last4)[:, None]
             if STATE_V_FIRST:
                 b_h4 += tl.trans(tl.dot(b_k, b_v))
             else:
@@ -349,6 +358,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
+def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    # pipelining the loads of more than two fp32 key tiles exceeds Ampere's shared memory
+    single_stage = not check_shared_mem('ampere') or (
+        args['K'] > 128 and args['q'].dtype == torch.float32 and not check_shared_mem('hopper')
+    )
+    return [config for config in configs if (config.num_stages == 1) == single_stage]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_GK': lambda args: args['gk'] is not None,
@@ -360,10 +378,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
-        for num_stages in ([2, 3] if check_shared_mem('ampere') else [1])
+        for num_stages in ([2, 3, 1] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_bwd_dhu_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
