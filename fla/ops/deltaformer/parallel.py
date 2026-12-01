@@ -12,6 +12,9 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.utils.padding import pad_input, unpad_input
+from fla.utils import autotune_cache_kwargs
+
 from . import invcum
 
 try:
@@ -21,10 +24,7 @@ except ImportError:
         "Flash Attention is not installed. Please install it via `pip install flash-attn --no-build-isolation`",
         category=ImportWarning,
     )
-    flash_attn_func = None
-
-from fla.layers.utils import pad_input, unpad_input
-from fla.utils import autotune_cache_kwargs
+    flash_attn_func = flash_attn_varlen_func = None
 
 BLOCK_SIZE_C = 512
 

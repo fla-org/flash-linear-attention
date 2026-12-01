@@ -5,11 +5,13 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import ast
 import subprocess
 import sys
 import textwrap
 import venv
 import zipfile
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -132,6 +134,34 @@ def test_split_wheels(split_wheels):
     ext_reqs = [Requirement(value) for value in ext_meta.get_all("Requires-Dist") or []]
     ext_base = {req.name: str(req.specifier) for req in ext_reqs if req.marker is None}
     assert ext_base == {"fla-core": f"=={version}", "transformers": "<6,>=5.6.2"}
+
+
+def test_core_wheel_has_no_extension_imports(split_wheels):
+    core_wheel, _, _ = split_wheels
+    violations = []
+    with zipfile.ZipFile(core_wheel) as zf:
+        for name in sorted(zf.namelist()):
+            if not name.endswith(".py"):
+                continue
+            package = ".".join(Path(name).with_suffix("").parts[:-1])
+            tree = ast.parse(zf.read(name).decode(), filename=name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    targets = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    if node.level:
+                        module = resolve_name("." * node.level + module, package)
+                    targets = [
+                        module,
+                        *(f"{module}.{alias.name}" if module else alias.name for alias in node.names if alias.name != "*"),
+                    ]
+                else:
+                    continue
+                for target in targets:
+                    if target in {"fla.layers", "fla.models"} or target.startswith(("fla.layers.", "fla.models.")):
+                        violations.append(f"{name}:{node.lineno}: {target}")
+    assert not violations, f"fla-core must not import extension packages: {violations}"
 
 
 def test_install_sequence(split_wheels, make_venv, run_venv):
@@ -269,17 +299,43 @@ def test_full_import(split_wheels, make_venv, run_venv):
         python,
         f"""
         import sys
+        import warnings
 
         # use runtime dependencies without activating editable extension installs.
         sys.path[:0] = {site_packages}
+        sys.modules["flash_attn"] = None
+        import torch
         import fla
         from fla.modules import BitLinear, RMSNorm, ShortConvolution
         from fla.modules.convolution import causal_conv1d
         from fla.modules.l2norm import l2norm_fwd
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ImportWarning)
+            from fla.ops.deltaformer import deltaformer_attn, naive_deltaformer_attn, parallel
+        from fla.ops.utils import pad_input, unpad_input
 
         assert not fla.__all__
-        assert all(callable(symbol) for symbol in (RMSNorm, ShortConvolution, causal_conv1d, l2norm_fwd))
+        assert all(
+            callable(symbol)
+            for symbol in (
+                RMSNorm, ShortConvolution, causal_conv1d, l2norm_fwd,
+                deltaformer_attn, naive_deltaformer_attn, pad_input, unpad_input,
+            )
+        )
+        assert parallel.flash_attn_func is None
+        assert parallel.flash_attn_varlen_func is None
         assert isinstance(BitLinear(4, 4).norm, RMSNorm)
+
+        q = torch.randn(2, 4, 3, requires_grad=True)
+        k = torch.randn(2, 4, 3, requires_grad=True)
+        mask = torch.tensor([[1, 1, 0, 0], [0, 1, 1, 1]])
+        q_unpad, (k_unpad,), indices_q, _, _ = unpad_input(q, (k,), mask, 4)
+        out = pad_input(q_unpad + k_unpad, indices_q, 2, 4)
+        out.sum().backward()
+        expected = (q.detach() + k.detach()) * mask.unsqueeze(-1)
+        assert torch.allclose(out.detach(), expected)
+        assert torch.equal(q.grad, mask.unsqueeze(-1).expand_as(q).to(q.dtype))
+        assert torch.equal(k.grad, mask.unsqueeze(-1).expand_as(k).to(k.dtype))
         """,
         isolated=True,
     )
@@ -293,14 +349,18 @@ def test_full_import(split_wheels, make_venv, run_venv):
         import fla.models
         from fla import GLAModel, GatedLinearAttention
         from fla.backends import BackendRegistry, BaseBackend, dispatch, register
+        from fla.layers import utils as layer_utils
         from fla.models import GLAConfig, GLAForCausalLM, GLAModel as ModelsGLAModel
         from fla.modules.grpo import fused_grpo_loss
         from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+        from fla.ops.utils import padding as ops_padding
         from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
 
         assert fla.__version__ == {version!r}
         assert callable(dispatch("kda"))
         assert callable(register("kda"))
+        for symbol in ops_padding.__all__:
+            assert getattr(layer_utils, symbol) is getattr(ops_padding, symbol)
         assert "GLAModel" in fla.__all__
         assert "GatedLinearAttention" in fla.__all__
         assert "GLAConfig" not in fla.__all__
