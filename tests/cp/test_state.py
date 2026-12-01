@@ -19,14 +19,6 @@ from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, assert_clo
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
 
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell guard is only active on Blackwell GPUs")
-def test_chunk_fwd_h_blackwell_triton_guard():
-    tuner = chunk_cp_fwd_kernel_h
-    while not hasattr(tuner, 'configs'):
-        tuner = tuner.fn
-    assert {config.num_warps for config in tuner.configs} == {2}
-
-
 @pytest.mark.parametrize(
     ("T", "H", "K", "V"),
     [
@@ -313,3 +305,11 @@ def test_chunk_merge_large_offsets():
     chunk_cp_merge(h=h, ag_hm=ag_hm, num_ranks=1, rank=rank, forward=True)
     assert h.isfinite().all()
     assert_close('h', ref_h, h, 0.0)
+
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell guard is only active on Blackwell GPUs")
+def test_chunk_fwd_blackwell_guard():
+    tuner = chunk_cp_fwd_kernel_h
+    while not hasattr(tuner, 'configs'):
+        tuner = tuner.fn
+    assert {config.num_warps for config in tuner.configs} == {2}
