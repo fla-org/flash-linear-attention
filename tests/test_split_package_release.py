@@ -117,7 +117,7 @@ def test_split_wheels(split_wheels):
         "fla/ops/utils/padding.py",
         "fla/modules/__init__.py",
         "fla/utils/__init__.py",
-        *(f"fla/utils/{name}.py" for name in ("env", "hardware", "decorators", "testing", "ascend_ub_manager")),
+        *(f"fla/utils/{name}.py" for name in ("ascend_ub_manager", "cache", "decorators", "env", "hardware", "testing")),
     } <= core_files
     assert {
         "fla/utils.py",
