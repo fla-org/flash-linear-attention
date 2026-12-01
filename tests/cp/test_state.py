@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requi
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell guard is only active on Blackwell GPUs")
-def test_cp_fwd_h_blackwell_triton_guard():
+def test_chunk_fwd_h_blackwell_triton_guard():
     tuner = chunk_cp_fwd_kernel_h
     while not hasattr(tuner, 'configs'):
         tuner = tuner.fn
@@ -271,72 +271,74 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_cp_summary_large_offsets():
+def test_chunk_summary_large_offsets():
     # chunk 128 starts at token 8192, so o_t * HV * K and last_idx * HV * K exceed 2**31 - 1
     torch.manual_seed(42)
     H, HV, K, V, BT = 1, 2048, 128, 128, 64
-    prefix = 128 * BT
-    T = prefix + 16
-    assert prefix * HV * K > 2**31 - 1
-    tail = slice(prefix, T)
+    bos = 128 * BT
+    T = bos + 16
+    assert bos * HV * K > 2**31 - 1
 
     q, k = (torch.zeros(1, T, H, K, device=device, dtype=torch.bfloat16) for _ in range(2))
     w, u = (torch.zeros(1, T, HV, K, device=device, dtype=torch.bfloat16) for _ in range(2))
     gk = torch.zeros(1, T, HV, K, device=device, dtype=torch.float32)
-    for tensor in (q, k, w, u):
-        tensor[:, tail] = torch.randn_like(tensor[:, tail]) * 0.1
-    gk[:, tail] = -0.05 * torch.rand_like(gk[:, tail]).cumsum(1)
+    for x in (q, k, w, u):
+        x[:, bos:] = torch.randn_like(x[:, bos:]) * 0.1
+    gk[:, bos:] = -0.05 * torch.rand_like(gk[:, bos:]).cumsum(1)
 
     cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
-    cu_tail = torch.tensor([0, T - prefix], device=device, dtype=torch.int32)
+    ref_cu_seqlens = torch.tensor([0, T - bos], device=device, dtype=torch.int32)
     hm = torch.full((HV, K, V + K), float('nan'), device=device)
     ref_hm = torch.full_like(hm, float('nan'))
     chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, gk=gk, cu_seqlens=cu_seqlens, chunk_size=BT)
     chunk_cp_fwd_h(
-        k=k[:, tail].contiguous(),
-        w=w[:, tail].contiguous(),
-        u=u[:, tail].contiguous(),
+        k=k[:, bos:].contiguous(),
+        w=w[:, bos:].contiguous(),
+        u=u[:, bos:].contiguous(),
         hm=ref_hm,
-        gk=gk[:, tail].contiguous(),
-        cu_seqlens=cu_tail,
+        gk=gk[:, bos:].contiguous(),
+        cu_seqlens=ref_cu_seqlens,
         chunk_size=BT,
     )
+    assert hm.isfinite().all()
     assert_close('hm', ref_hm, hm, 0.0)
     del u, hm, ref_hm
 
     do, dv = (torch.zeros(1, T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(2))
-    for tensor in (do, dv):
-        tensor[:, tail] = torch.randn_like(tensor[:, tail]) * 0.1
+    for x in (do, dv):
+        x[:, bos:] = torch.randn_like(x[:, bos:]) * 0.1
     dhm = torch.full((HV, K, V + K), float('nan'), device=device)
     ref_dhm = torch.full_like(dhm, float('nan'))
     scale = K ** -0.5
     chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dhm, gk=gk, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
     chunk_cp_bwd_dh(
-        q=q[:, tail].contiguous(),
-        k=k[:, tail].contiguous(),
-        w=w[:, tail].contiguous(),
-        do=do[:, tail].contiguous(),
-        dv=dv[:, tail].contiguous(),
+        q=q[:, bos:].contiguous(),
+        k=k[:, bos:].contiguous(),
+        w=w[:, bos:].contiguous(),
+        do=do[:, bos:].contiguous(),
+        dv=dv[:, bos:].contiguous(),
         dhm=ref_dhm,
-        gk=gk[:, tail].contiguous(),
+        gk=gk[:, bos:].contiguous(),
         scale=scale,
-        cu_seqlens=cu_tail,
+        cu_seqlens=ref_cu_seqlens,
         chunk_size=BT,
     )
+    assert dhm.isfinite().all()
     assert_close('dhm', ref_dhm, dhm, 0.0)
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_cp_merge_large_offsets():
-    # target_slot * HV * K * (V + K) > 2**31 - 1
+def test_chunk_merge_large_offsets():
+    # (rank - 1) * HV * K * (V + K) > 2**31 - 1
     torch.manual_seed(42)
-    world_size, target_slot, HV, K, V = 1030, 1025, 64, 128, 128
-    assert target_slot * HV * K * (V + K) > 2**31 - 1
+    world_size, rank, HV, K, V = 1030, 1026, 64, 128, 128
+    assert (rank - 1) * HV * K * (V + K) > 2**31 - 1
 
     ag_hm = torch.zeros(world_size, HV, K, V + K, device=device, dtype=torch.float32)
     ref_h = torch.randn(HV, K, V, device=device, dtype=torch.float32)
-    ag_hm[target_slot, :, :, :V] = ref_h
-    ag_hm[target_slot, :, :, V:] = torch.eye(K, device=device, dtype=torch.float32)
+    ag_hm[rank - 1, :, :, :V] = ref_h
+    ag_hm[rank - 1, :, :, V:] = torch.eye(K, device=device, dtype=torch.float32)
     h = torch.full((HV, K, V), float('nan'), device=device, dtype=torch.float32)
-    chunk_cp_merge(h=h, ag_hm=ag_hm, num_ranks=1, rank=target_slot + 1, forward=True)
+    chunk_cp_merge(h=h, ag_hm=ag_hm, num_ranks=1, rank=rank, forward=True)
+    assert h.isfinite().all()
     assert_close('h', ref_h, h, 0.0)

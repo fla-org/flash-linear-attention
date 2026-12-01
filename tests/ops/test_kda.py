@@ -100,14 +100,14 @@ def test_chunk_invalid_chunk_size():
 def test_chunk_graph_grad_accumulation(dtype):
     torch.manual_seed(42)
     q = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
-    q[..., 0] = 1
-    q[..., 1] = 1
+    q[..., :2] = 1
     q.requires_grad_()
     k = torch.zeros_like(q)
     k[..., 0] = 1
     k.requires_grad_()
     v = torch.ones_like(q, requires_grad=True)
     g = torch.full_like(q, -0.1, dtype=torch.float32)
+    g[..., 1] = 0
     beta = torch.ones((1, 1, 1), device=device, dtype=torch.float32)
     h0 = torch.zeros((1, 1, 32, 32), device=device, dtype=torch.float32, requires_grad=True)
     cu_seqlens = torch.tensor([0, 1], device=device, dtype=torch.int32)
@@ -118,12 +118,12 @@ def test_chunk_graph_grad_accumulation(dtype):
     ]
     sum(o.float().sum() for o in outputs).backward()
 
-    expected_dh0 = torch.zeros_like(h0)
-    expected_dh0[:, :, 1, :] = 5 * g[0, 0, 0, 1].exp().to(dtype)
+    ref_dh0 = torch.zeros_like(h0)
+    ref_dh0[:, :, 1, :] = 5
     assert_close("dq", k.detach() * 160, q.grad, 0)
     assert_close("dk", q.detach() * 160, k.grad, 0)
     assert_close("dv", torch.full_like(v, 5), v.grad, 0)
-    assert_close("dh0", expected_dh0, h0.grad, 1e-3)
+    assert_close("dh0", ref_dh0, h0.grad, 0)
 
 
 @pytest.mark.parametrize(
