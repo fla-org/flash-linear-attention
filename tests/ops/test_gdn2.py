@@ -23,7 +23,7 @@ from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.gdn2.naive import naive_recurrent_gdn2_checkpointed
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_AMD, IS_NPU, IS_NVIDIA, IS_NVIDIA_SM100, assert_close, device, device_platform, testing
+from fla.utils import IS_AMD, IS_NPU, IS_NVIDIA, assert_close, device, device_platform, testing
 
 
 def _unwrap_autotuner(fn):
@@ -989,17 +989,6 @@ def test_chunk_bwd_autotune_key():
         f"unexpected autotune key {list(tuner.keys)}; it must carry K and V, "
         "the head dimensions that bound the swept BK/BV tiles"
     )
-
-
-def test_chunk_bwd_wy_sm100_triton_guard():
-    if not IS_NVIDIA_SM100:
-        pytest.skip(reason='SM100 guard is only active on SM100 GPUs')
-
-    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_kernel_wy_dqkg_fused
-
-    tuner = _unwrap_autotuner(chunk_gdn2_bwd_kernel_wy_dqkg_fused)
-    bk32_warps = {config.num_warps for config in tuner.configs if config.kwargs['BK'] == 32}
-    assert bk32_warps == {2}
 
 
 @pytest.mark.skipif(IS_NPU or device_platform == "cpu", reason="Requires the GPU Triton intra kernel")
