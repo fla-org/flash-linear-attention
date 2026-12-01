@@ -26,7 +26,7 @@ from fla.utils import autotune_cache_kwargs, check_shared_mem
         for num_warps in [2, 4]
         for num_stages in ([4, 3, 2, 1] if check_shared_mem('ampere') else [1])
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'H_ONLY'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
 )
@@ -54,13 +54,15 @@ def chunk_cp_bwd_kernel_dh(
     USE_GK: tl.constexpr,
     USE_BG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    H_ONLY: tl.constexpr = False,
 ):
     """Summarize local backward propagation as dh_in = dM @ dh_out + dh_local.
 
-    Each value head writes [dh_local | dM] with shape [K, V+K].
+    Each value head writes [dh_local | dM] with shape [K, V+K], or [K, V] when H_ONLY is set.
     Both the zero-terminal-gradient response and its boundary-gradient transform scan chunks in reverse order.
     """
     i_c, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    stride_dhm: tl.constexpr = V if H_ONLY else (V + K)
     i_n = 0
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -83,7 +85,7 @@ def chunk_cp_bwd_kernel_dh(
         g += (bos * HV + i_h).to(tl.int64)
     if USE_GK:
         gk += ((bos * HV + i_h) * K).to(tl.int64)
-    dhm += i_h * K * (V + K)
+    dhm += i_h * K * stride_dhm
     stride_qk = H * K
     stride_w = H * K if USE_BG else HV * K
 
@@ -222,18 +224,18 @@ def chunk_cp_bwd_kernel_dh(
                 else:
                     b_dh4 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
-        p_dh1 = dhm + o_k1[:, None] * (V + K) + o_v[None, :]
+        p_dh1 = dhm + o_k1[:, None] * stride_dhm + o_v[None, :]
         tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
         if K > 64:
-            p_dh2 = dhm + o_k2[:, None] * (V + K) + o_v[None, :]
+            p_dh2 = dhm + o_k2[:, None] * stride_dhm + o_v[None, :]
             tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_k2[:, None] & m_v[None, :])
         if K > 128:
-            p_dh3 = dhm + o_k3[:, None] * (V + K) + o_v[None, :]
+            p_dh3 = dhm + o_k3[:, None] * stride_dhm + o_v[None, :]
             tl.store(p_dh3, b_dh3.to(p_dh3.dtype.element_ty), mask=m_k3[:, None] & m_v[None, :])
         if K > 192:
-            p_dh4 = dhm + o_k4[:, None] * (V + K) + o_v[None, :]
+            p_dh4 = dhm + o_k4[:, None] * stride_dhm + o_v[None, :]
             tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
-    elif K <= 64:
+    elif (not H_ONLY) and (K <= 64):
         # a narrow chunk transform fits in registers, and forming it keeps w.T @ k off the dM dependency chain
         i_k = i_c - tl.cdiv(V, BV)
 
@@ -279,7 +281,7 @@ def chunk_cp_bwd_kernel_dh(
 
         p_m = dhm + V + o_k[:, None] * (V + K) + o_kc[None, :]
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), mask=(o_k < K)[:, None] & (o_kc < K)[None, :])
-    else:
+    elif not H_ONLY:
         i_k = i_c - tl.cdiv(V, BV)
         o_kc = tl.arange(0, BV) + i_k * BV
         m_kc = o_kc < K
@@ -393,15 +395,18 @@ def chunk_cp_bwd_dh(
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     chunk_size: int = 64,
+    compute_m: bool = True,
 ) -> None:
     """Write the backward affine summary of one local sequence into dhm."""
     _check_cp_device(k.device)
     _, T, H, K = q.shape
     HV, V = do.shape[2:]
+    h_only = dhm.shape[-1] == V
+    assert not (h_only and compute_m), "cannot compute dM into a [K, V] summary buffer"
     BK = triton.next_power_of_2(K)
     # each column block scans the sequence serially; 32-column blocks shorten the M chains and keep fp32 strips in registers
     BV = 32
-    grid = (triton.cdiv(V, BV) + triton.cdiv(K, BV), HV)
+    grid = (triton.cdiv(V, BV) + (triton.cdiv(K, BV) if compute_m else 0), HV)
     chunk_cp_bwd_kernel_dh[grid](
         q=q,
         k=k if bg is None else bg,
@@ -422,4 +427,5 @@ def chunk_cp_bwd_dh(
         BV=BV,
         BK=BK,
         USE_BG=bg is not None,
+        H_ONLY=h_only,
     )

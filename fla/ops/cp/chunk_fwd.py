@@ -30,7 +30,7 @@ NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for num_warps in NUM_WARPS
         for num_stages in [1, 2, 3, 4]
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS', 'H_ONLY'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
 )
@@ -59,19 +59,21 @@ def chunk_cp_fwd_kernel_h(
     USE_BG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     MULTI_SEQS: tl.constexpr,
+    H_ONLY: tl.constexpr = False,
 ):
     """Summarize a local sequence as h_out = M @ h_in + h_local.
 
-    Each value head writes [h_local | M] with shape [K, V+K].
+    Each value head writes [h_local | M] with shape [K, V+K], or [K, V] when H_ONLY is set.
     The two column groups compute the zero-initial-state response and the incoming-state transform independently.
     """
     i_c, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    stride_hm: tl.constexpr = V if H_ONLY else (K + V)
     if MULTI_SEQS:
         i_n = tl.program_id(2).to(tl.int64)
-        hm += i_n * HV * K * (K + V) + i_h * K * (K + V)
+        hm += (i_n * HV + i_h) * K * stride_hm
     else:
         i_n = 0
-        hm += i_h * K * (K + V)
+        hm += i_h * K * stride_hm
     if IS_VARLEN:
         bos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE).to(tl.int64)
         eos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE + 1).to(tl.int64)
@@ -230,7 +232,6 @@ def chunk_cp_fwd_kernel_h(
                     b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
                     b_h4 = tl.dot(b_k, b_v, b_h4)
 
-        stride_hm = K + V
         p_h1 = hm + o_k1[:, None] * stride_hm + o_v[None, :]
         tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
         if K > 64:
@@ -242,7 +243,7 @@ def chunk_cp_fwd_kernel_h(
         if K > 192:
             p_h4 = hm + o_k4[:, None] * stride_hm + o_v[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
-    elif K <= 64:
+    elif (not H_ONLY) and (K <= 64):
         # a narrow chunk transform fits in registers, and forming it keeps k.T @ w off the M dependency chain
         # M starts after the padded h_local grid, not after an unpadded V / BV
         i_k = i_c - tl.cdiv(V, BV)
@@ -291,10 +292,9 @@ def chunk_cp_fwd_kernel_h(
             # keep the composed transform in fp32; repeated bf16 casts accumulate error along the chain
             b_m = tl.dot(b_m_chunk.to(tl.float32), b_m.to(tl.float32), input_precision=CP_DOT_PRECISION)
 
-        stride_hm = K + V
         p_m = hm + V + o_k[:, None] * stride_hm + o_kc[None, :]
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), mask=(o_k < K)[:, None] & (o_kc < K)[None, :])
-    else:
+    elif not H_ONLY:
         i_k = i_c - tl.cdiv(V, BV)
         o_kc = tl.arange(0, BV) + i_k * BV
         m_kc = o_kc < K
@@ -383,7 +383,6 @@ def chunk_cp_fwd_kernel_h(
                 b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0).to(tl.float32)
                 b_m4 = tl.dot(b_k, b_wm, b_m4, input_precision=CP_DOT_PRECISION)
 
-        stride_hm = K + V
         p_m1 = hm + V + o_k1[:, None] * stride_hm + o_kc[None, :]
         tl.store(p_m1, b_m1.to(p_m1.dtype.element_ty), mask=m_k1[:, None] & m_kc[None, :])
         if K > 64:
@@ -409,15 +408,18 @@ def chunk_cp_fwd_h(
     cu_seqlens: torch.Tensor | None = None,
     chunk_size: int = 64,
     multi_seqs: bool = False,
+    compute_m: bool = True,
 ) -> None:
     """Write forward affine summaries into hm for one boundary sequence or multiple subsequences."""
     _check_cp_device(k.device)
     _, T, H, K = k.shape
     HV, V = u.shape[2:]
+    h_only = hm.shape[-1] == V
+    assert not (h_only and compute_m), "cannot compute M into a [K, V] summary buffer"
     BK = triton.next_power_of_2(K)
     # each column block scans the sequence serially; 32-column blocks shorten the M chains and keep fp32 strips in registers
     BV = 32
-    grid = (triton.cdiv(V, BV) + triton.cdiv(K, BV), HV)
+    grid = (triton.cdiv(V, BV) + (triton.cdiv(K, BV) if compute_m else 0), HV)
     if multi_seqs:
         grid += (hm.shape[0],)
     # DPLR uses original v and WY-processed u; delta-rule paths use u for both.
@@ -441,4 +443,5 @@ def chunk_cp_fwd_h(
         BK=BK,
         CU_SEQLENS_STRIDE=cu_seqlens.stride(0) if cu_seqlens is not None else 1,
         MULTI_SEQS=multi_seqs,
+        H_ONLY=h_only,
     )
