@@ -35,6 +35,9 @@ elif IS_INTEL:
 else:
     GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2, 4, 8]
 
+# TODO: re-validate num_warps > 2 on Blackwell once Triton 3.8 is released (#1327).
+GATED_DELTA_RULE_BWD_DHU_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4, 8]
+
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
@@ -345,7 +348,7 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
 @fla_cache_autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4, 8]
+        for num_warps in GATED_DELTA_RULE_BWD_DHU_NUM_WARPS
         for num_stages in ([2, 3, 1] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
