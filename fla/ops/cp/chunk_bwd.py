@@ -65,11 +65,10 @@ def chunk_cp_bwd_kernel_dh(
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
-        NT = tl.cdiv(T, BT)
     else:
         T = T.to(tl.int64)
         bos, eos = i_n * T, i_n * T + T
-        NT = tl.cdiv(T, BT)
+    NT = tl.cdiv(T, BT)
 
     is_dh_part = i_c * BV < V
 
@@ -114,9 +113,10 @@ def chunk_cp_bwd_kernel_dh(
         o_k4 = 192 + o_k1
         m_k4 = o_k4 < K
 
-        for i_t in range(NT - 1, -1, -1):
-            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
-            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        for _i_t in range(NT):
+            i_t = (NT - 1 - _i_t).to(tl.int64)
+            last_idx = min((i_t + 1) * BT, T) - 1
+            o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
 
             if USE_G:

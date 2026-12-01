@@ -76,11 +76,10 @@ def chunk_cp_fwd_kernel_h(
         bos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE).to(tl.int64)
         eos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE + 1).to(tl.int64)
         T = eos - bos
-        NT = tl.cdiv(T, BT)
     else:
         T = T.to(tl.int64)
         bos, eos = i_n * T, i_n * T + T
-        NT = tl.cdiv(T, BT)
+    NT = tl.cdiv(T, BT)
 
     # h_local and M have separately padded column grids, including when V is not a block multiple
     is_h_part = i_c * BV < V
@@ -126,8 +125,9 @@ def chunk_cp_fwd_kernel_h(
         o_k4 = 192 + o_k1
         m_k4 = o_k4 < K
 
-        for i_t in range(NT):
-            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        for _i_t in range(NT):
+            i_t = _i_t.to(tl.int64)
+            o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
             p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -155,7 +155,7 @@ def chunk_cp_fwd_kernel_h(
                 # the delta-rule residual subtracts the prediction from the current state
                 b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v_decay
 
-            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            last_idx = min((i_t + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
@@ -254,8 +254,9 @@ def chunk_cp_fwd_kernel_h(
         # identity represents an unchanged incoming state before any local chunk is applied
         b_m = tl.where(o_k[:, None] == o_kc[None, :], 1.0, 0.0)
 
-        for i_t in range(NT):
-            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        for _i_t in range(NT):
+            i_t = _i_t.to(tl.int64)
+            o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
             if USE_BG:
                 # use bg for the DPLR transition matrix
@@ -266,7 +267,7 @@ def chunk_cp_fwd_kernel_h(
             p_w = w + o_t[:, None] * stride_w + o_k[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & (o_k < K)[None, :], other=0.0)
 
-            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            last_idx = min((i_t + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
@@ -319,8 +320,9 @@ def chunk_cp_fwd_kernel_h(
         if K > 192:
             b_m4 = tl.where(o_k4[:, None] == o_kc[None, :], 1.0, 0.0)
 
-        for i_t in range(NT):
-            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        for _i_t in range(NT):
+            i_t = _i_t.to(tl.int64)
+            o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
             # (diag - k.T @ w) @ M = diag * M - k.T @ (w @ M); both products keep M in fp32 at CP_DOT_PRECISION
             p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
@@ -339,7 +341,7 @@ def chunk_cp_fwd_kernel_h(
                 b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0).to(tl.float32)
                 b_wm = tl.dot(b_w, b_m4, b_wm, input_precision=CP_DOT_PRECISION)
 
-            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            last_idx = min((i_t + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
