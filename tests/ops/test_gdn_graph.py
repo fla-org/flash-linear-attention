@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from fla import backends
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import IS_AMD, IS_NVIDIA, assert_close, device
 
@@ -124,6 +125,38 @@ def test_chunk_gdn_graph_multi_replay_varlen(hv, d, gate, chunk_size):
         ref_o, ref_ht = _run(sliced, torch.tensor(sequence_offsets, dtype=torch.long, device=device), chunk_size=chunk_size)
         assert_close(f"{tag}::o", ref_o, o[:, :n], 2e-3)
         assert_close(f"{tag}::ht", ref_ht, ht, 2e-3)
+
+
+class FlashQLACalled(Exception):
+    pass
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason="Backend dispatch was disabled before import")
+@pytest.mark.parametrize("use_graph", [False, True])
+@torch.inference_mode()
+def test_chunk_gdn_graph_declines_flash_qla(monkeypatch, use_graph):
+    """At head size 128 the public entry dispatches eager calls to FlashQLA but keeps graph mode on Triton."""
+    from fla.ops.gated_delta_rule.backends import flash_qla
+
+    monkeypatch.setenv("FLA_FLASH_QLA", "1")
+    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", True)
+    monkeypatch.setattr(flash_qla.FlashQLABackend, "is_available", classmethod(lambda cls: True))
+
+    def flash_forward(self, *args, **kwargs):
+        raise FlashQLACalled
+
+    monkeypatch.setattr(flash_qla.FlashQLABackend, "chunk_gated_delta_rule", flash_forward)
+    inputs = _make_inputs(seed=0, hv=H, d=128, gate=False)
+    cu = torch.tensor(VARLEN_CASES[1][1], dtype=torch.long, device=device)
+    if not use_graph:
+        with pytest.raises(FlashQLACalled):
+            _run(inputs, cu)
+        return
+    o, ht = _run(inputs, cu, use_graph=True, max_num_seqs=MAX_NUM_SEQS)
+    monkeypatch.setenv("FLA_FLASH_QLA", "0")
+    ref_o, ref_ht = _run(inputs, cu)
+    assert_close("o", ref_o, o, 2e-3)
+    assert_close("ht", ref_ht, ht, 2e-3)
 
 
 @pytest.mark.parametrize(("kwargs", "grad_input", "message"), [
