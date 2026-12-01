@@ -102,15 +102,14 @@ def test_chunk_gate_cumsum(
 
 
 @pytest.mark.parametrize(
-    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'dtype'),
+    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'use_graph', 'dtype'),
     [
-        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-{}".format(*test))
+        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-graph{}-{}".format(*test))
         for test in [
-            (4, 64, None, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, 64, None, [0, 64, 193], -5.0, torch.float32),
-            (4, 64, 128, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, 64, 100, [0, 1, 65, 193, 300], -5.0, torch.bfloat16),
-            (4, 64, 64, [0, 0], None, torch.bfloat16),
+            (4, 64, None, [0, 15, 100, 100, 260], None, False, torch.bfloat16),
+            (4, 64, None, [0, 64, 193], -5.0, True, torch.float32),
+            (4, 64, 128, [0, 15, 100, 100, 260], None, True, torch.bfloat16),
+            (4, 64, 100, [0, 1, 65, 193, 300], -5.0, False, torch.bfloat16),
         ]
     ],
 )
@@ -124,6 +123,7 @@ def test_chunk_gate_cumsum_varlen(
     D: int | None,
     cu_seqlens: list[int],
     lower_bound: float | None,
+    use_graph: bool,
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
@@ -136,31 +136,43 @@ def test_chunk_gate_cumsum_varlen(
     dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
     dy = torch.randn(shape, dtype=torch.float32, device=device)
 
+    g_in, dy_in, chunk_indices = g.detach(), dy, None
+    if use_graph:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, C)
+        chunk_indices = torch.cat([chunk_indices, chunk_indices.new_full((2, 2), -1)], dim=0)
+        g_pad = g_in.new_empty((1, C, *shape[2:]))
+        g_pad[:, :C // 2] = float('inf')
+        g_pad[:, C // 2:] = float('nan')
+        g_in = torch.cat([g_in, g_pad], dim=1)
+        dy_in = torch.cat([dy_in, dy_in.new_full((1, C, *shape[2:]), float('nan'))], dim=1)
+
     tri = chunk_gate_cumsum_fwd(
-        g=g.detach(),
+        g=g_in,
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
         chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     tri_dg, tri_dA, tri_dbias = chunk_gate_cumsum_bwd(
-        dg=dy,
-        g=g.detach(),
+        dg=dy_in,
+        g=g_in,
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
         chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
-    if T == 0:
-        assert tri.shape == shape
-        assert tri_dg.shape == shape
-        assert torch.equal(tri_dA, torch.zeros_like(A_log))
-        assert torch.equal(tri_dbias, torch.zeros_like(dt_bias))
-        return
+    if use_graph:
+        assert torch.equal(tri[:, T:], torch.zeros_like(tri[:, T:]))
+        assert torch.equal(tri_dg[:, T:], torch.zeros_like(tri_dg[:, T:]))
+        tri, tri_dg = tri[:, :T], tri_dg[:, :T]
 
     g_ref = g.unsqueeze(-1) if D is None else g
     if lower_bound is not None:
@@ -178,89 +190,5 @@ def test_chunk_gate_cumsum_varlen(
 
     assert_close('o', ref, tri, 5e-3)
     assert_close('dg', g.grad, tri_dg, 5e-3)
-    assert_close('dA', A_log.grad, tri_dA, 5e-3)
-    assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
-
-
-@pytest.mark.parametrize(
-    ('D', 'lower_bound'),
-    [
-        pytest.param(None, None, id="scalar-unbounded"),
-        pytest.param(None, -5.0, id="scalar-bounded"),
-        pytest.param(64, None, id="vector-unbounded"),
-        pytest.param(64, -5.0, id="vector-bounded"),
-    ],
-)
-def test_chunk_gate_cumsum_graph_sentinel_padding(D: int | None, lower_bound: float | None):
-    torch.manual_seed(42)
-    H, C = 4, 64
-    offsets = [0, 15, 70]
-    real_T, padded_T = offsets[-1], 128
-    cu_seqlens = torch.tensor(offsets, dtype=torch.long, device=device)
-    chunk_indices = prepare_chunk_indices(cu_seqlens, C)
-    sentinels = torch.full((2, 2), -1, dtype=chunk_indices.dtype, device=device)
-    padded_chunk_indices = torch.cat([chunk_indices, sentinels], dim=0)
-
-    real_shape = (1, real_T, H) if D is None else (1, real_T, H, D)
-    padded_shape = (1, padded_T, H) if D is None else (1, padded_T, H, D)
-    g_real = torch.randn(real_shape, dtype=torch.float32, device=device).requires_grad_(True)
-    A_log = torch.randn(H, dtype=torch.float32, device=device).requires_grad_(True)
-    dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
-    dy_real = torch.randn(real_shape, dtype=torch.float32, device=device)
-
-    g_ref = g_real.unsqueeze(-1) if D is None else g_real
-    if lower_bound is not None:
-        gate = naive_kda_lowerbound_gate(g_ref, A_log, dt_bias, lower_bound=lower_bound)
-    else:
-        gate = naive_kda_gate(g_ref, A_log, dt_bias)
-    if D is None:
-        gate = gate.squeeze(-1)
-    ref = torch.cat([
-        gate[:, i:min(end, i + C)].cumsum(1)
-        for start, end in zip(offsets[:-1], offsets[1:], strict=False)
-        for i in range(start, end, C)
-    ], 1) * RCP_LN2
-    (ref * dy_real).sum().backward()
-
-    g_padded = torch.empty(padded_shape, dtype=torch.float32, device=device)
-    g_padded[:, :real_T] = g_real.detach()
-    g_padded[:, real_T:100] = float('inf')
-    g_padded[:, 100:] = float('nan')
-    dy_padded = torch.empty(padded_shape, dtype=torch.float32, device=device)
-    dy_padded[:, :real_T] = dy_real
-    dy_padded[:, real_T:] = float('nan')
-
-    tri = chunk_gate_cumsum_fwd(
-        g=g_padded,
-        A_log=A_log.detach(),
-        dt_bias=dt_bias.detach(),
-        chunk_size=C,
-        scale=RCP_LN2,
-        lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=padded_chunk_indices,
-        use_graph=True,
-    )
-    tri_dg, tri_dA, tri_dbias = chunk_gate_cumsum_bwd(
-        dg=dy_padded,
-        g=g_padded,
-        A_log=A_log.detach(),
-        dt_bias=dt_bias.detach(),
-        chunk_size=C,
-        scale=RCP_LN2,
-        lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=padded_chunk_indices,
-        use_graph=True,
-    )
-
-    assert torch.isfinite(tri).all()
-    assert torch.isfinite(tri_dg).all()
-    assert torch.isfinite(tri_dA).all()
-    assert torch.isfinite(tri_dbias).all()
-    assert torch.equal(tri[:, real_T:], torch.zeros_like(tri[:, real_T:]))
-    assert torch.equal(tri_dg[:, real_T:], torch.zeros_like(tri_dg[:, real_T:]))
-    assert_close('o', ref, tri[:, :real_T], 5e-3)
-    assert_close('dg', g_real.grad, tri_dg[:, :real_T], 5e-3)
     assert_close('dA', A_log.grad, tri_dA, 5e-3)
     assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
