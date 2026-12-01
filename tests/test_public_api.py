@@ -100,8 +100,24 @@ def test_public_call_defaults(owner, name, defaults):
         ),
         ('fla.models.utils', 'fla.models.cache_utils', ('Cache', 'FLACache', 'FLALayer', 'LegacyFLACache')),
         ('fla.models.utils', 'fla.models.generation_utils', ('FLAGenerationMixin', 'FLAUnsupportedCacheGenerationMixin')),
+        (
+            'fla.layers.utils',
+            'fla.ops.utils.padding',
+            (
+                'IndexFirstAxis',
+                'IndexPutFirstAxis',
+                'get_unpad_data',
+                'index_first_axis',
+                'index_put_first_axis',
+                'pad_input',
+                'unpad_input',
+            ),
+        ),
     ],
-    ids=['causal-conv', 'long-conv', 'conv-cuda-exports', 'conv-cuda-package', 'conv-cuda-ops', 'model-cache', 'model-generation'],
+    ids=[
+        'causal-conv', 'long-conv', 'conv-cuda-exports', 'conv-cuda-package', 'conv-cuda-ops',
+        'model-cache', 'model-generation', 'layer-padding-utils',
+    ],
 )
 def test_legacy_imports_preserve_symbol_identity(legacy, current, names):
     old_package = importlib.import_module(legacy)
