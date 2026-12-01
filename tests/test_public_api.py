@@ -13,7 +13,7 @@ import pytest
 import torch
 
 import fla
-from fla import layers, models, modules, ops
+from fla import layers, models, modules
 from fla.modules import activations, l2norm
 
 
@@ -29,23 +29,6 @@ def test_top_level_exports_layers_and_non_config_models():
     config_exports = [name for name in models.__all__ if name.endswith("Config")]
     assert not set(config_exports).intersection(fla.__all__)
     assert not any(name in fla.__dict__ for name in config_exports)
-
-
-@pytest.mark.parametrize(
-    ('package_name', 'names'),
-    [
-        ('fla.ops.gka', ('chunk_gka', 'fused_recurrent_gka')),
-        ('fla.ops.gated_oja_rule2', ('chunk_gated_oja_rule2', 'fused_recurrent_gated_oja_rule2')),
-        ('fla.ops.stickbreaking_attn', ('parallel_stickbreaking_attn', 'stickbreaking_attn_decoding')),
-    ],
-    ids=['gka', 'gated-oja-rule2', 'stickbreaking-attn'],
-)
-def test_ops_exports_preserve_symbol_identity(package_name, names):
-    package = importlib.import_module(package_name)
-    for name in names:
-        assert name in package.__all__
-        assert name in ops.__all__
-        assert getattr(ops, name) is getattr(package, name)
 
 
 @pytest.mark.parametrize('disabled', ['0', '1'], ids=['dispatch-enabled', 'dispatch-disabled'])

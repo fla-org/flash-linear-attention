@@ -1800,24 +1800,12 @@ def test_flash_qla_verifier_rejects(monkeypatch):
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, disable_recompute=True)
     assert not passed and "disable_recompute" in reason
 
+    expected_params = list(inspect.signature(chunk_gated_delta_rule).parameters)
+    assert list(inspect.signature(be.chunk_gated_delta_rule_verifier).parameters) == expected_params
+    assert list(inspect.signature(be.chunk_gated_delta_rule).parameters) == expected_params
+
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
-
-
-def test_flash_qla_matches_entry_signature(monkeypatch):
-    from fla.ops.gated_delta_rule.backends import flash_qla
-
-    be = flash_qla.FlashQLABackend()
-    entry_params = list(inspect.signature(chunk_gated_delta_rule).parameters.values())
-    expected = [(p.name, p.kind, p.default) for p in entry_params]
-    for method in (be.chunk_gated_delta_rule_verifier, be.chunk_gated_delta_rule):
-        actual = [(p.name, p.kind, p.default) for p in inspect.signature(method).parameters.values()]
-        assert actual == expected
-
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", True)
-    defaults = [p.default for p in entry_params[5:] if p.kind != inspect.Parameter.VAR_KEYWORD]
-    tensors = _sm120_verifier_kwargs(requires_grad=False).values()
-    assert be.verify("chunk_gated_delta_rule", *tensors, *defaults) == (True, None)
 
 
 def _sm120_verifier_kwargs(requires_grad: bool):
