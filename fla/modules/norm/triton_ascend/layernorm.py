@@ -45,7 +45,7 @@ def _layer_norm_bwd_launch_config(T: int, G: int, device_index: int) -> tuple[in
     return NS, BS, GS
 
 
-@triton.jit(do_not_specialize=['row_offset'])
+@triton.jit(do_not_specialize=['ROW_OFFSET'])
 def layer_norm_fwd_kernel1(
     x,
     y,
@@ -56,7 +56,7 @@ def layer_norm_fwd_kernel1(
     mean,
     rstd,
     eps,
-    row_offset,
+    ROW_OFFSET,
     G: tl.constexpr,
     D: tl.constexpr,
     BD: tl.constexpr,
@@ -67,7 +67,7 @@ def layer_norm_fwd_kernel1(
     HAS_BIAS: tl.constexpr,
 ):
     i_t = tl.program_id(0)
-    i_g = (tl.cast(i_t, tl.int64) + row_offset) % G
+    i_g = (tl.cast(i_t, tl.int64) + ROW_OFFSET) % G
 
     x += tl.cast(i_t, tl.int64) * D
     y += tl.cast(i_t, tl.int64) * D
@@ -216,7 +216,7 @@ def _launch_layer_norm_fwd_kernel1(
         mean=mean,
         rstd=rstd,
         eps=eps,
-        row_offset=row_offset,
+        ROW_OFFSET=row_offset,
         G=G,
         D=D,
         BD=BD,

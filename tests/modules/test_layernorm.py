@@ -5,7 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import importlib
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -474,72 +474,25 @@ def test_groupnorm_small_t(T: int, D: int, G: int, is_rms_norm: bool):
     assert_close('db', ref_db, tri_db, 1e-3)
 
 
-def test_triton_ascend_groupnorm_fwd_row_offset_across_chunks(monkeypatch):
-    """Chunked Ascend GroupNorm launches must preserve each row's global group index."""
-    ascend_layernorm = importlib.import_module('fla.modules.norm.triton_ascend.layernorm')
-    monkeypatch.setattr(ascend_layernorm, 'ASCEND_MAX_GRID_DIM', 7)
+def test_groupnorm_ascend_row_offset(monkeypatch):
+    from fla.modules.norm.triton_ascend import layernorm
 
-    T, D, G = 16, 8, 4
     launches = []
+    kernel = MagicMock()
+    kernel.__getitem__.side_effect = lambda grid: (
+        lambda **kwargs: launches.append((grid[0], kwargs['ROW_OFFSET']))
+    )
+    monkeypatch.setattr(layernorm, 'ASCEND_MAX_GRID_DIM', 7)
+    monkeypatch.setattr(layernorm, 'layer_norm_fwd_kernel1', kernel)
 
-    class RecordingKernel:
-        def __getitem__(self, grid):
-            def launch(**kwargs):
-                (chunk_t,) = grid
-                assert chunk_t <= ascend_layernorm.ASCEND_MAX_GRID_DIM
-                launches.append((chunk_t, kwargs['row_offset'], kwargs['G']))
-            return launch
-
-    monkeypatch.setattr(ascend_layernorm, 'layer_norm_fwd_kernel1', RecordingKernel())
-
-    x = torch.randn(T, D)
-    weight = torch.randn(G * D)
-    bias = torch.randn(G * D)
-    ascend_layernorm.layer_norm_fwd_npu(x=x, weight=weight, bias=bias, num_groups=G)
-
-    assert launches == [(7, 0, G), (7, 7, G), (2, 14, G)]
-    assigned_groups = [
-        (i_t + row_offset) % g
-        for chunk_t, row_offset, g in launches
-        for i_t in range(chunk_t)
-    ]
-    assert assigned_groups == [row % G for row in range(T)]
+    layernorm.layer_norm_fwd_npu(x=torch.randn(16, 8), weight=torch.randn(32), bias=torch.randn(32), num_groups=4)
+    assert launches == [(7, 0), (7, 7), (2, 14)]
 
 
-@pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend GroupNorm launch chunking is only exercised on NPU')
-@pytest.mark.parametrize('is_rms_norm', [True, False])
-def test_triton_ascend_groupnorm_fwd_chunked_rows(monkeypatch, is_rms_norm: bool):
-    """Verify Ascend GroupNorm numerics across chunk boundaries that do not divide num_groups."""
-    ascend_layernorm = importlib.import_module('fla.modules.norm.triton_ascend.layernorm')
-    monkeypatch.setattr(ascend_layernorm, 'ASCEND_MAX_GRID_DIM', 7)
+@pytest.mark.skipif(not IS_NPU, reason='Ascend GroupNorm chunked launch is only exercised on NPU')
+@pytest.mark.parametrize('is_rms_norm', [pytest.param(True, id='rms'), pytest.param(False, id='ln')])
+def test_groupnorm_ascend_chunked_rows(monkeypatch, is_rms_norm: bool):
+    from fla.modules.norm.triton_ascend import layernorm
 
-    torch.manual_seed(42)
-    B, T, D, G = 2, 8, 64, 4
-    x = torch.randn(B, T, D, device=device, requires_grad=True)
-    if is_rms_norm:
-        ref = GroupNormRef(num_groups=G, hidden_size=D, bias=True, is_rms_norm=True).to(device)
-    else:
-        ref = nn.GroupNorm(G, D).to(device)
-    tri = GroupNorm(G, D, bias=True, is_rms_norm=is_rms_norm).to(device)
-    nn.init.normal_(ref.weight)
-    nn.init.normal_(ref.bias)
-    tri.weight.data.copy_(ref.weight.data)
-    tri.bias.data.copy_(ref.bias.data)
-    ref = ref.to(dtype=torch.float32)
-
-    ref_x = rearrange(x, 'b t d -> (b t) d').to(dtype=torch.float32)
-    ref_y = rearrange(ref(ref_x), '(b t) d -> b t d', b=B)
-    tri_y = tri(x)
-    assert_close(' y', ref_y, tri_y, 1e-3)
-
-    ref_dx = torch.autograd.grad(ref(ref_x).sum(), x)[0]
-    tri_dx = torch.autograd.grad(tri(x).sum(), x)[0]
-    assert_close('dx', ref_dx, tri_dx, 1e-3)
-
-    ref_dw = torch.autograd.grad(ref(ref_x).sum(), ref.weight)[0]
-    tri_dw = torch.autograd.grad(tri(x).sum(), tri.weight)[0]
-    assert_close('dw', ref_dw, tri_dw, 1e-3)
-
-    ref_db = torch.autograd.grad(ref(ref_x).sum(), ref.bias)[0]
-    tri_db = torch.autograd.grad(tri(x).sum(), tri.bias)[0]
-    assert_close('db', ref_db, tri_db, 1e-3)
+    monkeypatch.setattr(layernorm, 'ASCEND_MAX_GRID_DIM', 7)
+    test_groupnorm(B=2, T=8, D=64, G=4, is_rms_norm=is_rms_norm)
