@@ -518,7 +518,11 @@ class MomAttention(nn.Module):
             padded = False
             if self.training:
                 conv_cu_seqlens = None
-            elif seq_len != 1 and (cu_seqlens[1:] - cu_seqlens[:-1]).min().item() < self.conv_size:
+            elif (
+                conv_state_q[0] is None
+                and seq_len != 1
+                and (cu_seqlens[1:] - cu_seqlens[:-1]).min().item() < self.conv_size
+            ):
                 padded = True
                 conv_cu_seqlens, cu_q, cu_k, cu_v, pad_lengths = self.pad_for_conv(cu_seqlens, cu_q, cu_k, cu_v)
 
