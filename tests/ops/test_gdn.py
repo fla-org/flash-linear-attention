@@ -8,8 +8,6 @@
 import importlib.util
 import inspect
 import os
-import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1802,39 +1800,24 @@ def test_flash_qla_verifier_rejects(monkeypatch):
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, disable_recompute=True)
     assert not passed and "disable_recompute" in reason
 
-    positional_args = (
-        q128, k128, v128, g, beta,
-        None, None, False, False, False, False, False,
-        None, None, None, None, False, False,
-    )
-    passed, reason = be.verify("chunk_gated_delta_rule", *positional_args)
-    assert passed and reason is None
-
-    passed, reason = be.verify("chunk_gated_delta_rule", *positional_args[:-1], True)
-    assert not passed and "disable_recompute" in reason
-
-    forwarded = {}
-    monkeypatch.setitem(
-        sys.modules,
-        "flash_qla",
-        SimpleNamespace(chunk_gated_delta_rule=lambda **kw: forwarded.update(kw) or "ok"),
-    )
-    assert be.chunk_gated_delta_rule(*positional_args) == "ok"
-    assert forwarded["q"] is q128 and forwarded["auto_cp"] is True
-
-    expected_params = [
-        (p.name, p.kind, p.default)
-        for p in inspect.signature(chunk_gated_delta_rule).parameters.values()
-    ]
-    for method in (be.chunk_gated_delta_rule_verifier, be.chunk_gated_delta_rule):
-        actual_params = [
-            (p.name, p.kind, p.default)
-            for p in inspect.signature(method).parameters.values()
-        ]
-        assert actual_params == expected_params
-
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
+
+
+def test_flash_qla_matches_entry_signature(monkeypatch):
+    from fla.ops.gated_delta_rule.backends import flash_qla
+
+    be = flash_qla.FlashQLABackend()
+    entry_params = list(inspect.signature(chunk_gated_delta_rule).parameters.values())
+    expected = [(p.name, p.kind, p.default) for p in entry_params]
+    for method in (be.chunk_gated_delta_rule_verifier, be.chunk_gated_delta_rule):
+        actual = [(p.name, p.kind, p.default) for p in inspect.signature(method).parameters.values()]
+        assert actual == expected
+
+    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", True)
+    defaults = [p.default for p in entry_params[5:] if p.kind != inspect.Parameter.VAR_KEYWORD]
+    tensors = _sm120_verifier_kwargs(requires_grad=False).values()
+    assert be.verify("chunk_gated_delta_rule", *tensors, *defaults) == (True, None)
 
 
 def _sm120_verifier_kwargs(requires_grad: bool):

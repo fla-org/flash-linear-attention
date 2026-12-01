@@ -274,3 +274,9 @@ def test_chunk_varlen(
     assert_close('dv', ref_dv, tri_dv, 0.008)
     assert_close('db', ref_dbeta, tri_dbeta, 0.008)
     assert_close('dh0', ref_dh0, tri_dh0, 0.008)
+
+
+def test_parallel_import():
+    from fla.ops.delta_rule.parallel import parallel_delta_rule
+
+    assert callable(parallel_delta_rule)
