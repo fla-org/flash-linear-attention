@@ -501,7 +501,7 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
-    out_dtype: torch.dtype | None = None,
+    output_dtype: torch.dtype | None = None,
     **kwargs,
 ):
     H, HV = q.shape[2], v.shape[2]
@@ -646,7 +646,7 @@ def chunk_kda_bwd(
         chunk_size=chunk_size,
         safe_gate=safe_gate,
         use_graph=use_graph,
-        out_dtype=out_dtype if HV == H else None,
+        output_dtype=output_dtype if HV == H else None,
     )
 
     # For GVA, reduce dq and dk from [B, T, HV, K] back to [B, T, H, K]

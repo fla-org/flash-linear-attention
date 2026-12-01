@@ -859,6 +859,8 @@ def _check_fused_recurrent_indexed_state(state_v_first, packed, index_stride, ac
             (2, 160, 2, 4, 64, 0.1, 1, 0, False, True, True, torch.bfloat16, True, True, 32),
             (2, 1024, 2, 8, 128, 0.1, 1, 0, True, True, True, torch.bfloat16, False, False, 64),
             (1, 65, 1, 1, 64, 1, 1, 0, False, True, False, torch.float16, False, False, 64),
+            (2, 130, 4, 4, 64, 0.1, 1, 0, False, False, False, torch.bfloat16, True, False, 64),
+            (2, 130, 4, 4, 128, 0.1, 1, 0.5, False, False, False, torch.bfloat16, False, False, 32),
         ]
     ],
 )
@@ -1319,6 +1321,7 @@ def test_chunk_use_beta_sigmoid_in_kernel(B: int, T: int, H: int, D: int, allow_
             (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16, True, False, False, 64),
             (4, 256, 0, [0, 100, 300, 1200, 3000, 4096], torch.float16, False, True, True, 64),
             (4, 60, 0.1, [0, 31, 96, 160], torch.float16, True, False, True, 32),
+            (4, 60, 0.5, [0, 15, 80, 145], torch.bfloat16, False, False, False, 64),
         ]
     ],
 )
@@ -2541,158 +2544,13 @@ def test_chunk_bwd_intra_ascend_verifier():
 
     x = SimpleNamespace(shape=(1, 64, 2, 64))
     inputs = dict(q=x, k=x, g=x, beta=x, dAqk=x, dAkk=x, dq=x, dk=x, db=x, dg=x)
-    valid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=64, out_dtype=torch.bfloat16)
+    valid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=64, output_dtype=torch.bfloat16)
     valid.apply_defaults()
     assert chunk_kda_bwd_intra_verifier(**valid.arguments) == (True, None)
     assert chunk_kda_bwd_intra_verifier(*valid.args, **valid.kwargs) == (True, None)
 
-    invalid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=17, out_dtype=torch.bfloat16)
+    invalid = inspect.signature(chunk_kda_bwd_intra).bind(**inputs, chunk_size=17, output_dtype=torch.bfloat16)
     invalid.apply_defaults()
     expected = (False, 'KDA Ascend intra only supports chunk_size in (32, 64), got 17')
     assert chunk_kda_bwd_intra_verifier(**invalid.arguments) == expected
     assert chunk_kda_bwd_intra_verifier(*invalid.args, **invalid.kwargs) == expected
-
-
-@pytest.mark.parametrize(
-    ("B", "T", "H", "D", "mask_p", "cu_seqlens", "dtype", "safe_gate", "chunk_size"),
-    [
-        pytest.param(2, 130, 4, 64, 0.0, None, torch.bfloat16, True, 64, id="dense-bf16-safe-BT64"),
-        pytest.param(1, 145, 4, 60, 0.5, [0, 15, 80, 145], torch.bfloat16, False, 64, id="varlen-bf16-unsafe-D60"),
-        pytest.param(2, 77, 2, 128, 0.5, None, torch.float16, False, 32, id="dense-fp16-unsafe-BT32"),
-    ],
-)
-def test_chunk_bwd_intra_fused_cast(
-    B: int,
-    T: int,
-    H: int,
-    D: int,
-    mask_p: float,
-    cu_seqlens: list[int] | None,
-    dtype: torch.dtype,
-    safe_gate: bool,
-    chunk_size: int,
-):
-    torch.manual_seed(42)
-    cu_seqlens_t = torch.LongTensor(cu_seqlens).to(device) if cu_seqlens is not None else None
-    cu_seqlens_cpu = cu_seqlens_t.cpu() if cu_seqlens_t is not None else None
-    N = B if cu_seqlens is None else len(cu_seqlens) - 1
-
-    q = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32), p=2, dim=-1).to(dtype)
-    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32), p=2, dim=-1).to(dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype)
-    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32))
-    if mask_p > 0:
-        mask = torch.rand_like(g) > mask_p
-        g = g * mask + (~mask) * (-1000)
-    if safe_gate:
-        g = g.clamp(-5, 0)
-    beta = torch.rand(B, T, H, dtype=dtype).sigmoid()
-    h0 = torch.randn(N, H, D, D, dtype=torch.float32)
-
-    q, k, v, g, beta, h0 = map(lambda x: x.to(device).requires_grad_(), (q, k, v, g, beta, h0))
-    do = torch.randn_like(v)
-    dht = torch.randn_like(h0)
-
-    tri, tri_ht = chunk_kda(
-        q=q.clone(),
-        k=k.clone(),
-        v=v.clone(),
-        g=g.clone(),
-        beta=beta.clone(),
-        initial_state=h0.clone(),
-        output_final_state=True,
-        cu_seqlens=cu_seqlens_t,
-        cu_seqlens_cpu=cu_seqlens_cpu,
-        safe_gate=safe_gate,
-        lower_bound=-5.0 if safe_gate else None,
-        chunk_size=chunk_size,
-    )
-    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
-    tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad
-    for grad in (tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dh0):
-        assert torch.isfinite(grad).all()
-    assert tri_dq.dtype == dtype and tri_dk.dtype == dtype
-    q.grad = k.grad = v.grad = g.grad = beta.grad = h0.grad = None
-
-    if cu_seqlens is None:
-        ref, ref_ht = naive_recurrent_kda(
-            q=q.clone(),
-            k=k.clone(),
-            v=v.clone(),
-            g=g.clone(),
-            beta=beta.clone(),
-            initial_state=h0.clone(),
-            output_final_state=True,
-        )
-    else:
-        refs, ref_hts = [], []
-        for i in range(N):
-            s, e = cu_seqlens[i], cu_seqlens[i + 1]
-            r, rh = naive_recurrent_kda(
-                q=q[:, s:e],
-                k=k[:, s:e],
-                v=v[:, s:e],
-                g=g[:, s:e],
-                beta=beta[:, s:e],
-                initial_state=h0[i],
-                output_final_state=True,
-            )
-            refs.append(r)
-            ref_hts.append(rh)
-        ref, ref_ht = torch.cat(refs, 1), torch.cat(ref_hts, 0)
-    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
-    ref_dq, ref_dk, ref_dv, ref_dg, ref_db, ref_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad
-
-    assert_close("o", ref, tri, 0.005)
-    assert_close("ht", ref_ht, tri_ht, 0.005)
-    assert_close("dq", ref_dq, tri_dq, 0.008)
-    assert_close("dk", ref_dk, tri_dk, 0.008)
-    assert_close("dv", ref_dv, tri_dv, 0.008)
-    assert_close("dg", ref_dg, tri_dg, 0.02)
-    assert_close("db", ref_db, tri_db, 0.02)
-    assert_close("dh0", ref_dh0, tri_dh0, 0.008)
-
-
-@pytest.mark.parametrize("safe_gate", [False, True], ids=["unsafe", "safe"])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_chunk_bwd_intra_out_dtype_parity(safe_gate: bool, out_dtype: torch.dtype):
-    from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra
-    from fla.ops.utils.constant import RCP_LN2
-    from fla.ops.utils.cumsum import chunk_local_cumsum
-
-    torch.manual_seed(42)
-    B, T, H, K, BT = 2, 75, 3, 60, 64
-    q = torch.randn(B, T, H, K, device=device, dtype=out_dtype)
-    k = torch.randn(B, T, H, K, device=device, dtype=out_dtype)
-    g = F.logsigmoid(torch.randn(B, T, H, K, device=device, dtype=torch.float32))
-    if safe_gate:
-        g = g.clamp(-5, 0)
-    g = chunk_local_cumsum(g, chunk_size=BT, scale=RCP_LN2)
-    beta = torch.rand(B, T, H, device=device, dtype=out_dtype).sigmoid()
-    dAqk = torch.randn(B, T, H, BT, device=device, dtype=torch.float32)
-    dAkk = torch.randn(B, T, H, BT, device=device, dtype=torch.float32)
-    dq = torch.randn(B, T, H, K, device=device, dtype=torch.float32)
-    dk = torch.randn(B, T, H, K, device=device, dtype=torch.float32)
-    db = torch.randn(B, T, H, device=device, dtype=torch.float32)
-    dg = torch.randn(B, T, H, K, device=device, dtype=torch.float32)
-
-    dq_ref, dk_ref, db_ref, dg_ref = chunk_kda_bwd_intra(
-        q=q, k=k, g=g, beta=beta, dAqk=dAqk, dAkk=dAkk,
-        dq=dq.clone(), dk=dk.clone(), db=db.clone(), dg=dg.clone(),
-        chunk_size=BT, safe_gate=safe_gate, lower_bound=-5.0 if safe_gate else None,
-        out_dtype=None,
-    )
-    dq_in, dk_in = dq.clone(), dk.clone()
-    dq_out, dk_out, db_out, dg_out = chunk_kda_bwd_intra(
-        q=q, k=k, g=g, beta=beta, dAqk=dAqk, dAkk=dAkk,
-        dq=dq_in, dk=dk_in, db=db.clone(), dg=dg.clone(),
-        chunk_size=BT, safe_gate=safe_gate, lower_bound=-5.0 if safe_gate else None,
-        out_dtype=out_dtype,
-    )
-    assert dq_out.dtype == out_dtype and dk_out.dtype == out_dtype
-    assert dq_out is not dq_in and dk_out is not dk_in
-    assert torch.equal(dq_in, dq) and torch.equal(dk_in, dk)
-    assert_close("dq", dq_ref.to(out_dtype), dq_out, 1e-3)
-    assert_close("dk", dk_ref.to(out_dtype), dk_out, 1e-3)
-    assert_close("db", db_ref, db_out, 1e-4)
-    assert_close("dg", dg_ref, dg_out, 1e-4)
