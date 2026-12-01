@@ -392,6 +392,7 @@ def test_normalize_fp16_grad_normalizer_overflow(fn):
         pytest.param(fused_chunk_linear_attn, torch.float16, id='fused_chunk-fp16'),
         pytest.param(fused_recurrent_linear_attn, torch.float16, id='fused_recurrent-fp16'),
         pytest.param(chunk_linear_attn, torch.bfloat16, id='chunk-bf16'),
+        pytest.param(fused_chunk_linear_attn, torch.bfloat16, id='fused_chunk-bf16'),
         pytest.param(fused_recurrent_linear_attn, torch.bfloat16, id='fused_recurrent-bf16'),
     ],
 )
@@ -400,7 +401,8 @@ def test_normalize_numerator_overflow(fn, dtype: torch.dtype):
     torch.manual_seed(42)
     shape = (1, 128, 1, 16)
     scale, split = 0.25, 64
-    # q, k in [4, 4.1] and v in [16, 17] push the numerator past fp16's max (65504) from t=63 onward
+    # q, k in [4, 4.1] and v in [16, 17] push the numerator past fp16's max (65504) from t=63 onward;
+    # bf16 does not overflow here, so its cases verify pre-normalization mantissa precision instead
     q = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
     k = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
     v = (16 + torch.rand(shape, device=device)).to(dtype).requires_grad_(True)
