@@ -6,13 +6,15 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import copy
+from functools import partial
 
 import pytest
 import torch
 
 from fla.models import GLAConfig
 from fla.models.gla.modeling_gla import GLAForCausalLM, GLAModel
-from fla.ops.attnres import fused_attnres
+from fla.modules.norm.layernorm import rms_norm_ref
+from fla.ops.attnres import fused_attnres, naive_attnres
 from fla.utils import assert_close, device, device_platform
 
 from .utils import check_forward, check_generation, create_model_and_config
@@ -73,6 +75,12 @@ def test_generation(L, B, T, H, D, dtype, block_size):
     check_generation(L, B, T, H, D, GLAConfig, dtype, model=model, config=config)
 
 
+def _residual_norm_reference(norm, dtype):
+    if dtype == torch.float32:
+        return partial(rms_norm_ref, weight=norm.weight, bias=None, eps=norm.eps, upcast=True)
+    return norm
+
+
 def _check_residual_gradients(model, x, ref, tri):
     do = torch.randn_like(tri)
     parameters = {'x': x, **dict(model.named_parameters())}
@@ -90,6 +98,7 @@ def _check_residual_gradients(model, x, ref, tri):
 @pytest.mark.parametrize(('fuse_norm', 'dtype'), [
     pytest.param(True, torch.bfloat16, id='fused-bf16'),
     pytest.param(False, torch.float16, id='unfused-fp16'),
+    pytest.param(True, torch.float32, id='fused-fp32-reference'),
 ])
 def test_standard_residual(fuse_norm: bool, dtype: torch.dtype):
     """Match three pre-norm GLA layers, including fused addition rounding and all training gradients."""
@@ -108,21 +117,24 @@ def test_standard_residual(fuse_norm: bool, dtype: torch.dtype):
 
     residual, branch_output, ref_hidden_states = x, None, []
     for layer in model.layers:
+        attn_norm = _residual_norm_reference(layer.attn_residual.norm, dtype)
+        mlp_norm = _residual_norm_reference(layer.mlp_residual.norm, dtype)
         hidden_states = residual if branch_output is None else residual + branch_output
         ref_hidden_states.append(hidden_states)
         if fuse_norm and branch_output is not None:
-            attn_input, residual = layer.attn_residual.norm(branch_output, residual, prenorm=True)
+            attn_input, residual = attn_norm(branch_output, residual=residual, prenorm=True)
         else:
             residual = hidden_states
-            attn_input = layer.attn_residual.norm(hidden_states)
+            attn_input = attn_norm(hidden_states)
         branch_output = layer.attn(attn_input)[0]
         if fuse_norm:
-            mlp_input, residual = layer.mlp_residual.norm(branch_output, residual, prenorm=True)
+            mlp_input, residual = mlp_norm(branch_output, residual=residual, prenorm=True)
         else:
             residual = residual + branch_output
-            mlp_input = layer.mlp_residual.norm(residual)
+            mlp_input = mlp_norm(residual)
         branch_output = layer.mlp(mlp_input)
-    ref_hidden_states.append(model.output_residual.norm(residual + branch_output))
+    output_norm = _residual_norm_reference(model.output_residual.norm, dtype)
+    ref_hidden_states.append(output_norm(residual + branch_output))
 
     for i, (ref, out) in enumerate(zip(ref_hidden_states, tri.hidden_states, strict=True)):
         assert_close(f'layer_{i}', ref, out, 1e-3)
@@ -133,10 +145,14 @@ def test_standard_residual(fuse_norm: bool, dtype: torch.dtype):
 @pytest.mark.parametrize(('block_size', 'dtype'), [
     pytest.param(1, torch.bfloat16, id='full-bf16'),
     pytest.param(4, torch.float16, id='block-fp16'),
+    pytest.param(1, torch.float32, id='full-fp32-reference'),
 ])
-def test_attention_residual(block_size: int, dtype: torch.dtype):
+def test_attention_residual(block_size: int, dtype: torch.dtype, monkeypatch):
     """Compare three GLA layers against block sums formed directly from their six branch outputs."""
     torch.manual_seed(42)
+    if dtype == torch.float32:
+        monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+    reference_attnres = naive_attnres if dtype == torch.float32 else fused_attnres
     model = GLAModel(GLAConfig(
         hidden_size=128,
         num_hidden_layers=3,
@@ -156,9 +172,10 @@ def test_attention_residual(block_size: int, dtype: torch.dtype):
     branches = [branch for layer in model.layers for branch in (layer.attn, layer.mlp)]
     residuals = [residual for layer in model.layers for residual in (layer.attn_residual, layer.mlp_residual)]
     outputs, ref_hidden_states = [], [x]
+    first_norm = _residual_norm_reference(residuals[0].norm, dtype)
     for i, (branch, residual) in enumerate(zip(branches, residuals, strict=True)):
         sources = [x] + [sum(outputs[start:start + block_size]) for start in range(0, i, block_size)]
-        branch_input = residual.norm(x) if i == 0 else fused_attnres(
+        branch_input = first_norm(x) if i == 0 else reference_attnres(
             query=residual.query.weight,
             residuals=sources,
             rms_weight=residual.attnres_norm.weight,
@@ -170,7 +187,7 @@ def test_attention_residual(block_size: int, dtype: torch.dtype):
         if i % 2 == 1 and i + 1 < len(branches):
             ref_hidden_states.append(sum(outputs[(i // block_size) * block_size:]))
     output = model.output_residual
-    ref_hidden_states.append(fused_attnres(
+    ref_hidden_states.append(reference_attnres(
         query=output.query.weight,
         residuals=[x] + [sum(outputs[start:start + block_size]) for start in range(0, len(outputs), block_size)],
         rms_weight=output.attnres_norm.weight,
