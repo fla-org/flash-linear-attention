@@ -304,7 +304,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
                 b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
                 b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
-                b_dgk = tl.sum((b_h * b_dh).to(tl.float32), axis=0)
+                b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             else:
                 m_h = m_k[:, None] & m_v[None, :]
                 p_h = h + o_k[:, None] * V + o_v[None, :]
@@ -317,7 +317,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
                 b_dkgb = tl.dot(b_dvb, b_ht.to(b_v_new.dtype))
                 b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype))
-                b_dgk = tl.sum((b_h * b_dh).to(tl.float32), axis=1)
+                b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
         else:
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
@@ -345,7 +345,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
                     b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-                    b_dgk += tl.sum(b_h * b_dh, axis=0)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
                     p_h = h + o_k[:, None] * V + o_v[None, :]
@@ -358,7 +358,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
                     b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
                     b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
-                    b_dgk += tl.sum(b_h * b_dh, axis=1)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
