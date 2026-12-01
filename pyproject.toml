@@ -7,10 +7,10 @@ authors = [
     { name = "Songlin Yang", email = "yangsl66@mit.edu" },
     { name = "Yu Zhang", email = "yzhang.cs@outlook.com" },
 ]
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -42,7 +42,7 @@ Homepage = "https://github.com/fla-org/flash-linear-attention"
 Repository = "https://github.com/fla-org/flash-linear-attention"
 
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 
 [tool.setuptools.dynamic]
 version = {attr = "fla.__version__"}
