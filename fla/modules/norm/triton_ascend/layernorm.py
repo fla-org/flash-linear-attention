@@ -45,7 +45,7 @@ def _layer_norm_bwd_launch_config(T: int, G: int, device_index: int) -> tuple[in
     return NS, BS, GS
 
 
-@triton.jit(do_not_specialize=['row_offset'])
+@triton.jit
 def layer_norm_fwd_kernel1(
     x,
     y,
@@ -56,7 +56,6 @@ def layer_norm_fwd_kernel1(
     mean,
     rstd,
     eps,
-    row_offset,
     G: tl.constexpr,
     D: tl.constexpr,
     BD: tl.constexpr,
@@ -67,7 +66,7 @@ def layer_norm_fwd_kernel1(
     HAS_BIAS: tl.constexpr,
 ):
     i_t = tl.program_id(0)
-    i_g = (tl.cast(i_t, tl.int64) + row_offset) % G
+    i_g = i_t % G
 
     x += tl.cast(i_t, tl.int64) * D
     y += tl.cast(i_t, tl.int64) * D
@@ -199,7 +198,6 @@ def _launch_layer_norm_fwd_kernel1(
     mean: torch.Tensor,
     rstd: torch.Tensor,
     eps: float,
-    row_offset: int,
     G: int,
     D: int,
     BD: int,
@@ -216,7 +214,6 @@ def _launch_layer_norm_fwd_kernel1(
         mean=mean,
         rstd=rstd,
         eps=eps,
-        row_offset=row_offset,
         G=G,
         D=D,
         BD=BD,
@@ -266,8 +263,10 @@ def layer_norm_fwd_npu(
         )
 
     # Ascend: use row-wise kernel1 for all feature dims.
-    # split along rows when T exceeds the Ascend grid limit.
-    for row_start, row_len in iter_axis_launch_chunks(axis_size=T, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
+    # split along rows when T exceeds the Ascend grid limit, keeping chunk starts aligned to G.
+    assert G <= ASCEND_MAX_GRID_DIM, f"num_groups ({G}) exceeds Ascend grid limit ({ASCEND_MAX_GRID_DIM})."
+    max_grid = (ASCEND_MAX_GRID_DIM // G) * G
+    for row_start, row_len in iter_axis_launch_chunks(axis_size=T, other_grid_product=1, max_grid=max_grid):
         row_end = row_start + row_len
         _launch_layer_norm_fwd_kernel1(
             x=x[row_start:row_end],
@@ -279,7 +278,6 @@ def layer_norm_fwd_npu(
             mean=None if mean is None else mean[row_start:row_end],
             rstd=rstd[row_start:row_end],
             eps=eps,
-            row_offset=row_start,
             G=G,
             D=D,
             BD=BD,
