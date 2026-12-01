@@ -72,16 +72,17 @@ def _wheel_names(wheel: Path) -> set[str]:
         return set(zf.namelist())
 
 
-def _requires_by_name(wheel: Path) -> dict[str, Requirement]:
-    return {requirement.name: requirement for requirement in _requires_dist_entries(wheel)}
-
-
-def _requires_dist_entries(wheel: Path) -> list[Requirement]:
-    return [Requirement(value) for value in read_wheel_metadata(wheel).get_all("Requires-Dist") or []]
-
-
-def _base_requirement_names(wheel: Path) -> set[str]:
-    return {requirement.name for requirement in _requires_dist_entries(wheel) if requirement.marker is None}
+def _split_requirements(wheel: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    base: dict[str, str] = {}
+    extras: dict[str, dict[str, str]] = {}
+    for value in read_wheel_metadata(wheel).get_all("Requires-Dist") or []:
+        req = Requirement(value)
+        if req.marker is None:
+            base[req.name] = str(req.specifier)
+        else:
+            extra = str(req.marker).removeprefix('extra == ').strip('"\'')
+            extras.setdefault(extra, {})[req.name] = str(req.specifier)
+    return base, extras
 
 
 def _public_api_contract() -> str:
@@ -138,18 +139,14 @@ def test_split_wheels_match_release_contract(tmp_path: Path) -> None:
 
     assert read_wheel_metadata(core_wheel)["Version"] == version
     assert read_wheel_metadata(ext_wheel)["Version"] == version
-    core_requires = _requires_by_name(core_wheel)
-    ext_requires = _requires_by_name(ext_wheel)
-    assert _base_requirement_names(core_wheel) == {'einops', 'packaging'}
-    assert str(core_requires['torch'].specifier) == '>=2.7.0'
-    assert core_requires['torch'].marker is not None
-    assert str(core_requires['triton'].specifier) == '>=3.3'
-    assert core_requires['triton'].marker is not None
-    assert str(core_requires['einops'].specifier) == ''
-    assert str(core_requires['packaging'].specifier) == ''
-    assert _base_requirement_names(ext_wheel) == {'fla-core', 'transformers'}
-    assert str(ext_requires['fla-core'].specifier) == f'=={version}'
-    assert str(ext_requires['transformers'].specifier) == '<6,>=5.6.2'
+
+    core_base, core_extras = _split_requirements(core_wheel)
+    assert core_base == {'einops': '', 'packaging': ''}
+    assert core_extras['cuda'] == {'torch': '>=2.7.0', 'triton': '>=3.3'}
+    assert core_extras['cpu'] == {'torch': '>=2.7.0', 'triton': '>=3.3'}
+
+    ext_base, _ = _split_requirements(ext_wheel)
+    assert ext_base == {'fla-core': f'=={version}', 'transformers': '<6,>=5.6.2'}
 
 
 def test_core_then_extension_install_sequence_without_runtime_deps(tmp_path: Path) -> None:
