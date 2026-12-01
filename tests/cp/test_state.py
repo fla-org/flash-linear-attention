@@ -5,19 +5,163 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Check CP state summaries for per-head gate addressing and against FP64 recurrences."""
+"""Check CP state summaries for autotune guards, int64 addressing, head offsets, and FP64 references."""
+
+import re
 
 import pytest
 import torch
 import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh, chunk_cp_bwd_kernel_dh
-from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
-from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
+from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h, chunk_cp_fwd_kernel_h
+from fla.ops.cp.chunk_merge import CP_NUM_WARPS, chunk_cp_fwd_bwd_kernel_merge
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, assert_close, device
 
-pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
+_REQUIRE_CP_DEVICE = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
 
+def _unwrap_autotuner(fn):
+    while not hasattr(fn, 'configs'):
+        fn = fn.fn
+    return fn
+
+
+def _unwrap_jit(fn):
+    while hasattr(fn, 'fn'):
+        fn = fn.fn
+    return fn
+
+
+def test_cp_blackwell_triton_guard():
+    """Keep CP recurrence kernels on num_warps=2 on Blackwell and [2, 4] elsewhere."""
+    expected = {2} if IS_NVIDIA_BLACKWELL else {2, 4}
+    assert set(CP_NUM_WARPS) == expected
+    for kernel in (chunk_cp_fwd_kernel_h, chunk_cp_bwd_kernel_dh, chunk_cp_fwd_bwd_kernel_merge):
+        tuner = _unwrap_autotuner(kernel)
+        assert {config.num_warps for config in tuner.configs} == expected
+
+
+@pytest.mark.skipif(not IS_TF32_SUPPORTED, reason="requires NVIDIA Ampere or newer")
+@pytest.mark.parametrize(
+    ('kind', 'K', 'use_g', 'is_varlen'),
+    [
+        pytest.param('fwd', 64, True, True, id='fwd-K64-g-varlen'),
+        pytest.param('fwd', 128, False, False, id='fwd-K128-gk-dense'),
+        pytest.param('bwd', 64, True, True, id='bwd-K64-g-varlen'),
+        pytest.param('bwd', 128, False, False, id='bwd-K128-gk-dense'),
+        pytest.param('merge-cp', 128, False, False, id='merge-cp'),
+        pytest.param('merge-intracard', 128, False, False, id='merge-intracard'),
+    ],
+)
+def test_cp_int64_addressing(kind: str, K: int, use_g: bool, is_varlen: bool):
+    """Ensure CP summary and merge kernels emit 64-bit stride multiplies for long-context offsets."""
+    from triton.runtime.jit import MockTensor
+
+    bf16 = MockTensor(torch.bfloat16)
+    fp32 = MockTensor(torch.float32)
+    i32 = MockTensor(torch.int32)
+    i64 = MockTensor(torch.int64)
+    # prime-sized strides make the target address multiplies easy to identify in TTIR
+    H, HV, V, BT = 1, 7, 64, 64
+    if kind == 'fwd':
+        compiled = _unwrap_jit(chunk_cp_fwd_kernel_h).warmup(
+            k=bf16,
+            v=bf16,
+            w=bf16,
+            g=fp32 if use_g else None,
+            gk=None if use_g else fp32,
+            bg=None,
+            u=bf16,
+            hm=fp32,
+            cu_seqlens=i64 if is_varlen else None,
+            T=256,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=32,
+            BK=K,
+            CU_SEQLENS_STRIDE=1,
+            USE_G=use_g,
+            USE_GK=not use_g,
+            USE_BG=False,
+            IS_VARLEN=is_varlen,
+            MULTI_SEQS=False,
+            grid=(1, 1),
+        )
+        # stride_w = HV * K, stride_v = HV * V, stride_k = H * K
+        expected_i64_strides = {HV * K, HV * V}
+    elif kind == 'bwd':
+        compiled = _unwrap_jit(chunk_cp_bwd_kernel_dh).warmup(
+            q=bf16,
+            k=bf16,
+            w=bf16,
+            g=fp32 if use_g else None,
+            gk=None if use_g else fp32,
+            do=bf16,
+            dhm=fp32,
+            dv=bf16,
+            cu_seqlens=i64 if is_varlen else None,
+            scale=0.125,
+            T=256,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=32,
+            BK=K,
+            USE_G=use_g,
+            USE_GK=not use_g,
+            USE_BG=False,
+            IS_VARLEN=is_varlen,
+            grid=(1, 1),
+        )
+        expected_i64_strides = {HV * K, HV * V}
+    else:
+        intracard = kind == 'merge-intracard'
+        compiled = _unwrap_jit(chunk_cp_fwd_bwd_kernel_merge).warmup(
+            h=fp32,
+            ag_hm=fp32,
+            num_ranks=4,
+            rank=2,
+            seq_offsets=i32 if intracard else None,
+            init_offsets=i32 if intracard else None,
+            h0_seq_ids=i32 if intracard else None,
+            h0=fp32 if intracard else None,
+            h_seq_idx=None,
+            HV=HV,
+            K=K,
+            V=V,
+            BV=32,
+            BK=K,
+            FORWARD=True,
+            IS_INTRACARD=intracard,
+            N=2 if intracard else 0,
+            USE_INITIAL_STATE=intracard,
+            USE_H_SEQ_IDX=False,
+            STATE_V_FIRST=False,
+            NUM_RANKS_ON_DEVICE=False,
+            grid=(1, 1, 1) if intracard else (1, 1),
+        )
+        expected_i64_strides = {HV * K * (V + K), HV * K * V} if intracard else {HV * K * (V + K)}
+
+    ttir = compiled.asm['ttir']
+    # find SSA constants equal to each large stride and ensure they are never multiplied in i32
+    i32_muls = re.findall(r'arith\.muli\s+([^\n]+):\s*(?:i32\b|tensor<[^>]*xi32>)', ttir)
+    i64_muls = re.findall(r'arith\.muli\s+([^\n]+):\s*(?:i64\b|tensor<[^>]*xi64>)', ttir)
+    assert i64_muls, f"expected 64-bit address multiplies in TTIR for {kind}"
+    for stride in expected_i64_strides:
+        i32_consts = set(re.findall(rf'(%[\w_]+)\s*=\s*arith\.constant\s+(?:dense<)?{stride}(?:>)?\s*:\s*(?:i32\b|tensor<[^>]*xi32>)', ttir))
+        for const in i32_consts:
+            assert not any(re.search(rf'\b{re.escape(const)}\b', line) for line in i32_muls), (
+                f"found 32-bit multiply by stride {stride} ({const}) in {kind} TTIR"
+            )
+
+
+@_REQUIRE_CP_DEVICE
 @pytest.mark.parametrize(
     ("T", "H", "K", "V"),
     [
@@ -179,6 +323,7 @@ def _summary_reference(q, k, w, u, v, do, dv, g, gk, bg, scale, bos, T, BT):
     return hm, dhm
 
 
+@_REQUIRE_CP_DEVICE
 @pytest.mark.parametrize(
     ('T', 'H', 'HV', 'K', 'V', 'gate', 'use_bg'),
     [

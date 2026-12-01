@@ -18,6 +18,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
+from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import (
     add_token_rows,
@@ -1965,10 +1966,11 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
-    cu_seqlens_cpu = _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
+    cu_seqlens_cpu = None if use_graph else _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
     assert K <= 256, "current kernel does not support head dimension being larger than 256."
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size)
@@ -1983,7 +1985,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # masked image still overflows (D=100 / two slabs). Pad onto the power-of-two
     # tile the aligned kernel already compiles and slice the gradients back.
     K_orig, V_orig = K, V
-    if not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
+    if not use_graph and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
@@ -2008,13 +2010,21 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
                     dht = torch.nn.functional.pad(dht, (0, v_pad - V, 0, k_pad - K))
             K, V = k_pad, v_pad
 
-    if state_v_first:
-        dh = q.new_empty(B, NT, HV, V, K)
+    if use_graph:
+        if state_v_first:
+            dh = get_static_buffer("dhu_dh_vf", (B, NT, HV, V, K), q.dtype, q.device, zero=True)
+        else:
+            dh = get_static_buffer("dhu_dh", (B, NT, HV, K, V), q.dtype, q.device, zero=True)
+        dh0 = get_static_buffer("dhu_dh0", tuple(h0.shape), torch.float32, h0.device, zero=True) if h0 is not None else None
+        dv2 = get_static_buffer("dhu_dv2", tuple(dv.shape), dv.dtype, dv.device, zero=True)
     else:
-        dh = q.new_empty(B, NT, HV, K, V)
-    dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
-    # keep the caller's dv unchanged while updating the value gradient.
-    dv2 = torch.empty_like(dv)
+        if state_v_first:
+            dh = q.new_empty(B, NT, HV, V, K)
+        else:
+            dh = q.new_empty(B, NT, HV, K, V)
+        dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
+        # keep the caller's dv unchanged while updating the value gradient.
+        dv2 = torch.empty_like(dv)
     g_log, g_exp, g_ratio, g_last_exp, use_g_precomp = _prepare_dhu_gate_tensors(
         g=g,
         B=B,

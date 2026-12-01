@@ -10,9 +10,12 @@ import triton
 import triton.language as tl
 
 from fla.ops.cp.context import _check_cp_device
-from fla.utils import IS_NPU, autotune_cache_kwargs
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, autotune_cache_kwargs
 
 CP_DOT_PRECISION = tl.constexpr('ieee' if IS_NPU else 'tf32x3')
+# TODO: drop once Triton 3.8 is released and Blackwell tl.dot recurrence configs are re-validated
+# (fla-org/flash-linear-attention#945, triton-lang/triton#12555).
+CP_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 
 @triton.jit
@@ -75,7 +78,7 @@ def _prune_cp_configs(configs, nargs, **kwargs):
 @triton.autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
+        for num_warps in CP_NUM_WARPS
         for num_stages in [1, 2, 3, 4]
         for BV in [32, 64]
     ],
@@ -126,16 +129,16 @@ def chunk_cp_fwd_bwd_kernel_merge(
             return
 
         # seq_offsets indexes summaries; init_offsets indexes outputs with the first subsequence omitted
-        bos = tl.load(seq_offsets + i_n).to(tl.int32)
-        eos = tl.load(seq_offsets + i_n + 1).to(tl.int32)
-        boh = tl.load(init_offsets + i_n).to(tl.int32)
+        bos = tl.load(seq_offsets + i_n).to(tl.int64)
+        eos = tl.load(seq_offsets + i_n + 1).to(tl.int64)
+        boh = tl.load(init_offsets + i_n).to(tl.int64)
         NS = eos - bos
 
         stride_hm_n = HV * K * (V + K)
         stride_hm_h = K * (V + K)
 
         if USE_INITIAL_STATE:
-            i_n0 = tl.load(h0_seq_ids + i_n).to(tl.int32)
+            i_n0 = tl.load(h0_seq_ids + i_n).to(tl.int64)
             if STATE_V_FIRST:
                 p_h0 = h0 + (i_n0 * HV + i_h) * V * K + o_v[:, None] * K + o_k[None, :]
                 b_h = tl.load(p_h0, mask=m_v[:, None] & m_k[None, :], other=0.0).to(tl.float32)
@@ -181,9 +184,9 @@ def chunk_cp_fwd_bwd_kernel_merge(
             h += tl.load(h_seq_idx).to(tl.int64) * HV * K * V
         if NUM_RANKS_ON_DEVICE:
             # graph replay must read refreshed rank counts instead of capture-time Python scalars
-            NR = tl.load(num_ranks).to(tl.int32)
+            NR = tl.load(num_ranks).to(tl.int64)
         else:
-            NR = num_ranks.to(tl.int32)
+            NR = num_ranks.to(tl.int64)
         h += i_h * K * V
         ag_hm += i_h * K * (K + V)
         stride_hm = HV * K * (K + V)

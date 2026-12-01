@@ -1536,3 +1536,34 @@ def test_recompute_w_u_fwd_gdn2_ub_budget(store_qg, expected, monkeypatch):
         monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(capacity))
         plans.append(_get_fwd_tiles(64, 256, 512, store_qg=store_qg, ub_capacity_bits=capacity))
     assert plans == expected
+
+
+@pytest.mark.parametrize('via_cp_context', [False, True], ids=['direct', 'cp-context'])
+def test_chunk_forwards_cu_seqlens_cpu(monkeypatch, via_cp_context: bool):
+    """chunk_gdn2 forwards cu_seqlens_cpu into prepare_chunk_indices to avoid host syncs."""
+    from fla.ops.cp import FLACPContext
+    from fla.ops.gdn2 import chunk as gdn2_chunk
+
+    cu_seqlens = torch.tensor([0, 32, 64], dtype=torch.long)
+    cu_seqlens_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
+    seen = {}
+
+    def fake_prepare_chunk_indices(cu, chunk_size, cu_seqlens_cpu=None):
+        seen['cu_seqlens_cpu'] = cu_seqlens_cpu
+        return torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
+
+    def fake_chunk_gdn2_fwd(**kwargs):
+        o = torch.zeros_like(kwargs['v'])
+        return (o, None, None, None, None, None, None, None, None, None, None, None)
+
+    monkeypatch.setattr(gdn2_chunk, 'prepare_chunk_indices', fake_prepare_chunk_indices)
+    monkeypatch.setattr(gdn2_chunk, 'chunk_gdn2_fwd', fake_chunk_gdn2_fwd)
+
+    x = torch.zeros(1, 64, 2, 32)
+    extra = (
+        dict(cp_context=FLACPContext(cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu))
+        if via_cp_context
+        else dict(cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+    )
+    chunk_gdn2(q=x, k=x, v=x, g=x, b=x, w=x, **extra)
+    assert seen['cu_seqlens_cpu'] is cu_seqlens_cpu
