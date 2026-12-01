@@ -287,3 +287,11 @@ def test_chunk_fwd_deterministic(monkeypatch):
                 assert torch.equal(first, hm), config
     finally:
         tuner.cache.clear()
+
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell guard is only active on Blackwell GPUs")
+def test_chunk_bwd_blackwell_triton_guard():
+    tuner = chunk_cp_bwd_kernel_dh
+    while not hasattr(tuner, 'configs'):
+        tuner = tuner.fn
+    assert {config.num_warps for config in tuner.configs} == {2}

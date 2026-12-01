@@ -15,7 +15,20 @@ from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate
 from fla.ops.precond_kda import chunk_precond_kda, fused_recurrent_precond_kda
 from fla.ops.precond_kda.fused_recurrent import fused_recurrent_precond_kda_fwd
 from fla.ops.precond_kda.naive import naive_recurrent_precond_kda
-from fla.utils import assert_close, device
+from fla.utils import IS_NVIDIA_SM100, assert_close, device
+
+
+def test_chunk_bwd_wy_sm100_triton_guard():
+    if not IS_NVIDIA_SM100:
+        pytest.skip(reason='SM100 guard is only active on SM100 GPUs')
+
+    from fla.ops.precond_kda.chunk_bwd import chunk_precond_kda_bwd_kernel_wy_dqkg
+
+    tuner = chunk_precond_kda_bwd_kernel_wy_dqkg
+    while not hasattr(tuner, 'configs'):
+        tuner = tuner.fn
+    bk32_warps = {config.num_warps for config in tuner.configs if config.kwargs['BK'] == 32}
+    assert bk32_warps == {2}
 
 
 @pytest.mark.parametrize(

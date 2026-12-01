@@ -14,7 +14,7 @@ from fla.ops.cp.context import _check_cp_device
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, check_shared_mem
 
-# TODO: re-validate num_warps=4 on Blackwell once Triton 3.8 is released (#945).
+# TODO: re-validate num_warps=4 on Blackwell with Triton >= 3.8 (#945).
 NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 

@@ -51,6 +51,16 @@ def test_chunk_gated_delta_rule_fwd_h_blackwell_triton_guard():
     assert {config.num_warps for config in tuner.configs} == {2}
 
 
+def test_chunk_gated_delta_rule_bwd_dhu_blackwell_triton_guard():
+    if not IS_NVIDIA_BLACKWELL:
+        pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
+
+    from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64
+
+    tuner = _unwrap_autotuner(chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64)
+    assert {config.num_warps for config in tuner.configs} == {2}
+
+
 def test_chunk_fwd_o_blackwell_triton_guard():
     if not IS_NVIDIA_BLACKWELL:
         pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
