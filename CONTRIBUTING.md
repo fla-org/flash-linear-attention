@@ -60,7 +60,7 @@ Read these before changing any kernel — they are the bar every PR is held to.
 
 1. **Match the reference numerically.** Every optimized kernel must agree with its reference within the existing `assert_close` tolerance. Refactors, fused paths, and autotune tweaks must preserve outputs **and supported gradients** within those tolerances — verify before vs. after, don't assume. Claim bitwise identity only when it has been checked.
 2. **Find the root cause before patching.** Don't land band-aid fixes. If a change appears to help but you can't explain why, keep digging.
-3. **Reuse over duplication.** Check `fla/ops/common/` and existing operators before writing new kernels; unify shared code paths instead of copying per-operator variants.
+3. **Reuse over duplication.** Check `fla/ops/common/`, `fla/ops/utils/`, and existing operators before writing new kernels or device helpers; reuse or lightly generalize shared code paths instead of copying per-operator variants or wrapping them in local duplicates.
 4. **Audit every callsite when touching shared code.** Renaming a symbol, changing a config field, or editing a common kernel/component means updating *all* of its uses in one pass — not one spot at a time. Changes in `fla/ops/` or `fla/modules/` ripple up to `fla/layers/` and `fla/models/`: check those consumers and decide explicitly whether the public interface needs to change. See [Triton Kernels](#triton-kernels) for the kernel-level checklist.
 5. **Protect battle-tested paths; keep diffs minimal.** Changes to converged kernels or public APIs can silently break user code or checkpoints. Change only what the fix or feature needs, plus light incidental cleanups — don't revert or rewrite working code just because it could be cleaner (note it as optional in review instead). Flag risky changes, and when in doubt, ask.
 
@@ -205,6 +205,10 @@ For tests that monkeypatch module globals, retain the module object and patch th
 | Constants       | UPPER_SNAKE_CASE   | `FLA_CI_ENV`, `SUPPORTS_AUTOTUNE_CACHE`   |
 | Private helpers | Leading underscore | `_guarded_empty`, `_is_called_from_fla`   |
 
+Use leading-underscore names (`_foo`) with restraint. Reserve `_`-prefixed symbols for genuinely reusable private helpers and real internal module state; do not introduce casual `_`-prefixed module temporaries, one-off micro-helpers, or ad hoc abbreviations when a direct inline expression or an existing shared utility suffices.
+
+Check neighboring files in the same operator and `fla/ops/utils/` before inventing names. Reuse established kernel names, parameter orders, and local naming conventions (`i_*` indices, `o_*` offset vectors, `m_*` masks, `b_*` block values, `p_*` pointers) instead of introducing new local spellings.
+
 ### Docstrings and Comments
 
 Comments and docstrings are hints for other readers, not a chain of thought. Give the reader what the code cannot say for itself, in as few words as possible — correct, simple, and with no narration of your reasoning.
@@ -251,7 +255,7 @@ Don't hard-wrap prose at an arbitrary short column — this covers Markdown file
 ### Triton Kernels
 
 - Kernel functions use `@triton.jit` with `do_not_specialize=['T']` for the sequence-length argument.
-- Use `tl.constexpr` for compile-time constants (block sizes, flags like `USE_INITIAL_STATE`).
+- Use `tl.constexpr` for compile-time constants (block sizes, flags like `USE_INITIAL_STATE`). Keep kernel `tl.constexpr` parameters minimal and consistent with sibling kernels: derive internal constants inside the kernel or define shared compile-time policies at module level rather than exposing internal wiring flags as extra kernel parameters.
 - Write block accesses as explicit offset vectors (`offset + tl.arange`) with
   plain `tl.load` / `tl.store`. Masked loads must cover every dimension that
   can overrun at any call site, with `other=` where masked lanes matter; assert
@@ -265,9 +269,11 @@ Don't hard-wrap prose at an arbitrary short column — this covers Markdown file
   Cast them to `tl.int64` before multiplying by sizes, strides, or sequence
   offsets. This is especially important for non-first grid dimensions on NVIDIA
   and for non-NVIDIA backends where every grid dimension may be narrow.
+- When flattening 2D or 3D launch grids into 1D, unpack coordinates with `unflatten_program_id` from `fla/ops/utils/op.py` instead of hand-writing `pid % ...` / `pid // ...` arithmetic. Use `tl.cdiv` (not `triton.cdiv`) inside `@triton.jit` functions, and keep `B: tl.constexpr` with `do_not_specialize=['T']` when flattening `B * H` (as in `fla/ops/common/gate.py` and `fla/ops/utils/cumsum.py`).
 - Keep all tensor address arithmetic in `tl.int64`: block bases, varlen offsets,
   strides, sequence positions, and element offsets must not rely on `int16` or
   `int32` overflow behavior.
+- Call shared `@triton.jit` primitives in `fla/ops/utils/` directly (for example `unflatten_program_id` and `solve_tril` helpers) rather than wrapping or re-implementing them as local private helpers; extend the shared primitive when a small general branch serves both callers.
 - Pass `**autotune_cache_kwargs` to autotune decorators for compatible cache-result handling.
 - Kernel naming: `<op>_fwd_kernel` / `<op>_bwd_kernel`, with a descriptive suffix for variants.
 - When renaming a symbol or adding/moving a parameter, sweep **every** site in one pass: the tensor, its `b_*` value, the `p_*` block pointer, comments, and — across the forward/backward kernels, host wrappers, and autograd `Function` — every signature, launch, return tuple, and `save_for_backward`/`saved_tensors` list.
