@@ -14,6 +14,7 @@ import torch
 from fla.models import GLAConfig
 from fla.models.gla.modeling_gla import GLAForCausalLM, GLAModel
 from fla.modules.norm.layernorm import rms_norm_ref
+from fla.modules.residuals.attnres import AttentionResidualQuery
 from fla.ops.attnres import fused_attnres, naive_attnres
 from fla.utils import assert_close, device, device_platform
 
@@ -64,14 +65,22 @@ def test_modeling(
 
 
 @pytest.mark.skipif(device_platform == 'cpu', reason='GLA generation requires an accelerator')
-@pytest.mark.parametrize(('L', 'B', 'T', 'H', 'D', 'dtype', 'block_size'), [
-    pytest.param(2, 4, 2000, 8, 64, torch.float16, None, id='standard'),
-    pytest.param(2, 2, 256, 2, 64, torch.float16, 1, id='full-attnres'),
-    pytest.param(3, 2, 256, 2, 64, torch.float16, 4, id='block-attnres'),
+@pytest.mark.parametrize(('L', 'B', 'T', 'H', 'D', 'dtype', 'block_size', 'nonzero_query'), [
+    pytest.param(2, 4, 2000, 8, 64, torch.float16, None, False, id='standard'),
+    pytest.param(2, 2, 256, 2, 64, torch.float16, 1, False, id='full-attnres'),
+    pytest.param(3, 2, 256, 2, 64, torch.float16, 4, False, id='block-attnres'),
+    pytest.param(2, 2, 256, 2, 64, torch.float32, 1, True, id='full-attnres-nonzero-query-fp32'),
+    pytest.param(3, 2, 256, 2, 64, torch.float32, 4, True, id='block-attnres-nonzero-query-fp32'),
 ])
-def test_generation(L, B, T, H, D, dtype, block_size):
+def test_generation(L, B, T, H, D, dtype, block_size, nonzero_query):
     torch.manual_seed(42)
     model, config = create_model_and_config(GLAConfig, L, H, D, dtype, attnres_block_size=block_size)
+    if nonzero_query:
+        query_weights = [module.weight for module in model.modules() if isinstance(module, AttentionResidualQuery)]
+        assert len(query_weights) == 2 * L + 1
+        with torch.no_grad():
+            for weight in query_weights:
+                weight.normal_(std=0.03)
     check_generation(L, B, T, H, D, GLAConfig, dtype, model=model, config=config)
 
 
