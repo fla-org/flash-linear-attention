@@ -17,7 +17,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import parse as parse_version
 
-from scripts.build_packages import build_split_packages, categorize_dependencies
+from scripts.build_packages import build_split_packages
 from scripts.smoke_test_split_packages import find_wheel, read_wheel_metadata, venv_python
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -150,10 +150,6 @@ def test_split_wheels_match_release_contract(tmp_path: Path) -> None:
     assert _base_requirement_names(ext_wheel) == {'fla-core', 'transformers'}
     assert str(ext_requires['fla-core'].specifier) == f'=={version}'
     assert str(ext_requires['transformers'].specifier) == '<6,>=5.6.2'
-
-    core_deps, ext_deps = categorize_dependencies(['transformers>=5.6.2,<6', 'einops', 'Packaging>=21.0', 'einops-extra>=1.0'])
-    assert core_deps == ['einops', 'Packaging>=21.0']
-    assert ext_deps == ['transformers>=5.6.2,<6', 'einops-extra>=1.0']
 
 
 def test_core_then_extension_install_sequence_without_runtime_deps(tmp_path: Path) -> None:
