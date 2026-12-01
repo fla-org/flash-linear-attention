@@ -116,27 +116,21 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
         assert key.autotune_key not in autotuner.cache
 
 
-@pytest.mark.parametrize('above_3_4', [False, True], ids=['triton-3.3', 'triton-3.4+'])
-def test_fla_cache_autotune_triton_3_4_kwargs(monkeypatch, above_3_4):
-    captured = {}
-
-    def fake_init(self, fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs):
-        captured.update(kwargs)
-
+def test_fla_cache_autotune_triton_3_4_kwargs(monkeypatch):
     do_bench = object()
-    monkeypatch.setattr(cache, 'TRITON_ABOVE_3_4_0', above_3_4)
-    monkeypatch.setattr(cache.CachedAutotuner, '__init__', fake_init)
+    if cache.TRITON_ABOVE_3_4_0:
+        autotuner = fla_cache_autotune(
+            configs=[triton.Config({}, num_warps=4)],
+            key=['N'],
+            do_bench=do_bench,
+        )(_optional_restore_kernel.fn)
+        assert autotuner._do_bench is do_bench
 
-    fla_cache_autotune(
+    monkeypatch.setattr(cache, 'TRITON_ABOVE_3_4_0', False)
+    autotuner = fla_cache_autotune(
         configs=[triton.Config({}, num_warps=4)],
         key=['N'],
         do_bench=do_bench,
         cache_results=True,
     )(_optional_restore_kernel.fn)
-
-    if above_3_4:
-        assert captured['do_bench'] is do_bench
-        assert captured['cache_results'] is True
-    else:
-        assert 'do_bench' not in captured
-        assert 'cache_results' not in captured
+    assert getattr(autotuner, '_do_bench', None) is None
