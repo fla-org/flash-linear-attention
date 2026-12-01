@@ -756,7 +756,7 @@ def test_chunk_fp16_small_keys(T: int, gates: str, cu_seqlens: list[int] | None,
         h_kk0 = torch.zeros(B, H, K, K, dtype=torch.float32, device=device)
         h_kv0 = torch.zeros(B, H, K, V, dtype=torch.float32, device=device)
         h_kk0[..., 0, 0] = 2. ** -14
-        h_kv0[..., 0, 0] = 2. ** -7
+        h_kv0[..., 0, 0] = 2. ** -14
         initial_state = (h_kk0, h_kv0)
     bounds = cu_seqlens or [0, T]
     cu = torch.tensor(bounds, dtype=torch.long, device=device) if cu_seqlens is not None else None
