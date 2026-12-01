@@ -358,7 +358,10 @@ def solve_tril_npu(
     output_dtype: torch.dtype | None = torch.float,
     dot_precision: str | None = None,
     method: str | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
+    if use_graph:
+        raise NotImplementedError("GDN graph mode is not supported on Ascend.")
     assert A.shape[-1] in [16, 32, 64]
     if dot_precision is not None and dot_precision not in TRIL_PRECISIONS:
         raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")

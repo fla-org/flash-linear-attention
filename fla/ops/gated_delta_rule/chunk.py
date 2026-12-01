@@ -547,7 +547,7 @@ def chunk_gated_delta_rule(
             - Shape ``initial_state`` as ``[max_num_seqs, ...]``.
             - Warm up the captured step eagerly so kernel autotuning runs outside the graph.
 
-            Graph mode runs the Triton path and supports the forward pass only, on CUDA/HIP, with ``chunk_size=64``,
+            Graph mode runs the Triton path and supports the forward pass only, on CUDA/HIP,
             without ``cp_context`` or precomputed ``chunk_indices``. Default: ``False``.
         max_num_seqs (int, Optional):
             Static upper bound of the sequence count used together with ``use_graph``.
@@ -663,9 +663,9 @@ def chunk_gated_delta_rule(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
     if use_graph:
-        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None or chunk_size != 64:
+        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None:
             raise NotImplementedError(
-                "GDN graph mode supports CUDA/HIP with chunk_size=64, without context parallelism or precomputed chunk_indices."
+                "GDN graph mode supports CUDA/HIP, without context parallelism or precomputed chunk_indices."
             )
         if torch.is_grad_enabled() and any(
             t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state, A_log, dt_bias)

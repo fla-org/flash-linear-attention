@@ -367,8 +367,7 @@ def chunk_gated_delta_rule_fwd_intra(
             Precomputed chunk indices. Default: `None`.
         use_graph (bool):
             Whether `chunk_indices` is a fixed-shape table from `prepare_chunk_indices_static`,
-            whose sentinel rows the kernels skip. Only the fused `chunk_size == 64` path supports it.
-            Default: `False`.
+            whose sentinel rows the kernels skip. Default: `False`.
 
     Returns:
         w (torch.Tensor): shape `[B, T, HV, K]`
@@ -408,8 +407,6 @@ def chunk_gated_delta_rule_fwd_intra(
             USE_GRAPH=use_graph,
         )
     else:
-        if use_graph:
-            raise NotImplementedError("use_graph supports only the fused chunk_size=64 intra path.")
         # Step 1: mathematically equivalent unfused kkt + solve_tril
         A = chunk_scaled_dot_kkt_fwd(
             k=k,
@@ -419,12 +416,14 @@ def chunk_gated_delta_rule_fwd_intra(
             chunk_indices=chunk_indices,
             chunk_size=BT,
             output_dtype=torch.float32,
+            use_graph=use_graph,
         )
         A = solve_tril(
             A=A,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             output_dtype=k.dtype,
+            use_graph=use_graph,
         )
 
     # Step 2: recompute_w_u

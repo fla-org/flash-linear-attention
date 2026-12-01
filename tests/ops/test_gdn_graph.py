@@ -77,14 +77,16 @@ def _run(inputs: dict[str, torch.Tensor | None], cu: torch.Tensor, **kwargs) -> 
     )
 
 
-@pytest.mark.parametrize(("hv", "d", "gate"), [
-    pytest.param(H, 64, False, id="default"),
-    pytest.param(2 * H, 64, False, id="gva"),
-    pytest.param(H, 128, False, id="d128"),
-    pytest.param(H, 64, True, id="gate_in_kernel"),
+@pytest.mark.parametrize(("hv", "d", "gate", "chunk_size"), [
+    pytest.param(H, 64, False, 64, id="default"),
+    pytest.param(2 * H, 64, False, 64, id="gva"),
+    pytest.param(H, 128, False, 64, id="d128"),
+    pytest.param(H, 64, True, 64, id="gate_in_kernel"),
+    pytest.param(H, 64, False, 32, id="chunk32"),
+    pytest.param(H, 64, False, 16, id="chunk16"),
 ])
 @torch.inference_mode()
-def test_chunk_gdn_graph_multi_replay_varlen(hv, d, gate):
+def test_chunk_gdn_graph_multi_replay_varlen(hv, d, gate, chunk_size):
     """Capture once, then replay against several cu_seqlens layouts and compare to eager.
 
     Each replay copies fresh inputs and a new cu_seqlens content into the static buffers; the
@@ -94,7 +96,7 @@ def test_chunk_gdn_graph_multi_replay_varlen(hv, d, gate):
     static = _make_inputs(seed=0, hv=hv, d=d, gate=gate)
 
     def step():
-        return _run(static, cu, use_graph=True, max_num_seqs=MAX_NUM_SEQS)
+        return _run(static, cu, use_graph=True, max_num_seqs=MAX_NUM_SEQS, chunk_size=chunk_size)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -119,13 +121,12 @@ def test_chunk_gdn_graph_multi_replay_varlen(hv, d, gate):
         # the eager reference sees only the real tokens; rows past the last sequence are undefined
         n = sequence_offsets[-1]
         sliced = {name: t[:, :n] if name in ("q", "k", "v", "g", "beta") else t for name, t in inputs.items()}
-        ref_o, ref_ht = _run(sliced, torch.tensor(sequence_offsets, dtype=torch.long, device=device))
+        ref_o, ref_ht = _run(sliced, torch.tensor(sequence_offsets, dtype=torch.long, device=device), chunk_size=chunk_size)
         assert_close(f"{tag}::o", ref_o, o[:, :n], 2e-3)
         assert_close(f"{tag}::ht", ref_ht, ht, 2e-3)
 
 
 @pytest.mark.parametrize(("kwargs", "grad_input", "message"), [
-    pytest.param({"chunk_size": 32}, None, "chunk_size=64", id="chunk_size"),
     pytest.param({"chunk_indices": torch.zeros(1, 2, dtype=torch.long)}, None, "chunk_indices", id="chunk_indices"),
     pytest.param({}, "q", "forward pass only", id="grad_q"),
     pytest.param({}, "A_log", "forward pass only", id="grad_A_log"),

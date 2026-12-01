@@ -127,6 +127,7 @@ def chunk_scaled_dot_kkt_fwd_verifier(
     chunk_size=64,
     output_dtype=torch.float32,
     chunk_indices=None,
+    use_graph=False,
 ) -> tuple[bool, str | None]:
     from fla.utils import IS_NPU
     if not IS_NPU:
@@ -149,6 +150,7 @@ def chunk_scaled_dot_kkt_fwd_npu(
     chunk_size: int = 64,
     output_dtype: torch.dtype = torch.float32,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
     r"""
     Compute beta * K * K^T.
@@ -174,6 +176,8 @@ def chunk_scaled_dot_kkt_fwd_npu(
             beta * K * K^T of shape `[B, T, HV, BT]` where `BT` is the chunk size.
             For GVA, H < HV and HV % H == 0. For standard attention, H == HV.
     """
+    if use_graph:
+        raise NotImplementedError("GDN graph mode is not supported on Ascend.")
     B, T, H, K, HV = *k.shape, beta.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
