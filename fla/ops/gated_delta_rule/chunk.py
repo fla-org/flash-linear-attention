@@ -12,7 +12,7 @@ import torch
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
-from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
+from fla.ops.common.chunk_o import chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.common.gate import (
     chunk_gate_cumsum_bwd,
     chunk_gate_cumsum_fwd,
@@ -26,8 +26,9 @@ from fla.ops.cp.chunk_delta_h import (
     compress_h0,
     expand_h0,
 )
+from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkwg
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
+from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
@@ -219,35 +220,24 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
         chunk_size=chunk_size,
     )
-    dq, dk, dw, dg = chunk_bwd_dqkwg(
+    dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkwg(
         q=q,
         k=k,
-        v=v_new,
-        w=w,
+        v=v,
+        v_new=v_new,
         g=g,
+        beta=beta,
+        A=A,
         h=h,
-        dv=dv,
         do=do,
         dh=dh,
+        dv=dv,
         scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
         state_v_first=state_v_first,
-        chunk_size=chunk_size,
-    )
-    dk2, dv, db, dg2 = prepare_wy_repr_bwd(
-        k=k,
-        v=v,
-        beta=beta,
-        g=g,
-        A=A,
-        dw=dw,
-        du=dv,
         cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
-    dk.add_(dk2)
-    dg.add_(dg2)
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_input,
