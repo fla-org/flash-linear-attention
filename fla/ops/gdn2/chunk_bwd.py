@@ -38,12 +38,12 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
-from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
-from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
@@ -360,7 +360,7 @@ def chunk_gdn2_bwd(
 ):
     """End-to-end GDN-2 backward.
 
-    Returns (dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad). ``db`` has
+    Returns (dq, dk, dv, db, dw, dg, dh0, dA, dbias). ``db`` has
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
@@ -372,15 +372,16 @@ def chunk_gdn2_bwd(
 
     if not disable_recompute:
         if use_gate_in_kernel:
-            g = kda_gate_chunk_cumsum(
+            g = chunk_gate_cumsum_fwd(
                 g=g_org,
                 A_log=A_log,
                 dt_bias=dt_bias,
-                scale=RCP_LN2,
                 chunk_size=chunk_size,
+                scale=RCP_LN2,
+                lower_bound=lower_bound,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
-                lower_bound=lower_bound,
+                use_gate=True,
             )
         w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
             k=k,
@@ -490,21 +491,16 @@ def chunk_gdn2_bwd(
         safe_gate=safe_gate,
     )
 
-    dA_log, dt_bias_grad = None, None
-    dg = chunk_local_cumsum(
-        dg,
+    dg, dA, dbias = chunk_gate_cumsum_bwd(
+        dg=dg,
+        g=g_org,
+        A_log=A_log,
+        dt_bias=dt_bias,
         chunk_size=chunk_size,
-        reverse=True,
+        lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
     )
-    if use_gate_in_kernel:
-        dg, dA_log, dt_bias_grad = kda_gate_bwd(
-            g=g_org,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            dyg=dg,
-            lower_bound=lower_bound,
-        )
 
-    return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+    return dq, dk, dv, db, dw, dg, dh0, dA, dbias
