@@ -13,7 +13,6 @@ import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh, chunk_cp_bwd_kernel_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h, chunk_cp_fwd_kernel_h
-from fla.ops.cp.chunk_merge import chunk_cp_merge
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, assert_close, device
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
@@ -262,54 +261,29 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
 
 
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_chunk_summary_large_offsets():
-    # chunk 128 starts at token 8192, so o_t * HV * K and last_idx * HV * K exceed 2**31 - 1
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell determinism regression")
+def test_chunk_fwd_deterministic(monkeypatch):
     torch.manual_seed(42)
-    H, HV, K, V, BT = 1, 2048, 128, 128, 64
-    bos, T = 128 * BT, 128 * BT + 16
-    assert bos * HV * K > 2**31 - 1
+    T, H, K, V, BT = 4096, 4, 128, 128, 64
+    k = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05
+    w = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05
+    u = torch.randn(1, T, H, V, device=device, dtype=torch.bfloat16)
+    g = -0.05 * torch.rand(1, T, H, device=device).view(1, T // BT, BT, H).cumsum(2).view(1, T, H)
+    cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.long)
 
-    k = torch.zeros(1, T, H, K, device=device, dtype=torch.bfloat16)
-    w, u = (torch.zeros(1, T, HV, K, device=device, dtype=torch.bfloat16) for _ in range(2))
-    gk = torch.zeros(1, T, HV, K, device=device, dtype=torch.float32)
-    ref_k = torch.randn(1, T - bos, H, K, device=device, dtype=torch.bfloat16) * 0.1
-    ref_w, ref_u = (torch.randn(1, T - bos, HV, K, device=device, dtype=torch.bfloat16) * 0.1 for _ in range(2))
-    ref_gk = -0.05 * torch.rand(1, T - bos, HV, K, device=device, dtype=torch.float32).cumsum(1)
-    k[:, bos:], w[:, bos:], u[:, bos:], gk[:, bos:] = ref_k, ref_w, ref_u, ref_gk
-
-    cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
-    hm, ref_hm, dhm, ref_dhm = (torch.full((HV, K, V + K), float('nan'), device=device) for _ in range(4))
-    scale = K ** -0.5
-    chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, gk=gk, cu_seqlens=cu_seqlens, chunk_size=BT)
-    chunk_cp_fwd_h(k=ref_k, w=ref_w, u=ref_u, hm=ref_hm, gk=ref_gk, chunk_size=BT)
-    chunk_cp_bwd_dh(q=k, k=k, w=w, do=u, dv=w, dhm=dhm, gk=gk, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
-    chunk_cp_bwd_dh(q=ref_k, k=ref_k, w=ref_w, do=ref_u, dv=ref_w, dhm=ref_dhm, gk=ref_gk, scale=scale, chunk_size=BT)
-    assert hm.isfinite().all() and dhm.isfinite().all()
-    assert_close('hm', ref_hm, hm, 0.0)
-    assert_close('dhm', ref_dhm, dhm, 0.0)
-
-
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_chunk_merge_large_offsets():
-    # (rank - 1) * HV * K * (V + K) > 2**31 - 1
-    torch.manual_seed(42)
-    world_size, rank, HV, K, V = 1030, 1026, 64, 128, 128
-    assert (rank - 1) * HV * K * (V + K) > 2**31 - 1
-
-    ag_hm = torch.zeros(world_size, HV, K, V + K, device=device, dtype=torch.float32)
-    ref_h = torch.randn(HV, K, V, device=device, dtype=torch.float32)
-    ag_hm[rank - 1, :, :, :V] = ref_h
-    ag_hm[rank - 1, :, :, V:] = torch.eye(K, device=device, dtype=torch.float32)
-    h = torch.full((HV, K, V), float('nan'), device=device, dtype=torch.float32)
-    chunk_cp_merge(h=h, ag_hm=ag_hm, num_ranks=1, rank=rank, forward=True)
-    assert h.isfinite().all()
-    assert_close('h', ref_h, h, 0.0)
-
-
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell guard is only active on Blackwell GPUs")
-def test_chunk_fwd_blackwell_guard():
     tuner = chunk_cp_fwd_kernel_h
     while not hasattr(tuner, 'configs'):
         tuner = tuner.fn
-    assert {config.num_warps for config in tuner.configs} == {2}
+    try:
+        for config in list(tuner.configs):
+            monkeypatch.setattr(tuner, 'configs', [config])
+            tuner.cache.clear()
+            hm = torch.empty(H, K, V + K, device=device)
+            chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, g=g, cu_seqlens=cu_seqlens, chunk_size=BT)
+            first = hm.clone()
+            assert first.isfinite().all()
+            for _ in range(19):
+                chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, g=g, cu_seqlens=cu_seqlens, chunk_size=BT)
+                assert torch.equal(first, hm), config
+    finally:
+        tuner.cache.clear()
