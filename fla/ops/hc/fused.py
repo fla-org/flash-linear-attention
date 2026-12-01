@@ -13,7 +13,20 @@ from triton.testing import do_bench_cudagraph
 
 from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, restore_cuda_stack
+from fla.utils import (
+    IS_NVIDIA,
+    autocast_custom_bwd,
+    autocast_custom_fwd,
+    autotune_cache_kwargs,
+    input_guard,
+    restore_cuda_stack,
+)
+
+HC_AUTOTUNE_KWARGS = (
+    {**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)}
+    if IS_NVIDIA
+    else autotune_cache_kwargs
+)
 
 
 @fla_cache_autotune(
@@ -22,7 +35,7 @@ from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_k
         for num_warps in [2, 4, 8]
     ],
     key=['T', 'N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **HC_AUTOTUNE_KWARGS,
 )
 @triton.jit(do_not_specialize=['T'])
 def hc_fwd_kernel(
@@ -80,7 +93,7 @@ def hc_fwd_kernel(
         for num_warps in [2, 4, 8]
     ],
     key=['T', 'N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **HC_AUTOTUNE_KWARGS,
 )
 @triton.jit(do_not_specialize=['T'])
 def hc_bwd_kernel(
@@ -152,7 +165,7 @@ def hc_bwd_kernel(
         for num_warps in [2, 4, 8]
     ],
     key=['T', 'C', 'S'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **HC_AUTOTUNE_KWARGS,
 )
 @triton.jit(do_not_specialize=['T'])
 def hc_bwd_kernel_reduce(partial, grad, T, C: tl.constexpr, S: tl.constexpr, BC: tl.constexpr, BS: tl.constexpr):
