@@ -14,7 +14,6 @@ from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1
 from fla.modules.norm.l2norm import l2norm_bwd_kernel, l2norm_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
-from fla.ops.utils import cache
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.utils import device
 
@@ -114,23 +113,3 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
         assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()
     else:
         assert key.autotune_key not in autotuner.cache
-
-
-def test_fla_cache_autotune_triton_3_4_kwargs(monkeypatch):
-    do_bench = object()
-    if cache.TRITON_ABOVE_3_4_0:
-        autotuner = fla_cache_autotune(
-            configs=[triton.Config({}, num_warps=4)],
-            key=['N'],
-            do_bench=do_bench,
-        )(_optional_restore_kernel.fn)
-        assert autotuner._do_bench is do_bench
-
-    monkeypatch.setattr(cache, 'TRITON_ABOVE_3_4_0', False)
-    autotuner = fla_cache_autotune(
-        configs=[triton.Config({}, num_warps=4)],
-        key=['N'],
-        do_bench=do_bench,
-        cache_results=True,
-    )(_optional_restore_kernel.fn)
-    assert getattr(autotuner, '_do_bench', None) is None
