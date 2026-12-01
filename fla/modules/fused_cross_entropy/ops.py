@@ -401,12 +401,6 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
         return dlogits, None, None, None, None, None, None, None, None
 
 
-fused_cross_entropy_forward = cross_entropy_fwd
-
-
-CrossEntropyLossFunction = FusedCrossEntropyFunction
-
-
 @dispatch
 def cross_entropy_loss(
     logits: torch.Tensor,

@@ -248,12 +248,6 @@ def fused_linear_cross_entropy_bwd(do: torch.Tensor, dx: torch.Tensor, dw: torch
     return dx, dw, db
 
 
-fused_linear_cross_entropy_forward = fused_linear_cross_entropy_fwd
-
-
-fused_linear_cross_entropy_backward = fused_linear_cross_entropy_bwd
-
-
 class FusedLinearCrossEntropyFunction(torch.autograd.Function):
 
     @staticmethod
