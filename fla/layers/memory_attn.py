@@ -20,7 +20,7 @@ from fla.modules import RMSNorm, RotaryEmbedding
 from fla.ops.utils.index import prepare_lens_from_mask
 
 if TYPE_CHECKING:
-    from fla.models.utils import Cache
+    from fla.models.cache_utils import Cache
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -167,7 +167,7 @@ class MemoryAttention(nn.Module):
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=max_seqlen_k,
                 causal=True,
-                window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
+                window_size=(-1, -1) if self.window_size is None else (self.window_size - 1, 0),
             )
             o = pad_input(o, indices_q, batch_size, q_len)
         elif cu_seqlens is not None:
@@ -180,14 +180,14 @@ class MemoryAttention(nn.Module):
                 max_seqlen_q=max_seqlen,
                 max_seqlen_k=max_seqlen,
                 causal=True,
-                window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
+                window_size=(-1, -1) if self.window_size is None else (self.window_size - 1, 0),
             )
             o = rearrange(o, '(b l) h d -> b l h d', b=batch_size, l=q_len)
         else:
             o = flash_attn_func(
                 q, k, v,
                 causal=True,
-                window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
+                window_size=(-1, -1) if self.window_size is None else (self.window_size - 1, 0),
             )
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o)
