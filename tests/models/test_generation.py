@@ -5,7 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -20,9 +19,11 @@ from fla.models import (
     GLAConfig,
     GLAForCausalLM,
     PaTHAttentionConfig,
+    YOCOConfig,
+    YOCOForCausalLM,
 )
 from fla.models.cache_utils import Cache
-from fla.models.generation_utils import FLAGenerationMixin, FLAUnsupportedCacheGenerationMixin
+from fla.models.generation_utils import GENERATION_CACHE_KEY, FLAGenerationMixin, FLAUnsupportedCacheGenerationMixin
 from fla.utils import assert_close, device, device_name, find_spec_cached
 
 from .utils import create_model_and_config
@@ -148,8 +149,8 @@ def test_prepare_inputs_for_generation(
     if expected_key == 'input_ids':
         assert result['input_ids'].is_contiguous()
     reference_arguments = dict(arguments)
-    if 'cache' in inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters:
-        reference_arguments['cache'] = reference_arguments.pop('past_key_values')
+    if GENERATION_CACHE_KEY != 'past_key_values':
+        reference_arguments[GENERATION_CACHE_KEY] = reference_arguments.pop('past_key_values')
     reference = GenerationMixin.prepare_inputs_for_generation(
         SimpleNamespace(
             config=SimpleNamespace(is_encoder_decoder=False),
@@ -172,8 +173,15 @@ def test_prepare_inputs_for_generation_decode_without_cache(preparation_model):
     assert result.get('inputs_embeds') is None
 
 
-@pytest.mark.parametrize('cache_kwarg', ['past_key_values', 'cache'])
-@pytest.mark.parametrize('first_iteration', [False, True])
+@pytest.mark.parametrize(
+    ('first_iteration', 'cache_kwarg'),
+    [
+        pytest.param(False, 'past_key_values', id='decode-past_key_values'),
+        pytest.param(True, 'past_key_values', id='prefill-past_key_values'),
+        pytest.param(False, 'cache', id='decode-cache'),
+        pytest.param(True, 'cache', id='prefill-cache'),
+    ],
+)
 def test_prepare_inputs_cached(first_iteration, cache_kwarg):
     torch.manual_seed(42)
     model = GLAForCausalLM(GLAConfig(hidden_size=32, num_hidden_layers=0, vocab_size=32, fuse_norm=False))
@@ -202,6 +210,32 @@ def test_prepare_inputs_cached(first_iteration, cache_kwarg):
     assert prepared['past_key_values'] is cache
     assert 'cache' not in prepared
     assert prepared['cu_seqlens'] is cu_seqlens
+
+
+@pytest.mark.parametrize('cache_kwarg', ['past_key_values', 'cache'], ids=['past_key_values', 'cache'])
+def test_prepare_inputs_yoco_cached(cache_kwarg):
+    torch.manual_seed(42)
+    model = YOCOForCausalLM(
+        YOCOConfig(
+            hidden_size=32,
+            num_hidden_layers=1,
+            num_self_decoder_layers=0,
+            cross_decoder_attn={'num_heads': 2},
+            vocab_size=32,
+            fuse_norm=False,
+            fuse_swiglu=False,
+        )
+    )
+    cache = Cache()
+    cache.update(recurrent_state=torch.zeros(2, 1, 4, 4), offset=4)
+    input_ids = torch.arange(6).reshape(2, 3)
+
+    uncached = model.prepare_inputs_for_generation(input_ids=input_ids)
+    cached = model.prepare_inputs_for_generation(input_ids=input_ids, **{cache_kwarg: cache})
+    assert uncached['skip_cross_decoder'] is True
+    assert cached['skip_cross_decoder'] is False
+    assert cached['past_key_values'] is cache
+    assert 'cache' not in cached
 
 
 @pytest.mark.parametrize('config_class', [models.GLAConfig, models.MambaConfig, models.TransformerConfig])
