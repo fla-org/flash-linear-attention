@@ -15,7 +15,8 @@ import torch.nn.functional as F
 from einops import repeat
 
 from fla import backends
-from fla.ops.common.chunk_o import chunk_bwd_dqkwg
+from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.fused_recurrent import FusedRecurrentFunction, fused_recurrent_gated_delta_rule_fwd
 from fla.ops.gated_delta_rule.gate import fused_gdn_gate, naive_gdn_gate
@@ -211,6 +212,8 @@ def test_fused_recurrent_default_beta_gva():
             (2, 256, 2, 4, 64, 1, 1, 0, False, torch.float16),
             (2, 512, 2, 8, 64, 1, 0.1, 0, True, torch.float16),
             (2, 1024, 4, 8, 128, 0.1, 1, 0, False, torch.float16),
+            # fp32 keys wider than 128 must fit Ampere shared memory in bwd_dhu
+            (1, 128, 2, 2, 256, 0.1, 1, 0, False, torch.float32),
         ]
     ],
 )
@@ -458,14 +461,18 @@ def test_chunk_beta_sigmoid_in_kernel(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
+    ('B', 'T', 'H', 'HV', 'K', 'V', 'scale', 'gate_logit_normalizer', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, 1, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, torch.float16),
+            (1, 63, 1, 1, 64, 64, 1, 1, torch.float16),
+            (2, 500, 3, 3, 60, 60, 1, 1, torch.float16),
+            (3, 1024, 4, 4, 128, 128, 0.1, 1, torch.float16),
+            (4, 2048, 8, 8, 64, 64, 0.1, 1, torch.float16),
+            # all four K-slabs
+            (1, 128, 2, 2, 256, 256, 0.1, 1, torch.bfloat16),
+            # asymmetric K != V with GVA
+            (2, 128, 2, 4, 100, 60, 0.1, 1, torch.bfloat16),
         ]
     ],
 )
@@ -473,23 +480,25 @@ def test_chunk_state_v_first(
     B: int,
     T: int,
     H: int,
-    D: int,
+    HV: int,
+    K: int,
+    V: int,
     scale: float,
     gate_logit_normalizer: float,
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
-    if IS_INTEL_ALCHEMIST and D > 128:
+    if IS_INTEL_ALCHEMIST and max(K, V) > 128:
         pytest.skip(reason='chunk_gated_delta_rule is not supported on alchemist for D>128')
 
-    q = torch.rand(B, T, H, D, dtype=dtype)
-    k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
-    beta = torch.rand(B, T, H, dtype=dtype).sigmoid()
-    g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
+    q = torch.rand(B, T, H, K, dtype=dtype)
+    k = torch.rand(B, T, H, K, dtype=dtype)
+    v = torch.rand(B, T, HV, V, dtype=dtype)
+    beta = torch.rand(B, T, HV, dtype=dtype).sigmoid()
+    g = F.logsigmoid(torch.rand(B, T, HV, dtype=torch.float32))
     g = g / gate_logit_normalizer
     # Non-zero initial state so transpose load path is actually exercised
-    h0_kv = torch.randn(B, H, D, D, dtype=torch.float32)
+    h0_kv = torch.randn(B, HV, K, V, dtype=torch.float32)
     h0_vk = h0_kv.transpose(-1, -2).contiguous()
     q, k, v, beta, g, h0_kv, h0_vk = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, beta, g, h0_kv, h0_vk))
 
@@ -505,7 +514,7 @@ def test_chunk_state_v_first(
         state_v_first=True,
     )
     do = torch.randn_like(v)
-    dht_vk = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    dht_vk = torch.randn(B, HV, V, K, dtype=torch.float32, device=device)
     dht_kv = dht_vk.transpose(-1, -2).contiguous()
     ((tri * do).sum() + (tri_ht * dht_vk).sum()).backward(retain_graph=True)
     tri_dq, tri_dk, tri_dv, tri_dbeta, tri_dg, tri_dh0 = q.grad, k.grad, v.grad, beta.grad, g.grad, h0_vk.grad
@@ -932,6 +941,69 @@ def test_chunk_varlen(
     assert_close('db', ref_dbeta, tri_dbeta, 0.015)
     assert_close('dg', ref_dg, tri_dg, 0.015)
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
+
+
+@pytest.mark.parametrize(
+    ('T', 'H', 'HV', 'K', 'V', 'cu_seqlens', 'state_v_first', 'use_gate_in_kernel', 'chunk_size', 'dtype'),
+    [
+        pytest.param(*test, id="T{}-H{}-HV{}-K{}-V{}-cu_seqlens{}-v_first{}-gate{}-chunk_size{}-{}".format(*test))
+        for test in [
+            (1000, 4, 4, 64, 64, None, False, False, 64, torch.bfloat16),
+            (1024, 2, 4, 64, 32, None, True, False, 32, torch.float16),
+            (500, 4, 4, 60, 64, None, False, True, 64, torch.float16),
+            (1000, 2, 4, 64, 64, [0, 256, 500, 1000], False, False, 64, torch.bfloat16),
+            (1000, 4, 4, 64, 64, [0, 15, 100, 1000], True, True, 64, torch.float16),
+        ]
+    ],
+)
+def test_chunk_disable_recompute(T, H, HV, K, V, cu_seqlens, state_v_first, use_gate_in_kernel, chunk_size, dtype, monkeypatch):
+    """Saved forward intermediates must give the same outputs and gradients as recomputing them."""
+    import fla.ops.gated_delta_rule.chunk as chunk_module
+
+    torch.manual_seed(42)
+    B = 1 if cu_seqlens is not None else 2
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, device=device)
+    q = torch.randn(B, T, H, K, dtype=dtype)
+    k = torch.randn(B, T, H, K, dtype=dtype)
+    v = torch.randn(B, T, HV, V, dtype=dtype)
+    g = torch.randn(B, T, HV) if use_gate_in_kernel else F.logsigmoid(torch.randn(B, T, HV))
+    beta = torch.rand(B, T, HV).sigmoid()
+    h0 = torch.randn(N, HV, V, K) if state_v_first else torch.randn(N, HV, K, V)
+    A_log = torch.randn(HV) if use_gate_in_kernel else None
+    inputs = [x.to(device).requires_grad_() for x in (q, k, v, g, beta, h0, A_log) if x is not None]
+    do, dht = torch.randn_like(inputs[2]), torch.randn_like(inputs[5])
+
+    def run(disable_recompute):
+        q, k, v, g, beta, h0, *A_log = inputs
+        o, ht = chunk_gated_delta_rule(
+            q, k, v, g, beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            disable_recompute=disable_recompute,
+            **({'use_gate_in_kernel': True, 'A_log': A_log[0]} if A_log else {}),
+        )
+        return o, ht, *torch.autograd.grad((o * do).sum() + (ht * dht).sum(), inputs)
+
+    expected = run(False)
+
+    def fail(**kwargs):
+        raise AssertionError('disable_recompute=True must not recompute w and u')
+    monkeypatch.setattr(chunk_module, 'recompute_w_u_fwd', fail)
+    for name, ref, tri in zip(('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA_log'), expected, run(True)):
+        assert torch.equal(ref, tri), name
+
+
+def test_chunk_disable_recompute_rejects_intermediate_states():
+    x = torch.randn(1, 64, 2, 32, device=device, dtype=torch.bfloat16)
+    g = torch.zeros(1, 64, 2, device=device)
+    with torch.no_grad(), pytest.raises(AssertionError, match='disable_recompute'):
+        chunk_gated_delta_rule(x, x, x, g, g, return_intermediate_states=True, disable_recompute=True)
 
 
 @pytest.mark.parametrize(
@@ -1734,6 +1806,13 @@ def test_flash_qla_verifier_rejects(monkeypatch):
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, return_intermediate_states=True)
     assert not passed and "return_intermediate_states" in reason
 
+    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, disable_recompute=True)
+    assert not passed and "disable_recompute" in reason
+
+    expected_params = list(inspect.signature(chunk_gated_delta_rule).parameters)
+    assert list(inspect.signature(be.chunk_gated_delta_rule_verifier).parameters) == expected_params
+    assert list(inspect.signature(be.chunk_gated_delta_rule).parameters) == expected_params
+
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
 
@@ -1880,3 +1959,177 @@ def test_chunk_bwd_tilelang_backend():
     expected = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg).parameters.values()]
     actual = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg_tilelang).parameters.values()]
     assert actual == expected
+
+
+def test_chunk_varlen_large_grid():
+    """Packed batches with N*HV > 65535 must launch and stay per-document exact in fwd_h and bwd_dhu."""
+    torch.manual_seed(42)
+    BT, H, HV, D, dtype = 64, 32, 32, 32, torch.bfloat16
+    n_docs, doc_len = 2050, 16
+    T, split = n_docs * doc_len, n_docs // 2
+    scale = D ** -0.5
+
+    def uniform_cu_seqlens(n: int) -> torch.Tensor:
+        return torch.arange(n + 1, dtype=torch.long, device=device) * doc_len
+
+    cu_seqlens = uniform_cu_seqlens(n_docs)
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    w = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    u = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    do = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    dv = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
+    h0 = torch.randn(n_docs, HV, D, D, dtype=torch.float32, device=device)
+    dht = torch.randn(n_docs, HV, D, D, dtype=torch.float32, device=device)
+    halves = [(0, split), (split, n_docs)]
+
+    h_tri, vn_tri, fs_tri = chunk_gated_delta_rule_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+        chunk_size=BT,
+        cu_seqlens=cu_seqlens,
+    )
+    fwd_parts = [
+        chunk_gated_delta_rule_fwd_h(
+            k=k[:, lo * doc_len:hi * doc_len],
+            w=w[:, lo * doc_len:hi * doc_len],
+            u=u[:, lo * doc_len:hi * doc_len],
+            g=g[:, lo * doc_len:hi * doc_len],
+            initial_state=h0[lo:hi],
+            output_final_state=True,
+            chunk_size=BT,
+            cu_seqlens=uniform_cu_seqlens(hi - lo),
+        )
+        for lo, hi in halves
+    ]
+    assert_close('h', torch.cat([p[0] for p in fwd_parts], dim=1), h_tri, 0.005)
+    assert_close('v_new', torch.cat([p[1] for p in fwd_parts], dim=1), vn_tri, 0.005)
+    assert_close('final_state', torch.cat([p[2] for p in fwd_parts], dim=0), fs_tri, 0.005)
+
+    dh_tri, dh0_tri, dv2_tri = chunk_gated_delta_rule_bwd_dhu(
+        q=q,
+        k=k,
+        w=w,
+        do=do,
+        dv=dv,
+        g=g,
+        h0=h0,
+        dht=dht,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+    )
+    bwd_parts = [
+        chunk_gated_delta_rule_bwd_dhu(
+            q=q[:, lo * doc_len:hi * doc_len],
+            k=k[:, lo * doc_len:hi * doc_len],
+            w=w[:, lo * doc_len:hi * doc_len],
+            do=do[:, lo * doc_len:hi * doc_len],
+            dv=dv[:, lo * doc_len:hi * doc_len],
+            g=g[:, lo * doc_len:hi * doc_len],
+            h0=h0[lo:hi],
+            dht=dht[lo:hi],
+            scale=scale,
+            cu_seqlens=uniform_cu_seqlens(hi - lo),
+            chunk_size=BT,
+        )
+        for lo, hi in halves
+    ]
+    assert_close('dh', torch.cat([p[0] for p in bwd_parts], dim=1), dh_tri, 0.006)
+    assert_close('dh0', torch.cat([p[1] for p in bwd_parts], dim=0), dh0_tri, 0.006)
+    assert_close('dv2', torch.cat([p[2] for p in bwd_parts], dim=1), dv2_tri, 0.006)
+
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason='Blackwell determinism regression')
+@pytest.mark.parametrize('kernel', ['fwd_o', 'bwd_dv_local'])
+def test_chunk_o_deterministic(kernel: str, monkeypatch):
+    from fla.ops.common import chunk_o
+    from fla.ops.utils import cache, chunk_local_cumsum, prepare_chunk_indices
+
+    monkeypatch.setattr(cache, 'FLA_CACHE_MODE', cache.FlaCacheMode.DISABLED)
+    torch.manual_seed(42)
+    T, H, D = 8192, 8, 128
+    q, k, v = (torch.randn(1, T, H, D, device=device, dtype=torch.bfloat16) for _ in range(3))
+    cu_seqlens = torch.tensor([0, 5000, T], dtype=torch.int32, device=device)
+    g = chunk_local_cumsum(-torch.rand(1, T, H, device=device), chunk_size=64, cu_seqlens=cu_seqlens)
+    if kernel == 'fwd_o':
+        h = torch.randn(1, len(prepare_chunk_indices(cu_seqlens, 64)), H, D, D, device=device, dtype=torch.bfloat16) * 0.01
+        tuner = _unwrap_autotuner(chunk_o.chunk_fwd_kernel_o)
+
+        def run():
+            return chunk_fwd_o(q=q, k=k, v=v, h=h, g=g, scale=D ** -0.5, cu_seqlens=cu_seqlens)
+    else:
+        tuner = _unwrap_autotuner(chunk_o.chunk_bwd_kernel_dv_local)
+
+        def run():
+            return chunk_bwd_dv_local(q=q, k=k, do=v, g=g, scale=D ** -0.5, cu_seqlens=cu_seqlens)
+    try:
+        for config in list(tuner.configs):
+            monkeypatch.setattr(tuner, 'configs', [config])
+            tuner.cache.clear()
+            first = run()
+            assert all(torch.equal(first, run()) for _ in range(19)), config
+    finally:
+        tuner.cache.clear()
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'shift'),
+    [
+        pytest.param(torch.bfloat16, 0.05, id='bf16-accumulation'),
+        pytest.param(torch.float16, 4.5, id='fp16-overflow'),
+    ],
+)
+def test_chunk_bwd_dqkwg_dg(dtype: torch.dtype, shift: float):
+    """b_dg_last reduction in chunk_bwd_dqkwg must accumulate in fp32 to avoid bf16 loss and fp16 overflow."""
+    torch.manual_seed(42)
+    B, T, H, HV, D, BT = 1, 128, 2, 2, 128, 64
+    NT = T // BT
+    scale = D ** -0.5
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device) * 0.2
+    k = torch.randn(B, T, H, D, dtype=dtype, device=device) * 0.2
+    v_new = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
+    do = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
+    h = (torch.randn(B, NT, HV, D, D, dtype=torch.float32, device=device) + shift).to(dtype)
+    dh = (torch.randn(B, NT, HV, D, D, dtype=torch.float32, device=device) + shift).to(dtype)
+    w = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
+    dv = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
+    g = -torch.rand(B, T, HV, dtype=torch.float32, device=device) * 0.1
+
+    dq_ref, dk_ref, dw_ref, dg_ref = chunk_bwd_dqkwg(
+        q=q.float(),
+        k=k.float(),
+        v=v_new.float(),
+        do=do.float(),
+        h=h.float(),
+        dh=dh.float(),
+        w=w.float(),
+        dv=dv.float(),
+        g=g,
+        scale=scale,
+        chunk_size=BT,
+    )
+    dq_tri, dk_tri, dw_tri, dg_tri = chunk_bwd_dqkwg(
+        q=q,
+        k=k,
+        v=v_new,
+        do=do,
+        h=h,
+        dh=dh,
+        w=w,
+        dv=dv,
+        g=g,
+        scale=scale,
+        chunk_size=BT,
+    )
+
+    assert torch.isfinite(dg_tri).all(), 'dg contains non-finite values'
+    assert_close('dq', dq_ref.to(dtype), dq_tri, 0.006)
+    assert_close('dk', dk_ref.to(dtype), dk_tri, 0.006)
+    assert_close('dw', dw_ref.to(dtype), dw_tri, 0.006)
+    assert_close('dg', dg_ref, dg_tri, 0.006)
