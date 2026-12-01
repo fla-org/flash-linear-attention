@@ -115,9 +115,8 @@ def chunk_cp_bwd_kernel_dh(
         m_k4 = o_k4 < K
 
         for i_t in range(NT - 1, -1, -1):
-            i_t_int64 = i_t.to(tl.int64)
-            last_idx = min((i_t_int64 + 1) * BT, T) - 1
-            o_t = i_t_int64 * BT + tl.arange(0, BT)
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
 
             if USE_G:

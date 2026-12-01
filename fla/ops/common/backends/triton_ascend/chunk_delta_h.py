@@ -2010,18 +2010,13 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
                     dht = torch.nn.functional.pad(dht, (0, v_pad - V, 0, k_pad - K))
             K, V = k_pad, v_pad
 
+    dh_shape = (B, NT, HV, V, K) if state_v_first else (B, NT, HV, K, V)
     if use_graph:
-        if state_v_first:
-            dh = get_static_buffer("dhu_dh_vf", (B, NT, HV, V, K), q.dtype, q.device, zero=True)
-        else:
-            dh = get_static_buffer("dhu_dh", (B, NT, HV, K, V), q.dtype, q.device, zero=True)
+        dh = get_static_buffer("dhu_dh_vf" if state_v_first else "dhu_dh", dh_shape, q.dtype, q.device, zero=True)
         dh0 = get_static_buffer("dhu_dh0", tuple(h0.shape), torch.float32, h0.device, zero=True) if h0 is not None else None
         dv2 = get_static_buffer("dhu_dv2", tuple(dv.shape), dv.dtype, dv.device, zero=True)
     else:
-        if state_v_first:
-            dh = q.new_empty(B, NT, HV, V, K)
-        else:
-            dh = q.new_empty(B, NT, HV, K, V)
+        dh = q.new_empty(dh_shape)
         dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
         # keep the caller's dv unchanged while updating the value gradient.
         dv2 = torch.empty_like(dv)
@@ -2034,7 +2029,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         cu_seqlens=cu_seqlens,
     )
     gate_inline = g is not None and not use_g_precomp
-    masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+    masked = use_graph or time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     min_nv = triton.cdiv(get_npu_properties()["num_aicore"], N * HV)
     BK, BV = _select_bwd_dhu_tiles(
         K=K,

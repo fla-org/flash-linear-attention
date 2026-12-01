@@ -14,8 +14,7 @@ from fla.ops.cp.context import _check_cp_device
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs
 
-# TODO: drop once Triton 3.8 is released and Blackwell tl.dot recurrence configs are re-validated
-# (fla-org/flash-linear-attention#945, triton-lang/triton#12555).
+# TODO: drop once Triton 3.8 is released and Blackwell recurrence configs are re-validated (#945, triton-lang/triton#12555).
 CP_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
 
 
@@ -128,8 +127,7 @@ def chunk_cp_fwd_kernel_h(
         m_k4 = o_k4 < K
 
         for i_t in range(NT):
-            i_t_int64 = i_t.to(tl.int64)
-            o_t = i_t_int64 * BT + tl.arange(0, BT)
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
             p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -157,7 +155,7 @@ def chunk_cp_fwd_kernel_h(
                 # the delta-rule residual subtracts the prediction from the current state
                 b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v_decay
 
-            last_idx = min((i_t_int64 + 1) * BT, T) - 1
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
@@ -257,8 +255,7 @@ def chunk_cp_fwd_kernel_h(
         b_m = tl.where(o_k[:, None] == o_kc[None, :], 1.0, 0.0)
 
         for i_t in range(NT):
-            i_t_int64 = i_t.to(tl.int64)
-            o_t = i_t_int64 * BT + tl.arange(0, BT)
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
             if USE_BG:
                 # use bg for the DPLR transition matrix
@@ -269,7 +266,7 @@ def chunk_cp_fwd_kernel_h(
             p_w = w + o_t[:, None] * stride_w + o_k[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & (o_k < K)[None, :], other=0.0)
 
-            last_idx = min((i_t_int64 + 1) * BT, T) - 1
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
@@ -323,8 +320,7 @@ def chunk_cp_fwd_kernel_h(
             b_m4 = tl.where(o_k4[:, None] == o_kc[None, :], 1.0, 0.0)
 
         for i_t in range(NT):
-            i_t_int64 = i_t.to(tl.int64)
-            o_t = i_t_int64 * BT + tl.arange(0, BT)
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
             # (diag - k.T @ w) @ M = diag * M - k.T @ (w @ M); both products keep M in fp32 at CP_DOT_PRECISION
             p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
@@ -343,7 +339,7 @@ def chunk_cp_fwd_kernel_h(
                 b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0).to(tl.float32)
                 b_wm = tl.dot(b_w, b_m4, b_wm, input_precision=CP_DOT_PRECISION)
 
-            last_idx = min((i_t_int64 + 1) * BT, T) - 1
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx * HV).to(tl.float32)

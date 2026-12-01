@@ -97,8 +97,8 @@ def test_chunk_invalid_chunk_size():
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
-def test_chunk_graph_grad_accumulation(dtype):
-    from fla.ops.utils import graph as graph_utils
+def test_chunk_graph_grad_accumulation(monkeypatch, dtype):
+    from fla.ops.utils import graph
 
     torch.manual_seed(42)
     q = torch.zeros((1, 1, 1, 32), device=device, dtype=dtype)
@@ -112,21 +112,31 @@ def test_chunk_graph_grad_accumulation(dtype):
     cu_seqlens = torch.tensor([0, 1], device=device, dtype=torch.int32)
 
     def run(use_graph: bool):
-        for t in (q, k, v, h0):
-            t.grad = None
+        for tensor in (q, k, v, h0):
+            tensor.grad = None
         outputs = [
-            chunk_kda(q=q, k=k, v=v, g=g, beta=beta, scale=scale, initial_state=h0, cu_seqlens=cu_seqlens, use_graph=use_graph)[0]
+            chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=h0,
+                cu_seqlens=cu_seqlens,
+                use_graph=use_graph,
+            )[0]
             for scale in (2.0, 3.0)
         ]
         sum(o.float().sum() for o in outputs).backward()
         return q.grad.clone(), k.grad.clone(), v.grad.clone(), h0.grad.clone()
 
     _, _, _, ref_dh0 = run(use_graph=False)
-    graph_utils._BUFFERS.clear()
+    monkeypatch.setattr(graph, '_BUFFERS', {})
     dq, dk, dv, dh0 = run(use_graph=True)
 
-    # clearing _BUFFERS before the graph run verifies chunk_kda_bwd forwards use_graph=True into bwd_dhu
-    assert any(name == "dhu_dh0" for name, *_ in graph_utils._BUFFERS)
+    # isolating _BUFFERS before the graph run verifies chunk_kda_bwd forwards use_graph=True into bwd_dhu
+    assert any(name == "dhu_dh0" for name, *_ in graph._BUFFERS)
     assert_close("dq", q.detach() * 160, dq, 0)
     assert_close("dk", k.detach() * 160, dk, 0)
     assert_close("dv", torch.full_like(v, 5), dv, 0)

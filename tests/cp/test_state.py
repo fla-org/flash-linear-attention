@@ -277,10 +277,10 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_cp_large_offsets():
-    """CP fwd, bwd, and merge address elements past 2**31 without int32 pointer overflow."""
+def test_cp_summary_large_offsets():
+    """Forward and backward CP summaries address token offsets past 2**31 without int32 overflow."""
     torch.manual_seed(42)
-    # (T - BT) * HV * K > 2**31 - 1; placing nonzero tokens only in the tail avoids computing a full-T reference
+    # (T - BT) * HV * K > 2**31 - 1; nonzero data in the tail alone avoids computing a full-T reference
     T, H, HV, K, V, BT = 1_060_000, 1, 16, 128, 128, 64
     assert (T - BT) * HV * K > 2**31 - 1
     tail = slice(T - 16, T)
@@ -300,23 +300,39 @@ def test_cp_large_offsets():
     chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dhm, g=g, scale=scale, cu_seqlens=cu_seqlens, chunk_size=BT)
 
     ref_hm, ref_dhm = _summary_reference(
-        q=q[:, tail], k=k[:, tail], w=w[:, tail], u=u[:, tail], v=None,
-        do=do[:, tail], dv=dv[:, tail], g=g[:, tail], gk=None, bg=None,
-        scale=scale, bos=0, T=16, BT=BT,
+        q=q[:, tail],
+        k=k[:, tail],
+        w=w[:, tail],
+        u=u[:, tail],
+        v=None,
+        do=do[:, tail],
+        dv=dv[:, tail],
+        g=g[:, tail],
+        gk=None,
+        bg=None,
+        scale=scale,
+        bos=0,
+        T=16,
+        BT=BT,
     )
     assert_close('fwd_h', ref_hm[..., :V], hm[..., :V].cpu(), 0.006)
     assert_close('fwd_M', ref_hm[..., V:], hm[..., V:].cpu(), 1e-4)
     assert_close('bwd_dh', ref_dhm[..., :V], dhm[..., :V].cpu(), 0.006)
     assert_close('bwd_dM', ref_dhm[..., V:], dhm[..., V:].cpu(), 1e-4)
-    del q, k, w, u, do, dv, g, hm, dhm
 
-    # target_slot * m_hv * m_d * (2 * m_d) = 515 * 32 * 256 * 512 > 2**31 - 1
-    world_size, target_slot, m_hv, m_d = 520, 515, 32, 256
-    assert target_slot * m_hv * m_d * (2 * m_d) > 2**31 - 1
-    ag_hm = torch.zeros(world_size, m_hv, m_d, 2 * m_d, device=device, dtype=torch.float32)
-    sentinel = torch.randn(m_hv, m_d, m_d, device=device, dtype=torch.float32)
-    ag_hm[target_slot, :, :, :m_d] = sentinel
-    ag_hm[target_slot, :, :, m_d:] = torch.eye(m_d, device=device, dtype=torch.float32)
-    h_out = torch.full((m_hv, m_d, m_d), float('nan'), device=device, dtype=torch.float32)
-    chunk_cp_merge(h=h_out, ag_hm=ag_hm, num_ranks=1, rank=target_slot + 1, forward=True)
-    assert_close('merge_h', sentinel, h_out, 1e-4)
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
+def test_cp_merge_large_offsets():
+    """Cross-rank CP state merge addresses gathered summary slots past 2**31 without int32 overflow."""
+    torch.manual_seed(42)
+    # target_slot * HV * K * (V + K) = 1025 * 64 * 128 * 256 > 2**31 - 1
+    world_size, target_slot, HV, K, V = 1030, 1025, 64, 128, 128
+    assert target_slot * HV * K * (V + K) > 2**31 - 1
+
+    ag_hm = torch.zeros(world_size, HV, K, V + K, device=device, dtype=torch.float32)
+    ref_h = torch.randn(HV, K, V, device=device, dtype=torch.float32)
+    ag_hm[target_slot, :, :, :V] = ref_h
+    ag_hm[target_slot, :, :, V:] = torch.eye(K, device=device, dtype=torch.float32)
+    h = torch.full((HV, K, V), float('nan'), device=device, dtype=torch.float32)
+    chunk_cp_merge(h=h, ag_hm=ag_hm, num_ranks=1, rank=target_slot + 1, forward=True)
+    assert_close('merge_h', ref_h, h, 1e-4)

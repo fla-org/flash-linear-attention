@@ -1539,20 +1539,21 @@ def test_recompute_w_u_fwd_gdn2_ub_budget(store_qg, expected, monkeypatch):
 
 
 def test_chunk_forwards_cu_seqlens_cpu(monkeypatch):
-    """chunk_gdn2 forwards cu_seqlens_cpu into prepare_chunk_indices to avoid host syncs."""
-    from fla.ops.gdn2 import chunk as gdn2_chunk
+    """Forward cu_seqlens_cpu into prepare_chunk_indices to avoid host syncs."""
+    from fla.ops.gdn2 import chunk
 
-    orig = gdn2_chunk.prepare_chunk_indices
-    seen = []
+    torch.manual_seed(42)
+    prepare_chunk_indices = chunk.prepare_chunk_indices
+    recorded = []
 
-    def spy(cu, chunk_size, cu_seqlens_cpu=None):
-        seen.append(cu_seqlens_cpu)
-        return orig(cu, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+    def record_prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=None):
+        recorded.append(cu_seqlens_cpu)
+        return prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
-    monkeypatch.setattr(gdn2_chunk, 'prepare_chunk_indices', spy)
-    cu_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
-    cu = cu_cpu.to(device)
+    monkeypatch.setattr(chunk, 'prepare_chunk_indices', record_prepare_chunk_indices)
+    cu_seqlens_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
+    cu_seqlens = cu_seqlens_cpu.to(device)
     q, k, v, g, b, w, _, _ = _rand_inputs(1, 64, 2, 2, 32, 32, torch.bfloat16)
     with torch.no_grad():
-        chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, cu_seqlens=cu, cu_seqlens_cpu=cu_cpu)
-    assert seen == [cu_cpu]
+        chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
+    assert recorded == [cu_seqlens_cpu]
