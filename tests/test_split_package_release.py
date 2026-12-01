@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import ast
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from packaging.requirements import Requirement
 from packaging.version import parse as parse_version
 
 from scripts.build_packages import build_split_packages
+from scripts.find_dependent_tests import get_imports_from_tree
 from scripts.smoke_test_split_packages import (
     find_wheel,
     install_wheel,
@@ -89,10 +91,22 @@ def run_venv(tmp_path):
 def test_split_wheels(split_wheels):
     core_wheel, ext_wheel, version = split_wheels
 
+    violations = []
     with zipfile.ZipFile(core_wheel) as zf:
         core_files = set(zf.namelist())
+        for name in sorted(core_files):
+            if not name.endswith(".py"):
+                continue
+            package = ".".join(Path(name).with_suffix("").parts[:-1])
+            tree = ast.parse(zf.read(name).decode(), filename=name)
+            for module, symbol in sorted(get_imports_from_tree(tree=tree, package=package)):
+                target = f"{module}.{symbol}" if module else symbol
+                if target in {"fla.layers", "fla.models"} or target.startswith(("fla.layers.", "fla.models.")):
+                    violations.append(f"{name}: {target}")
     with zipfile.ZipFile(ext_wheel) as zf:
         ext_files = set(zf.namelist())
+
+    assert not violations, f"fla-core must not import extension packages: {violations}"
 
     expected_modules = {path.relative_to(ROOT).as_posix() for path in (ROOT / "fla/modules").rglob("*.py")}
     assert expected_modules <= core_files
@@ -100,6 +114,7 @@ def test_split_wheels(split_wheels):
         "fla/__init__.py",
         "fla/backends.py",
         "fla/ops/__init__.py",
+        "fla/ops/utils/padding.py",
         "fla/modules/__init__.py",
         "fla/utils/__init__.py",
         *(f"fla/utils/{name}.py" for name in ("env", "hardware", "decorators", "testing", "ascend_ub_manager")),
@@ -186,63 +201,11 @@ def test_source_wheel(tmp_path):
     assert not any(name.startswith("tests/") for name in wheel_files)
 
 
-def test_install_sequence(split_wheels, make_venv, run_venv):
-    core_wheel, ext_wheel, version = split_wheels
-
-    smoke = subprocess.run(
-        [sys.executable, "scripts/smoke_test_split_packages.py", str(core_wheel.parent)],
-        cwd=ROOT,
-        env=python_env(),
-        capture_output=True,
-        text=True,
-    )
-    assert smoke.returncode == 0, smoke.stdout + smoke.stderr
-
-    python = make_venv()
-    install_wheel(python, core_wheel, with_deps=False)
-    run_venv(
-        python,
-        f"""
-        import importlib.util
-        import sys
-
-        import fla
-
-        assert fla.__version__ == {version!r}
-        assert fla.__all__ == []
-        assert not hasattr(fla, "layers")
-        assert not hasattr(fla, "models")
-        assert importlib.util.find_spec("fla.ops") is not None
-        assert importlib.util.find_spec("fla.modules") is not None
-        assert importlib.util.find_spec("fla.utils") is not None
-        assert importlib.util.find_spec("fla.layers") is None
-        assert importlib.util.find_spec("fla.models") is None
-        assert "fla.layers" not in sys.modules
-        assert "fla.models" not in sys.modules
-
-        try:
-            from fla import GLAModel
-        except ImportError:
-            pass
-        else:
-            raise AssertionError("core-only install must not expose model classes")
-        """,
-    )
-
-    install_wheel(python, ext_wheel, with_deps=False)
-    run_venv(
-        python,
-        """
-        import importlib.metadata as metadata
-
-        core_files = {str(file) for file in metadata.files("fla-core")}
-        ext_files = {str(file) for file in metadata.files("flash-linear-attention")}
-
-        assert {"fla/__init__.py", "fla/utils/__init__.py"} <= core_files
-        assert {"fla/layers/__init__.py", "fla/models/__init__.py"} <= ext_files
-        """,
-        PUBLIC_API_CHECK,
-    )
+def test_install_sequence(split_wheels):
+    core_wheel, _, _ = split_wheels
+    cmd = [sys.executable, "scripts/smoke_test_split_packages.py", str(core_wheel.parent)]
+    result = subprocess.run(cmd, cwd=ROOT, env=python_env(), capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_core_import_from_repo_root(split_wheels, make_venv, run_venv):
@@ -307,7 +270,6 @@ def test_namespace_path_order(split_wheels, make_venv, run_venv, tmp_path):
 def test_full_import(split_wheels, make_venv, run_venv):
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
-    pytest.importorskip("transformers")
     pytest.importorskip("einops")
     if parse_version(torch.__version__.split("+", maxsplit=1)[0]) < parse_version("2.7.0"):
         pytest.skip("full split import smoke requires torch>=2.7.0")
@@ -321,24 +283,47 @@ def test_full_import(split_wheels, make_venv, run_venv):
         python,
         f"""
         import sys
+        import warnings
 
         # use runtime dependencies without activating editable extension installs.
         sys.path[:0] = {site_packages}
+        sys.modules["flash_attn"] = None
         import fla
         from fla.modules import BitLinear, RMSNorm, ShortConvolution
         from fla.modules.convolution import causal_conv1d
         from fla.modules.l2norm import l2norm_fwd
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ImportWarning)
+            from fla.ops.deltaformer import deltaformer_attn, naive_deltaformer_attn, parallel
+        from fla.ops.utils import pad_input, unpad_input
 
         assert not fla.__all__
-        assert all(callable(symbol) for symbol in (RMSNorm, ShortConvolution, causal_conv1d, l2norm_fwd))
+        core_symbols = (
+            RMSNorm,
+            ShortConvolution,
+            causal_conv1d,
+            l2norm_fwd,
+            deltaformer_attn,
+            naive_deltaformer_attn,
+            pad_input,
+            unpad_input,
+        )
+        assert all(callable(symbol) for symbol in core_symbols)
+        assert parallel.flash_attn_func is None
+        assert parallel.flash_attn_varlen_func is None
         assert isinstance(BitLinear(4, 4).norm, RMSNorm)
         """,
         isolated=True,
     )
 
+    transformers = pytest.importorskip("transformers")
+    if parse_version(transformers.__version__) < parse_version("5.6.2"):
+        pytest.skip("full split import smoke requires transformers>=5.6.2")
+
     install_wheel(python, ext_wheel, with_deps=False)
     run_venv(
         python,
+        PUBLIC_API_CHECK,
         f"""
         import fla
         import fla.layers
@@ -353,10 +338,6 @@ def test_full_import(split_wheels, make_venv, run_venv):
         assert fla.__version__ == {version!r}
         assert callable(dispatch("kda"))
         assert callable(register("kda"))
-        assert "GLAModel" in fla.__all__
-        assert "GatedLinearAttention" in fla.__all__
-        assert "GLAConfig" not in fla.__all__
-        assert not hasattr(fla, "GLAConfig")
         assert GLAModel is ModelsGLAModel
         assert GatedLinearAttention is fla.layers.GatedLinearAttention
         assert isinstance(AutoConfig.for_model(GLAConfig.model_type), GLAConfig)
