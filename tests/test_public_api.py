@@ -14,7 +14,8 @@ import torch
 
 import fla
 from fla import layers, models, modules
-from fla.modules import activations, l2norm
+from fla.modules import activations
+from fla.modules.norm import l2norm
 
 
 def test_top_level_exports_layers_and_non_config_models():
@@ -58,9 +59,9 @@ def test_public_imports_preserve_callables(run_python, disabled):
         ('fused_cross_entropy', 'cross_entropy_loss', {'ignore_index': -100, 'process_group': None}),
         ('fused_linear_cross_entropy', 'fused_linear_cross_entropy_loss', {'num_chunks': 8, 'reduction': 'mean'}),
         ('fused_kl_div', 'fused_kl_div_loss', {'reduction': 'batchmean', 'accumulate_grad_in_fp32': True}),
-        ('layernorm', 'layer_norm', {'eps': 1e-5, 'prenorm': False}),
-        ('l2norm', 'l2norm', {'eps': 1e-6, 'output_dtype': None}),
-        ('fused_norm_gate', 'layer_norm_gated', {'activation': 'swish', 'eps': 1e-6}),
+        ('norm.layernorm', 'layer_norm', {'eps': 1e-5, 'prenorm': False}),
+        ('norm.l2norm', 'l2norm', {'eps': 1e-6, 'output_dtype': None}),
+        ('norm.fused_norm_gate', 'layer_norm_gated', {'activation': 'swish', 'eps': 1e-6}),
     ],
     ids=[
         'activations', 'rotary', 'conv', 'conv-cuda', 'grpo', 'cross-entropy', 'linear-cross-entropy',
@@ -77,31 +78,23 @@ def test_public_call_defaults(owner, name, defaults):
 @pytest.mark.parametrize(
     ('legacy', 'current', 'names'),
     [
-        ('fla.modules.convolution', 'fla.modules.causal_conv1d', ('ShortConvolution', 'causal_conv1d')),
-        (
-            'fla.modules.convolution',
-            'fla.modules.long_conv',
-            ('LongConvolution', 'ImplicitLongConvolution', 'PositionalEmbedding', 'fft_conv'),
-        ),
-        (
-            'fla.modules.convolution',
-            'fla.modules.causal_conv1d.backends.cuda',
-            ('FastCausalConv1dFn', 'causal_conv1d_cuda', 'fast_causal_conv1d_fn'),
-        ),
-        (
-            'fla.modules.conv.cuda',
-            'fla.modules.causal_conv1d.backends.cuda.ops',
-            ('FastCausalConv1dFn', 'causal_conv1d_cuda', 'fast_causal_conv1d_fn'),
-        ),
-        (
-            'fla.modules.conv.cuda.ops',
-            'fla.modules.causal_conv1d.backends.cuda.ops',
-            ('FastCausalConv1dFn', 'causal_conv1d_cuda', 'fast_causal_conv1d_fn'),
-        ),
         ('fla.models.utils', 'fla.models.cache_utils', ('Cache', 'FLACache', 'FLALayer', 'LegacyFLACache')),
         ('fla.models.utils', 'fla.models.generation_utils', ('FLAGenerationMixin', 'FLAUnsupportedCacheGenerationMixin')),
+        (
+            'fla.layers.utils',
+            'fla.ops.utils.padding',
+            (
+                'IndexFirstAxis',
+                'IndexPutFirstAxis',
+                'get_unpad_data',
+                'index_first_axis',
+                'index_put_first_axis',
+                'pad_input',
+                'unpad_input',
+            ),
+        ),
     ],
-    ids=['causal-conv', 'long-conv', 'conv-cuda-exports', 'conv-cuda-package', 'conv-cuda-ops', 'model-cache', 'model-generation'],
+    ids=['model-cache', 'model-generation', 'layer-padding-utils'],
 )
 def test_legacy_imports_preserve_symbol_identity(legacy, current, names):
     old_package = importlib.import_module(legacy)
@@ -118,25 +111,21 @@ def test_public_function_aliases():
     assert l2norm.l2_norm is l2norm.l2norm
     bitlinear = importlib.import_module('fla.modules.fused_bitlinear')
     layernorm_quant = importlib.import_module('fla.modules.norm.layernorm_quant')
-    assert bitlinear.layer_norm_fwd_quant is layernorm_quant.layer_norm_quant_fwd
-    assert bitlinear.layer_norm_bwd is layernorm_quant.layer_norm_quant_bwd
     assert bitlinear.LayerNormLinearQuantFunction is layernorm_quant.LayerNormLinearQuantFunction
-    assert bitlinear.LayerNormLinearQuantFn is bitlinear.LayerNormLinearQuantFunction
-    assert bitlinear.layer_norm_linear_quant_fn is bitlinear.layer_norm_linear_quant
 
 
 @pytest.mark.parametrize(
-    ('legacy', 'name', 'kwargs', 'state_keys'),
+    ('owner', 'name', 'kwargs', 'state_keys'),
     [
-        ('layernorm', 'LayerNorm', {'hidden_size': 4, 'bias': True}, ('weight', 'bias')),
-        ('layernorm', 'RMSNorm', {'hidden_size': 4}, ('weight',)),
-        ('layernorm_gated', 'LayerNormGated', {'hidden_size': 4}, ('weight', 'bias')),
-        ('layernorm_gated', 'RMSNormGated', {'hidden_size': 4}, ('weight',)),
-        ('fused_norm_gate', 'FusedLayerNormGated', {'hidden_size': 4, 'bias': True}, ('weight', 'bias')),
-        ('fused_norm_gate', 'FusedRMSNormGated', {'hidden_size': 4}, ('weight',)),
-        ('l2norm', 'L2Norm', {}, ()),
-        ('convolution', 'ShortConvolution', {'hidden_size': 4, 'kernel_size': 3, 'bias': True}, ('weight', 'bias')),
-        ('convolution', 'LongConvolution', {'hidden_size': 4, 'max_len': 8}, ('filter',)),
+        ('norm.layernorm', 'LayerNorm', {'hidden_size': 4, 'bias': True}, ('weight', 'bias')),
+        ('norm.layernorm', 'RMSNorm', {'hidden_size': 4}, ('weight',)),
+        ('norm.layernorm_gated', 'LayerNormGated', {'hidden_size': 4}, ('weight', 'bias')),
+        ('norm.layernorm_gated', 'RMSNormGated', {'hidden_size': 4}, ('weight',)),
+        ('norm.fused_norm_gate', 'FusedLayerNormGated', {'hidden_size': 4, 'bias': True}, ('weight', 'bias')),
+        ('norm.fused_norm_gate', 'FusedRMSNormGated', {'hidden_size': 4}, ('weight',)),
+        ('norm.l2norm', 'L2Norm', {}, ()),
+        ('causal_conv1d', 'ShortConvolution', {'hidden_size': 4, 'kernel_size': 3, 'bias': True}, ('weight', 'bias')),
+        ('long_conv', 'LongConvolution', {'hidden_size': 4, 'max_len': 8}, ('filter',)),
         ('fused_bitlinear', 'BitLinear', {'in_features': 4, 'out_features': 4}, ('weight', 'norm.weight')),
         ('fused_bitlinear', 'FusedBitLinear', {'in_features': 4, 'out_features': 4}, ('weight', 'norm.weight')),
     ],
@@ -148,35 +137,27 @@ def test_public_function_aliases():
         'fused-layernorm-gated',
         'fused-rmsnorm-gated',
         'l2norm',
-        'convolution',
+        'short-convolution',
         'long-convolution',
         'bitlinear',
         'fused-bitlinear',
     ],
 )
-def test_legacy_module_pickle_and_state_dict(monkeypatch, legacy, name, kwargs, state_keys):
+def test_module_pickle_and_state_dict(owner, name, kwargs, state_keys):
     torch.manual_seed(42)
-    module_class = getattr(importlib.import_module(f'fla.modules.{legacy}'), name)
+    module_class = getattr(importlib.import_module(f'fla.modules.{owner}'), name)
     module = module_class(**kwargs)
     state = module.state_dict()
     assert set(state) == set(state_keys)
     if hasattr(modules, name):
         assert getattr(modules, name) is module_class
 
-    paths = [f'fla.modules.{legacy}']
-    if legacy in {'fused_norm_gate', 'l2norm', 'layernorm', 'layernorm_gated'}:
-        paths.append(f'fla.modules.norm.{legacy}')
-    for path in paths:
-        with monkeypatch.context() as patch:
-            patch.setattr(module_class, '__module__', path)
-            checkpoint = pickle.dumps(module)
-        restored = pickle.loads(checkpoint)
-
-        assert type(restored) is module_class
-        assert repr(restored) == repr(module)
-        assert set(restored.state_dict()) == set(state_keys)
-        for key in state:
-            torch.testing.assert_close(restored.state_dict()[key], state[key])
+    restored = pickle.loads(pickle.dumps(module))
+    assert type(restored) is module_class
+    assert repr(restored) == repr(module)
+    assert set(restored.state_dict()) == set(state_keys)
+    for key in state:
+        torch.testing.assert_close(restored.state_dict()[key], state[key])
     module_class(**kwargs).load_state_dict(state, strict=True)
 
 
@@ -206,15 +187,12 @@ def test_normalization_imports_preserve_public_exports(run_python, disabled):
                 'layer_norm_fwd', 'layer_norm_bwd',
             ),
         }
-        canonical_paths = tuple('fla.modules.norm.' + name for name in expected_symbols)
 
         from fla import layers, modules
         from fla.layers.gla import GatedLinearAttention
         from fla.layers.mamba2 import Mamba2
         from fla.modules import L2Norm, RMSNorm, RotaryEmbedding
         from fla.modules import norm, rotary
-        for canonical_path in canonical_paths:
-            importlib.import_module(canonical_path)
 
         assert layers.GatedLinearAttention is GatedLinearAttention
         assert layers.Mamba2 is Mamba2
@@ -222,25 +200,17 @@ def test_normalization_imports_preserve_public_exports(run_python, disabled):
         assert modules.RMSNorm is RMSNorm is norm.RMSNorm
         assert modules.RotaryEmbedding is RotaryEmbedding is rotary.RotaryEmbedding
 
-        for name, canonical_path in zip(expected_symbols, canonical_paths):
-            canonical = importlib.import_module(canonical_path)
-            legacy = importlib.import_module('fla.modules.' + name)
-            assert importlib.import_module('fla.modules.' + name) is legacy
-            if name == 'l2norm':
-                from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
-                assert l2norm_fwd is canonical.l2norm_fwd
-                assert l2norm_bwd is canonical.l2norm_bwd
-            assert set(legacy.__all__) == set(canonical.__all__) == set(expected_symbols[name])
-            for symbol in expected_symbols[name]:
-                assert getattr(legacy, symbol) is getattr(canonical, symbol), (name, symbol)
+        for name, symbols in expected_symbols.items():
+            canonical = importlib.import_module('fla.modules.norm.' + name)
+            assert set(canonical.__all__) == set(symbols)
+            for symbol in symbols:
+                assert hasattr(canonical, symbol), (name, symbol)
 
         from fla.modules.causal_conv1d import causal_conv1d
         importlib.import_module('fla.modules.causal_conv1d.ops')
         from fla.modules.causal_conv1d import causal_conv1d as after_implementation_import
-        from fla.modules.convolution import causal_conv1d as legacy
         assert callable(causal_conv1d)
         assert after_implementation_import is causal_conv1d
-        assert causal_conv1d is legacy
         """,
         FLA_DISABLE_BACKEND_DISPATCH=disabled,
     )

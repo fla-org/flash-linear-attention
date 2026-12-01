@@ -9,11 +9,10 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.testing import do_bench_cudagraph
 
 from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, restore_cuda_stack
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 
 @fla_cache_autotune(
@@ -22,7 +21,7 @@ from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_k
         for num_warps in [2, 4, 8]
     ],
     key=['N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **autotune_cache_kwargs,
 )
 @triton.jit
 def hc_fwd_kernel(
@@ -79,7 +78,7 @@ def hc_fwd_kernel(
         for num_warps in [2, 4, 8]
     ],
     key=['N', 'D', 'BD', 'IS_POST', 'HAS_MIXING'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **autotune_cache_kwargs,
 )
 @triton.jit
 def hc_bwd_kernel(
@@ -150,7 +149,7 @@ def hc_bwd_kernel(
         for num_warps in [2, 4, 8]
     ],
     key=['C', 'S'],
-    **{**autotune_cache_kwargs, 'do_bench': restore_cuda_stack(do_bench_cudagraph)},
+    **autotune_cache_kwargs,
 )
 @triton.jit
 def hc_bwd_kernel_reduce(partial, grad, C: tl.constexpr, S: tl.constexpr, BC: tl.constexpr, BS: tl.constexpr):

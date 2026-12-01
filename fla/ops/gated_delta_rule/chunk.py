@@ -13,7 +13,12 @@ from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
-from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
+from fla.ops.common.gate import (
+    chunk_gate_cumsum_bwd,
+    chunk_gate_cumsum_fwd,
+    fused_beta_sigmoid,
+    fused_beta_sigmoid_bwd,
+)
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import (
     chunk_gated_delta_rule_bwd_dhu_pre_process,
@@ -22,9 +27,7 @@ from fla.ops.cp.chunk_delta_h import (
     expand_h0,
 )
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_chunk_cumsum
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
-from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
@@ -51,24 +54,16 @@ def chunk_gated_delta_rule_fwd(
     disable_recompute: bool = False,
 ):
     g_input = g if use_gate_in_kernel else None
-    if use_gate_in_kernel:
-        g = gdn_gate_chunk_cumsum(
-            g=g,
-            A_log=A_log,
-            chunk_size=chunk_size,
-            scale=RCP_LN2,
-            dt_bias=dt_bias,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
-    else:
-        g = chunk_local_cumsum(
-            g,
-            chunk_size=chunk_size,
-            scale=RCP_LN2,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
+    g = chunk_gate_cumsum_fwd(
+        g=g,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        scale=RCP_LN2,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
+    )
     # obtain WY representation. u is actually the new v.
     # fused kkt + solve_tril + recompute_w_u
     w, u, A = chunk_gated_delta_rule_fwd_intra(
@@ -253,10 +248,16 @@ def chunk_gated_delta_rule_bwd(
     )
     dk.add_(dk2)
     dg.add_(dg2)
-    dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
-    dA_log, ddt_bias = None, None
-    if use_gate_in_kernel:
-        dg, dA_log, ddt_bias = gdn_gate_bwd(g=g_input, A_log=A_log, dt_bias=dt_bias, dyg=dg)
+    dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
+        dg=dg,
+        g=g_input,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
+    )
     return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias
 
 

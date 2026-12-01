@@ -1323,6 +1323,7 @@ def chunk_kda_bwd_intra_verifier(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    output_dtype: torch.dtype | None = None,
 ) -> tuple[bool, str | None]:
     chunk_size = 64 if chunk_size is None else int(chunk_size)
     if chunk_size not in (32, 64):
@@ -1354,6 +1355,7 @@ def chunk_kda_bwd_intra_npu(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    output_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -1375,6 +1377,7 @@ def chunk_kda_bwd_intra_npu(
             chunk_size=BT,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
+            output_dtype=output_dtype,
         )
     # padded inputs can feed the Cube while stores retain the caller's contiguous width.
     dq, dk, dg = tuple(_pad_head_dim(x, K) if output_width < K else x.contiguous() for x in (dq, dk, dg))
@@ -1401,6 +1404,7 @@ def chunk_kda_bwd_intra_npu(
             safe_gate=safe_gate,
             lower_bound=lower_bound,
             use_graph=use_graph,
+            output_dtype=output_dtype,
         )
     # fixed safe-gate and graph launches retain their validated UB envelope.
     if safe_gate:
@@ -1446,4 +1450,9 @@ def chunk_kda_bwd_intra_npu(
         USE_GRAPH=use_graph,
         **launch_kwargs,
     )
+    if output_dtype is not None:
+        if dq2.dtype != output_dtype:
+            dq2 = dq2.to(output_dtype)
+        if dk2.dtype != output_dtype:
+            dk2 = dk2.to(output_dtype)
     return dq2, dk2, db2.sum(0).add_(db), dg2

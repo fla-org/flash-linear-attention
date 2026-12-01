@@ -204,8 +204,9 @@ def fused_kl_div_bwd(
     dx_scale: float = 1.0,
     dw_scale: float = 1.0,
     dw_dtype: torch.dtype | None = None,
+    inplace: bool = True,
 ):
-    # in-place gradient storage across repeated backward calls causes PyTorch anomalies; use Triton.
+    # callers holding saved_tensors pass inplace=False so repeated backward calls do not overwrite grad
     outputs = []
     for grad, scale, target_dtype in ((dx, dx_scale, None), (dw, dw_scale, dw_dtype)):
         if grad is None:
@@ -213,8 +214,8 @@ def fused_kl_div_bwd(
             continue
         N, H = grad.shape
         B = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
-        inplace = target_dtype is None or grad.dtype == target_dtype
-        out = grad if inplace else torch.empty_like(grad, dtype=target_dtype)
+        use_inplace = inplace and (target_dtype is None or grad.dtype == target_dtype)
+        out = grad if use_inplace else torch.empty_like(grad, dtype=target_dtype)
         elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
             x=grad,
             out=out,
@@ -222,7 +223,7 @@ def fused_kl_div_bwd(
             scale=scale,
             N=N * H,
             B=B,
-            INPLACE=inplace,
+            INPLACE=use_inplace,
             num_warps=STATIC_WARPS,
         )
         outputs.append(out)
@@ -274,6 +275,7 @@ class FusedKLDivLossFunction(torch.autograd.Function):
             dx_scale=ctx.dx_scale,
             dw_scale=ctx.dw_scale,
             dw_dtype=ctx.dw_dtype,
+            inplace=False,
         )
         return dx, None, dw, None, None, None, None
 
