@@ -307,7 +307,7 @@ class Rwkv7ChannelMixing(torch.autograd.Function):
     @staticmethod
     @input_guard
     @autocast_custom_fwd
-    def forward(ctx, x, x_prev, x_k, key_weight, value_weight, inplace: bool = True):
+    def forward(ctx, x, x_prev, x_k, key_weight, value_weight, inplace: bool = False):
         k1 = rwkv_mix_fwd(x, x_prev, x_k)
         k1_K = k1 @ key_weight
         k = rwkv_relu_and_square_fwd(k1_K, inplace=True)
@@ -329,7 +329,7 @@ class Rwkv7ChannelMixing(torch.autograd.Function):
 
 
 def channel_mixing_rwkv7(x: torch.Tensor, x_prev: torch.Tensor, x_k: torch.Tensor,
-                         key_weight: torch.Tensor, value_weight: torch.Tensor, inplace: bool = True):
+                         key_weight: torch.Tensor, value_weight: torch.Tensor, inplace: bool = False):
     assert x.dim() == 3
 
     return Rwkv7ChannelMixing.apply(x, x_prev, x_k, key_weight, value_weight, inplace), x[:, -1, :].clone()
