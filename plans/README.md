@@ -15,14 +15,20 @@ plans/
 - 状态只用 `in progress`、`killed`、`pushed`、`merged`。实验结束后保留原路径，只更新本索引。
 - 各平台的测试结果写在同一个实验目录里，不按平台拆目录。平台专用的步骤单独成文，例如 `npu-test.md`。
 - `*.log` 被仓库的 `.gitignore` 忽略，只留在本机。
-- 测试 PR 分支时用 `git worktree`，不在主仓库里切分支。`plans/` 只在 `main` 上，被测代码在 PR 分支上，两个目录并存才能同时用到。写法：
+- 测试 PR 分支时用 `git worktree`，不在主仓库里切分支。`plans/` 只在 `main` 上，被测代码在 PR 分支上，两个目录并存才能同时用到。实现 worktree 只保存被测源码和测试，计划、证据和 `pr.md` 留在主 worktree 的 `plans/prs/<实验名>/`。写法：
 
   ```bash
   git fetch origin <分支>
   git worktree add ../fla-<实验名> <分支>      # 目录与主仓库同级，共用同一个 .git
   git worktree list                           # 查看
   git worktree remove ../fla-<实验名>          # 测完删除，分支和提交保留
+  python scripts/check_pr_readiness.py \
+    --worktree ../fla-<实验名> \
+    --base origin/main \
+    --pr-body plans/prs/<实验名>/pr.md
   ```
+
+  该检查器只读检查，不执行 commit、push、force-push 或创建 PR。它会检查实现 worktree 是否混入 `plans/`，新增 commit subject 是否使用 CI 要求的 `[Tag] subject` 格式，以及 `pr.md` 是否勾选前四项必选 checklist。
 
   同一分支不能同时在两个 worktree 里检出。不要用 `rm -rf` 删目录，否则要再跑 `git worktree prune`。可编辑安装（`pip install -e .`）指向哪个目录，`import fla` 就用哪个目录的代码，跑测试前用 `python -c "import fla; print(fla.__file__)"` 确认。
 
