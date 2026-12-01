@@ -224,6 +224,36 @@ class MemoryAttnPreTrainedModel(FLAPreTrainedModel):
                 with torch.no_grad():
                     p /= math.sqrt(num_residuals_per_layer * self.config.num_hidden_layers)
 
+    def resize_token_embeddings(
+        self,
+        new_num_tokens: int | None = None,
+        pad_to_multiple_of: int | None = None,
+        mean_resizing: bool = True,
+        **kwargs,
+    ) -> nn.Embedding:
+        model_embeds = super().resize_token_embeddings(
+            new_num_tokens=new_num_tokens,
+            pad_to_multiple_of=pad_to_multiple_of,
+            mean_resizing=mean_resizing,
+            **kwargs,
+        )
+        if new_num_tokens is None and pad_to_multiple_of is None:
+            return model_embeds
+
+        vocab_size = self.config.get_text_config().vocab_size
+        decoder = self.model if hasattr(self, 'model') else self
+        decoder.vocab_size = vocab_size
+        for layer in decoder.layers:
+            old_m_proj = layer.attn.m_proj
+            requires_grad = old_m_proj.weight.requires_grad
+            layer.attn.m_proj = self._get_resized_embeddings(
+                old_m_proj,
+                new_num_tokens=vocab_size,
+                mean_resizing=mean_resizing,
+            )
+            layer.attn.m_proj.weight.requires_grad_(requires_grad)
+        return model_embeds
+
 
 class MemoryAttnModel(MemoryAttnPreTrainedModel):
 
