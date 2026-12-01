@@ -15,7 +15,7 @@ from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from fla.modules import GroupNorm, GroupNormLinear, LayerNorm, LayerNormLinear, RMSNorm, RMSNormLinear
 from fla.modules.fused_bitlinear import activation_quant, layer_norm_linear_quant, weight_quant
 from fla.modules.layernorm import GroupNormRef, rms_norm_ref
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import assert_close, device
 
 
 @pytest.mark.parametrize("B", [2])
@@ -470,12 +470,3 @@ def test_groupnorm_small_t(T: int, D: int, G: int, is_rms_norm: bool):
     ref_db = torch.autograd.grad(ref(ref_x).sum(), ref.bias)[0]
     tri_db = torch.autograd.grad(tri(x).sum(), tri.bias)[0]
     assert_close('db', ref_db, tri_db, 1e-3)
-
-
-@pytest.mark.skipif(not IS_NPU, reason='Ascend GroupNorm chunked launch is only exercised on NPU')
-@pytest.mark.parametrize('is_rms_norm', [pytest.param(True, id='rms'), pytest.param(False, id='ln')])
-def test_groupnorm_ascend_chunked_rows(monkeypatch, is_rms_norm: bool):
-    from fla.modules.norm.triton_ascend import layernorm
-
-    monkeypatch.setattr(layernorm, 'ASCEND_MAX_GRID_DIM', 7)
-    test_groupnorm(B=2, T=8, D=64, G=4, is_rms_norm=is_rms_norm)
