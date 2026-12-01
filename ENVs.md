@@ -14,11 +14,13 @@ Set environment variables before starting Python. Boolean flags accept `0` / `1`
 
 These switches control registered implementations. Unavailable backends and unsupported calls use the default implementation. Set `FLA_DISABLE_BACKEND_DISPATCH` before importing FLA; changing it after import has no effect. See [backend API](fla/backends.py) to add an implementation.
 
-| Variable                       | Default           | Options   | Description                                                                                         |
-| ------------------------------ | ----------------- | --------- | --------------------------------------------------------------------------------------------------- |
-| `FLA_DISABLE_BACKEND_DISPATCH` | `0`               | `0` / `1` | Bypass all backend dispatch. Takes precedence over every backend switch below.                      |
-| `FLA_TILELANG`                 | Backend-dependent | `0` / `1` | Enable TileLang implementations when installed. Default enablement depends on the operator and GPU. |
-| `FLA_FLASH_KDA`                | `1`               | `0` / `1` | Enable [FlashKDA](https://github.com/MoonshotAI/FlashKDA) for KDA inference when installed.         |
+| Variable                             | Default           | Options   | Description                                                                                         |
+| ------------------------------------ | ----------------- | --------- | --------------------------------------------------------------------------------------------------- |
+| `FLA_DISABLE_BACKEND_DISPATCH`       | `0`               | `0` / `1` | Bypass all backend dispatch. Takes precedence over every backend switch below.                      |
+| `FLA_TILELANG`                       | Backend-dependent | `0` / `1` | Enable TileLang implementations when installed. Default enablement depends on the operator and GPU. |
+| `FLA_FLASH_KDA`                      | `1`               | `0` / `1` | Enable [FlashKDA](https://github.com/MoonshotAI/FlashKDA) for KDA inference when installed.         |
+| `FLA_KDA_TILELANG_FUSED`             | `0`               | `0` / `1` | Enable the fused TileLang `chunk_kda` forward and backward (Hopper, K = V in {128, 256}).           |
+| `FLA_KDA_TILELANG_FUSED_UNSAFE_GATE` | `0`               | `0` / `1` | Also dispatch `safe_gate=False` calls to it; log gates below -10 are clamped in diagonal blocks.    |
 
 ### Gluon
 

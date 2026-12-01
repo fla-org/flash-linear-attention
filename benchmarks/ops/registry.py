@@ -488,6 +488,34 @@ register_op(OpConfig(
     },
     extra_kwargs={'use_qk_l2norm_in_kernel': True, 'safe_gate': True, 'lower_bound': -5},
     category='gate_beta',
+    backend_env={'tilelang_fused': 'FLA_KDA_TILELANG_FUSED'},
+))
+
+
+def _chunk_kda_varlen_post_init(inputs, B, T, H, D, **kw):
+    # B sequences of mean length T packed into one batch; lengths alternate T -/+ T/2 + 17 (not chunk-aligned)
+    for name in ('q', 'k', 'v', 'g', 'beta'):
+        tensor = inputs[name]
+        inputs[name] = tensor.reshape(1, B * T, *tensor.shape[2:])
+    offsets = torch.arange(B + 1, dtype=torch.long, device=inputs['q'].device) * T
+    offsets[1:-1] -= (torch.arange(1, B, device=offsets.device) % 2) * (T // 2 + 17)
+    inputs['cu_seqlens'] = offsets
+
+
+register_op(OpConfig(
+    name='chunk_kda_varlen',
+    import_path='fla.ops.kda',
+    func_name='chunk_kda',
+    inputs={
+        **_simple_qkv,
+        'g': TensorSpec(shape_BTHD, transform=logsigmoid),
+        'beta': TensorSpec(shape_BTH, transform=sigmoid_transform),
+    },
+    extra_kwargs={'use_qk_l2norm_in_kernel': True, 'safe_gate': True, 'lower_bound': -5},
+    post_init=_chunk_kda_varlen_post_init,
+    category='gate_beta',
+    test_file='tests/ops/test_kda.py',
+    backend_env={'tilelang_fused': 'FLA_KDA_TILELANG_FUSED'},
 ))
 
 
