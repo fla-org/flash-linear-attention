@@ -22,7 +22,14 @@ from fla.ops.utils.solve_tril import (
     forward_substitution_16x16,
     recursive_doubling_16x16,
 )
-from fla.utils import IS_INTEL, IS_NPU, IS_TF32_SUPPORTED, TRITON_ABOVE_3_6_0, autotune_cache_kwargs
+from fla.utils import (
+    IS_INTEL,
+    IS_NPU,
+    IS_TF32_SUPPORTED,
+    TRITON_ABOVE_3_6_0,
+    autotune_cache_kwargs,
+    check_shared_mem,
+)
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
     if (
@@ -40,6 +47,20 @@ else:
     SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('ieee')
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32' if IS_TF32_SUPPORTED and not IS_NPU else 'ieee')
 USE_RECURSIVE_DOUBLING = tl.constexpr(SOLVE_TRIL_DIAG_PRECISION.value != 'ieee')
+
+INTER_WY_BK_BV = [(64, 64), (128, 64), (64, 128)] if check_shared_mem('ampere') else [(32, 32), (64, 64)]
+
+
+def _prune_inter_wy_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    min_bk = min(c.kwargs['BK'] for c in configs)
+    min_bv = min(c.kwargs['BV'] for c in configs)
+    max_bk = max(min_bk, triton.next_power_of_2(args['K']))
+    max_bv = max(min_bv, triton.next_power_of_2(args['V']))
+    return [
+        c for c in configs
+        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+    ]
 
 
 @triton.heuristics({
@@ -80,7 +101,7 @@ def chunk_gated_delta_rule_fwd_kernel_kkt_solve_sub(
 
     For ``BT == 2*BC`` this completes the solve in one launch; for ``BT == 4*BC`` it also writes
     FP32 diagonal inverses to ``Ai`` and zeros the upper-right quadrant of ``A`` for
-    ``chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter``.
+    ``chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter_wy``.
     """
     i_bh, i_i, i_t = unflatten_program_id(B * HV, BT // (2 * BC))
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -197,20 +218,26 @@ def chunk_gated_delta_rule_fwd_kernel_kkt_solve_sub(
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK, num_warps in [(32, 1), (32, 2), (64, 2), (64, 4)]
-        for num_stages in [2, 3]
+        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK, BV in INTER_WY_BK_BV
+        for num_warps in [2, 4]
+        for num_stages in [1, 2, 3]
+        if not (num_stages == 1 and not (BK == 64 and BV == 64 and num_warps == 2))
     ],
-    key=['H', 'HV', 'K', 'BT', 'USE_G'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G'],
+    prune_configs_by={'early_config_prune': _prune_inter_wy_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
-def chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter(
+def chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter_wy(
     k,
+    v,
     g,
     beta,
     A,
     Ai,
+    w,
+    u,
     cu_seqlens,
     chunk_indices,
     B,
@@ -218,14 +245,17 @@ def chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter(
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
+    V: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
+    BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """Compute the bottom-left ``(BT/2) x (BT/2)`` off-diagonal block of ``(I + A)^{-1}``.
+    """Merge the bottom-left ``(BT/2) x (BT/2)`` block of ``(I + A)^{-1}`` and compute ``w`` and ``u``.
 
-    Merges ``-(Ai23 @ A20) @ Ai01`` using FP32 ``Ai`` from ``chunk_gated_delta_rule_fwd_kernel_kkt_solve_sub``.
+    Using the block structure ``A = [[Ai01, 0], [Ai20, Ai23]]`` directly in registers avoids
+    re-reading ``A`` from HBM and skips multiplying the zero upper-right quadrant.
     """
     i_bh, i_t = unflatten_program_id(B * HV)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -241,14 +271,17 @@ def chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter(
 
     BC: tl.constexpr = BT // 2
     i_tc0 = i_t * BT
-    i_tc2 = i_tc0 + BC
-    if i_tc2 >= T:
+    if i_tc0 >= T:
         return
+    i_tc2 = i_tc0 + BC
 
     k += (bos * H + i_h) * K
+    v += (bos * HV + i_hv) * V
     beta += bos * HV + i_hv
     A += (bos * HV + i_hv) * BT
     Ai += (bos * HV + i_hv) * BC
+    w += (bos * HV + i_hv) * K
+    u += (bos * HV + i_hv) * V
     if USE_G:
         g += bos * HV + i_hv
 
@@ -258,30 +291,130 @@ def chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter(
     m_tc01 = o_c01 < T
     m_tc23 = o_c23 < T
 
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
+    b_b01 = tl.load(beta + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+    b_Ai01 = tl.load(Ai + o_c01[:, None] * (HV * BC) + o_i[None, :], mask=m_tc01[:, None], other=0.0)
+    if USE_G:
+        b_g01 = tl.load(g + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+        b_bg01 = b_b01 * exp2(b_g01)
+    else:
+        b_bg01 = b_b01
+
+    if i_tc2 >= T:
+        b_A01 = b_Ai01.to(k.dtype.element_ty)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_tc01[:, None] & m_k[None, :], other=0.0)
+            b_w01 = tl.dot(b_A01, (b_k01 * b_bg01[:, None]).to(b_k01.dtype))
+            tl.store(
+                w + o_c01[:, None] * (HV * K) + o_k[None, :],
+                b_w01.to(w.dtype.element_ty),
+                mask=m_tc01[:, None] & m_k[None, :],
+            )
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            b_v01 = tl.load(v + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_tc01[:, None] & m_v[None, :], other=0.0)
+            b_u01 = tl.dot(b_A01, (b_v01 * b_b01[:, None]).to(b_v01.dtype), allow_tf32=False)
+            tl.store(
+                u + o_c01[:, None] * (HV * V) + o_v[None, :],
+                b_u01.to(u.dtype.element_ty),
+                mask=m_tc01[:, None] & m_v[None, :],
+            )
+        return
+
+    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
+    if USE_G:
+        b_g23 = tl.load(g + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
+        b_bg23 = b_b23 * exp2(b_g23)
+    else:
+        b_bg23 = b_b23
+
+    if K <= BK:
+        o_k = tl.arange(0, BK)
         m_k = o_k < K
         b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_tc01[:, None] & m_k[None, :], other=0.0)
         b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_tc23[:, None] & m_k[None, :], other=0.0)
-        b_A = tl.dot(b_k23, tl.trans(b_k01), b_A)
+        b_A20 = tl.dot(b_k23, tl.trans(b_k01))
+    else:
+        b_A20 = tl.zeros([BC, BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_tc01[:, None] & m_k[None, :], other=0.0)
+            b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_tc23[:, None] & m_k[None, :], other=0.0)
+            b_A20 = tl.dot(b_k23, tl.trans(b_k01), b_A20)
 
     if USE_G:
-        b_g01 = tl.load(g + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
-        b_g23 = tl.load(g + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
-        b_A *= tl.where(m_tc23[:, None] & m_tc01[None, :], exp2(b_g23[:, None] - b_g01[None, :]), 0.0)
+        b_A20 *= tl.where(m_tc23[:, None] & m_tc01[None, :], exp2(b_g23[:, None] - b_g01[None, :]), 0.0)
     else:
-        b_A = tl.where(m_tc23[:, None] & m_tc01[None, :], b_A, 0.0)
+        b_A20 = tl.where(m_tc23[:, None] & m_tc01[None, :], b_A20, 0.0)
+    b_A20 = b_A20 * b_b23[:, None]
 
-    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
-    b_A = b_A * b_b23[:, None]
-
-    # multiply b_Ai23 first so b_Ai23 and b_Ai01 do not overlap in registers
     b_Ai23 = tl.load(Ai + o_c23[:, None] * (HV * BC) + o_i[None, :], mask=m_tc23[:, None], other=0.0)
-    b_A = tl.dot(b_Ai23, b_A, input_precision=SOLVE_TRIL_DOT_PRECISION)
-    b_Ai01 = tl.load(Ai + o_c01[:, None] * (HV * BC) + o_i[None, :], mask=m_tc01[:, None], other=0.0)
-    b_Ai = -tl.dot(b_A, b_Ai01, input_precision=SOLVE_TRIL_DOT_PRECISION)
-    tl.store(A + o_c23[:, None] * (HV * BT) + o_i[None, :], b_Ai.to(A.dtype.element_ty), mask=m_tc23[:, None])
+    b_A20 = tl.dot(b_Ai23, b_A20, input_precision=SOLVE_TRIL_DOT_PRECISION)
+    b_Ai20 = -tl.dot(b_A20, b_Ai01, input_precision=SOLVE_TRIL_DOT_PRECISION)
+    tl.store(A + o_c23[:, None] * (HV * BT) + o_i[None, :], b_Ai20.to(A.dtype.element_ty), mask=m_tc23[:, None])
+
+    b_Ai01 = b_Ai01.to(k.dtype.element_ty)
+    b_Ai23 = b_Ai23.to(k.dtype.element_ty)
+    b_Ai20 = b_Ai20.to(k.dtype.element_ty)
+
+    if K <= BK:
+        b_kb01 = (b_k01 * b_bg01[:, None]).to(b_k01.dtype)
+        b_kb23 = (b_k23 * b_bg23[:, None]).to(b_k23.dtype)
+        b_w01 = tl.dot(b_Ai01, b_kb01)
+        b_w23 = tl.dot(b_Ai23, b_kb23, tl.dot(b_Ai20, b_kb01))
+        tl.store(
+            w + o_c01[:, None] * (HV * K) + o_k[None, :],
+            b_w01.to(w.dtype.element_ty),
+            mask=m_tc01[:, None] & m_k[None, :],
+        )
+        tl.store(
+            w + o_c23[:, None] * (HV * K) + o_k[None, :],
+            b_w23.to(w.dtype.element_ty),
+            mask=m_tc23[:, None] & m_k[None, :],
+        )
+    else:
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_tc01[:, None] & m_k[None, :], other=0.0)
+            b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_tc23[:, None] & m_k[None, :], other=0.0)
+            b_kb01 = (b_k01 * b_bg01[:, None]).to(b_k01.dtype)
+            b_kb23 = (b_k23 * b_bg23[:, None]).to(b_k23.dtype)
+            b_w01 = tl.dot(b_Ai01, b_kb01)
+            b_w23 = tl.dot(b_Ai23, b_kb23, tl.dot(b_Ai20, b_kb01))
+            tl.store(
+                w + o_c01[:, None] * (HV * K) + o_k[None, :],
+                b_w01.to(w.dtype.element_ty),
+                mask=m_tc01[:, None] & m_k[None, :],
+            )
+            tl.store(
+                w + o_c23[:, None] * (HV * K) + o_k[None, :],
+                b_w23.to(w.dtype.element_ty),
+                mask=m_tc23[:, None] & m_k[None, :],
+            )
+
+    for i_v in range(tl.cdiv(V, BV)):
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_v = o_v < V
+        b_v01 = tl.load(v + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_tc01[:, None] & m_v[None, :], other=0.0)
+        b_v23 = tl.load(v + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_tc23[:, None] & m_v[None, :], other=0.0)
+        b_vb01 = (b_v01 * b_b01[:, None]).to(b_v01.dtype)
+        b_vb23 = (b_v23 * b_b23[:, None]).to(b_v23.dtype)
+        b_u01 = tl.dot(b_Ai01, b_vb01, allow_tf32=False)
+        b_u23 = tl.dot(b_Ai23, b_vb23, tl.dot(b_Ai20, b_vb01, allow_tf32=False), allow_tf32=False)
+        tl.store(
+            u + o_c01[:, None] * (HV * V) + o_v[None, :],
+            b_u01.to(u.dtype.element_ty),
+            mask=m_tc01[:, None] & m_v[None, :],
+        )
+        tl.store(
+            u + o_c23[:, None] * (HV * V) + o_v[None, :],
+            b_u23.to(u.dtype.element_ty),
+            mask=m_tc23[:, None] & m_v[None, :],
+        )
 
 
 @dispatch
@@ -297,9 +430,10 @@ def chunk_gated_delta_rule_fwd_intra(
     r"""
     GDN intra-chunk forward: fused or unfused kkt + solve_tril + recompute_w_u.
 
-    For ``chunk_size`` in ``(32, 64)``, this uses the hierarchical fused kkt + solve_tril path.
-    For ``chunk_size == 16`` (and Intel GPUs), it computes the mathematically equivalent
-    representation with ``chunk_scaled_dot_kkt_fwd`` followed by ``solve_tril``.
+    For ``chunk_size == 64`` (non-Intel GPUs), this runs a two-stage hierarchical solve with
+    ``recompute_w_u`` fused into the inter-block merge. For ``chunk_size == 32`` it runs the
+    fused 32x32 solve followed by ``recompute_w_u_fwd``. For ``chunk_size == 16`` (and Intel GPUs),
+    it falls back to ``chunk_scaled_dot_kkt_fwd``, ``solve_tril``, and ``recompute_w_u_fwd``.
 
     Args:
         k (torch.Tensor):
@@ -325,7 +459,7 @@ def chunk_gated_delta_rule_fwd_intra(
     if chunk_size not in (16, 32, 64):
         raise ValueError(f"`chunk_size` must be 16, 32, or 64, got {chunk_size}.")
 
-    B, T, H, K, HV = *k.shape, beta.shape[2]
+    B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
 
     if chunk_indices is None and cu_seqlens is not None:
@@ -354,12 +488,17 @@ def chunk_gated_delta_rule_fwd_intra(
             BC=BC,
         )
         if BT > 2 * BC:
-            chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter[(B * HV * NT,)](
+            w = k.new_empty(B, T, HV, K)
+            u = torch.empty_like(v)
+            chunk_gated_delta_rule_fwd_kernel_kkt_solve_inter_wy[(B * HV * NT,)](
                 k=k,
+                v=v,
                 g=g,
                 beta=beta,
                 A=A,
                 Ai=Ai,
+                w=w,
+                u=u,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
                 B=B,
@@ -367,8 +506,10 @@ def chunk_gated_delta_rule_fwd_intra(
                 H=H,
                 HV=HV,
                 K=K,
+                V=V,
                 BT=BT,
             )
+            return w, u, A
     else:
         A = chunk_scaled_dot_kkt_fwd(
             k=k,
