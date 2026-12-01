@@ -12,8 +12,8 @@ import torch
 import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh, chunk_cp_bwd_kernel_dh
-from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
-from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
+from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h, chunk_cp_fwd_kernel_h
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, assert_close, device
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -259,3 +259,31 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="Blackwell determinism regression")
+def test_chunk_fwd_deterministic(monkeypatch):
+    torch.manual_seed(42)
+    T, H, K, V, BT = 4096, 4, 128, 128, 64
+    k = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05
+    w = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05
+    u = torch.randn(1, T, H, V, device=device, dtype=torch.bfloat16)
+    g = -0.05 * torch.rand(1, T, H, device=device).view(1, T // BT, BT, H).cumsum(2).view(1, T, H)
+    cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.long)
+
+    tuner = chunk_cp_fwd_kernel_h
+    while not hasattr(tuner, 'configs'):
+        tuner = tuner.fn
+    try:
+        for config in list(tuner.configs):
+            monkeypatch.setattr(tuner, 'configs', [config])
+            tuner.cache.clear()
+            hm = torch.empty(H, K, V + K, device=device)
+            chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, g=g, cu_seqlens=cu_seqlens, chunk_size=BT)
+            first = hm.clone()
+            assert first.isfinite().all()
+            for _ in range(19):
+                chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm, g=g, cu_seqlens=cu_seqlens, chunk_size=BT)
+                assert torch.equal(first, hm), config
+    finally:
+        tuner.cache.clear()

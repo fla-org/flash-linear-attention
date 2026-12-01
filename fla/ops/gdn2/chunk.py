@@ -77,7 +77,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             k, k_rstd = l2norm_fwd(k)
 
         chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size)
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
             if cu_seqlens is not None else None
         )
 
