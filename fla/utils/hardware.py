@@ -18,7 +18,7 @@ from functools import cache
 import torch
 import triton
 
-from fla.utils.env import check_pytorch_version
+from fla.utils.env import TRITON_ABOVE_3_6_0, check_pytorch_version
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +107,14 @@ IS_NVIDIA_SM100 = (IS_NVIDIA and torch.cuda.get_device_capability()[0] == 10)
 IS_NVIDIA_SM120 = (IS_NVIDIA and torch.cuda.get_device_capability() == (12, 0))
 IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (10, 12))
 
+# ptxas gives a kernel that needs more than 255 registers only 32 of them and spills the rest
+# (triton-lang/triton#12846). Asking for 255 lifts that cap, for the kernels that run into it.
+maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
+
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
+# pre-Ampere CUDA lacks BF16 MMA for Triton's bf16x3 lowering; Triton-Ascend only accepts ieee/hf32
+IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and (IS_TF32_SUPPORTED or IS_AMD or IS_INTEL)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
 # AMD architectures whose Triton backend lowers `tl.make_tensor_descriptor` onto real
 # hardware tensor-descriptor loads/stores. gfx1250 is the first one; gfx942/gfx950 are not.
@@ -184,7 +190,10 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
 
 if check_pytorch_version('2.4'):
     if device == 'cpu':
-        device = 'cuda'
+        # Triton reported cpu (e.g. detection failed);
+        # only take an accelerator torch can actually use,
+        # since `torch.cuda.device(i)` raises on builds without CUDA (e.g. XPU or CPU-only wheels).
+        device = next((d for d in ('cuda', 'xpu') if getattr(torch, d).is_available()), 'cpu')
         device_torch_lib = getattr(torch, device)
     autocast_custom_fwd = functools.partial(torch.amp.custom_fwd, device_type=device)
     autocast_custom_bwd = functools.partial(torch.amp.custom_bwd, device_type=device)

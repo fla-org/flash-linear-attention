@@ -16,8 +16,9 @@ from fla.modules import (
     FusedRMSNormGated,
     FusedRMSNormSwishGateLinear,
 )
-from fla.modules.layernorm_gated import layernorm_fn
-from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device
+from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.layernorm_gated import layernorm_fn
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -102,6 +103,75 @@ def test_rmsnorm_gated(B: int, H: int, T: int, D: int, activation: str):
     assert_close('dx', ref_dx, tri_dx, 1e-3)
     assert_close('dg', ref_dg, tri_dg, 1e-3)
     assert_close('dw', ref_dw, tri_dw, 1e-3)
+
+
+@pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
+@pytest.mark.parametrize(
+    ('D', 'activation', 'is_rms_norm', 'dtype'),
+    [
+        pytest.param(50, "sigmoid", False, torch.float32, id="layer-D50-sigmoid-fp32"),
+        pytest.param(128, "silu", True, torch.bfloat16, id="rms-D128-silu-bf16"),
+    ],
+)
+def test_gated_norm_bucket_compilation(monkeypatch, D: int, activation: str, is_rms_norm: bool, dtype: torch.dtype):
+    """Row buckets tune independently but share compiled kernels for the same launch configuration."""
+    torch.manual_seed(42)
+    launches = {}
+    autotuners = {
+        'fwd': fused_norm_gate.layer_norm_gated_fwd_kernel.fn,
+        'bwd': fused_norm_gate.layer_norm_gated_bwd_kernel.fn,
+    }
+
+    def record_launch(name, kernel):
+        run = kernel.run
+
+        def recorded_run(*args, **kwargs):
+            launches[name] = (args, kwargs)
+            return run(*args, **kwargs)
+
+        monkeypatch.setattr(kernel, 'run', recorded_run)
+
+    for name, autotuner in autotuners.items():
+        monkeypatch.setattr(autotuner, 'cache', {})
+        monkeypatch.setattr(autotuner, 'cache_results', False, raising=False)
+        record_launch(name, autotuner.fn)
+
+    norm = FusedRMSNormGated(D, activation=activation) if is_rms_norm else FusedLayerNormGated(
+        D, bias=True, activation=activation)
+    norm = norm.to(device, dtype=dtype)
+    nn.init.normal_(norm.weight)
+    if norm.bias is not None:
+        nn.init.normal_(norm.bias)
+    act_fn = F.silu if activation == 'silu' else F.sigmoid
+
+    for T in (65535, 65537, 131073):
+        x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+        g = torch.randn_like(x, requires_grad=True)
+        do = torch.randn_like(x)
+        inputs = [t for t in (x, g, norm.weight, norm.bias) if t is not None]
+        tri_y = norm(x, g)
+        tri_grads = torch.autograd.grad(tri_y, inputs, do)
+        ref_inputs = [t.detach().float().requires_grad_() for t in inputs]
+        ref_x, ref_g, ref_weight = ref_inputs[:3]
+
+        if is_rms_norm:
+            ref_y = ref_x * torch.rsqrt(ref_x.square().mean(-1, keepdim=True) + norm.eps) * ref_weight
+        else:
+            ref_y = F.layer_norm(ref_x, (D,), ref_weight, ref_inputs[3], norm.eps)
+        ref_y = ref_y * act_fn(ref_g)
+        ref_grads = torch.autograd.grad(ref_y, ref_inputs, do.float())
+        assert_close('y', ref_y.to(dtype), tri_y, 1e-3)
+        for name, ref_grad, tri_grad in zip(('dx', 'dg', 'dw', 'db'), ref_grads, tri_grads):
+            assert_close(name, ref_grad.to(dtype), tri_grad, 1e-3)
+
+    for name, autotuner in autotuners.items():
+        bucket_index = autotuner.keys.index('NB')
+        buckets = sorted(key[bucket_index] for key in autotuner.cache)
+        assert len(set(buckets)) == 3
+        args, kwargs = launches[name]
+        kwargs = {key: value for key, value in kwargs.items() if key != 'warmup'}
+        hashes = {autotuner.fn.warmup(*args, **{**kwargs, 'NB': bucket}).hash for bucket in buckets}
+        assert len(hashes) == 1
 
 
 @pytest.mark.parametrize(
@@ -255,3 +325,67 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
     names = [name for name, t in zip(('dx', 'dw', 'db', 'dz'), (x, weight, bias, z)) if t is not None]
     for name, expected, actual in zip(names, ref_grads, tri_grads):
         assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.parametrize(
+    ('D', 'is_rms_norm', 'residual_in_fp32'),
+    [
+        # D <= 512 and D > 512 select the two different backward kernels
+        pytest.param(128, False, False, id="D128-layer"),
+        pytest.param(128, True, True, id="D128-rms-resfp32"),
+        pytest.param(1024, False, False, id="D1024-layer"),
+        pytest.param(1024, True, True, id="D1024-rms-resfp32"),
+    ],
+)
+def test_norm_gated_mixed_dtype(D: int, is_rms_norm: bool, residual_in_fp32: bool):
+    torch.manual_seed(42)
+    T = 64
+    x = torch.randn(T, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(T, D, device=device, dtype=torch.float32, requires_grad=True)
+    do = torch.randn(T, D, device=device, dtype=torch.bfloat16)
+
+    tri = (FusedRMSNormGated if is_rms_norm else FusedLayerNormGated)(D, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+    nn.init.normal_(tri.weight)
+    tri_y = tri(x, g, residual_in_fp32=residual_in_fp32)
+    tri_dx, tri_dg, tri_dw = torch.autograd.grad(tri_y, (x, g, tri.weight), do)
+
+    ref_x = x.detach().float().requires_grad_(True)
+    ref_g = g.detach().requires_grad_(True)
+    ref_w = tri.weight.detach().float().requires_grad_(True)
+    if is_rms_norm:
+        ref_norm = ref_x * torch.rsqrt(ref_x.square().mean(-1, keepdim=True) + 1e-5) * ref_w
+    else:
+        ref_norm = F.layer_norm(ref_x, (D,), ref_w, None, 1e-5)
+    ref_y = ref_norm * F.silu(ref_g)
+    ref_dx, ref_dg, ref_dw = torch.autograd.grad(ref_y, (ref_x, ref_g, ref_w), do.float())
+
+    assert_close('y', ref_y.to(torch.bfloat16), tri_y, 1e-2)
+    assert_close('dx', ref_dx.to(torch.bfloat16), tri_dx, 1e-2)
+    # fp32 dg must not be truncated to x.dtype before returning to autograd
+    assert_close('dg', ref_dg, tri_dg, 5e-4)
+    assert_close('dw', ref_dw.to(torch.bfloat16), tri_dw, 1e-2)
+
+    _, mean, rstd, residual_out = fused_norm_gate.layer_norm_gated_fwd(
+        x=x.detach(),
+        g=g.detach(),
+        weight=tri.weight.detach(),
+        bias=None,
+        eps=1e-5,
+        residual_dtype=torch.float32 if residual_in_fp32 else None,
+        is_rms_norm=is_rms_norm,
+    )
+    dx_direct, dg_direct, *_ = fused_norm_gate.layer_norm_gated_bwd(
+        dy=do,
+        x=residual_out,
+        g=g.detach(),
+        weight=tri.weight.detach(),
+        bias=None,
+        eps=1e-5,
+        mean=mean,
+        rstd=rstd,
+        is_rms_norm=is_rms_norm,
+        x_dtype=x.dtype,
+    )
+    assert dx_direct.dtype == x.dtype
+    assert dg_direct.dtype == g.dtype
+    assert_close('dg_direct', ref_dg, dg_direct, 5e-4)
