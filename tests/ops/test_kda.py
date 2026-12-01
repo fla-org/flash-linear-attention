@@ -1135,30 +1135,44 @@ def test_chunk_lower_bound(
 
 
 @pytest.mark.parametrize(
-    ("B", "T", "H", "D", "scale", "gate_logit_normalizer", "dtype"),
+    ("B", "T", "H", "HV", "K", "V", "scale", "gate_logit_normalizer", "dtype"),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, 1, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, torch.float16),
+            (1, 63, 1, 1, 64, 64, 1, 1, torch.float16),
+            (2, 500, 3, 3, 60, 60, 1, 1, torch.float16),
+            (3, 1024, 4, 4, 128, 128, 0.1, 1, torch.float16),
+            (4, 2048, 8, 8, 64, 64, 0.1, 1, torch.float16),
+            # all four K-slabs
+            (1, 128, 2, 2, 256, 256, 0.1, 1, torch.bfloat16),
+            # asymmetric K != V with GVA
+            (2, 128, 2, 4, 60, 100, 0.1, 1, torch.float16),
         ]
     ],
 )
-def test_chunk_state_v_first(B: int, T: int, H: int, D: int, scale: float, gate_logit_normalizer: float, dtype: torch.dtype):
+def test_chunk_state_v_first(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    scale: float,
+    gate_logit_normalizer: float,
+    dtype: torch.dtype,
+):
     torch.manual_seed(42)
-    q = torch.rand(B, T, H, D, dtype=dtype)
-    k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
-    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float)) / gate_logit_normalizer
-    beta = torch.randn(B, T, H, dtype=dtype).sigmoid()
-    h0_kv = torch.randn(B, H, D, D, dtype=torch.float32)
+    q = torch.rand(B, T, H, K, dtype=dtype)
+    k = torch.rand(B, T, H, K, dtype=dtype)
+    v = torch.rand(B, T, HV, V, dtype=dtype)
+    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float)) / gate_logit_normalizer
+    beta = torch.randn(B, T, HV, dtype=dtype).sigmoid()
+    h0_kv = torch.randn(B, HV, K, V, dtype=torch.float32)
     h0_vk = h0_kv.transpose(-1, -2).contiguous()
     q, k, v, g, beta, h0_kv, h0_vk = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, g, beta, h0_kv, h0_vk))
 
     do = torch.randn_like(v)
-    dht_vk = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    dht_vk = torch.randn(B, HV, V, K, dtype=torch.float32, device=device)
     dht_kv = dht_vk.transpose(-1, -2).contiguous()
 
     tri, tri_ht = chunk_kda(
