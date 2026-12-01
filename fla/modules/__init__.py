@@ -49,9 +49,8 @@ def _register_module_aliases(aliases: dict[str, tuple[str, ...]]) -> None:
             setattr(sys.modules[parent], child, module)
 
 
-# Register norm aliases before importing submodules that pull in `fla.ops`
-# (such as `causal_conv1d`), so legacy `fla.modules.{l2norm,layernorm,...}` imports
-# resolve during package initialization.
+# register norm aliases before importing submodules such as `causal_conv1d` that pull in `fla.ops`,
+# so legacy `fla.modules.{l2norm,layernorm,...}` imports resolve during package initialization
 _NORM_MODULE_ALIASES = {
     'fused_norm_gate': ('norm.fused_norm_gate',),
     'l2norm': ('norm.l2norm',),
