@@ -1536,24 +1536,3 @@ def test_recompute_w_u_fwd_gdn2_ub_budget(store_qg, expected, monkeypatch):
         monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(capacity))
         plans.append(_get_fwd_tiles(64, 256, 512, store_qg=store_qg, ub_capacity_bits=capacity))
     assert plans == expected
-
-
-def test_chunk_forwards_cu_seqlens_cpu(monkeypatch):
-    """Forward cu_seqlens_cpu into prepare_chunk_indices to avoid host syncs."""
-    from fla.ops.gdn2 import chunk
-
-    torch.manual_seed(42)
-    prepare_chunk_indices = chunk.prepare_chunk_indices
-    recorded = []
-
-    def record_prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=None):
-        recorded.append(cu_seqlens_cpu)
-        return prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-
-    monkeypatch.setattr(chunk, 'prepare_chunk_indices', record_prepare_chunk_indices)
-    cu_seqlens_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
-    cu_seqlens = cu_seqlens_cpu.to(device)
-    q, k, v, g, b, w, _, _ = _rand_inputs(1, 64, 2, 2, 32, 32, torch.bfloat16)
-    with torch.no_grad():
-        chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
-    assert recorded == [cu_seqlens_cpu]

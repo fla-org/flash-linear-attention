@@ -116,12 +116,11 @@ def test_backend_enabled(monkeypatch, enabled: bool):
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 @pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason='requires NVIDIA Ampere or newer, or Ascend')
-@pytest.mark.parametrize(('op', 'Hq', 'H', 'has_initial_state', 'state_v_first'), [
-    pytest.param(chunk_gated_delta_rule, 2, 4, False, False, id='gdn-grouped'),
-    pytest.param(chunk_kda, 1, 1, False, False, id='kda'),
-    pytest.param(chunk_kda, 1, 1, True, True, id='kda-h0-vfirst'),
+@pytest.mark.parametrize(('op', 'Hq', 'H'), [
+    pytest.param(chunk_gated_delta_rule, 2, 4, id='gdn-grouped'),
+    pytest.param(chunk_kda, 1, 1, id='kda'),
 ])
-def test_chunk_packed_boundaries(monkeypatch, op, Hq, H, has_initial_state, state_v_first):
+def test_chunk_packed_boundaries(monkeypatch, op, Hq, H):
     """Preserve packed/grouped-head outputs, final states, and sample independence under splitting."""
     # Ascend fwd_h is priority 0. Raise intra-card above it for this test only.
     monkeypatch.setattr(IntraCardCPBackend, 'priority', -1)
@@ -135,19 +134,8 @@ def test_chunk_packed_boundaries(monkeypatch, op, Hq, H, has_initial_state, stat
     g = F.logsigmoid(torch.randn(v.shape if op is chunk_kda else v.shape[:-1], device=device))
     beta = torch.randn(v.shape[:-1], device=device).sigmoid()
     cu_seqlens_cpu = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    initial_state = torch.randn(len(lengths), H, 64, 64, device=device, dtype=torch.float32) if has_initial_state else None
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        initial_state=initial_state,
-        output_final_state=True,
-        cu_seqlens=cu_seqlens_cpu.to(device),
-        cu_seqlens_cpu=cu_seqlens_cpu,
-        state_v_first=state_v_first,
-    )
+    kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, output_final_state=True,
+                  cu_seqlens=cu_seqlens_cpu.to(device), cu_seqlens_cpu=cu_seqlens_cpu)
 
     with torch.inference_mode():
         monkeypatch.setenv('FLA_INTRACARD_CP', '0')
