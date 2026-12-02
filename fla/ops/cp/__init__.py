@@ -7,6 +7,7 @@
 
 # Context Parallel operators and utilities
 
+from .checkpoint_state_cache import cp_recompute_context_fn
 from .comm import (
     all_gather_into_tensor,
     all_reduce_sum,
@@ -27,6 +28,7 @@ __all__ = [
     "build_cp_context",
     "conv_cp_send_recv_bwd",
     "conv_cp_send_recv_fwd",
+    "cp_recompute_context_fn",
     "send_recv_bwd",
     "send_recv_fwd",
 ]

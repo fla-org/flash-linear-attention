@@ -7,15 +7,19 @@
 
 """Compare CP GDN outputs and gradients with a full-sequence chunk reference."""
 
+import os
+from functools import partial
+
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
-from fla.ops.cp import build_cp_context
+from fla.ops.cp import build_cp_context, cp_recompute_context_fn
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import check_summary_routes, gather_global, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -30,6 +34,9 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    summary_exchange: str = 'all_gather',
+    checkpoint_entries: bool = False,
+    cache_local_transition: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +108,10 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(
+        cu_seqlens_global, group=dist.group.WORLD, summary_exchange=summary_exchange,
+        cache_local_transition=cache_local_transition,
+    )
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -112,18 +122,22 @@ def _run_chunk(
 
     dist.barrier()
 
-    o_local, _ = chunk_gated_delta_rule(
-        q=q_local,
-        k=k_local,
-        v=v_local,
-        g=g_local,
-        beta=beta_local,
-        state_v_first=state_v_first,
-        cp_context=context,
-        disable_recompute=disable_recompute,
-    )
+    with check_summary_routes(context):
+        run_core = chunk_gated_delta_rule
+        if checkpoint_entries:
+            run_core = partial(checkpoint, run_core, use_reentrant=False, context_fn=cp_recompute_context_fn)
+        o_local, _ = run_core(
+            q=q_local,
+            k=k_local,
+            v=v_local,
+            g=g_local,
+            beta=beta_local,
+            state_v_first=state_v_first,
+            cp_context=context,
+            disable_recompute=disable_recompute,
+        )
 
-    o_local.backward(do_local)
+        o_local.backward(do_local)
 
     o_cp_global = gather_global(o_local, world_size=world_size)
     dq_cp_global = gather_global(q_local.grad, world_size=world_size)
@@ -187,4 +201,32 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ('world_size', 'lengths', 'state_v_first', 'summary_exchange', 'cache_local_transition'),
+    [
+        pytest.param(2, [4097, 4095], False, 'all_gather', False, id='gather-replay'),
+        pytest.param(4, [4097, 8190, 4097], False, 'alltoallv', True, id='sparse-reset-replay'),
+        pytest.param(4, [4096, 8192, 4096], True, 'alltoallv', False, id='sparse-local-empty-replay'),
+        pytest.param(4, [16384], False, 'all_gather', True, id='gather-local-transition-replay'),
+        pytest.param(4, [2049, 14335], True, 'alltoallv', True, id='sparse-local-transition-replay'),
+    ],
+)
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
+@pytest.mark.skipif(os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1", reason="backend dispatch disabled")
+def test_chunk_summary_options(run_distributed, world_size, lengths, state_v_first, summary_exchange, cache_local_transition):
+    run_distributed(
+        worker=_run_chunk,
+        world_size=world_size,
+        H=4,
+        Hq=2,
+        D=128,
+        lengths=lengths,
+        dtype=torch.bfloat16,
+        state_v_first=state_v_first,
+        summary_exchange=summary_exchange,
+        checkpoint_entries=True,
+        cache_local_transition=cache_local_transition,
     )

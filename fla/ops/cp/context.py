@@ -39,6 +39,15 @@ def _check_cp_device(device: torch.device) -> None:
         raise RuntimeError("CP affine chains require an NVIDIA Ampere or newer GPU (compute capability >= 8.0).")
 
 
+@dataclass(frozen=True)
+class SparseSummaryPlan:
+    """Immutable forward routing; backward uses its transposed counts."""
+
+    send_counts: tuple[int, ...]
+    recv_counts: tuple[int, ...]
+    active: bool
+
+
 @dataclass(init=False)
 class FLACPContext:
     """Sequence partition and communication metadata for context parallelism.
@@ -60,6 +69,9 @@ class FLACPContext:
     post_num_ranks_dev: torch.Tensor | None = None
     # zigzag rank r holds chain slots r and 2 * world_size - 1 - r; metadata is per part
     layout: str = 'contiguous'
+    summary_exchange: str = 'all_gather'
+    cache_local_transition: bool = False
+    summary_exchange_plan: SparseSummaryPlan | None = None
     part_len: int | None = None
     front_num_seqs: int | None = None
     pre_num_ranks_by_part: tuple[int, int] | None = None
@@ -90,9 +102,21 @@ class FLACPContext:
         is_first_by_part: tuple[bool, bool] | None = None,
         is_last_by_part: tuple[bool, bool] | None = None,
         pre_num_conv_tokens_by_part: tuple[int, int] | None = None,
+        summary_exchange: str = 'all_gather',
+        summary_exchange_plan: SparseSummaryPlan | None = None,
+        cache_local_transition: bool = False,
         **kwargs,
     ):
         _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
+        if summary_exchange not in ('all_gather', 'alltoallv'):
+            raise ValueError("summary_exchange must be 'all_gather' or 'alltoallv'.")
+        if summary_exchange == 'alltoallv' and (layout != 'contiguous' or summary_exchange_plan is None):
+            raise ValueError("Sparse summaries require a contiguous context built from global sequence boundaries.")
+        if cache_local_transition and layout != 'contiguous':
+            raise ValueError("Local transition caching requires contiguous CP layouts.")
+        self.cache_local_transition = cache_local_transition
+        self.summary_exchange = summary_exchange
+        self.summary_exchange_plan = summary_exchange_plan
         self.group = group
         self.cu_seqlens = cu_seqlens
         self.cu_seqlens_cpu = cu_seqlens_cpu
@@ -181,6 +205,8 @@ def get_cp_cu_seqlens(
     conv1d_kernel_size: int | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    summary_exchange: str = 'all_gather',
+    cache_local_transition: bool = False,
     **kwargs,
 ) -> FLACPContext:
     _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -188,6 +214,12 @@ def get_cp_cu_seqlens(
         assert group is not None
         world_size = dist.get_world_size(group=group)
         rank = dist.get_rank(group=group)
+    if summary_exchange not in ('all_gather', 'alltoallv'):
+        raise ValueError("summary_exchange must be 'all_gather' or 'alltoallv'.")
+    if summary_exchange == 'alltoallv' and layout != 'contiguous':
+        raise ValueError("Sparse summary exchange supports only contiguous CP layouts.")
+    if cache_local_transition and layout != 'contiguous':
+        raise ValueError("Local transition caching requires contiguous CP layouts.")
     if layout not in ('contiguous', 'zigzag'):
         raise ValueError(f"`layout` must be 'contiguous' or 'zigzag', got {layout!r}.")
 
@@ -215,8 +247,22 @@ def get_cp_cu_seqlens(
             chain_pos=rank,
             part_len=part_len,
         )
+        plan = None
+        if summary_exchange == 'alltoallv':
+            offsets = cu_seqlens_cpu.tolist()
+            plan = SparseSummaryPlan(
+                send_counts=tuple(int(rank < peer <= rank + post_num_ranks) for peer in range(world_size)),
+                recv_counts=tuple(int(rank - pre_num_ranks <= peer < rank) for peer in range(world_size)),
+                active=any(
+                    start < end and start // part_len != (end - 1) // part_len
+                    for start, end in zip(offsets, offsets[1:])
+                ),
+            )
         return FLACPContext(
             group=group,
+            summary_exchange=summary_exchange,
+            summary_exchange_plan=plan,
+            cache_local_transition=cache_local_transition,
             cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
             cu_seqlens_cpu=cu_seqlens_local,
             is_last_rank=is_last_rank,
@@ -281,6 +327,8 @@ def build_cp_context(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    summary_exchange: str = 'all_gather',
+    cache_local_transition: bool = False,
     **kwargs,
 ) -> FLACPContext:
     """Build sequence partitions and rank metadata for a CP process group.
@@ -300,6 +348,13 @@ def build_cp_context(
             Partition layout. Default: 'contiguous'. Each rank receives one interval in contiguous mode.
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
+        summary_exchange (str, Optional):
+            'all_gather' or 'alltoallv'. Sparse exchange requires the Triton-Ascend CP backend,
+            contiguous layout, and no graph replay. CPU metadata planning is supported.
+            Default: 'all_gather'.
+        cache_local_transition (bool, Optional):
+            Reuse the local forward transition in backward when both summarize the same document.
+            Requires eager contiguous KDA/GDN with the Triton-Ascend CP backend. Default: `False`.
 
     Returns:
         FLACPContext:
@@ -312,5 +367,7 @@ def build_cp_context(
         conv1d_kernel_size=conv1d_kernel_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+        summary_exchange=summary_exchange,
+        cache_local_transition=cache_local_transition,
         **kwargs,
     )
