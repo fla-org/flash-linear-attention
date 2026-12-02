@@ -198,8 +198,10 @@ jobs:
             tests/benchmarks/test_graph_benchmark.py \
             tests/modules/residuals/test_attnres.py \
             tests/modules/residuals/test_standard.py \
+            tests/modules/test_activation.py \
             tests/modules/test_conv.py \
             tests/modules/test_cross_entropy.py \
+            tests/modules/test_feature_map.py \
             tests/modules/test_grouplinear.py \
             tests/modules/test_grpo.py \
             tests/modules/test_kl_div.py \
@@ -212,9 +214,14 @@ jobs:
             tests/modules/test_token_shift.py \
             tests/ops/test_backends.py \
             tests/ops/test_cache.py \
+            tests/ops/test_comba.py \
+            tests/ops/test_deltaformer.py \
+            tests/ops/test_forgetting_attn.py \
+            tests/ops/test_lightning_attn.py \
             tests/ops/test_oja.py \
             tests/ops/test_parallax.py \
             tests/ops/test_solve_tril.py \
+            tests/ops/test_ttt.py \
             tests/ops/test_wall_attn.py \
             tests/ops/utils/test_csr.py \
             tests/ops/utils/test_cumsum.py \
