@@ -6,7 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 # Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 
-"""Compare the explicit CuTe runner with native FLA on identical dense/packed inputs."""
+"""Compare the CuTe runner with FLA's FlashQLA backend on identical dense/packed inputs."""
 
 import argparse
 import hashlib
@@ -25,6 +25,7 @@ import torch.nn.functional as F
 
 from benchmarks.ops import qla_cute_timing
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+from fla.ops.gated_delta_rule.backends.flash_qla import FlashQLABackend
 from fla.ops.gated_delta_rule.backends.qla_cute import run
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,20 +66,43 @@ def inputs(workload, seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--baseline-ref", required=True, help="Unmodified FLA commit for the native Triton baseline")
+    parser.add_argument("--flashqla-ref", required=True, help="Pinned public FlashQLA source commit")
+    parser.add_argument("--baseline-ref", required=True, help="Unmodified FLA commit for the FlashQLA adapter")
     options = parser.parse_args()
-    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
-        raise RuntimeError("Set FLA_DISABLE_BACKEND_DISPATCH=1 to measure the native FLA Triton baseline")
+    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1" or os.environ.get("FLA_FLASH_QLA") != "1":
+        raise RuntimeError("Enable FLA dispatch and set FLA_FLASH_QLA=1 to measure the FlashQLA backend")
+    import flash_qla
+
+    flashqla_root = Path(flash_qla.__file__).resolve().parents[1]
+    flashqla_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=flashqla_root, text=True).strip()
+    if (
+        flashqla_commit != options.flashqla_ref
+        or subprocess.check_output(["git", "status", "--porcelain"], cwd=flashqla_root, text=True).strip()
+    ):
+        raise RuntimeError("FlashQLA must match the clean pinned source commit")
+    adapter_calls = 0
+    implementation = FlashQLABackend.chunk_gated_delta_rule
+
+    def tracked(self, *args, **kwargs):
+        nonlocal adapter_calls
+        adapter_calls += 1
+        return implementation(self, *args, **kwargs)
+
+    FlashQLABackend.chunk_gated_delta_rule = tracked
     baseline = git("rev-parse", options.baseline_ref)
-    baseline_files = ["fla/ops/gated_delta_rule/chunk.py", "fla/ops/gated_delta_rule/chunk_fwd.py"]
+    baseline_files = ["fla/ops/gated_delta_rule/chunk.py", "fla/ops/gated_delta_rule/backends/flash_qla.py"]
     if git("diff", baseline, "--", "fla", ":(exclude)fla/ops/gated_delta_rule/backends/qla_cute"):
-        raise RuntimeError("Native FLA code must match the pinned baseline")
+        raise RuntimeError("FLA code must match the pinned baseline")
     config = json.loads(WORKLOADS.read_text())
     package = ROOT / "fla/ops/gated_delta_rule/backends/qla_cute"
     sources = list(package.glob("*.py")) + [Path(__file__).resolve(), Path(qla_cute_timing.__file__).resolve(), WORKLOADS]
     props = torch.cuda.get_device_properties(0)
     report = {
-        "baseline": "FLA chunk_gated_delta_rule native Triton; FLA_DISABLE_BACKEND_DISPATCH=1",
+        "baseline": "FLA chunk_gated_delta_rule -> FlashQLABackend -> flash_qla.chunk_gated_delta_rule(auto_cp=True)",
+        "flashqla_commit": flashqla_commit,
+        "flashqla_version": flash_qla.__version__,
+        "tilelang": version("tilelang"),
+        "tvm_ffi": version("apache-tvm-ffi"),
         "baseline_commit": baseline,
         "baseline_files_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in baseline_files},
         "candidate_commit": git("rev-parse", "HEAD"),
@@ -104,7 +128,10 @@ def main():
             data = inputs(workload, 42 + index)
 
             def native(data=data):
-                return chunk_gated_delta_rule(**data, output_final_state=True)
+                before = adapter_calls
+                result = chunk_gated_delta_rule(**data, output_final_state=True)
+                assert adapter_calls == before + 1, "FLA did not dispatch the FlashQLA adapter"
+                return result
 
             def candidate(data=data):
                 return run(**data)
@@ -130,7 +157,7 @@ def main():
             for label in samples:
                 row[label + "_samples_us"] = samples[label]
                 row[label + "_us"] = statistics.median(samples[label])
-            row.update(status="passed", speedup=row["baseline_us"] / row["candidate_us"])
+            row.update(status="passed", baseline_adapter_verified=True, speedup=row["baseline_us"] / row["candidate_us"])
             del native, candidate, data
         except (AssertionError, RuntimeError, ValueError, TypeError):
             row.update(status="failed", error=traceback.format_exc())

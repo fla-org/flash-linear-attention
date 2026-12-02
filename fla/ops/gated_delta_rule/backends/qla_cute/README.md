@@ -12,7 +12,7 @@ output, final_state = run(q, k, v, g, beta, scale, initial_state, cu_seqlens)
 
 Install `nvidia-cutlass-dsl[cu13]==4.8.0`. The runner uses the publicly distributed `cutlass.experimental.primitives.nvvm_wrapper` helpers and requires CUDA Python bindings and a B300 SM103 GPU with 148 SMs. Warm every configuration eagerly before CUDA graph capture. Compiled specializations and dummy buffers remain cached for the lifetime of the process; unlimited-shape serving and model memory headroom are not qualified.
 
-Inputs have batch size one, BF16 Q/K/V and key/value dimension 128, FP32 precomputed log decays and activated beta, and optional FP32 K-first initial states. All tensors must be contiguous, 16-byte aligned and on one CUDA device; these metadata constraints are checked before launching. Packed sequence offsets are one-dimensional int32 tensors describing a consistent partition, including empty segments. An empty segment returns its initial state unchanged, or zero when no initial state is supplied. Omitted offsets select the dense single-sequence path; omitted initial states select zero initialization.
+Inputs have a positive total token count, batch size one, BF16 Q/K/V and key/value dimension 128, FP32 precomputed log decays and activated beta, and optional FP32 K-first initial states. All tensors must be contiguous, 16-byte aligned and on one CUDA device; these metadata constraints are checked before launching. Packed sequence offsets are one-dimensional int32 tensors describing a consistent partition, including empty segments. An empty segment returns its initial state unchanged, or zero when no initial state is supplied. Omitted offsets select the dense single-sequence path; omitted initial states select zero initialization.
 
 Numerical qualification uses normalized Q/K, `logsigmoid(randn)/16` decay with 25% zero-decay heads, sigmoid beta, standard-normal values and initial states, and scale `128**-0.5`. The implementation uses BF16 intermediates, Tensor Core recurrence and conditional transition truncation near `2**-34`. Truncation is an approximation; the measured relative-L2 bound is not a guarantee for arbitrary input magnitudes. Backward, concurrent serving, other architectures and multi-GPU context parallelism are unsupported.
 
@@ -22,10 +22,10 @@ Run from the FLA checkout on an allocated B300:
 
 ```bash
 FLA_CI_ENV=0 FLA_DISABLE_BACKEND_DISPATCH=1 python -m pytest tests/ops/test_qla_cute.py -q
-FLA_CI_ENV=0 FLA_DISABLE_BACKEND_DISPATCH=1 python -m benchmarks.ops.benchmark_qla_cute \
-  --baseline-ref <fla-main-commit> --output results.json
+FLA_CI_ENV=0 FLA_FLASH_QLA=1 FLA_DISABLE_BACKEND_DISPATCH=0 python -m benchmarks.ops.benchmark_qla_cute \
+  --baseline-ref <fla-main-commit> --flashqla-ref <flashqla-commit> --output results.json
 ```
 
-The native Triton baseline uses `chunk_gated_delta_rule` with backend dispatch disabled. The benchmark checks that its FLA source matches the pinned baseline, shares exact input tensors between implementations, and checks outputs and final states against the FP32 recurrent reference. Candidate qualification requires finite results and relative L2 <= 0.005; native errors are separate diagnostics. The 171 checked-in shapes include dense and packed variable-length calls.
+The FlashQLA baseline uses the FLA `chunk_gated_delta_rule` entry with `FLA_FLASH_QLA=1` and backend dispatch enabled. Every measured baseline invocation verifies that the FLA `FlashQLABackend` adapter ran, so fallback cannot silently affect the score. The benchmark checks that its FLA source matches the pinned baseline, shares exact input tensors between implementations, and checks outputs and final states against the FP32 recurrent reference. Candidate qualification requires finite results and relative L2 <= 0.005; native errors are separate diagnostics. The 171 checked-in shapes include dense and packed variable-length calls.
 
 CUPTI records the full GPU activity span of one complete call per CUDA graph. A synchronized 512 MiB buffer clear precedes each measured replay to flush L2 and is outside the measured span. Seven paired rounds alternate baseline/candidate order, with five eager warmups and three dry-run graph replays per sample. Compilation, input/reference preparation and host dispatch are excluded. This measures profiled steady-state GPU latency, not model throughput or startup. Full results and source/environment evidence live under `benchmarks/results/qla_cute/`; benchmark and audit files are excluded from runtime wheels.
