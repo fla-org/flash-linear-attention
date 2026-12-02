@@ -13,7 +13,9 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_TF32_SUPPORTED, autotune_cache_kwargs, check_shared_mem
+
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -287,29 +289,20 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg_fused(
             b_dq = b_dq * b_g_exp[:, None] * scale
             b_dk = b_dk * tl.where(m_t, exp2(b_gn - b_g), 0.0)[:, None]
             b_dg_last += tl.sum(b_dk * b_k)
-            if b_k.dtype == tl.float32:
-                # The same QK pair enters the two gate gradients with opposite signs.
-                b_dg += tl.sum(b_dq * b_q, 1) - tl.sum(b_dk * b_k, 1)
-                b_ds_qk = b_ds * tl.dot(b_q, tl.trans(b_k))
-                b_dg += tl.sum(b_ds_qk, 1) - tl.sum(b_ds_qk, 0)
         else:
             b_dq = b_dq * scale
 
-        b_dq = tl.dot(b_ds, b_k, b_dq)
-        if USE_G and b_k.dtype != tl.float32:
+        # tf32 rounding breaks QK/KK cancellation in dg under strong fp32 decay
+        b_dq = tl.dot(b_ds, b_k, b_dq, input_precision=DOT_PRECISION)
+        if USE_G:
             b_dg += tl.sum(b_dq * b_q, axis=1)
         p_dq = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
-        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk)
-        b_dkb = tl.dot(b_dA, b_k)
+        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk, input_precision=DOT_PRECISION)
+        b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_kb = (b_k * b_beta[:, None]).to(b_dA.dtype)
-        if USE_G and b_k.dtype == tl.float32:
-            b_dk_wy = tl.dot(tl.trans(b_dA), b_kb)
-            b_dg -= tl.sum(b_dk_wy * b_k, 1)
-            b_dk += b_dk_wy
-        else:
-            b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk)
+        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk, input_precision=DOT_PRECISION)
 
         if USE_G:
             b_dkb -= b_dkgb * b_g_exp[:, None]
@@ -318,10 +311,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg_fused(
         b_dbk = tl.sum(b_dkb * b_k, axis=1)
         b_db += b_dbk
         if USE_G:
-            if b_k.dtype == tl.float32:
-                b_dg += b_dbk * b_beta
-            else:
-                b_dg += b_dbk * b_beta - tl.sum(b_dk * b_k, axis=1)
+            b_dg += b_dbk * b_beta - tl.sum(b_dk * b_k, axis=1)
         b_dk += b_dkb * b_beta[:, None]
         p_dk = dk + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
