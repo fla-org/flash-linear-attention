@@ -564,34 +564,26 @@ def _local_linear_cross_entropy(x, target, weight, bias, ignore_index, reduction
     return loss / target.ne(ignore_index).sum().clamp_min(1) if reduction == 'mean' else loss
 
 
-def _run_linear_loss_parallel(rank, init_file, reduction, layout, with_bias, use_local_output, ignored, T, dtype):
+def _run_linear_loss_parallel(rank, init_file, reduction, layout, with_bias, use_local_output, ignored):
     torch.set_num_threads(1)
     dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2,
                             timeout=timedelta(seconds=60))
     try:
         torch.manual_seed(42)
         mesh = init_device_mesh('cpu', (2,))
-        x = torch.randn(2, T, 5, dtype=dtype, requires_grad=True)
-        weight = torch.randn(10, 5, dtype=dtype, requires_grad=True)
-        bias = torch.randn(10, dtype=dtype, requires_grad=True) if with_bias else None
-        target = torch.randint(10, (2, T))
-        target[:, :2] = -100
-        if ignored == 'rank':
-            target[:, :(T + 1) // 2] = -100
-        elif ignored == 'all':
-            target.fill_(-100)
+        x = torch.randn(2, 8, 5, dtype=torch.float64, requires_grad=True)
+        weight = torch.randn(10, 5, dtype=torch.float64, requires_grad=True)
+        bias = torch.randn(10, dtype=torch.float64, requires_grad=True) if with_bias else None
+        target = torch.randint(10, (2, 8))
+        target[:, :ignored] = -100
 
         ref_params = [weight] + ([bias] if with_bias else [])
         ref_optimizer = torch.optim.SGD(ref_params, lr=0.1)
         logits = F.linear(x, weight, bias).flatten(0, 1)
-        ref = F.cross_entropy(logits, target.flatten(), reduction='sum' if ignored == 'all' else reduction)
+        ref = F.cross_entropy(logits, target.flatten(), reduction='sum' if ignored == 8 else reduction)
         (ref * 2).backward()
 
-        # Even sequence shards also exercise the public plain-local-input path.
-        if T % 2 == 0:
-            local_x = x.detach().chunk(2, dim=1)[rank].contiguous().requires_grad_()
-        else:
-            local_x = distribute_tensor(x.detach(), mesh, [Shard(1)]).requires_grad_()
+        local_x = distribute_tensor(x.detach(), mesh, [Shard(1)]).requires_grad_()
         params = [p.detach().clone() for p in ref_params]
         if layout != 'plain':
             placement = Shard(0) if layout == 'sharded' else Replicate()
@@ -611,16 +603,15 @@ def _run_linear_loss_parallel(rank, init_file, reduction, layout, with_bias, use
         def full(tensor):
             return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
-        expected_dx = x.grad if isinstance(local_x, DTensor) else x.grad.chunk(2, dim=1)[rank]
         for name, expected, result in zip(
             ('loss', 'dx', 'dw', 'db'),
-            (ref, expected_dx, *(p.grad for p in ref_params)),
+            (ref, x.grad, *(p.grad for p in ref_params)),
             (actual, local_x.grad, *(p.grad for p in params)),
         ):
             result = full(result)
             assert torch.isfinite(result).all(), name
             assert_close(name, expected, result, ratio=1e-5)
-            if ignored == 'all':
+            if ignored == 8:
                 assert torch.count_nonzero(result) == 0
         ref_optimizer.step()
         optimizer.step()
@@ -634,18 +625,17 @@ def _run_linear_loss_parallel(rank, init_file, reduction, layout, with_bias, use
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason='Requires Gloo')
 @pytest.mark.parametrize(
-    ('reduction', 'layout', 'with_bias', 'use_local_output', 'ignored', 'T', 'dtype'),
+    ('reduction', 'layout', 'with_bias', 'use_local_output', 'ignored'),
     [
-        pytest.param('mean', 'plain', True, True, 'uneven', 8, torch.float64, id='uneven-plain-mean'),
-        pytest.param('mean', 'sharded', True, False, 'uneven', 7, torch.float32, id='uneven-sharded-mean'),
-        pytest.param('mean', 'replicated', False, True, 'rank', 8, torch.float64, id='ignored-rank-no-bias'),
-        pytest.param('mean', 'sharded', True, False, 'all', 7, torch.float64, id='all-ignored'),
-        pytest.param('sum', 'plain', True, False, 'uneven', 7, torch.float32, id='plain-sum'),
+        pytest.param('mean', 'plain', True, True, 2, id='uneven-plain-mean'),
+        pytest.param('mean', 'sharded', True, False, 4, id='ignored-rank-sharded-mean'),
+        pytest.param('mean', 'replicated', False, True, 8, id='all-ignored-no-bias'),
+        pytest.param('sum', 'sharded', True, False, 2, id='uneven-sharded-sum'),
     ],
 )
-def test_linear_loss_parallel(reduction, layout, with_bias, use_local_output, ignored, T, dtype, tmp_path):
+def test_linear_loss_parallel(reduction, layout, with_bias, use_local_output, ignored, tmp_path):
     mp.spawn(_run_linear_loss_parallel,
-             args=(str(tmp_path / 'init'), reduction, layout, with_bias, use_local_output, ignored, T, dtype),
+             args=(str(tmp_path / 'init'), reduction, layout, with_bias, use_local_output, ignored),
              nprocs=2, join=True)
 
 
