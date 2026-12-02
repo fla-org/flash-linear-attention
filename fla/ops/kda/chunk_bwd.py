@@ -139,7 +139,7 @@ def chunk_kda_bwd_kernel_dAv(
         for BV in BV_LIST
         for num_warps in NUM_WARPS
         for num_stages in [1, 2, 3, 4]
-        if not (num_stages == 1 and not (BK == 64 and BV == 128 and num_warps == 4))
+        if not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
@@ -339,7 +339,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
                     b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
                     p_h = h + o_k[:, None] * V + o_v[None, :]
@@ -352,9 +351,26 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
                     b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
-                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
             b_dkgb = tl.dot(b_A, b_dw.to(b_A.dtype))
+
+            for i_v in range(tl.cdiv(V, BV)):
+                o_v = i_v * BV + tl.arange(0, BV)
+                m_v = o_v < V
+                if STATE_V_FIRST:
+                    m_h = m_v[:, None] & m_k[None, :]
+                    p_h = h + o_v[:, None] * K + o_k[None, :]
+                    p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
+                else:
+                    m_h = m_k[:, None] & m_v[None, :]
+                    p_h = h + o_k[:, None] * V + o_v[None, :]
+                    p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
         p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
