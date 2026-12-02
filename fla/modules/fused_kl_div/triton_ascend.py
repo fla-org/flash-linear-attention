@@ -184,6 +184,7 @@ def fused_kl_div_bwd_npu(
     dx_scale: float = 1.0,
     dw_scale: float = 1.0,
     dw_dtype: torch.dtype | None = None,
+    inplace: bool = True,
 ):
     outputs = []
     for grad, scale, target_dtype in ((dx, dx_scale, None), (dw, dw_scale, dw_dtype)):
@@ -192,8 +193,8 @@ def fused_kl_div_bwd_npu(
             continue
         N, H = grad.shape
         B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
-        inplace = target_dtype is None or grad.dtype == target_dtype
-        out = grad if inplace else torch.empty_like(grad, dtype=target_dtype)
+        use_inplace = inplace and (target_dtype is None or grad.dtype == target_dtype)
+        out = grad if use_inplace else torch.empty_like(grad, dtype=target_dtype)
         elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
             x=grad,
             out=out,
@@ -201,7 +202,7 @@ def fused_kl_div_bwd_npu(
             scale=scale,
             N=N * H,
             B=B,
-            INPLACE=inplace,
+            INPLACE=use_inplace,
             num_warps=STATIC_WARPS,
         )
         outputs.append(out)

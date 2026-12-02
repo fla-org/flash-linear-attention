@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.momentum_delta_rule.naive import recurrent_momentum_delta_rule_ref
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 

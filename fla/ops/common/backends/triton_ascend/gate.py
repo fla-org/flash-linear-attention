@@ -277,6 +277,7 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     USE_A: tl.constexpr,
     USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
     i_h = tl.program_id(1).to(tl.int64) + H_OFFSET
@@ -290,6 +291,9 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     # [BT]
     b_dyg = tl.load(p_dyg, mask=m_t, other=0.0).to(tl.float32)
     b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+    if USE_GRAPH:
+        # zero graph-padding rows where stage-1 cumsum wrote 0 so NaN/inf in g cannot poison dA/dbias
+        b_g = tl.where(b_dyg != 0.0, b_g, 0.0)
     if USE_BIAS:
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
     if USE_A:
@@ -342,6 +346,7 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     USE_A: tl.constexpr,
     USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
     i_h = tl.program_id(1).to(tl.int64) + H_OFFSET
@@ -356,6 +361,9 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     # [BT, BS]
     b_dyg = tl.load(p_dyg, mask=m_s, other=0.0).to(tl.float32)
     b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
+    if USE_GRAPH:
+        # zero graph-padding rows where stage-1 cumsum wrote 0 so NaN/inf in g cannot poison dA/dbias
+        b_g = tl.where(b_dyg != 0.0, b_g, 0.0)
     if USE_BIAS:
         b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
         b_g = b_g + b_bias[None, :]
@@ -561,6 +569,7 @@ def chunk_gate_cumsum_bwd_npu(
             H_OFFSET=0,
             H=H,
             BT=BT,
+            USE_GRAPH=use_graph,
             **extra,
         ),
         budget=ASCEND_MAX_GRID_DIM,
