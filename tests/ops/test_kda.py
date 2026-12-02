@@ -528,6 +528,7 @@ def test_fused_recurrent_indexed_state(
             (1, 65, 1, 1, 64, 1, 1, 0, False, True, False, False, False, torch.float16, False, False, 64),
             (2, 256, 4, 4, 128, 0.1, 1, 0, False, False, False, True, True, torch.bfloat16, True, False, 64),
             (2, 130, 4, 4, 128, 0.1, 1, 0.5, False, False, False, True, False, torch.bfloat16, False, False, 32),
+            (1, 17, 1, 2, 60, 0.1, 1, 1, False, False, False, False, False, torch.bfloat16, False, False, 32),
         ]
     ],
 )
@@ -820,6 +821,7 @@ def test_chunk_state_v_first(
             (4, 60, 0.1, [0, 31, 96, 160], torch.float16, False, True, False, False, True, 32),
             (4, 60, 0.5, [0, 15, 80, 145], torch.bfloat16, False, False, False, False, False, 64),
             (8, 128, 0, [0, 1, 14, 78, 256], torch.float16, True, True, True, True, True, 64),
+            (2, 60, 0, [0, 1, 16, 33, 98], torch.bfloat16, False, False, False, False, False, 64),
         ]
     ],
 )

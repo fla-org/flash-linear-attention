@@ -503,10 +503,12 @@ def chunk_kda_bwd_kernel_intra(
         b_gkj = tl.load(p_gkj, mask=m_k, other=0.0).to(tl.float32)
         b_bj = tl.load(p_bj).to(tl.float32)
         # [BC, BK]
-        b_gqk = tl.where(m_i[:, None], exp2(tl.where(m_i[:, None], b_g - b_gkj[None, :], 0.0)), 0.0)
+        b_g_diff = tl.where((o_i >= j)[:, None], b_g - b_gkj[None, :], b_gkj[None, :] - b_g)
+        b_g_exp = exp2(tl.where(m_dA[:, None], b_g_diff, 0.0))
+        b_gqk = tl.where(m_i[:, None], b_g_exp, 0.0)
         b_dq += b_dAqk[:, None] * b_kj[None, :] * b_gqk
         b_dk += b_dAkk[:, None] * b_kj[None, :] * b_gqk
-        b_gkq = tl.where(m_it[:, None], exp2(tl.where(m_it[:, None], b_gkj[None, :] - b_g, 0.0)), 0.0)
+        b_gkq = tl.where(m_it[:, None], b_g_exp, 0.0)
         b_dkt += (b_dAqkt[:, None] * b_qj[None, :] + b_dAkkt[:, None] * (b_kj * b_bj)[None, :]) * b_gkq
 
         p_qj += H * K
