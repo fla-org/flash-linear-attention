@@ -8,6 +8,7 @@
 import warnings
 
 import torch
+import triton
 
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
@@ -287,7 +288,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         return_intermediate_states: bool = False,
         disable_recompute: bool = False,
         use_graph: bool = False,
-        max_num_seqs: int | None = None,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -299,27 +299,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             beta = fused_beta_sigmoid(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
         chunk_offsets = None
-        if cu_seqlens is not None:
-            if use_graph:
-                if max_num_seqs is None:
-                    max_num_seqs = cu_seqlens.shape[0] - 1
-                assert cu_seqlens.shape[0] - 1 == max_num_seqs, (
-                    f"cu_seqlens must be padded with zero-length tail sequences to "
-                    f"max_num_seqs + 1 entries, got {cu_seqlens.shape[0] - 1} sequences "
-                    f"with max_num_seqs={max_num_seqs}"
-                )
-                nt_max = (q.shape[1] + chunk_size - 1) // chunk_size + max_num_seqs - 1
-                chunk_indices, chunk_offsets = prepare_chunk_indices_static(
-                    cu_seqlens=cu_seqlens,
-                    chunk_size=chunk_size,
-                    nt_max=nt_max,
-                )
-            elif chunk_indices is None:
-                chunk_indices = prepare_chunk_indices(
-                    cu_seqlens=cu_seqlens,
-                    chunk_size=chunk_size,
-                    cu_seqlens_cpu=cu_seqlens_cpu,
-                )
+        if cu_seqlens is not None and use_graph:
+            nt_max = triton.cdiv(q.shape[1], chunk_size) + len(cu_seqlens) - 2
+            chunk_indices, chunk_offsets = prepare_chunk_indices_static(cu_seqlens, chunk_size, nt_max)
+        elif cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
         g, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
@@ -439,7 +423,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         return (
             dq.to(q), dk.to(k), dv.to(v), dg.to(g), db.to(beta_raw),
             None, dh0, None, None, None, None, None, None, None, dA_log, ddt_bias,
-            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
         )
 
 
@@ -651,6 +635,11 @@ def chunk_gated_delta_rule(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
+        if use_graph and max_num_seqs is not None and len(cu_seqlens) - 1 != max_num_seqs:
+            raise ValueError(
+                f"cu_seqlens must be padded with zero-length tail sequences to max_num_seqs + 1 entries, "
+                f"got {len(cu_seqlens) - 1} sequences with max_num_seqs={max_num_seqs}.",
+            )
     use_gate_in_kernel = kwargs.get('use_gate_in_kernel', False)
     A_log = kwargs.get('A_log')
     dt_bias = kwargs.get('dt_bias')
@@ -685,7 +674,6 @@ def chunk_gated_delta_rule(
         return_intermediate_states,
         disable_recompute,
         use_graph,
-        max_num_seqs,
     )
 
 
