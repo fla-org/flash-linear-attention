@@ -27,7 +27,7 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -161,6 +161,7 @@ def _launch_sub_chunk_kernel(
     kernel_kwargs: dict,
 ) -> None:
     budget = KDA_LAUNCH_BLOCK_BUDGET
+    kernel_kwargs.update(ascend_disable_dynamiccv())
     chunk_indices = kernel_kwargs.get('chunk_indices')
     cu_seqlens = kernel_kwargs.get('cu_seqlens')
     nt_step = nt if nt * nc * bh_total <= budget else max(1, budget // max(nc * bh_total, 1))
@@ -224,6 +225,7 @@ def launch_inter_kernel(
                 num_warps=NUM_WARPS_INTER,
                 **kernel_kwargs,
                 **INTER_COMPILE_KWARGS,
+                **ascend_disable_dynamiccv(),
             )
 
 
@@ -1260,6 +1262,9 @@ def chunk_kda_fwd_intra_npu(
 
 
 def prune_bwd_intra_configs(configs, nargs, **kwargs):
+    compile_kwargs = ascend_disable_dynamiccv()
+    for config in configs:
+        config.kwargs.update(compile_kwargs)
     args = {**nargs, **kwargs}
     # retain the validated 8-row fallback when UB detection is unavailable.
     limit = compute_row_tile_block_size(
@@ -1412,10 +1417,10 @@ def chunk_kda_bwd_intra_npu(
     num_core = get_npu_properties()['num_aicore']
     compile_kwargs = {}
     if cu_seqlens is None and T % BT == 0:
-        compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=True)
+        compile_kwargs.update(ascend_compile_kwargs(blacklist_auto_blockify=True))
     elif (not use_graph and BT == 64 and K == output_width == 128 and cu_seqlens is not None
           and not time_axis_needs_mask(T, BT, cu_seqlens, ensure_cu_seqlens_cpu(cu_seqlens))):
-        compile_kwargs = ascend_compile_kwargs()
+        compile_kwargs.update(ascend_compile_kwargs())
     # graph capture cannot benchmark configurations.
     kernel = chunk_kda_bwd_kernel_intra_npu if safe_gate or use_graph else _autotuned_bwd_intra
     launch_kwargs = {'BC': BC, **compile_kwargs} if safe_gate or use_graph else {}
