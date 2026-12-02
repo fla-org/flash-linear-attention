@@ -27,6 +27,14 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
     return [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+        if not (
+            IS_NVIDIA_HOPPER
+            and args['V'] > c.kwargs['BV']
+            and c.kwargs['BK'] == 64
+            and c.kwargs['BV'] == 64
+            and c.num_warps == 4
+            and c.num_stages > 1
+        )
     ]
 
 
@@ -41,7 +49,7 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
         for BV in BV_LIST
         for num_warps in NUM_WARPS
         for num_stages in [1, 2, 3, 4]
-        if not (num_stages == 1 and not (BK == 64 and BV == 128 and num_warps == 4))
+        if not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
