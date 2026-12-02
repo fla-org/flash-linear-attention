@@ -42,7 +42,7 @@ from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
+from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
