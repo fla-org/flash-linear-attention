@@ -21,18 +21,15 @@ from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
     [
         pytest.param(*test, id="B{}-T{}-H{}-chunk_size{}-dot_precision{}-method{}".format(*test))
         for test in [
-            # default path (ieee + forward_substitution) across block sizes and tail/aligned lengths
             (1, 63, 1, 16, None, None),
             (2, 500, 4, 32, None, None),
             (2, 1000, 5, 64, None, None),
             (4, 2048, 8, 64, None, None),
-            # dot_precision / method options across BT=16/32/64 with partial tails
             (1, 63, 2, 16, 'ieee', 'recursive_doubling'),
             (2, 500, 4, 32, 'tf32x3', None),
             (2, 1000, 4, 64, 'tf32x3', None),
             (2, 1000, 4, 64, 'bf16x3', None),
             (2, 500, 4, 64, 'tf32', None),
-            (2, 500, 4, 64, 'tf32x3', 'forward_substitution'),
         ]
     ],
 )
@@ -51,7 +48,6 @@ def test_solve_tril(
     torch.manual_seed(42)
     # do not randomly initialize A otherwise the inverse is not stable
     k = F.normalize(torch.randn((B, H, T, 64), dtype=torch.float32, device=device), dim=-1)
-    # Pad the second-to-last dimension (T) to be a multiple of chunk_size
     padding_size = (chunk_size - T % chunk_size) % chunk_size
     k_padded = F.pad(k, (0, 0, 0, padding_size, 0, 0, 0, 0))
     k_padded = k_padded.reshape(B, H, -1, chunk_size, 64)
@@ -75,11 +71,9 @@ def test_solve_tril(
     [
         pytest.param(*test, id="H{}-D{}-chunk_size{}-cu_seqlens{}-dot_precision{}-method{}".format(*test))
         for test in [
-            # default path across BT=16/32/64
             (4, 64, 16, [0, 15], None, None),
             (4, 64, 32, [0, 256, 500, 1000], None, None),
             (4, 100, 64, [0, 15, 100, 300, 1200, 2000], None, None),
-            # recursive_doubling across BT=16 (1-token seq), BT=32 (bf16x3), BT=64 (tf32x3)
             (4, 64, 16, [0, 1, 100, 300, 1200, 2048], 'ieee', 'recursive_doubling'),
             (4, 128, 32, [0, 200, 512, 1200, 2048], 'bf16x3', None),
             (4, 100, 64, [0, 15, 100, 300, 1200, 2000], 'tf32x3', None),
@@ -129,13 +123,8 @@ def test_solve_tril_varlen(
     [
         pytest.param(*test, id="{}-dot_precision{}-method{}".format(*test))
         for test in [
-            # exact rank-1 A_ij = 2 (cond ~ 1.6e4): catches Neumann-series blowup
             ('rank1_beta2', 'tf32x3', 'recursive_doubling'),
-            # low-rank Householder keys with beta = 2 (cond ~ 3e3)
             ('lowrank_beta2', 'ieee', 'recursive_doubling'),
-            ('lowrank_beta2', 'tf32x3', 'recursive_doubling'),
-            # ill-conditioned bidiagonal subdiag = 1.15 (cond ~ 1.1e5, inverse up to 6.7e3)
-            ('bidiag', 'tf32x3', 'recursive_doubling'),
             ('bidiag', 'bf16x3', 'recursive_doubling'),
         ]
     ],

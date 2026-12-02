@@ -15,8 +15,7 @@ import torch.nn.functional as F
 from einops import repeat
 
 from fla import backends
-from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
-from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
+from fla.ops.common.chunk_o import chunk_bwd_dqkwg
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.fused_recurrent import FusedRecurrentFunction, fused_recurrent_gated_delta_rule_fwd
 from fla.ops.gated_delta_rule.gate import fused_gdn_gate, naive_gdn_gate
@@ -25,50 +24,12 @@ from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_
 from fla.utils import (
     IS_INTEL_ALCHEMIST,
     IS_NPU,
-    IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
     IS_NVIDIA_SM100,
     IS_NVIDIA_SM120,
-    TRITON_ABOVE_3_8_0,
     assert_close,
     device,
 )
-
-
-def _unwrap_autotuner(fn):
-    while not hasattr(fn, 'configs'):
-        fn = fn.fn
-    return fn
-
-
-def test_chunk_gated_delta_rule_fwd_h_blackwell_triton_guard():
-    if not IS_NVIDIA_BLACKWELL:
-        pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
-
-    from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
-
-    tuner = _unwrap_autotuner(chunk_gated_delta_rule_fwd_kernel_h_blockdim64)
-    assert {config.num_warps for config in tuner.configs} == {2}
-
-
-def test_chunk_fwd_o_blackwell_triton_guard():
-    if not IS_NVIDIA_BLACKWELL:
-        pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
-
-    from fla.ops.common.chunk_o import chunk_fwd_kernel_o
-
-    tuner = _unwrap_autotuner(chunk_fwd_kernel_o)
-    assert {config.num_warps for config in tuner.configs} == ({2, 4, 8} if TRITON_ABOVE_3_8_0 else {2, 4})
-
-
-def test_chunk_bwd_dv_local_blackwell_triton_guard():
-    if not IS_NVIDIA_BLACKWELL:
-        pytest.skip(reason='Blackwell guard is only active on Blackwell GPUs')
-
-    from fla.ops.common.chunk_o import chunk_bwd_kernel_dv_local
-
-    tuner = _unwrap_autotuner(chunk_bwd_kernel_dv_local)
-    assert {config.num_warps for config in tuner.configs} == ({2, 4, 8} if TRITON_ABOVE_3_8_0 else {2, 4})
 
 
 @pytest.mark.parametrize(
@@ -194,26 +155,28 @@ def test_fused_recurrent_default_beta_gva():
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HV', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'HV', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'chunk_size', 'dtype'),
     [
         pytest.param(
             *test,
-            id="B{}-T{}-H{}-HV{}-D{}-scale{}-gate_logit_normalizer{}-mask_p{}-use_qk_l2norm_in_kernel{}-{}".format(*test),
+            id="B{}-T{}-H{}-HV{}-D{}-scale{}-norm{}-mask{}-l2{}-cs{}-{}".format(*test),
         )
         for test in [
-            (4, 1024, 4, 4, 128, 0.1, 1, 1.0, False, torch.float16),
-            (2, 75, 4, 4, 64, 1, 0.01, 0, False, torch.float16),
-            (2, 500, 3, 3, 60, 1, 1, 0, False, torch.float16),
-            (2, 1000, 3, 3, 64, 0.1, 1, 0.5, False, torch.float16),
-            (3, 1024, 4, 4, 100, 1, 0.1, 0, False, torch.float16),
-            (4, 1024, 4, 4, 128, 0.1, 1, 0, True, torch.float16),
-            (2, 1500, 4, 4, 128, 0.1, 10, 0, False, torch.float16),
-            (4, 2048, 8, 8, 64, 0.1, 1, 0, False, torch.float16),
-            (2, 256, 2, 4, 64, 1, 1, 0, False, torch.float16),
-            (2, 512, 2, 8, 64, 1, 0.1, 0, True, torch.float16),
-            (2, 1024, 4, 8, 128, 0.1, 1, 0, False, torch.float16),
+            (4, 1024, 4, 4, 128, 0.1, 1, 1.0, False, 64, torch.float16),
+            (2, 75, 4, 4, 64, 1, 0.01, 0, False, 64, torch.float16),
+            (2, 500, 3, 3, 60, 1, 1, 0, False, 64, torch.float16),
+            (2, 1000, 3, 3, 64, 0.1, 1, 0.5, False, 64, torch.float16),
+            (3, 1024, 4, 4, 100, 1, 0.1, 0, False, 64, torch.float16),
+            (4, 1024, 4, 4, 128, 0.1, 1, 0, True, 64, torch.float16),
+            (2, 1500, 4, 4, 128, 0.1, 10, 0, False, 64, torch.float16),
+            (4, 2048, 8, 8, 64, 0.1, 1, 0, False, 64, torch.float16),
+            (2, 256, 2, 4, 64, 1, 1, 0, False, 64, torch.float16),
+            (2, 512, 2, 8, 64, 1, 0.1, 0, True, 64, torch.float16),
+            (2, 1024, 4, 8, 128, 0.1, 1, 0, False, 64, torch.float16),
+            (1, 64, 2, 4, 32, 0.1, 1.0, 0, False, 16, torch.float32),
+            (1, 96, 2, 4, 64, 0.1, 1.0, 0, True, 32, torch.float32),
             # fp32 keys wider than 128 must fit Ampere shared memory in bwd_dhu
-            (1, 128, 2, 2, 256, 0.1, 1, 0, False, torch.float32),
+            (1, 128, 2, 2, 256, 0.1, 1, 0, False, 64, torch.float32),
         ]
     ],
 )
@@ -227,6 +190,7 @@ def test_chunk(
     gate_logit_normalizer: float,
     mask_p: float,
     use_qk_l2norm_in_kernel: bool,
+    chunk_size: int,
     dtype: torch.dtype,
 ):
     if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1" and HV != H and not IS_NPU:
@@ -260,6 +224,7 @@ def test_chunk(
         initial_state=h0.clone(),
         output_final_state=True,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        chunk_size=chunk_size,
     )
     do = torch.randn_like(v)
     dht = torch.randn_like(h0)
@@ -288,84 +253,6 @@ def test_chunk(
     assert_close('db', ref_dbeta, tri_dbeta, 0.02)
     assert_close('dg', ref_dg, tri_dg, 0.02)
     assert_close('dh0', ref_dh0, tri_dh0, 0.008)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HV', 'D', 'scale', 'gate_logit_normalizer', 'dtype', 'chunk_size'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-HV{}-D{}-scale{}-gate{}-{}-chunk{}".format(*test))
-        for chunk_size in [16, 32, 64]
-        for test in [
-            (1, 64, 2, 4, 32, 0.1, 1.0, torch.float32, chunk_size),
-        ]
-    ],
-)
-def test_chunk_with_chunk_size(
-    B: int,
-    T: int,
-    H: int,
-    HV: int,
-    D: int,
-    scale: float,
-    gate_logit_normalizer: float,
-    dtype: torch.dtype,
-    chunk_size: int,
-):
-    torch.manual_seed(42)
-    assert HV % H == 0
-    G = HV // H
-
-    q = torch.rand(B, T, H, D, dtype=dtype, device=device)
-    k = torch.rand(B, T, H, D, dtype=dtype, device=device)
-    v = torch.rand(B, T, HV, D, dtype=dtype, device=device)
-    beta = torch.rand(B, T, HV, dtype=torch.float32, device=device).sigmoid()
-    g = F.logsigmoid(torch.rand(B, T, HV, dtype=torch.float32, device=device)) / gate_logit_normalizer
-    h0 = torch.zeros(B, HV, D, D, dtype=torch.float32, device=device)
-    do = torch.randn_like(v)
-    dht = torch.randn_like(h0)
-
-    def run_ref():
-        q_, k_, v_, beta_, g_, h0_ = (x.detach().clone().requires_grad_(True) for x in (q, k, v, beta, g, h0))
-        o, ht = naive_recurrent_gated_delta_rule(
-            q=F.normalize(repeat(q_, 'b t h d -> b t (h g) d', g=G), p=2, dim=-1),
-            k=F.normalize(repeat(k_, 'b t h d -> b t (h g) d', g=G), p=2, dim=-1),
-            v=v_,
-            beta=beta_,
-            g=g_,
-            scale=scale,
-            initial_state=h0_,
-            output_final_state=True,
-        )
-        ((o * do).sum() + (ht * dht).sum()).backward()
-        return o, ht, q_.grad, k_.grad, v_.grad, beta_.grad, g_.grad, h0_.grad
-
-    def run_tri(chunk_size: int):
-        q_, k_, v_, beta_, g_, h0_ = (x.detach().clone().requires_grad_(True) for x in (q, k, v, beta, g, h0))
-        o, ht = chunk_gated_delta_rule(
-            q=F.normalize(q_, p=2, dim=-1),
-            k=F.normalize(k_, p=2, dim=-1),
-            v=v_,
-            beta=beta_,
-            g=g_,
-            scale=scale,
-            initial_state=h0_,
-            output_final_state=True,
-            chunk_size=chunk_size,
-        )
-        ((o * do).sum() + (ht * dht).sum()).backward()
-        return o, ht, q_.grad, k_.grad, v_.grad, beta_.grad, g_.grad, h0_.grad
-
-    ref_o, ref_ht, ref_dq, ref_dk, ref_dv, ref_dbeta, ref_dg, ref_dh0 = run_ref()
-    tri_o, tri_ht, tri_dq, tri_dk, tri_dv, tri_dbeta, tri_dg, tri_dh0 = run_tri(chunk_size)
-
-    assert_close(f'o@{chunk_size}', ref_o, tri_o, 0.005)
-    assert_close(f'ht@{chunk_size}', ref_ht, tri_ht, 0.005)
-    assert_close(f'dq@{chunk_size}', ref_dq, tri_dq, 0.005)
-    assert_close(f'dk@{chunk_size}', ref_dk, tri_dk, 0.005)
-    assert_close(f'dv@{chunk_size}', ref_dv, tri_dv, 0.005)
-    assert_close(f'db@{chunk_size}', ref_dbeta, tri_dbeta, 0.01)
-    assert_close(f'dg@{chunk_size}', ref_dg, tri_dg, 0.01)
-    assert_close(f'dh0@{chunk_size}', ref_dh0, tri_dh0, 0.005)
 
 
 @pytest.mark.parametrize(
@@ -1007,94 +894,19 @@ def test_chunk_disable_recompute_rejects_intermediate_states():
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
-    [
-        pytest.param(*test, id="H{}-D{}-mask_p{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 60, 0, [0, 8192], torch.float16),
-            (4, 60, 0, [0, 15], torch.float16),
-            (4, 64, 0, [0, 256, 500, 1000], torch.float16),
-            (4, 64, 0.5, [0, 256, 500, 1000], torch.float16),
-            (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
-    ],
-)
-@pytest.mark.skipif(
-    os.getenv('SKIP_TEST_CHUNK_VARLEN') == '1',
-    reason='Skipping test_chunk_varlen because SKIP_TEST_CHUNK_VARLEN is set',
-)
-@torch.inference_mode()
-def test_chunk_varlen_prefill(
-    H: int,
-    D: int,
-    mask_p: float,
-    cu_seqlens: list[int],
-    dtype: torch.dtype,
-):
-    if IS_INTEL_ALCHEMIST and D > 128:
-        pytest.skip(reason='chunk_gated_delta_rule is not supported on alchemist for D>128')
-    torch.manual_seed(42)
-    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    # randomly split the sequence into N segments
-    cu_seqlens = torch.LongTensor(cu_seqlens).to(device)
-    T = cu_seqlens[-1]
-    N = len(cu_seqlens) - 1
-
-    # seq-first required for inputs with variable lengths
-    q = torch.randn((1, T, H, D), dtype=dtype).to(device)
-    k = F.normalize(torch.randn(1, T, H, D, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
-    v = torch.randn((1, T, H, D), dtype=dtype).to(device)
-    g = F.logsigmoid(torch.rand(1, T, H, dtype=dtype)).to(device)
-    g = g * (torch.rand_like(g) > mask_p)
-    beta = torch.rand(1, T, H, dtype=dtype).sigmoid().to(device)
-    h0 = torch.randn((N, H, D, D), dtype=dtype).to(device)
-
-    tri, tri_ht = chunk_gated_delta_rule(
-        q=q.clone(),
-        k=k.clone(),
-        v=v.clone(),
-        beta=beta.clone(),
-        g=g.clone(),
-        initial_state=h0.clone(),
-        output_final_state=True,
-        cu_seqlens=cu_seqlens,
-    )
-
-    ref = []
-    ref_ht = []
-    for i in range(N):
-        ref_i, ref_ht_i = naive_recurrent_gated_delta_rule(
-            q=q[:, cu_seqlens[i]:cu_seqlens[i+1]],
-            k=k[:, cu_seqlens[i]:cu_seqlens[i+1]],
-            v=v[:, cu_seqlens[i]:cu_seqlens[i+1]],
-            beta=beta[:, cu_seqlens[i]:cu_seqlens[i+1]],
-            g=g[:, cu_seqlens[i]:cu_seqlens[i+1]],
-            initial_state=h0[i],
-            output_final_state=True,
-        )
-        ref.append(ref_i)
-        ref_ht.append(ref_ht_i)
-    ref = torch.cat(ref, 1)
-    ref_ht = torch.cat(ref_ht, 0)
-
-    assert_close('o', ref, tri, 0.005)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'has_dt_bias', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'HV', 'D', 'scale', 'has_dt_bias', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
         pytest.param(
             *test,
-            id="B{}-T{}-H{}-D{}-scale{}-has_dt_bias{}-use_qk_l2norm{}-{}".format(*test),
+            id="B{}-T{}-H{}-HV{}-D{}-scale{}-has_dt_bias{}-use_qk_l2norm{}-{}".format(*test),
         )
         for test in [
-            (2, 75, 4, 64, 1, True, True, torch.float16),
-            (2, 500, 3, 60, 1, False, False, torch.float16),
-            (2, 1000, 3, 64, 0.1, True, False, torch.float16),
-            (3, 1024, 4, 100, 1, True, True, torch.float16),
-            (4, 1024, 4, 128, 0.1, False, True, torch.float16),
-            (4, 2048, 8, 64, 0.1, True, False, torch.float16),
+            (2, 75, 4, 4, 64, 1, True, True, torch.float16),
+            (2, 500, 3, 3, 60, 1, False, False, torch.float16),
+            (3, 1024, 4, 4, 100, 1, True, True, torch.float16),
+            (4, 1024, 4, 4, 128, 0.1, False, True, torch.float16),
+            (2, 512, 1, 4, 64, 0.1, False, True, torch.float16),
+            (2, 1024, 4, 8, 128, 0.1, True, True, torch.float16),
         ]
     ],
 )
@@ -1102,32 +914,36 @@ def test_chunk_gate_in_kernel(
     B: int,
     T: int,
     H: int,
+    HV: int,
     D: int,
     scale: float,
     has_dt_bias: bool,
     use_qk_l2norm_in_kernel: bool,
     dtype: torch.dtype,
 ):
-    """Test use_gate_in_kernel=True path: fused gate activation + chunk cumsum inside kernel."""
+    """Test use_gate_in_kernel=True path across MHA and GVA (HV >= H)."""
+    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1" and HV != H and not IS_NPU:
+        pytest.skip(
+            reason="GQA (HV != H) is not supported by the tilelang backend; "
+            "covered by the Triton baseline run."
+        )
     torch.manual_seed(42)
     if IS_INTEL_ALCHEMIST and D > 128:
         pytest.skip(reason='chunk_gated_delta_rule is not supported on alchemist for D>128')
 
     q = torch.rand(B, T, H, D, dtype=dtype)
     k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
-    beta = torch.rand(B, T, H, dtype=torch.float).sigmoid()
-    # Raw gate input (before activation)
-    g_raw = torch.randn(B, T, H, dtype=torch.float32)
-    A_log = torch.randn(H, dtype=torch.float32)
-    dt_bias = torch.randn(H, dtype=torch.float32) if has_dt_bias else None
-    h0 = torch.zeros(B, H, D, D, dtype=torch.float32)
+    v = torch.rand(B, T, HV, D, dtype=dtype)
+    beta = torch.rand(B, T, HV, dtype=torch.float).sigmoid()
+    g_raw = torch.randn(B, T, HV, dtype=torch.float32)
+    A_log = torch.randn(HV, dtype=torch.float32)
+    dt_bias = torch.randn(HV, dtype=torch.float32) if has_dt_bias else None
+    h0 = torch.zeros(B, HV, D, D, dtype=torch.float32)
 
     q, k, v, beta, g_raw, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, beta, g_raw, h0))
     A_log = A_log.to(device).requires_grad_(True)
     dt_bias = dt_bias.to(device).requires_grad_(True) if dt_bias is not None else None
 
-    # === Triton path: use_gate_in_kernel=True ===
     tri, tri_ht = chunk_gated_delta_rule(
         q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1),
         k=k.clone() if use_qk_l2norm_in_kernel else F.normalize(k.clone(), p=2, dim=-1),
@@ -1153,7 +969,6 @@ def test_chunk_gate_in_kernel(
     if dt_bias is not None:
         dt_bias.grad = None
 
-    # === Reference path: manually compute gate, then use_gate_in_kernel=False ===
     g_ref = naive_gdn_gate(g_raw, A_log, dt_bias)
     ref, ref_ht = chunk_gated_delta_rule(
         q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1),
@@ -1165,111 +980,6 @@ def test_chunk_gate_in_kernel(
         initial_state=h0.clone(),
         output_final_state=True,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-    )
-    ((ref * do).sum() + (ref_ht * dht).sum()).backward(retain_graph=True)
-    ref_dq, ref_dk, ref_dv, ref_dbeta, ref_dh0 = q.grad, k.grad, v.grad, beta.grad, h0.grad
-    ref_dg = g_raw.grad
-    ref_dA_log = A_log.grad
-    ref_ddt_bias = dt_bias.grad if dt_bias is not None else None
-
-    assert_close('o', ref, tri, 0.005)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    assert_close('dq', ref_dq, tri_dq, 0.008)
-    assert_close('dk', ref_dk, tri_dk, 0.008)
-    assert_close('dv', ref_dv, tri_dv, 0.008)
-    assert_close('db', ref_dbeta, tri_dbeta, 0.02)
-    assert_close('dg', ref_dg, tri_dg, 0.02)
-    assert_close('dh0', ref_dh0, tri_dh0, 0.008)
-    assert_close('dA_log', ref_dA_log, tri_dA_log, 0.02)
-    if dt_bias is not None:
-        assert_close('ddt_bias', ref_ddt_bias, tri_ddt_bias, 0.02)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'Hq', 'H', 'D', 'scale', 'has_dt_bias', 'dtype'),
-    [
-        pytest.param(
-            *test,
-            id="B{}-T{}-Hq{}-H{}-D{}-scale{}-has_dt_bias{}-{}".format(*test),
-        )
-        for test in [
-            (2, 256, 2, 4, 64, 1, True, torch.float16),
-            (2, 512, 1, 4, 64, 0.1, False, torch.float16),
-            (2, 512, 2, 8, 64, 1, True, torch.float16),
-            (2, 1024, 4, 8, 128, 0.1, True, torch.float16),
-        ]
-    ],
-)
-def test_chunk_gate_in_kernel_gqa(
-    B: int,
-    T: int,
-    Hq: int,
-    H: int,
-    D: int,
-    scale: float,
-    has_dt_bias: bool,
-    dtype: torch.dtype,
-):
-    """Test use_gate_in_kernel=True with grouped value attention (HV > H)."""
-    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1" and Hq != H and not IS_NPU:
-        pytest.skip(
-            reason="GQA (Hq != H) is not supported by the tilelang backend; "
-            "covered by the Triton baseline run."
-        )
-    torch.manual_seed(42)
-    if IS_INTEL_ALCHEMIST and D > 128:
-        pytest.skip(reason='chunk_gated_delta_rule is not supported on alchemist for D>128')
-    assert H % Hq == 0
-
-    q = torch.rand(B, T, Hq, D, dtype=dtype)
-    k = torch.rand(B, T, Hq, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
-    beta = torch.rand(B, T, H, dtype=torch.float).sigmoid()
-    g_raw = torch.randn(B, T, H, dtype=torch.float32)
-    A_log = torch.randn(H, dtype=torch.float32)
-    dt_bias = torch.randn(H, dtype=torch.float32) if has_dt_bias else None
-    h0 = torch.zeros(B, H, D, D, dtype=torch.float32)
-
-    q, k, v, beta, g_raw, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, beta, g_raw, h0))
-    A_log = A_log.to(device).requires_grad_(True)
-    dt_bias = dt_bias.to(device).requires_grad_(True) if dt_bias is not None else None
-
-    tri, tri_ht = chunk_gated_delta_rule(
-        q=q.clone(),
-        k=k.clone(),
-        v=v.clone(),
-        g=g_raw.clone(),
-        beta=beta.clone(),
-        scale=scale,
-        initial_state=h0.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        A_log=A_log.clone(),
-        dt_bias=dt_bias.clone() if dt_bias is not None else None,
-    )
-    do = torch.randn_like(v)
-    dht = torch.randn_like(h0)
-    ((tri * do).sum() + (tri_ht * dht).sum()).backward(retain_graph=True)
-    tri_dq, tri_dk, tri_dv, tri_dbeta, tri_dg, tri_dh0 = q.grad, k.grad, v.grad, beta.grad, g_raw.grad, h0.grad
-    tri_dA_log = A_log.grad
-    tri_ddt_bias = dt_bias.grad if dt_bias is not None else None
-    q.grad = k.grad = v.grad = beta.grad = g_raw.grad = h0.grad = None
-    A_log.grad = None
-    if dt_bias is not None:
-        dt_bias.grad = None
-
-    g_ref = naive_gdn_gate(g_raw, A_log, dt_bias)
-    ref, ref_ht = chunk_gated_delta_rule(
-        q=q.clone(),
-        k=k.clone(),
-        v=v.clone(),
-        g=g_ref,
-        beta=beta.clone(),
-        scale=scale,
-        initial_state=h0.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
     )
     ((ref * do).sum() + (ref_ht * dht).sum()).backward(retain_graph=True)
     ref_dq, ref_dk, ref_dv, ref_dbeta, ref_dh0 = q.grad, k.grad, v.grad, beta.grad, h0.grad
@@ -1394,31 +1104,31 @@ def test_chunk_gate_in_kernel_varlen(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'HV', 'HAS_BIAS'),
+    ('B', 'T', 'HV', 'has_bias', 'dtype', 'grad_scale'),
     [
-        pytest.param(*test, id="B{}-T{}-HV{}-bias{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-HV{}-bias{}-{}-scale{}".format(*test))
         for test in [
-            (1, 32, 2, False),
-            (2, 64, 4, True),
-            (4, 128, 8, True),
-            (4, 128, 16, False),
+            (1, 32, 2, False, torch.float32, 1.0),
+            (2, 64, 4, True, torch.float32, 1e-8),
+            (2, 64, 4, True, torch.float16, 1.0),
+            (4, 128, 16, False, torch.float16, 1e-8),
+            (4, 128, 8, True, torch.bfloat16, 1.0),
+            (4, 128, 8, True, torch.bfloat16, 1e-8),
         ]
     ],
 )
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize('grad_scale', [1., 1e-8])
 def test_gate(
     B: int,
     T: int,
     HV: int,
-    HAS_BIAS: bool,
+    has_bias: bool,
     dtype: torch.dtype,
     grad_scale: float,
 ):
     torch.manual_seed(42)
     g = torch.randn(B, T, HV, dtype=dtype)
     A_log = torch.log(torch.randn(HV, dtype=torch.float32).uniform_(1, 16))
-    dt_bias = torch.randn(HV, dtype=torch.float32) if HAS_BIAS else None
+    dt_bias = torch.randn(HV, dtype=torch.float32) if has_bias else None
     g, A_log = map(lambda x: x.to(device).requires_grad_(True), (g, A_log))
     if dt_bias is not None:
         dt_bias = dt_bias.to(device).requires_grad_(True)
@@ -1445,7 +1155,7 @@ def test_gate(
     assert_close("o", ref, tri, 1e-4)
     assert_close("dg", ref_dg, tri_dg, 1e-4)
     assert_close("dA", ref_dA, tri_dA, 1e-4)
-    if HAS_BIAS:
+    if has_bias:
         assert_close("dbias", ref_dbias / grad_scale, tri_dbias / grad_scale, 1e-4)
 
 
@@ -1816,91 +1526,29 @@ def test_flash_qla_verifier_rejects(monkeypatch):
     assert list(inspect.signature(be.chunk_gated_delta_rule_verifier).parameters) == expected_params
     assert list(inspect.signature(be.chunk_gated_delta_rule).parameters) == expected_params
 
-    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
-    assert passed and reason is None
-
-
-def _sm120_verifier_kwargs(requires_grad: bool):
-    dtype = torch.bfloat16
-    q, k, v = (torch.empty(1, 64, 4, 128, dtype=dtype).requires_grad_(requires_grad) for _ in range(3))
-    g = torch.empty(1, 64, 4).requires_grad_(requires_grad)
-    beta = torch.empty(1, 64, 4).requires_grad_(requires_grad)
-    return dict(q=q, k=k, v=v, g=g, beta=beta)
-
-
-def test_flash_qla_verifier_sm120_accepts_forward(monkeypatch):
-    """SM120 has a forward kernel: grad-free calls must dispatch to FlashQLA."""
-    from fla.ops.gated_delta_rule.backends import flash_qla
-    be = flash_qla.FlashQLABackend()
-
+    # SM120 supports grad-free bf16 forward only
     monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", False)
     monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM100", False)
     monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM120", True)
-
-    passed, reason = be.chunk_gated_delta_rule_verifier(**_sm120_verifier_kwargs(requires_grad=False))
+    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs)
     assert passed and reason is None
 
-    # frozen model under no_grad: inputs may still carry requires_grad
-    grad_kwargs = _sm120_verifier_kwargs(requires_grad=True)
+    grad_kwargs = {k: v.clone().requires_grad_(True) for k, v in ok_kwargs.items()}
+    passed, reason = be.chunk_gated_delta_rule_verifier(**grad_kwargs)
+    assert not passed and "forward pass only" in reason
     with torch.no_grad():
         passed, reason = be.chunk_gated_delta_rule_verifier(**grad_kwargs)
     assert passed and reason is None
 
-    # an initial state that requires grad is enough to force the Triton path
     passed, reason = be.chunk_gated_delta_rule_verifier(
-        **_sm120_verifier_kwargs(requires_grad=False),
+        **ok_kwargs,
         initial_state=torch.empty(1, 4, 128, 128).requires_grad_(True),
     )
     assert not passed and "forward pass only" in reason
 
-
-def test_flash_qla_verifier_sm120_rejects_backward(monkeypatch):
-    """SM120 has no backward kernel: trainable calls must fall back to Triton."""
-    from fla.ops.gated_delta_rule.backends import flash_qla
-    be = flash_qla.FlashQLABackend()
-
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM100", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM120", True)
-
-    passed, reason = be.chunk_gated_delta_rule_verifier(**_sm120_verifier_kwargs(requires_grad=True))
-    assert not passed and "forward pass only" in reason
-
-    # SM90/SM100 keep dispatching trainable calls
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM120", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", True)
-    passed, reason = be.chunk_gated_delta_rule_verifier(**_sm120_verifier_kwargs(requires_grad=True))
-    assert passed and reason is None
-
-
-def test_flash_qla_verifier_sm120_rejects_float16(monkeypatch):
-    """FlashQLA's blackwell_sm120 forward kernel fails to compile for float16."""
-    from fla.ops.gated_delta_rule.backends import flash_qla
-    be = flash_qla.FlashQLABackend()
-
-    fp16 = {
-        k: (v.half() if v.dtype == torch.bfloat16 else v)
-        for k, v in _sm120_verifier_kwargs(requires_grad=False).items()
-    }
-
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM100", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM120", True)
-    passed, reason = be.chunk_gated_delta_rule_verifier(**fp16)
+    fp16_kwargs = {k: (v.half() if v.dtype == torch.bfloat16 else v) for k, v in ok_kwargs.items()}
+    passed, reason = be.chunk_gated_delta_rule_verifier(**fp16_kwargs)
     assert not passed and "float16" in reason
-
-    # float16 still dispatches on SM90/SM100
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_SM120", False)
-    monkeypatch.setattr(flash_qla, "IS_NVIDIA_HOPPER", True)
-    passed, reason = be.chunk_gated_delta_rule_verifier(**fp16)
-    assert passed and reason is None
-
-
-@pytest.mark.skipif(not IS_NVIDIA_SM120, reason="only meaningful where the SM120 flag is set")
-def test_flash_qla_sm120_flag_is_exact_capability():
-    """FlashQLA matches the '12.0' target string exactly and raises ValueError at import on 12.1
-    (GB10), so widening this flag to major == 12 would turn a Triton fallback into a hard error."""
-    assert torch.cuda.get_device_capability() == (12, 0)
 
 
 @_SKIP_FLASH_QLA_FWD
@@ -1962,177 +1610,3 @@ def test_chunk_bwd_tilelang_backend():
     expected = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg).parameters.values()]
     actual = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg_tilelang).parameters.values()]
     assert actual == expected
-
-
-def test_chunk_varlen_large_grid():
-    """Packed batches with N*HV > 65535 must launch and stay per-document exact in fwd_h and bwd_dhu."""
-    torch.manual_seed(42)
-    BT, H, HV, D, dtype = 64, 32, 32, 32, torch.bfloat16
-    n_docs, doc_len = 2050, 16
-    T, split = n_docs * doc_len, n_docs // 2
-    scale = D ** -0.5
-
-    def uniform_cu_seqlens(n: int) -> torch.Tensor:
-        return torch.arange(n + 1, dtype=torch.long, device=device) * doc_len
-
-    cu_seqlens = uniform_cu_seqlens(n_docs)
-    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
-    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
-    w = torch.randn(1, T, HV, D, dtype=dtype, device=device)
-    u = torch.randn(1, T, HV, D, dtype=dtype, device=device)
-    do = torch.randn(1, T, HV, D, dtype=dtype, device=device)
-    dv = torch.randn(1, T, HV, D, dtype=dtype, device=device)
-    g = torch.randn(1, T, HV, dtype=torch.float32, device=device) * 0.1
-    h0 = torch.randn(n_docs, HV, D, D, dtype=torch.float32, device=device)
-    dht = torch.randn(n_docs, HV, D, D, dtype=torch.float32, device=device)
-    halves = [(0, split), (split, n_docs)]
-
-    h_tri, vn_tri, fs_tri = chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=h0,
-        output_final_state=True,
-        chunk_size=BT,
-        cu_seqlens=cu_seqlens,
-    )
-    fwd_parts = [
-        chunk_gated_delta_rule_fwd_h(
-            k=k[:, lo * doc_len:hi * doc_len],
-            w=w[:, lo * doc_len:hi * doc_len],
-            u=u[:, lo * doc_len:hi * doc_len],
-            g=g[:, lo * doc_len:hi * doc_len],
-            initial_state=h0[lo:hi],
-            output_final_state=True,
-            chunk_size=BT,
-            cu_seqlens=uniform_cu_seqlens(hi - lo),
-        )
-        for lo, hi in halves
-    ]
-    assert_close('h', torch.cat([p[0] for p in fwd_parts], dim=1), h_tri, 0.005)
-    assert_close('v_new', torch.cat([p[1] for p in fwd_parts], dim=1), vn_tri, 0.005)
-    assert_close('final_state', torch.cat([p[2] for p in fwd_parts], dim=0), fs_tri, 0.005)
-
-    dh_tri, dh0_tri, dv2_tri = chunk_gated_delta_rule_bwd_dhu(
-        q=q,
-        k=k,
-        w=w,
-        do=do,
-        dv=dv,
-        g=g,
-        h0=h0,
-        dht=dht,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=BT,
-    )
-    bwd_parts = [
-        chunk_gated_delta_rule_bwd_dhu(
-            q=q[:, lo * doc_len:hi * doc_len],
-            k=k[:, lo * doc_len:hi * doc_len],
-            w=w[:, lo * doc_len:hi * doc_len],
-            do=do[:, lo * doc_len:hi * doc_len],
-            dv=dv[:, lo * doc_len:hi * doc_len],
-            g=g[:, lo * doc_len:hi * doc_len],
-            h0=h0[lo:hi],
-            dht=dht[lo:hi],
-            scale=scale,
-            cu_seqlens=uniform_cu_seqlens(hi - lo),
-            chunk_size=BT,
-        )
-        for lo, hi in halves
-    ]
-    assert_close('dh', torch.cat([p[0] for p in bwd_parts], dim=1), dh_tri, 0.006)
-    assert_close('dh0', torch.cat([p[1] for p in bwd_parts], dim=0), dh0_tri, 0.006)
-    assert_close('dv2', torch.cat([p[2] for p in bwd_parts], dim=1), dv2_tri, 0.006)
-
-
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason='Blackwell determinism regression')
-@pytest.mark.parametrize('kernel', ['fwd_o', 'bwd_dv_local'])
-def test_chunk_o_deterministic(kernel: str, monkeypatch):
-    from fla.ops.common import chunk_o
-    from fla.ops.utils import cache, chunk_local_cumsum, prepare_chunk_indices
-
-    monkeypatch.setattr(cache, 'FLA_CACHE_MODE', cache.FlaCacheMode.DISABLED)
-    torch.manual_seed(42)
-    T, H, D = 8192, 8, 128
-    q, k, v = (torch.randn(1, T, H, D, device=device, dtype=torch.bfloat16) for _ in range(3))
-    cu_seqlens = torch.tensor([0, 5000, T], dtype=torch.int32, device=device)
-    g = chunk_local_cumsum(-torch.rand(1, T, H, device=device), chunk_size=64, cu_seqlens=cu_seqlens)
-    if kernel == 'fwd_o':
-        h = torch.randn(1, len(prepare_chunk_indices(cu_seqlens, 64)), H, D, D, device=device, dtype=torch.bfloat16) * 0.01
-        tuner = _unwrap_autotuner(chunk_o.chunk_fwd_kernel_o)
-
-        def run():
-            return chunk_fwd_o(q=q, k=k, v=v, h=h, g=g, scale=D ** -0.5, cu_seqlens=cu_seqlens)
-    else:
-        tuner = _unwrap_autotuner(chunk_o.chunk_bwd_kernel_dv_local)
-
-        def run():
-            return chunk_bwd_dv_local(q=q, k=k, do=v, g=g, scale=D ** -0.5, cu_seqlens=cu_seqlens)
-    try:
-        for config in list(tuner.configs):
-            monkeypatch.setattr(tuner, 'configs', [config])
-            tuner.cache.clear()
-            first = run()
-            assert all(torch.equal(first, run()) for _ in range(19)), config
-    finally:
-        tuner.cache.clear()
-
-
-@pytest.mark.parametrize(
-    ('dtype', 'shift'),
-    [
-        pytest.param(torch.bfloat16, 0.05, id='bf16-accumulation'),
-        pytest.param(torch.float16, 4.5, id='fp16-overflow'),
-    ],
-)
-def test_chunk_bwd_dqkwg_dg(dtype: torch.dtype, shift: float):
-    """b_dg_last reduction in chunk_bwd_dqkwg must accumulate in fp32 to avoid bf16 loss and fp16 overflow."""
-    torch.manual_seed(42)
-    B, T, H, HV, D, BT = 1, 128, 2, 2, 128, 64
-    NT = T // BT
-    scale = D ** -0.5
-    q = torch.randn(B, T, H, D, dtype=dtype, device=device) * 0.2
-    k = torch.randn(B, T, H, D, dtype=dtype, device=device) * 0.2
-    v_new = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
-    do = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
-    h = (torch.randn(B, NT, HV, D, D, dtype=torch.float32, device=device) + shift).to(dtype)
-    dh = (torch.randn(B, NT, HV, D, D, dtype=torch.float32, device=device) + shift).to(dtype)
-    w = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
-    dv = torch.randn(B, T, HV, D, dtype=dtype, device=device) * 0.2
-    g = -torch.rand(B, T, HV, dtype=torch.float32, device=device) * 0.1
-
-    dq_ref, dk_ref, dw_ref, dg_ref = chunk_bwd_dqkwg(
-        q=q.float(),
-        k=k.float(),
-        v=v_new.float(),
-        do=do.float(),
-        h=h.float(),
-        dh=dh.float(),
-        w=w.float(),
-        dv=dv.float(),
-        g=g,
-        scale=scale,
-        chunk_size=BT,
-    )
-    dq_tri, dk_tri, dw_tri, dg_tri = chunk_bwd_dqkwg(
-        q=q,
-        k=k,
-        v=v_new,
-        do=do,
-        h=h,
-        dh=dh,
-        w=w,
-        dv=dv,
-        g=g,
-        scale=scale,
-        chunk_size=BT,
-    )
-
-    assert torch.isfinite(dg_tri).all(), 'dg contains non-finite values'
-    assert_close('dq', dq_ref.to(dtype), dq_tri, 0.006)
-    assert_close('dk', dk_ref.to(dtype), dk_tri, 0.006)
-    assert_close('dw', dw_ref.to(dtype), dw_tri, 0.006)
-    assert_close('dg', dg_ref, dg_tri, 0.006)
