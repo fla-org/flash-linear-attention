@@ -31,6 +31,7 @@ from fla.ops.utils.index import (
 from fla.ops.utils.logsumexp import logsumexp_fwd
 from fla.ops.utils.matmul import addmm, matmul
 from fla.ops.utils.pack import pack_sequence, unpack_sequence
+from fla.ops.utils.padding import get_unpad_data, index_first_axis, index_put_first_axis, pad_input, unpad_input
 from fla.ops.utils.pooling import mean_pooling
 from fla.ops.utils.rounding import fp32_to_bf16_sr
 from fla.ops.utils.sinkhorn import sinkhorn
@@ -48,10 +49,14 @@ __all__ = [
     "chunk_local_cumsum_vector",
     "fp32_to_bf16_sr",
     "get_max_num_splits",
+    "get_unpad_data",
+    "index_first_axis",
+    "index_put_first_axis",
     "logsumexp_fwd",
     "matmul",
     "mean_pooling",
     "pack_sequence",
+    "pad_input",
     "prepare_block_csr",
     "prepare_chunk_indices",
     "prepare_chunk_indices_static",
@@ -69,6 +74,7 @@ __all__ = [
     "softplus",
     "solve_tril",
     "unpack_sequence",
+    "unpad_input",
 ]
 
 
