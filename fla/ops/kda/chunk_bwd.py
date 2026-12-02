@@ -139,14 +139,13 @@ def chunk_kda_bwd_kernel_dAv(
         for BV in BV_LIST
         for num_warps in NUM_WARPS
         for num_stages in [1, 2, 3, 4]
-        if not (num_stages == 1 and not (BK == 64 and BV == 128 and num_warps == 4))
+        if not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
     prune_configs_by={'early_config_prune': _prune_wy_bwd_configs},
-    restore_value=['dv'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -276,17 +275,12 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
             b_dvb = b_dvb.to(b_v_new.dtype)
             b_dA = tl.dot(b_dvb, tl.trans(b_v_new), b_dA)
 
-            # reuse the dead dv buffer to pass dvb = T^T @ dv to the K-loop
-            tl.store(p_dv, b_dvb.to(p_dv.dtype.element_ty), mask=m_tv)
-
     b_dA = tl.where((o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t), -b_dA, 0.0)
     p_dA = dA + o_t[:, None] * (HV * BT) + o_A[None, :]
     tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_A)
     if V <= BV:
         p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
-    else:
-        tl.debug_barrier()
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -321,7 +315,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
         else:
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-            b_dkgb = tl.zeros([BT, BK], dtype=tl.float32)
+            b_dw = tl.zeros([BT, BK], dtype=tl.float32)
             b_dgk = tl.zeros([BK], dtype=tl.float32)
 
             for i_v in range(tl.cdiv(V, BV)):
@@ -334,7 +328,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                 # [BT, BV]
                 b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
                 b_do = tl.load(p_do, mask=m_tv, other=0.0)
-                b_dvb = tl.load(p_dv, mask=m_tv, other=0.0)
+                b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
                 if STATE_V_FIRST:
                     m_h = m_v[:, None] & m_k[None, :]
                     p_h = h + o_v[:, None] * K + o_k[None, :]
@@ -343,9 +337,8 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_h = tl.load(p_h, mask=m_h, other=0.0)
                     b_dh = tl.load(p_dh, mask=m_h, other=0.0)
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
+                    b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
-                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
                     p_h = h + o_k[:, None] * V + o_v[None, :]
@@ -356,8 +349,27 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
                     b_ht = tl.trans(b_h)
                     b_dht = tl.trans(b_dh)
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
-                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
+                    b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
+
+            b_dkgb = tl.dot(b_A, b_dw.to(b_A.dtype))
+
+            for i_v in range(tl.cdiv(V, BV)):
+                o_v = i_v * BV + tl.arange(0, BV)
+                m_v = o_v < V
+                if STATE_V_FIRST:
+                    m_h = m_v[:, None] & m_k[None, :]
+                    p_h = h + o_v[:, None] * K + o_k[None, :]
+                    p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
+                else:
+                    m_h = m_k[:, None] & m_v[None, :]
+                    p_h = h + o_k[:, None] * V + o_v[None, :]
+                    p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
                     b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
