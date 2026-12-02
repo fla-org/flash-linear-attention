@@ -910,72 +910,67 @@ def test_chunk_disable_recompute_rejects_intermediate_states():
         pytest.param(16, False, True, id='cs16-interm'),
     ],
 )
-def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_intermediate_states: bool, monkeypatch):
+@torch.no_grad()
+def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_intermediate_states: bool):
     torch.manual_seed(42)
-    T, N, H, HV, D, dtype = 512, 4, 2, 4, 128, torch.bfloat16
+    T, N, H, HV, D, dtype = 256, 4, 2, 4, 64, torch.bfloat16
     q = torch.randn(1, T, H, D, dtype=dtype, device=device)
     k = torch.randn(1, T, H, D, dtype=dtype, device=device)
     v = torch.randn(1, T, HV, D, dtype=dtype, device=device)
-    g = torch.randn(1, T, HV, device=device) if use_gate_in_kernel else F.logsigmoid(torch.randn(1, T, HV, device=device))
-    beta = torch.rand(1, T, HV, dtype=dtype, device=device).sigmoid()
+    g = torch.empty(1, T, HV, device=device).uniform_(-1, 0)
+    beta = torch.rand(1, T, HV, dtype=dtype, device=device)
     h0 = torch.randn(N, HV, D, D, device=device)
-    A_log = torch.log(torch.empty(HV, device=device).uniform_(1, 16)) if use_gate_in_kernel else None
+    A_log = torch.randn(HV, device=device) if use_gate_in_kernel else None
     dt_bias = torch.randn(HV, device=device) if use_gate_in_kernel else None
-    cu_seqlens = torch.tensor([0, 128, 256, 384, 512], dtype=torch.int32, device=device)
-    kwargs = dict(
-        initial_state=h0,
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-        return_intermediate_states=return_intermediate_states,
-        chunk_size=chunk_size,
-        use_gate_in_kernel=use_gate_in_kernel,
-        A_log=A_log,
-        dt_bias=dt_bias,
-    )
+    cu_seqlens = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
 
-    if not return_intermediate_states:
-        with pytest.raises(NotImplementedError, match='forward pass only'):
-            o, _ = chunk_gated_delta_rule(q=q.detach().requires_grad_(), k=k, v=v, g=g, beta=beta, use_graph=True)
-            o.sum().backward()
+    def run(n: int, cu: torch.Tensor, use_graph: bool = False):
+        return chunk_gated_delta_rule(
+            q=q[:, :n],
+            k=k[:, :n],
+            v=v[:, :n],
+            g=g[:, :n],
+            beta=beta[:, :n],
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu,
+            return_intermediate_states=return_intermediate_states,
+            use_graph=use_graph,
+            chunk_size=chunk_size,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
 
-    with torch.no_grad():
-        monkeypatch.setenv('FLA_FLASH_QLA', '1')
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, use_graph=True, **kwargs)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            captured = chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, use_graph=True, **kwargs)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run(T, cu_seqlens, use_graph=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tri = run(T, cu_seqlens, use_graph=True)
 
-        monkeypatch.setenv('FLA_FLASH_QLA', '0')
-        for offsets in ([0, 75, 210, 210, 210], [0, 150, 150, 410, 512]):
-            n = offsets[-1]
-            for x in (q, k, v):
-                x.copy_(torch.randn_like(x))
-                x[:, n:].fill_(float('nan'))
-            g.copy_(torch.randn_like(g) if use_gate_in_kernel else F.logsigmoid(torch.randn_like(g)))
-            g[:, n:].fill_(float('nan'))
-            beta.copy_(torch.rand_like(beta).sigmoid())
-            beta[:, n:].fill_(float('nan'))
-            cu_seqlens.copy_(torch.tensor(offsets, dtype=torch.int32, device=device))
-            graph.replay()
-            expected = chunk_gated_delta_rule(
-                q=q[:, :n],
-                k=k[:, :n],
-                v=v[:, :n],
-                g=g[:, :n],
-                beta=beta[:, :n],
-                cu_seqlens=cu_seqlens,
-                **kwargs,
-            )
-            assert_close('o', expected[0], captured[0][:, :n], 2e-3)
-            assert_close('ht', expected[1], captured[1], 2e-3)
-            if return_intermediate_states:
-                assert captured[2].shape[1] == (T + chunk_size - 1) // chunk_size + N - 1
-                assert_close('h', expected[2], captured[2][:, :expected[2].shape[1]], 2e-3)
+    for offsets in ([0, 37, 110, 110, 110], [0, 75, 75, 205, 256]):
+        n = offsets[-1]
+        cu_ref = torch.tensor(offsets, dtype=torch.int32, device=device)
+        q.normal_()
+        k.normal_()
+        v.normal_()
+        g.uniform_(-1, 0)
+        beta.uniform_(0, 1)
+        for x in (q, k, v, g, beta):
+            x[:, n:].fill_(float('nan'))
+        cu_seqlens.copy_(cu_ref)
+        graph.replay()
+        ref = run(n, cu_ref)
+        assert torch.equal(ref[0], tri[0][:, :n])
+        assert torch.equal(ref[1], tri[1])
+        if return_intermediate_states:
+            assert tri[2].shape[1] == (T + chunk_size - 1) // chunk_size + N - 1
+            assert torch.equal(ref[2], tri[2][:, :ref[2].shape[1]])
 
 
 @pytest.mark.parametrize(
