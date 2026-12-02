@@ -473,7 +473,7 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
-        use_graph (bool):
+        use_graph (bool, Optional):
             Whether `chunk_indices` is a fixed-shape table from `prepare_chunk_indices_static`,
             whose sentinel rows the kernels skip. Default: `False`.
 

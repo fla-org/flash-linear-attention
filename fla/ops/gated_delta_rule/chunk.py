@@ -47,6 +47,7 @@ def chunk_gated_delta_rule_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     cp_context: FLACPContext | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    chunk_offsets: torch.LongTensor | None = None,
     use_gate_in_kernel: bool = False,
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
@@ -54,7 +55,6 @@ def chunk_gated_delta_rule_fwd(
     return_intermediate_states: bool = False,
     disable_recompute: bool = False,
     use_graph: bool = False,
-    chunk_offsets: torch.LongTensor | None = None,
 ):
     g_input = g if use_gate_in_kernel else None
     g = chunk_gate_cumsum_fwd(
@@ -101,10 +101,10 @@ def chunk_gated_delta_rule_fwd(
         g=g,
         initial_state=initial_state,
         output_final_state=output_final_state,
+        chunk_size=chunk_size,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
-        chunk_size=chunk_size,
         chunk_offsets=chunk_offsets,
     )
 
@@ -298,16 +298,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         if use_beta_sigmoid_in_kernel:
             beta = fused_beta_sigmoid(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
+        use_graph_varlen = use_graph and cu_seqlens is not None
         chunk_offsets = None
-        if use_graph and cu_seqlens is not None:
-            if max_num_seqs is None:
-                max_num_seqs = cu_seqlens.shape[0] - 1
-            assert cu_seqlens.shape[0] - 1 == max_num_seqs, (
-                f"cu_seqlens must be padded with zero-length tail sequences to exactly "
-                f"max_num_seqs + 1 entries, got {cu_seqlens.shape[0] - 1} sequences "
-                f"with max_num_seqs={max_num_seqs}"
-            )
-            nt_max = (q.shape[1] + chunk_size - 1) // chunk_size + max_num_seqs - 1
+        if use_graph_varlen:
+            num_seqs = cu_seqlens.shape[0] - 1 if max_num_seqs is None else max_num_seqs
+            nt_max = (q.shape[1] + chunk_size - 1) // chunk_size + num_seqs - 1
             chunk_indices, chunk_offsets = prepare_chunk_indices_static(
                 cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
@@ -328,14 +323,14 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             cp_context=cp_context,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             use_gate_in_kernel=use_gate_in_kernel,
             A_log=A_log,
             dt_bias=dt_bias,
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
-            use_graph=use_graph,
-            chunk_offsets=chunk_offsets,
+            use_graph=use_graph_varlen,
         )
         if return_intermediate_states:
             return o.to(q.dtype), final_state, h
@@ -528,20 +523,19 @@ def chunk_gated_delta_rule(
             which is beneficial for training small models at the cost of increased memory usage.
             Only the Triton path recomputes; fused backends such as FlashQLA ignore it. Default: `False`.
         use_graph (bool, Optional):
-            Whether to build a fixed-shape varlen chunk list on-device for CUDA graph capture.
-            The forward pass can then be replayed after only the contents of ``cu_seqlens`` change. Requires:
+            Whether to build a fixed-shape varlen chunk list on-device for CUDA/HIP graph capture.
+            With variable-length inputs, the forward pass can be replayed after updating `cu_seqlens` in place:
 
-            - Pad ``cu_seqlens`` with zero-length tail sequences to exactly ``max_num_seqs + 1`` entries;
-              kernels return immediately on sentinel rows (segment id < 0),
-              so output rows not covered by real tokens are left undefined.
-            - Shape ``initial_state`` as ``[max_num_seqs, ...]``.
+            - Pad `cu_seqlens` with zero-length tail sequences to `max_num_seqs + 1` entries;
+              kernels return early on sentinel rows (`i_n < 0`), leaving output rows past `cu_seqlens[-1]` undefined.
+            - Shape `initial_state` as `[max_num_seqs, ...]`.
             - Warm up the captured step eagerly so kernel autotuning runs outside the graph.
 
-            Graph mode runs the Triton path and supports the forward pass only, on CUDA/HIP,
-            without ``cp_context`` or precomputed ``chunk_indices``. Default: ``False``.
+            Graph mode runs the Triton path and supports the forward pass only on CUDA/HIP,
+            without `cp_context` or precomputed `chunk_indices`. Default: `False`.
         max_num_seqs (int, Optional):
-            Static upper bound of the sequence count used together with ``use_graph``.
-            Uses ``cu_seqlens.shape[0] - 1`` when omitted. Default: ``None``.
+            Static sequence capacity used with `use_graph=True` (`cu_seqlens.shape[0] - 1` for variable-length inputs,
+            or `B` for dense inputs, when omitted). Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -626,6 +620,38 @@ def chunk_gated_delta_rule(
     if chunk_size not in (16, 32, 64):
         raise ValueError(f"`chunk_size` must be 16, 32, or 64 for Gated Delta Rule, got {chunk_size}.")
 
+    use_gate_in_kernel = kwargs.get('use_gate_in_kernel', False)
+    A_log = kwargs.get('A_log')
+    dt_bias = kwargs.get('dt_bias')
+    if use_gate_in_kernel:
+        assert A_log is not None, "A_log must be provided when use_gate_in_kernel=True."
+    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
+        raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
+
+    if use_graph:
+        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None:
+            raise NotImplementedError(
+                "GDN graph mode supports CUDA/HIP, without context parallelism or precomputed chunk_indices."
+            )
+        if torch.is_grad_enabled() and any(
+            t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state, A_log, dt_bias)
+        ):
+            raise NotImplementedError("GDN graph mode supports the forward pass only.")
+        if max_num_seqs is not None and max_num_seqs < 1:
+            raise ValueError(f"`max_num_seqs` must be at least 1, got {max_num_seqs}.")
+        if cu_seqlens is not None:
+            num_seqs = len(cu_seqlens) - 1 if max_num_seqs is None else max_num_seqs
+            if num_seqs < 1 or len(cu_seqlens) - 1 != num_seqs:
+                raise ValueError(
+                    f"`cu_seqlens` must be padded with zero-length tail sequences to `max_num_seqs + 1` entries, "
+                    f"got {len(cu_seqlens) - 1} sequences with max_num_seqs={num_seqs}."
+                )
+        elif max_num_seqs is not None and q.shape[0] != max_num_seqs:
+            raise ValueError(
+                f"Batch size must match `max_num_seqs` when `cu_seqlens` is None, "
+                f"got B={q.shape[0]} with max_num_seqs={max_num_seqs}."
+            )
+
     if cp_context is not None:
         assert initial_state is None, "Initial state is not supported for CP"
         assert output_final_state is False, "Output final state is not supported for CP"
@@ -645,22 +671,6 @@ def chunk_gated_delta_rule(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
-    use_gate_in_kernel = kwargs.get('use_gate_in_kernel', False)
-    A_log = kwargs.get('A_log')
-    dt_bias = kwargs.get('dt_bias')
-    if use_gate_in_kernel:
-        assert A_log is not None, "A_log must be provided when use_gate_in_kernel=True."
-    if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
-        raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
-    if use_graph:
-        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None:
-            raise NotImplementedError(
-                "GDN graph mode supports CUDA/HIP, without context parallelism or precomputed chunk_indices."
-            )
-        if torch.is_grad_enabled() and any(
-            t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state, A_log, dt_bias)
-        ):
-            raise NotImplementedError("GDN graph mode supports the forward pass only.")
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
