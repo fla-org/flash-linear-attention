@@ -21,8 +21,8 @@ from fla.utils import assert_close, device, get_device_capability
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cuda.bindings")
+run = pytest.importorskip("fla.ops.gated_delta_rule.backends.qla_cute").run
 
-from fla.ops.gated_delta_rule.backends.qla_cute import run
 
 WORKLOADS = Path(__file__).resolve().parents[2] / "benchmarks/ops/qla_cute_workloads.json"
 pytestmark = pytest.mark.skipif(device != "cuda" or get_device_capability() != (10, 3), reason="requires NVIDIA SM103")
@@ -120,9 +120,9 @@ def test_qla_cute_input_validation(field, invalid):
     else:
         storage = torch.empty(original.numel() * 2 + 1, dtype=original.dtype, device=device)
         data[field] = (
-            storage[1 : original.numel() + 1].view_as(original)
+            storage[1: original.numel() + 1].view_as(original)
             if invalid == "alignment"
-            else storage[: original.numel() * 2 : 2].view_as(original)
+            else storage[: original.numel() * 2: 2].view_as(original)
         )
     with pytest.raises((TypeError, ValueError)):
         run(**data, scale=128**-0.5)
