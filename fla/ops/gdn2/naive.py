@@ -102,7 +102,7 @@ def naive_recurrent_gdn2_checkpointed(
     without detaching it, preserving gradients across segment boundaries.
     """
     if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
+        raise ValueError('chunk_size must be positive')
     if q.shape[1] <= chunk_size:
         return naive_recurrent_gdn2(q, k, v, g, b, w, scale, initial_state, output_final_state)
 
