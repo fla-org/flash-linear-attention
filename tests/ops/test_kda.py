@@ -1879,3 +1879,5 @@ def test_chunk_bwd_wy_verifier():
     expected = (False, 'KDA Ascend bwd requires chunk_size % 16 == 0, got 17')
     assert chunk_kda_bwd_wy_dqkg_verifier(**bound.arguments) == expected
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound.args, **bound.kwargs) == expected
+    assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(**inputs, dAqk=x)[0] is False
+    assert chunk_kda_bwd_wy_dqkg_verifier(**inputs, dAqk=x)[0] is False
