@@ -23,6 +23,8 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_dma_mask,
     time_axis_needs_mask,
 )
+from fla.ops.common.chunk_o import chunk_bwd_dqkwg
+from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd_wy_dqkg_fused
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
@@ -864,6 +866,7 @@ def recompute_w_u_fwd_verifier(
     g=None,
     cu_seqlens=None,
     chunk_indices=None,
+    use_graph=False,
 ) -> tuple[bool, str | None]:
     from fla.utils import IS_NPU
     if not IS_NPU:
@@ -886,6 +889,7 @@ def recompute_w_u_fwd_npu(
     g: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]
@@ -1130,3 +1134,57 @@ def prepare_wy_repr_bwd_npu(
     if use_g and dg_t_contig:
         dg = dg.transpose(1, 2).contiguous()
     return dk, dv, db, dg
+
+
+@register(chunk_gated_delta_rule_bwd_wy_dqkg_fused, backend=TritonAscendBackend)
+def chunk_gated_delta_rule_bwd_wy_dqkg_fused_npu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    v_new: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    h: torch.Tensor,
+    do: torch.Tensor,
+    dh: torch.Tensor,
+    dv: torch.Tensor,
+    scale: float,
+    state_v_first: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    chunk_indices: torch.LongTensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    B, T, _, K = k.shape
+    HV = v.shape[2]
+    dq, dk, dw, dg = chunk_bwd_dqkwg(
+        q=q,
+        k=k,
+        v=v_new,
+        w=k.new_empty(B, T, HV, K),
+        g=g,
+        h=h,
+        dv=dv,
+        do=do,
+        dh=dh,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        state_v_first=state_v_first,
+        chunk_size=chunk_size,
+    )
+    dk2, dv2, db, dg2 = prepare_wy_repr_bwd(
+        k=k,
+        v=v,
+        beta=beta,
+        g=g,
+        A=A,
+        dw=dw,
+        du=dv,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    dk.add_(dk2)
+    if dg is not None:
+        dg.add_(dg2)
+    return dq, dk, dv2, db, dg

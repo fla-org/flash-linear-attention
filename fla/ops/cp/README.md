@@ -29,7 +29,7 @@ cp_context = build_cp_context(
 ### Causal Conv1d
 
 ```python
-from fla.modules.convolution import causal_conv1d
+from fla.modules.causal_conv1d import causal_conv1d
 
 # x_local is the rank-local chunk: [1, T_local, D]
 y_local, _ = causal_conv1d(
@@ -158,7 +158,7 @@ GDN's scalar gate is cheap to apply inside kernels, so we pass the **original** 
 KDA's per-dim gate $\mathrm{Diag}(\alpha_t) \in \mathbb{R}^{d_k \times d_k}$ would be expensive to apply inside kernels. Instead, we **pre-gate** the tensors during the WY representation step:
 
 - **Gate**: $\alpha_t \in [0,1]^{d_k}$, one value per dimension per token
-- **Code**: `g` shape `[B, T, H, K]` where $\alpha = \exp_2(g)$; processed by `kda_gate_chunk_cumsum`
+- **Code**: `g` shape `[B, T, H, K]` where $\alpha = \exp_2(g)$; processed by `chunk_gate_cumsum_fwd`
 - **Pre-gated tensors** (from `chunk_kda_fwd_intra` / `recompute_w_u_fwd`):
   - `kg`: row $r$ is $\boldsymbol{k}^r \odot \gamma^{r \to C}$, i.e., `k * exp2(gk_last - gk)`
   - `qg`: row $r$ is $\boldsymbol{q}^r \odot \gamma^{r}$, i.e., `q * exp2(gk)` (saved for backward)
