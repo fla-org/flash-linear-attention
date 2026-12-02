@@ -95,6 +95,7 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     """Compute each ``2*BC x 2*BC`` diagonal sub-chunk of ``(I + A)^{-1}``.
 
@@ -108,6 +109,8 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
 
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
@@ -254,6 +257,7 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     """Merge the bottom-left ``(BT/2) x (BT/2)`` block of ``(I + A)^{-1}`` and compute ``w`` and ``u``.
 
@@ -266,6 +270,8 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve_fused(
 
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
@@ -442,6 +448,7 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused or unfused kkt + solve_tril + recompute_w_u.
@@ -466,6 +473,8 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
+        use_graph (bool, Optional):
+            Whether `chunk_indices` is a fixed-shape table whose sentinel rows the kernels skip. Default: `False`.
 
     Returns:
         w (torch.Tensor): shape `[B, T, HV, K]`
@@ -502,6 +511,7 @@ def chunk_gated_delta_rule_fwd_intra(
             K=K,
             BT=BT,
             BC=BC,
+            USE_GRAPH=use_graph,
         )
         if BT > 2 * BC:
             w = k.new_empty(B, T, HV, K)
@@ -524,6 +534,7 @@ def chunk_gated_delta_rule_fwd_intra(
                 K=K,
                 V=V,
                 BT=BT,
+                USE_GRAPH=use_graph,
             )
             return w, u, A
     else:
@@ -535,12 +546,14 @@ def chunk_gated_delta_rule_fwd_intra(
             chunk_indices=chunk_indices,
             chunk_size=BT,
             output_dtype=torch.float32,
+            use_graph=use_graph,
         )
         A = solve_tril(
             A=A,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             output_dtype=k.dtype,
+            use_graph=use_graph,
         )
 
     w, u = recompute_w_u_fwd(
@@ -551,5 +564,6 @@ def chunk_gated_delta_rule_fwd_intra(
         g=g,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     return w, u, A

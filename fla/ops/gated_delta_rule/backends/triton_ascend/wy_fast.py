@@ -866,6 +866,7 @@ def recompute_w_u_fwd_verifier(
     g=None,
     cu_seqlens=None,
     chunk_indices=None,
+    use_graph=False,
 ) -> tuple[bool, str | None]:
     from fla.utils import IS_NPU
     if not IS_NPU:
@@ -888,6 +889,7 @@ def recompute_w_u_fwd_npu(
     g: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]

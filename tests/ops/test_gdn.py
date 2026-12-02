@@ -22,8 +22,10 @@ from fla.ops.gated_delta_rule.gate import fused_gdn_gate, naive_gdn_gate
 from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 from fla.utils import (
+    IS_AMD,
     IS_INTEL_ALCHEMIST,
     IS_NPU,
+    IS_NVIDIA,
     IS_NVIDIA_HOPPER,
     IS_NVIDIA_SM100,
     IS_NVIDIA_SM120,
@@ -160,8 +162,14 @@ def test_fused_recurrent_default_beta_gva():
         pytest.param(
             *test,
             id="B{}-T{}-H{}-HV{}-D{}-scale{}-norm{}-mask{}-l2{}-cs{}-{}".format(*test),
+            marks=(
+                pytest.mark.filterwarnings(r'error:\s*dg diff:')
+                if test[-1] == torch.float32 and test[6] == 1 / 16 else ()
+            ),
         )
         for test in [
+            (2, 64, 4, 4, 16, 0.25, 1 / 16, 0, True, 64, torch.float32),
+            (2, 129, 4, 4, 16, 0.25, 1 / 16, 0, True, 64, torch.float32),
             (4, 1024, 4, 4, 128, 0.1, 1, 1.0, False, 64, torch.float16),
             (2, 75, 4, 4, 64, 1, 0.01, 0, False, 64, torch.float16),
             (2, 500, 3, 3, 60, 1, 1, 0, False, 64, torch.float16),
@@ -893,6 +901,78 @@ def test_chunk_disable_recompute_rejects_intermediate_states():
         chunk_gated_delta_rule(x, x, x, g, g, return_intermediate_states=True, disable_recompute=True)
 
 
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD), reason='CUDA graph capture requires a CUDA/HIP device')
+@pytest.mark.parametrize(
+    ('chunk_size', 'use_gate_in_kernel', 'return_intermediate_states'),
+    [
+        pytest.param(64, False, False, id='cs64'),
+        pytest.param(32, True, False, id='cs32-gate'),
+        pytest.param(16, False, True, id='cs16-interm'),
+    ],
+)
+@torch.no_grad()
+def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_intermediate_states: bool):
+    torch.manual_seed(42)
+    T, N, H, HV, D, dtype = 256, 4, 2, 4, 64, torch.bfloat16
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    g = torch.empty(1, T, HV, device=device).uniform_(-1, 0)
+    beta = torch.rand(1, T, HV, dtype=dtype, device=device)
+    h0 = torch.randn(N, HV, D, D, device=device)
+    A_log = torch.randn(HV, device=device) if use_gate_in_kernel else None
+    dt_bias = torch.randn(HV, device=device) if use_gate_in_kernel else None
+    cu_seqlens = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
+
+    def run(n: int, cu: torch.Tensor, use_graph: bool = False):
+        return chunk_gated_delta_rule(
+            q=q[:, :n],
+            k=k[:, :n],
+            v=v[:, :n],
+            g=g[:, :n],
+            beta=beta[:, :n],
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu,
+            return_intermediate_states=return_intermediate_states,
+            use_graph=use_graph,
+            chunk_size=chunk_size,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run(T, cu_seqlens, use_graph=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tri = run(T, cu_seqlens, use_graph=True)
+
+    for offsets in ([0, 37, 110, 110, 110], [0, 75, 75, 205, 256]):
+        n = offsets[-1]
+        cu_ref = torch.tensor(offsets, dtype=torch.int32, device=device)
+        q.normal_()
+        k.normal_()
+        v.normal_()
+        g.uniform_(-1, 0)
+        beta.uniform_(0, 1)
+        for x in (q, k, v, g, beta):
+            x[:, n:].fill_(float('nan'))
+        cu_seqlens.copy_(cu_ref)
+        graph.replay()
+        ref = run(n, cu_ref)
+        assert torch.equal(ref[0], tri[0][:, :n])
+        assert torch.equal(ref[1], tri[1])
+        if return_intermediate_states:
+            assert tri[2].shape[1] == (T + chunk_size - 1) // chunk_size + N - 1
+            assert torch.equal(ref[2], tri[2][:, :ref[2].shape[1]])
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'scale', 'has_dt_bias', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
@@ -1518,6 +1598,9 @@ def test_flash_qla_verifier_rejects(monkeypatch):
 
     passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, disable_recompute=True)
     assert not passed and "disable_recompute" in reason
+
+    passed, reason = be.chunk_gated_delta_rule_verifier(**ok_kwargs, use_graph=True)
+    assert not passed and "use_graph" in reason
 
     expected_params = list(inspect.signature(chunk_gated_delta_rule).parameters)
     assert list(inspect.signature(be.chunk_gated_delta_rule_verifier).parameters) == expected_params
