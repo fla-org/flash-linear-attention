@@ -29,7 +29,7 @@ from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -156,7 +156,12 @@ def _launch_wy_kernel(
 def launch_wy_core_grid(kernel, *, task_num: int, kernel_kwargs: dict) -> None:
     num_core = min(get_npu_properties()["num_aicore"], max(1, task_num))
     # disable auto-multi-buffer on this core-grid launch
-    kernel[(num_core,)](task_num=task_num, num_core=num_core, **ascend_compile_kwargs(), **kernel_kwargs)
+    kernel[(num_core,)](
+        task_num=task_num,
+        num_core=num_core,
+        **ascend_compile_kwargs(),
+        **kernel_kwargs,
+    )
 
 
 def _varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
@@ -1049,6 +1054,7 @@ def prepare_wy_repr_bwd_npu(
         prepare_wy_repr_bwd_kv_npu,
         task_num=task_num,
         kernel_kwargs=dict(
+            **ascend_disable_dynamiccv(),
             k=k, v=v, beta=beta_arg, g=g_k_arg, A=A, dw=dw, du=du, dA=dA_scr,
             dk=dk, dv=dv, db=db, dg=dg_arg,
             H=H, HV=HV, K=K, V=V, BK=BK, BV=BV, USE_G=use_g,
@@ -1095,6 +1101,7 @@ def prepare_wy_repr_bwd_npu(
         prepare_wy_repr_bwd_finalize_k_npu,
         task_num=task_num,
         kernel_kwargs=dict(
+            **ascend_disable_dynamiccv(),
             k=k, beta=beta_arg, dA_out=dA_out, dk=dk, db=db,
             H=H, HV=HV, K=K, BK=BK_FIN, BETA_T_CONTIG=beta_t_contig, DB_T_CONTIG=db_t_contig,
             MASK_DMA=mask_fin,
