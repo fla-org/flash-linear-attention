@@ -53,6 +53,19 @@ def test_attnres(
     dtype: torch.dtype,
     checkpoint_level: int,
 ):
+    _check_attnres(L, B, T, D, scale, fuse_output_norm, dtype, checkpoint_level)
+
+
+def _check_attnres(
+    L: int,
+    B: int,
+    T: int,
+    D: int,
+    scale: float,
+    fuse_output_norm: bool,
+    dtype: torch.dtype,
+    checkpoint_level: int,
+):
     torch.manual_seed(42)
     # disable TF32 so the fp32 reference retains its full mantissa in einsum backward.
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -139,3 +152,25 @@ def test_attnres_gluon_backend():
     assert candidate.default_enable is False
     assert candidate.env_var == 'FLA_ATTNRES_GLUON'
     assert candidate.priority == 3
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.smoke
+def test_attnres_gluon_async_load(monkeypatch):
+    if not backends.GluonBackend.is_available():
+        pytest.skip('Gluon is unavailable')
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip('Gluon AttnRes requires NVIDIA SM80+')
+
+    candidate = backends._function_registries[inspect.unwrap(fused_attnres)]._backends['gluon']
+    implementation = candidate.implementation
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append('fused_attnres')
+        return implementation(*args, **kwargs)
+
+    monkeypatch.setenv('FLA_ATTNRES_GLUON', '1')
+    monkeypatch.setattr(candidate, 'implementation', spy)
+    _check_attnres(3, 1, 63, 1000, 1000 ** -0.5, False, torch.float16, 0)
+    assert calls == ['fused_attnres']
