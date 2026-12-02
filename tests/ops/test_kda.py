@@ -529,6 +529,7 @@ def test_fused_recurrent_indexed_state(
             (2, 256, 4, 4, 128, 0.1, 1, 0, False, False, False, True, True, torch.bfloat16, True, False, 64),
             (2, 130, 4, 4, 128, 0.1, 1, 0.5, False, False, False, True, False, torch.bfloat16, False, False, 32),
             (1, 17, 1, 2, 60, 0.1, 1, 1, False, False, False, False, False, torch.bfloat16, False, False, 32),
+            (1, 17, 1, 2, 60, 0.1, 1, 0.5, False, False, False, False, False, torch.bfloat16, False, False, 32),
         ]
     ],
 )
