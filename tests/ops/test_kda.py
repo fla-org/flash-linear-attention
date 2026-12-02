@@ -169,9 +169,13 @@ def test_fused_recurrent(
         buf = torch.full((g.numel() + triton.next_power_of_2(D),), 1e30, dtype=torch.float32, device=device)
         g_tri = buf[:g.numel()].view_as(g).copy_(g)
 
+    qn = F.normalize(q.float(), p=2, dim=-1)
+    kn = F.normalize(k.float(), p=2, dim=-1)
+    if not use_qk_l2norm_in_kernel:
+        qn, kn = qn.to(dtype), kn.to(dtype)
     ref, ref_ht = naive_recurrent_kda(
-        q=F.normalize(q, p=2, dim=-1),
-        k=F.normalize(k, p=2, dim=-1),
+        q=qn,
+        k=kn,
         v=v,
         g=g_ref,
         beta=beta_ref,
@@ -180,8 +184,8 @@ def test_fused_recurrent(
         output_final_state=True,
     )
     tri, tri_ht = fused_recurrent_kda(
-        q=q if use_qk_l2norm_in_kernel else F.normalize(q, p=2, dim=-1),
-        k=k if use_qk_l2norm_in_kernel else F.normalize(k, p=2, dim=-1),
+        q=q if use_qk_l2norm_in_kernel else qn,
+        k=k if use_qk_l2norm_in_kernel else kn,
         v=v,
         g=g_tri,
         beta=beta_tri,
@@ -587,8 +591,8 @@ def test_chunk(
     beta_ref = beta.float().sigmoid() * (2 if allow_neg_eigval else 1) if use_beta_sigmoid_in_kernel else beta.clone()
     gate_ref_kwargs = {'lower_bound': lower_bound} if lower_bound is not None else {}
     ref, ref_ht = naive_recurrent_kda(
-        q=F.normalize(q.clone(), p=2, dim=-1),
-        k=F.normalize(k.clone(), p=2, dim=-1),
+        q=F.normalize(q.clone().float(), p=2, dim=-1).to(dtype),
+        k=F.normalize(k.clone().float(), p=2, dim=-1).to(dtype),
         v=v.clone(),
         g=(naive_kda_gate_fn(g, A_log, dt_bias, **gate_ref_kwargs) if use_gate_in_kernel else g.clone()),
         beta=beta_ref,
@@ -605,8 +609,8 @@ def test_chunk(
     q.grad = k.grad = v.grad = g.grad = beta.grad = h0.grad = None
 
     tri, tri_ht = chunk_kda(
-        q=F.normalize(q.clone(), p=2, dim=-1) if not use_qk_l2norm_in_kernel else q.clone(),
-        k=F.normalize(k.clone(), p=2, dim=-1) if not use_qk_l2norm_in_kernel else k.clone(),
+        q=F.normalize(q.clone().float(), p=2, dim=-1).to(dtype) if not use_qk_l2norm_in_kernel else q.clone(),
+        k=F.normalize(k.clone().float(), p=2, dim=-1).to(dtype) if not use_qk_l2norm_in_kernel else k.clone(),
         v=v.clone(),
         g=g.clone(),
         beta=beta.clone(),
@@ -874,7 +878,7 @@ def test_chunk_varlen(
     dht = torch.rand_like(h0)
 
     tri, tri_ht = chunk_kda(
-        q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1),
+        q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone().float(), p=2, dim=-1).to(dtype),
         k=k.clone(),
         v=v.clone(),
         g=g.clone(),
