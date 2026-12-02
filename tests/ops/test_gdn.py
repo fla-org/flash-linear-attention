@@ -160,8 +160,14 @@ def test_fused_recurrent_default_beta_gva():
         pytest.param(
             *test,
             id="B{}-T{}-H{}-HV{}-D{}-scale{}-norm{}-mask{}-l2{}-cs{}-{}".format(*test),
+            marks=(
+                pytest.mark.filterwarnings(r'error:\s*dg diff:')
+                if test[-1] == torch.float32 and test[6] == 1 / 16 else ()
+            ),
         )
         for test in [
+            (2, 64, 4, 4, 16, 0.25, 1 / 16, 0, True, 64, torch.float32),
+            (2, 129, 4, 4, 16, 0.25, 1 / 16, 0, True, 64, torch.float32),
             (4, 1024, 4, 4, 128, 0.1, 1, 1.0, False, 64, torch.float16),
             (2, 75, 4, 4, 64, 1, 0.01, 0, False, 64, torch.float16),
             (2, 500, 3, 3, 60, 1, 1, 0, False, 64, torch.float16),

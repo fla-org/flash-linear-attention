@@ -13,7 +13,9 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, IS_TF32_SUPPORTED, autotune_cache_kwargs, check_shared_mem
+
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -298,16 +300,17 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg_fused(
         else:
             b_dq = b_dq * scale
 
-        b_dq = tl.dot(b_ds, b_k, b_dq)
+        # tf32 rounding breaks QK/KK cancellation in dg under strong fp32 decay
+        b_dq = tl.dot(b_ds, b_k, b_dq, input_precision=DOT_PRECISION)
         if USE_G:
             b_dg += tl.sum(b_dq * b_q, axis=1)
         p_dq = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
-        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk)
-        b_dkb = tl.dot(b_dA, b_k)
+        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk, input_precision=DOT_PRECISION)
+        b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_kb = (b_k * b_beta[:, None]).to(b_dA.dtype)
-        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk)
+        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk, input_precision=DOT_PRECISION)
 
         if USE_G:
             b_dkb -= b_dkgb * b_g_exp[:, None]
