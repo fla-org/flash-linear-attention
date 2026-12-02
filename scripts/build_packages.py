@@ -103,7 +103,7 @@ Repository = "https://github.com/fla-org/flash-linear-attention"
     content += """
 
 [tool.setuptools.package-data]
-"fla.ops.gated_delta_rule.backends.qla_ptx" = ["*.json", "ptx/*.ptx", "ptx/*.cpp", "*.md"]
+"fla.ops.gated_delta_rule.backends.qla_ptx" = ["manifest.json", "ptx/*.ptx", "ptx/*.cpp"]
 
 [tool.setuptools.packages.find]
 include = ["fla*"]

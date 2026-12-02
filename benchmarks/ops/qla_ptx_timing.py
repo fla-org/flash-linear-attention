@@ -13,7 +13,7 @@ import statistics
 import torch
 from torch.profiler import ProfilerActivity, profile
 
-CALLS_PER_GRAPH = 16
+CALLS_PER_GRAPH = 1
 LAST_REPORT = None
 
 
@@ -42,8 +42,11 @@ def do_bench(fn, *, warmup=5, rep=3, backend="cupti"):
     for _ in range(3):
         graph.replay()
     torch.cuda.synchronize()
+    flush = torch.empty(512 * 1024 * 1024, dtype=torch.uint8, device="cuda")
     samples = []
     for _ in range(rep):
+        flush.zero_()
+        torch.cuda.synchronize()
         with profile(activities=[ProfilerActivity.CUDA]) as profiler:
             graph.replay()
             torch.cuda.synchronize()
@@ -81,6 +84,7 @@ def do_bench(fn, *, warmup=5, rep=3, backend="cupti"):
     assert len(outputs) == CALLS_PER_GRAPH
     LAST_REPORT = {
         "backend": "cupti_concurrent_gpu_activity_span",
+        "cache": "cold L2; 512 MiB cleared and synchronized before each profiled replay",
         "calls_per_graph": CALLS_PER_GRAPH,
         "warmup_calls": warmup,
         "warmup_graph_replays": 3,

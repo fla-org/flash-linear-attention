@@ -32,6 +32,10 @@ def context_budget(t, n, hv):
 
 
 def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
+    if any(tensor.ndim != 4 or tensor.shape[0] != 1 for tensor in (q, k, v)):
+        raise ValueError("q, k and v must have rank four and batch size one")
+    if initial_state is None or cu_seqlens is None:
+        raise ValueError("The fixed PTX runner requires initial_state and packed cu_seqlens")
     return dispatch(q, k, v, g, beta, scale, initial_state, cu_seqlens)
 
 

@@ -11,6 +11,7 @@
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -53,13 +54,13 @@ def test_qla_ptx_retry(monkeypatch):
 
 @pytest.mark.skipif(device != "cuda" or get_device_capability() != (10, 3), reason="requires NVIDIA SM103")
 @pytest.mark.parametrize(
-    "name", ["m00_s04", "m00_s00", "m02_s10", "m03_s03", "m04_s05", "m05_s15", "m06_s06", "m07_s09", "m08_s12"]
+    "name", ["m00_s04", "m00_s00", "m02_s10", "m03_s03", "m04_s05", "m05_s15", "m06_s06", "m07_s09", "m08_s12", "m08_s18"]
 )
 @torch.inference_mode()
 def test_qla_ptx_forward(name):
     pytest.importorskip("tvm_ffi")
     torch.manual_seed(42)
-    config = json.loads((_runtime.ROOT / "benchmark_shared.json").read_text())
+    config = json.loads((Path(__file__).resolve().parents[2] / "benchmarks/ops/qla_ptx_workloads.json").read_text())
     w = next(w for w in config["workloads"] if w["name"] == name)
     t, hq, hv = (w[key] for key in ("T", "Hq", "Hv"))
     q, k = [F.normalize(torch.randn(1, t, hq, 128, device=device), dim=-1).bfloat16() for _ in range(2)]
@@ -87,3 +88,27 @@ def test_qla_ptx_forward(name):
     assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
     assert_close("output", expected[0], actual[0].float(), 0.005)
     assert_close("final_state", expected[1], actual[1], 0.005)
+
+
+@pytest.mark.parametrize("field", ["q", "k", "v"])
+@pytest.mark.parametrize("shape", [(2, 64, 2, 128), (64, 2, 128)])
+def test_qla_ptx_batch_contract(field, shape):
+    data = {key: torch.empty(1, 64, 2, 128) for key in ("q", "k", "v")}
+    data[field] = torch.empty(shape)
+    with pytest.raises(ValueError, match="batch size one"):
+        run(**data, g=None, beta=None, scale=128**-0.5)
+
+
+@pytest.mark.parametrize("name,expected", [("m00_s00", "chunked_cp"), ("m05_s15", "chunked_plain"), ("m08_s18", "chunked")])
+def test_qla_ptx_routes(monkeypatch, name, expected):
+    from fla.ops.gated_delta_rule.backends.qla_ptx import kernel
+
+    config = json.loads((Path(__file__).resolve().parents[2] / "benchmarks/ops/qla_ptx_workloads.json").read_text())
+    w = next(w for w in config["workloads"] if w["name"] == name)
+    monkeypatch.setattr(kernel, "sm_count", lambda device: 148)
+    for route in ("chunked", "chunked_plain", "chunked_cp"):
+        monkeypatch.setattr(kernel, route, lambda *args, selected=route, **kwargs: selected)
+    q = torch.empty(1, w["T"], w["Hq"], 128, device="meta")
+    v = torch.empty(1, w["T"], w["Hv"], 128, device="meta")
+    offsets = torch.tensor(w["cu"], dtype=torch.int32)
+    assert kernel.dispatch(q, q, v, None, None, 128**-0.5, None, offsets) == expected
