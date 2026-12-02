@@ -355,6 +355,91 @@ def test_normalize_zinit_grad(fn, B: int, T: int, split: int, H: int, D: int):
     assert_close('dv', full_dv, split_dv, 0.005)
 
 
+@pytest.mark.parametrize(
+    'fn',
+    [
+        pytest.param(chunk_linear_attn, id='chunk'),
+        pytest.param(fused_chunk_linear_attn, id='fused_chunk'),
+        pytest.param(fused_recurrent_linear_attn, id='fused_recurrent'),
+    ],
+)
+def test_normalize_fp16_grad_normalizer_overflow(fn):
+    # in float16, when running denominator exceeds 256, denom*denom overflows 65504 to inf.
+    # evaluating denominator products in float32 preserves exact gradient contributions.
+    # compute the float64 reference oracle on CPU for portability across hardware backends (e.g. Ascend).
+    shape = (1, 128, 1, 16)
+    qr = torch.ones(shape, dtype=torch.float64, device='cpu', requires_grad=True)
+    kr = torch.ones_like(qr, requires_grad=True)
+    vr = torch.ones_like(qr)
+    scores = torch.einsum("bthk,bshk->bhts", qr * 0.25, kr).tril()
+    ref = (scores @ vr.transpose(1, 2)) / (scores.sum(-1, keepdim=True) + 1e-10)
+    ref_dq, ref_dk = torch.autograd.grad(ref[:, :, -1].sum(), (qr, kr))
+
+    q = torch.ones(shape, dtype=torch.float16, device=device, requires_grad=True)
+    k = torch.ones_like(q, requires_grad=True)
+    v = torch.ones_like(q)
+    out, _ = fn(q, k, v, normalize=True)
+    dq, dk = torch.autograd.grad(out[:, -1].sum(), (q, k))
+
+    assert_close('dq', ref_dq.to(torch.float16).to(device), dq, 0.005)
+    assert_close('dk', ref_dk.to(torch.float16).to(device), dk, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('fn', 'dtype'),
+    [
+        pytest.param(chunk_linear_attn, torch.float16, id='chunk-fp16'),
+        pytest.param(fused_chunk_linear_attn, torch.float16, id='fused_chunk-fp16'),
+        pytest.param(fused_recurrent_linear_attn, torch.float16, id='fused_recurrent-fp16'),
+        pytest.param(chunk_linear_attn, torch.bfloat16, id='chunk-bf16'),
+        pytest.param(fused_chunk_linear_attn, torch.bfloat16, id='fused_chunk-bf16'),
+        pytest.param(fused_recurrent_linear_attn, torch.bfloat16, id='fused_recurrent-bf16'),
+    ],
+)
+def test_normalize_numerator_overflow(fn, dtype: torch.dtype):
+    """With normalize=True, the unnormalized numerator must stay in float32 before dividing by z_state."""
+    torch.manual_seed(42)
+    shape = (1, 128, 1, 16)
+    scale, split = 0.25, 64
+    # q, k in [4, 4.1] and v in [16, 17] push the numerator past fp16's max (65504) from t=63 onward;
+    # bf16 does not overflow here, so its cases verify pre-normalization mantissa precision instead
+    q = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
+    k = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
+    v = (16 + torch.rand(shape, device=device)).to(dtype).requires_grad_(True)
+    do = torch.randn_like(v)
+
+    ref_q, ref_k, ref_v = (x.float().detach().requires_grad_(True) for x in (q, k, v))
+    ref, ref_state = naive_recurrent_linear_attn(
+        ref_q, ref_k, ref_v, scale=scale, output_final_state=True, normalize=True,
+    )
+    ref_grads = torch.autograd.grad((ref * do.float()).sum(), (ref_q, ref_k, ref_v))
+
+    tri, tri_state = fn(q=q, k=k, v=v, scale=scale, output_final_state=True, normalize=True)
+    assert tri.dtype == dtype
+    assert torch.isfinite(tri).all(), 'o contains non-finite values'
+    tri_grads = torch.autograd.grad((tri * do).sum(), (q, k, v))
+
+    tri_a, state_a = fn(q=q[:, :split], k=k[:, :split], v=v[:, :split], scale=scale, output_final_state=True, normalize=True)
+    tri_b, state_b = fn(
+        q=q[:, split:], k=k[:, split:], v=v[:, split:],
+        scale=scale, initial_state=state_a, output_final_state=True, normalize=True,
+    )
+    tri_split = torch.cat([tri_a, tri_b], dim=1)
+    assert tri_split.dtype == dtype
+    split_grads = torch.autograd.grad((tri_split * do).sum(), (q, k, v))
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('o_split', ref, tri_split, 0.005)
+    assert_close('kv_state', ref_state[0], tri_state[0], 0.005)
+    assert_close('z_state', ref_state[1], tri_state[1], 0.005)
+    assert_close('kv_state_split', ref_state[0], state_b[0], 0.005)
+    assert_close('z_state_split', ref_state[1], state_b[1], 0.005)
+    for name, ref_grad, tri_grad, split_grad in zip(('dq', 'dk', 'dv'), ref_grads, tri_grads, split_grads):
+        assert torch.isfinite(tri_grad).all(), f'{name} contains non-finite values'
+        assert_close(name, ref_grad, tri_grad, 0.005)
+        assert_close(f'{name}_split', ref_grad, split_grad, 0.005)
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16], ids=['fp32', 'bf16', 'fp16'])
 @pytest.mark.parametrize('packed', [False, True], ids=['padded', 'packed'])
