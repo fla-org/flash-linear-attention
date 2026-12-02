@@ -64,7 +64,8 @@ def test_cache_layer_idx():
 
 
 @torch.no_grad()
-def test_cached_multi_token_attention_mask():
+@pytest.mark.parametrize('q_len', [1, 2], ids=['q1', 'q2'])
+def test_cached_attention_mask(q_len: int):
     torch.manual_seed(42)
     layer = CyclicFlowAttention(
         hidden_size=64, num_heads=1, head_dim=64, num_slots=32, use_short_conv=False, layer_idx=0,
@@ -74,10 +75,13 @@ def test_cached_multi_token_attention_mask():
     for cache in caches:
         layer(prefix, past_key_values=cache, use_cache=True)
 
-    x = torch.randn(2, 2, 64, device=device, dtype=torch.bfloat16)
-    attention_mask = torch.tensor([[0, 1], [1, 1]], device=device)
+    x = torch.randn(2, q_len, 64, device=device, dtype=torch.bfloat16)
+    attention_mask = torch.ones(2, q_len, dtype=torch.long, device=device)
+    attention_mask[0, 0] = 0
     actual = layer(x, attention_mask=attention_mask, past_key_values=caches[0], use_cache=True)[0]
     packed = torch.cat((x[0, 1:], x[1]), dim=0).unsqueeze(0)
-    cu_seqlens = torch.tensor([0, 1, 3], dtype=torch.int32, device=device)
+    cu_seqlens = torch.tensor([0, q_len - 1, 2 * q_len - 1], dtype=torch.int32, device=device)
     expected = layer(packed, past_key_values=caches[1], use_cache=True, cu_seqlens=cu_seqlens)[0]
     assert_close('o', expected.squeeze(0).float(), actual[attention_mask.bool()].float(), 1e-6)
+    for name, ref_s, act_s in zip(('k', 'v', 'lambda'), caches[1][0]['recurrent_state'], caches[0][0]['recurrent_state']):
+        assert_close(name, ref_s, act_s, 1e-6)
