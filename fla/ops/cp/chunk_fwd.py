@@ -12,10 +12,10 @@ import triton.language as tl
 from fla.ops.cp.chunk_merge import CP_DOT_PRECISION, _prune_cp_configs
 from fla.ops.cp.context import _check_cp_device
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs
+from fla.utils import IS_NVIDIA_BLACKWELL, TRITON_ABOVE_3_8_0, autotune_cache_kwargs
 
-# TODO: re-validate num_warps=4 on Blackwell once Triton 3.8 is released (#945).
-NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
+# Triton < 3.8 has a Blackwell tl.dot recurrence race in forward state scans (#945, triton#10590).
+NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0 else [2, 4]
 
 
 @triton.heuristics({
