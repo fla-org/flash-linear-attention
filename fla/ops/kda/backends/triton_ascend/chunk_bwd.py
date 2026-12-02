@@ -32,7 +32,7 @@ from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_f
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, mload, mstore, token_rows
 from fla.ops.utils.triton_ascend.packing import pack_head_first
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -1309,6 +1309,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
             G_T_CONTIG=g_t_contig,
             MASK_DMA=v_mask,
             **ascend_compile_kwargs(),
+            **ascend_disable_dynamiccv(),
         )
 
         k_part_kwargs = dict(
