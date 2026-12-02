@@ -30,6 +30,7 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    summary_exchange: str = 'all_gather',
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +102,7 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD, summary_exchange=summary_exchange)
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -187,4 +188,26 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ('lengths', 'state_v_first'),
+    [
+        pytest.param([4097, 8190, 4097], False, id='head-tail-reset'),
+        pytest.param([16384], True, id='v-first-long-chain'),
+        pytest.param([4096, 4096, 4096, 4096], False, id='all-disconnected'),
+    ],
+)
+def test_chunk_sparse_summary(run_distributed, lengths, state_v_first):
+    run_distributed(
+        worker=_run_chunk,
+        world_size=4,
+        H=4,
+        Hq=2,
+        D=128,
+        lengths=lengths,
+        dtype=torch.bfloat16,
+        state_v_first=state_v_first,
+        summary_exchange='alltoallv',
     )

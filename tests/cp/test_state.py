@@ -153,3 +153,133 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('layout', 'gate', 'H', 'HV', 'K', 'V', 'use_bg'),
+    [
+        pytest.param('dense', 'scalar', 2, 4, 128, 80, False, id='dense-gdn-gva2'),
+        pytest.param('dense', 'vector', 2, 2, 128, 128, False, id='dense-kda'),
+        pytest.param('packed', 'scalar', 1, 3, 64, 64, False, id='packed-gdn-empty-window'),
+        pytest.param('windows', 'vector', 2, 2, 128, 96, False, id='separate-kda-windows'),
+        pytest.param('windows', 'vector', 1, 1, 128, 64, True, id='separate-dplr-windows'),
+    ],
+)
+def test_chunk_bwd_multi_seqs(layout, gate, H, HV, K, V, use_bg):
+    """Independent summaries preserve the existing single-window program, including empty windows."""
+    torch.manual_seed(42)
+    BT = 64
+    if layout == 'dense':
+        B, T = 2, 129
+        windows = [(0, T), (T, 2 * T)]
+        cu_seqlens = None
+    else:
+        B, T = 1, 400
+        if layout == 'packed':
+            offsets = [37, 102, 102, 231]
+            windows = list(zip(offsets[:-1], offsets[1:]))
+            cu_seqlens = torch.tensor(offsets, device=device, dtype=torch.long)
+        else:
+            windows = [(37, 100), (173, 303), (331, 396)]
+            # a noncontiguous row stride must not change the start/end pairing
+            pairs = torch.zeros(len(windows), 4, device=device, dtype=torch.long)
+            pairs[:, :2] = torch.tensor(windows, device=device)
+            cu_seqlens = pairs[:, :2]
+    q, k = (torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16) * 0.05 for _ in range(2))
+    w = torch.randn(B, T, H if use_bg else HV, K, device=device, dtype=torch.bfloat16) * 0.05
+    do, dv = (torch.randn(B, T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(2))
+    bg = torch.randn_like(k) * 0.05 if use_bg else None
+    gates = torch.zeros(1, B * T, HV, K if gate == 'vector' else 1, device=device)
+    for bos, eos in windows:
+        for start in range(bos, eos, BT):
+            end = min(start + BT, eos)
+            gates[:, start:end] = (-0.05 * torch.rand_like(gates[:, start:end])).cumsum(1)
+    gates = gates.view(B, T, HV, -1)
+    g, gk = (gates[..., 0], None) if gate == 'scalar' else (None, gates)
+    scale = K ** -0.5
+    tensors = dict(q=q, k=k, w=w, do=do, dv=dv, g=g, gk=gk, bg=bg)
+    actual = torch.full((len(windows), HV, K, V + K), float('nan'), device=device)
+    expected = torch.full_like(actual, float('nan'))
+    with pytest.raises(ValueError, match='contiguous output'):
+        chunk_cp_bwd_dh(
+            **tensors,
+            dhm=actual.new_empty(len(windows), HV, V + K, K).transpose(-1, -2),
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+            multi_seqs=True,
+        )
+    chunk_cp_bwd_dh(
+        **tensors,
+        dhm=actual,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+        multi_seqs=True,
+    )
+    for i, (bos, eos) in enumerate(windows):
+        local = {name: value[i:i + 1] if value is not None else None for name, value in tensors.items()}
+        window = None if layout == 'dense' else torch.tensor([bos, eos], device=device, dtype=torch.long)
+        chunk_cp_bwd_dh(
+            **(local if layout == 'dense' else tensors),
+            dhm=expected[i],
+            scale=scale,
+            cu_seqlens=window,
+            chunk_size=BT,
+        )
+        if bos == eos:
+            assert (actual[i, ..., :V] == 0).all()
+            identity = torch.eye(K, device=device).expand(HV, K, K)
+            torch.testing.assert_close(actual[i, ..., V:], identity, rtol=0, atol=0)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    compact = actual.new_full((len(windows), HV, K, V), float('nan'))
+    full_layout = torch.full_like(actual, float('nan'))
+    for output in (compact, full_layout):
+        chunk_cp_bwd_dh(
+            **tensors,
+            dhm=output,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+            multi_seqs=True,
+            compute_m=False,
+        )
+        torch.testing.assert_close(output[..., :V], expected[..., :V], rtol=0, atol=0)
+    assert torch.isnan(full_layout[..., V:]).all()
+
+
+@pytest.mark.parametrize(
+    ('gate', 'bos'),
+    [
+        pytest.param('scalar', 0, id='dense-gdn'),
+        pytest.param('scalar', 37, id='packed-gdn'),
+        pytest.param('vector', 0, id='dense-kda'),
+        pytest.param('vector', 37, id='packed-kda'),
+    ],
+)
+def test_chunk_bwd_state_only(gate, bos):
+    """Skipping dM preserves dh_local and leaves unused output columns untouched."""
+    torch.manual_seed(42)
+    T, H, HV, K, V, BT = 129, 2, 4, 128, 128, 64
+    q, k = (torch.randn(1, bos + T, H, K, device=device, dtype=torch.bfloat16) * 0.05 for _ in range(2))
+    w = torch.randn(1, bos + T, HV, K, device=device, dtype=torch.bfloat16) * 0.05
+    do, dv = (torch.randn(1, bos + T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(2))
+    gates = torch.zeros(1, bos + T, HV, K if gate == 'vector' else 1, device=device)
+    for start in range(bos, bos + T, BT):
+        end = min(start + BT, bos + T)
+        gates[:, start:end] = (-0.05 * torch.rand_like(gates[:, start:end])).cumsum(1)
+    g, gk = (gates[..., 0], None) if gate == 'scalar' else (None, gates)
+    cu_seqlens = torch.tensor([bos, bos + T], device=device, dtype=torch.long) if bos else None
+    inputs = dict(q=q, k=k, w=w, do=do, dv=dv, g=g, gk=gk, scale=K ** -0.5, cu_seqlens=cu_seqlens, chunk_size=BT)
+    full = torch.full((HV, K, V + K), float('nan'), device=device)
+    packed = torch.full_like(full, float('nan'))
+    state = torch.full((HV, K, V), float('nan'), device=device)
+    chunk_cp_bwd_dh(**inputs, dhm=full)
+    chunk_cp_bwd_dh(**inputs, dhm=packed, compute_m=False)
+    chunk_cp_bwd_dh(**inputs, dhm=state, compute_m=False)
+    assert torch.isfinite(full).all() and torch.isfinite(state).all()
+    assert torch.isnan(packed[..., V:]).all()
+    torch.testing.assert_close(state, full[..., :V], rtol=0, atol=0)
+    torch.testing.assert_close(packed[..., :V], full[..., :V], rtol=0, atol=0)

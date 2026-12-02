@@ -29,7 +29,7 @@ NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
         for num_warps in NUM_WARPS
         for num_stages in ([4, 3, 2, 1] if check_shared_mem('ampere') else [1])
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS', 'COMPUTE_M'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
 )
@@ -57,16 +57,22 @@ def chunk_cp_bwd_kernel_dh(
     USE_GK: tl.constexpr,
     USE_BG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    MULTI_SEQS: tl.constexpr = False,
+    CU_SEQLENS_STRIDE: tl.constexpr = 1,
+    COMPUTE_M: tl.constexpr = True,
+    DHM_ROW_STRIDE: tl.constexpr = 0,
 ):
     """Summarize local backward propagation as dh_in = dM @ dh_out + dh_local.
 
-    Each value head writes [dh_local | dM] with shape [K, V+K].
+    Each value head writes [dh_local | dM] with shape [K, V+K], or only dh_local when COMPUTE_M is false.
     Both the zero-terminal-gradient response and its boundary-gradient transform scan chunks in reverse order.
     """
     i_c, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    i_n = 0
+    row_stride: tl.constexpr = V + K if DHM_ROW_STRIDE == 0 else DHM_ROW_STRIDE
+    i_n = tl.program_id(2).to(tl.int64) if MULTI_SEQS else 0
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE + 1).to(tl.int64)
         T = eos - bos
     else:
         T = T.to(tl.int64)
@@ -86,7 +92,7 @@ def chunk_cp_bwd_kernel_dh(
         g += (bos * HV + i_h).to(tl.int64)
     if USE_GK:
         gk += ((bos * HV + i_h) * K).to(tl.int64)
-    dhm += i_h * K * (V + K)
+    dhm += (i_n * HV + i_h) * K * row_stride
     stride_qk = H * K
     stride_w = H * K if USE_BG else HV * K
 
@@ -225,18 +231,18 @@ def chunk_cp_bwd_kernel_dh(
                 else:
                     b_dh4 += tl.dot(b_q, b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
 
-        p_dh1 = dhm + o_k1[:, None] * (V + K) + o_v[None, :]
+        p_dh1 = dhm + o_k1[:, None] * row_stride + o_v[None, :]
         tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
         if K > 64:
-            p_dh2 = dhm + o_k2[:, None] * (V + K) + o_v[None, :]
+            p_dh2 = dhm + o_k2[:, None] * row_stride + o_v[None, :]
             tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_k2[:, None] & m_v[None, :])
         if K > 128:
-            p_dh3 = dhm + o_k3[:, None] * (V + K) + o_v[None, :]
+            p_dh3 = dhm + o_k3[:, None] * row_stride + o_v[None, :]
             tl.store(p_dh3, b_dh3.to(p_dh3.dtype.element_ty), mask=m_k3[:, None] & m_v[None, :])
         if K > 192:
-            p_dh4 = dhm + o_k4[:, None] * (V + K) + o_v[None, :]
+            p_dh4 = dhm + o_k4[:, None] * row_stride + o_v[None, :]
             tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
-    elif K <= 64:
+    elif COMPUTE_M and K <= 64:
         # a narrow chunk transform fits in registers, and forming it keeps w.T @ k off the dM dependency chain
         i_k = i_c - tl.cdiv(V, BV)
 
@@ -282,7 +288,7 @@ def chunk_cp_bwd_kernel_dh(
 
         p_m = dhm + V + o_k[:, None] * (V + K) + o_kc[None, :]
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), mask=(o_k < K)[:, None] & (o_kc < K)[None, :])
-    else:
+    elif COMPUTE_M:
         i_k = i_c - tl.cdiv(V, BV)
         o_kc = tl.arange(0, BV) + i_k * BV
         m_kc = o_kc < K
@@ -396,15 +402,55 @@ def chunk_cp_bwd_dh(
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     chunk_size: int = 64,
+    multi_seqs: bool = False,
+    compute_m: bool = True,
 ) -> None:
-    """Write the backward affine summary of one local sequence into dhm."""
+    """Write backward affine summaries, optionally for independent sequence windows.
+
+    By default, summarize the first dense sample or cu_seqlens window into
+    [HV, K, V+K]. With multi_seqs=True, dense samples are independent; packed
+    inputs have B=1 and use cumulative offsets [N+1] or independent [N, 2]
+    start/end pairs. Output is contiguous [N, HV, K, V+K], with N=B for dense.
+    Offsets must satisfy 0 <= start <= end <= T in absolute token positions;
+    callers must align prepared chunk boundaries with each window. Empty
+    windows produce zero state and identity dM.
+
+    Set compute_m=False to write only dh_local. The output may keep the full
+    shape or use V columns instead of V+K. Unwritten dM columns remain unchanged
+    and must not be consumed. Both options can be combined.
+    """
     _check_cp_device(k.device)
-    _, T, H, K = q.shape
+    B, T, H, K = q.shape
     HV, V = do.shape[2:]
+    cu_seqlens_stride = 1
+    if multi_seqs:
+        if cu_seqlens is None:
+            N = B
+        else:
+            if B != 1:
+                raise ValueError("Packed multi-sequence summaries require a batch dimension of one.")
+            if cu_seqlens.ndim == 1 and cu_seqlens.is_contiguous():
+                N = len(cu_seqlens) - 1
+            elif cu_seqlens.ndim == 2 and cu_seqlens.shape[1] == 2 and cu_seqlens.stride(1) == 1:
+                N = len(cu_seqlens)
+                cu_seqlens_stride = cu_seqlens.stride(0)
+            else:
+                raise ValueError("Expected contiguous cumulative offsets or [N, 2] start/end pairs.")
+        if N < 1:
+            raise ValueError("Multi-sequence summaries require at least one window.")
+    if multi_seqs or not compute_m:
+        prefix = (N, HV, K) if multi_seqs else (HV, K)
+        output_shapes = (prefix + (V + K,),) if compute_m else (prefix + (V,), prefix + (V + K,))
+        if dhm.shape not in output_shapes:
+            raise ValueError(f"Summary output must have one of these shapes: {output_shapes}.")
+        if not dhm.is_contiguous():
+            raise ValueError("Summaries require a contiguous output buffer.")
     BK = triton.next_power_of_2(K)
     # each column block scans the sequence serially; 32-column blocks shorten the M chains and keep fp32 strips in registers
     BV = 32
-    grid = (triton.cdiv(V, BV) + triton.cdiv(K, BV), HV)
+    grid = (triton.cdiv(V, BV) + (triton.cdiv(K, BV) if compute_m else 0), HV)
+    if multi_seqs:
+        grid += (N,)
     chunk_cp_bwd_kernel_dh[grid](
         q=q,
         k=k if bg is None else bg,
@@ -425,4 +471,8 @@ def chunk_cp_bwd_dh(
         BV=BV,
         BK=BK,
         USE_BG=bg is not None,
+        MULTI_SEQS=multi_seqs,
+        CU_SEQLENS_STRIDE=cu_seqlens_stride,
+        COMPUTE_M=compute_m,
+        DHM_ROW_STRIDE=0 if compute_m else dhm.shape[-1],
     )

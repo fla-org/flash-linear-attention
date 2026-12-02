@@ -16,7 +16,7 @@ from fla.backends import dispatch
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_merge
-from fla.ops.cp.comm import all_gather_into_tensor
+from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
 from fla.ops.cp.context import _check_cp_device
 
 if TYPE_CHECKING:
@@ -41,6 +41,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
 ) -> torch.Tensor | None:
     if context is None or context.group is None:
         return initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
@@ -122,7 +124,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             cu_seqlens=cu_seqlens_last,
             chunk_size=chunk_size,
         )
-    ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
+    ag_hm, rank = exchange_cp_summaries(inp=hm, context=context, forward=True)
     # a zero-rank merge would only re-store the existing zeros
     if use_graph or not context.is_first_rank:
         chunk_cp_merge(
@@ -159,6 +161,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if context is None or context.group is None:
         return dht, initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
     assert dht is None, "When enable CP, the provided dht must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
@@ -240,7 +244,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             chunk_size=chunk_size,
         )
 
-    ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
+    ag_dhm, rank = exchange_cp_summaries(inp=dhm, context=context, forward=False)
 
     # a zero-rank merge would only re-store the existing zeros
     if use_graph or not context.is_last_rank:

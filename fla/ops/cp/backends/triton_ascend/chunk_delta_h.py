@@ -16,7 +16,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from fla.ops.cp.comm import all_gather_into_tensor
+from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
@@ -816,6 +816,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     """Forward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
@@ -952,7 +954,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
-    ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
+    ag_hm, rank = exchange_cp_summaries(inp=hm, context=context, forward=True)
     # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
     if use_graph or not context.is_first_rank:
         merge_fwd(
@@ -987,6 +989,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     """Backward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return dht, initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
     assert dht is None, "When enable CP, the provided dht must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
@@ -1104,7 +1108,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if use_graph or not context.is_first_rank:
         launch_bwd(dhm, cu_seqlens[:2])
 
-    ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
+    ag_dhm, rank = exchange_cp_summaries(inp=dhm, context=context, forward=False)
 
     # a zero num_ranks merge just re-stores the zeros dht already holds
     if use_graph or not context.is_last_rank:
