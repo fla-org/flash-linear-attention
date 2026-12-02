@@ -9,7 +9,7 @@
 # Heavily modified from fla/ops/gated_oja_rule/chunk.py.
 """Triton-Ascend Ascend NPU implementation of the Wall cached decode entry.
 
-Registered under the ``wall_attn`` operation for ``parallel_wall_attn_decode``;
+Registered under the ``wall_attn`` operation for ``parallel_wall_attn_decoding``;
 the public entry point stays in ``fla/ops/wall_attn/decode.py``. The kernel
 follows the default implementation's cached-decode contract, including the
 per-query causal and sliding-window bounds introduced upstream; the Ascend
@@ -165,7 +165,7 @@ def parallel_wall_attn_decode_kernel(
         tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
 
 
-def parallel_wall_attn_decode_npu(
+def parallel_wall_attn_decoding_npu(
     q: torch.Tensor,
     v: torch.Tensor,
     p_curr: torch.Tensor,
