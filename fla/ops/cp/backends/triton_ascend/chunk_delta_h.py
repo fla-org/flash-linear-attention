@@ -812,7 +812,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor | None:
     """Forward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return initial_state
@@ -912,16 +912,18 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
             raise NotImplementedError("use_graph is not supported with zigzag CP layout")
         fns = context.front_num_seqs
         hm = k.new_zeros(2, HV, K, V + K, dtype=torch.float32)
-        if state_v_first:
-            initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
-        else:
-            initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
         # each part exports the affine chain of its last segment, skipped when chain-last
         for part, (cu_win, is_last) in enumerate(zip(
                 (cu_seqlens[fns - 1: fns + 1], cu_seqlens[-2:]), context.is_last_by_part)):
             if not is_last:
                 launch_fwd(hm[part], cu_win)
         ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
+        if all(context.is_first_by_part):
+            return None
+        if state_v_first:
+            initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
+        else:
+            initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
         # chain order: front parts of ranks 0..W-1, then back parts of ranks W-1..0
         slots = torch.cat([ag_hm[:, 0], ag_hm[:, 1].flip(0)])
         world_size = dist.get_world_size(context.group)
@@ -937,10 +939,6 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
         return initial_state
 
     hm = k.new_zeros(HV, K, (V + K), dtype=torch.float32)
-    if state_v_first:
-        initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
-    else:
-        initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
     cu_last = cu_seqlens[-2:]
     if use_graph:
         assert context.pre_num_ranks_dev is not None, "use_graph with CP requires context.pre_num_ranks_dev"
@@ -953,15 +951,19 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
-    # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
-    if use_graph or not context.is_first_rank:
-        merge_fwd(
-            initial_state[0],
-            ag_hm,
-            context.pre_num_ranks_dev if use_graph else context.pre_num_ranks,
-            rank,
-            use_graph,
-        )
+    if not use_graph and context.is_first_rank:
+        return None
+    if state_v_first:
+        initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
+    else:
+        initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
+    merge_fwd(
+        initial_state[0],
+        ag_hm,
+        context.pre_num_ranks_dev if use_graph else context.pre_num_ranks,
+        rank,
+        use_graph,
+    )
     return initial_state
 
 

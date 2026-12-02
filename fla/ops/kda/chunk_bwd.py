@@ -590,8 +590,6 @@ def chunk_kda_bwd(
             use_graph=use_graph,
         )
         if cp_context is not None:
-            # Restore the full initial_state tensor from the compressed version.
-            # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
             initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
@@ -608,10 +606,6 @@ def chunk_kda_bwd(
         )
     else:
         w, u, qg, kg, v_new, h = kwargs["w"], kwargs["u"], kwargs["qg"], kwargs["kg"], kwargs["v_new"], kwargs["h"]
-        if cp_context is not None:
-            # Restore the full initial_state tensor from the compressed version.
-            # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
-            initial_state = expand_h0(initial_state, context=cp_context)
 
     # dAqk = do @ v.T
     # dv = A @ do

@@ -104,7 +104,7 @@ def chunk_gated_delta_rule_fwd(
     )
 
     if cp_context is not None:
-        initial_state = compress_h0(initial_state, context=cp_context)
+        initial_state = None if disable_recompute else compress_h0(initial_state, context=cp_context)
 
     o = chunk_fwd_o(
         q=q,
@@ -158,11 +158,8 @@ def chunk_gated_delta_rule_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-
-    if cp_context is not None:
-        initial_state = expand_h0(initial_state, context=cp_context)
-
-    if h is None:
+        if cp_context is not None:
+            initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,

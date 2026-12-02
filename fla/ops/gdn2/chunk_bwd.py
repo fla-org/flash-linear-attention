@@ -365,12 +365,6 @@ def chunk_gdn2_bwd(
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
-    if cp_context is not None:
-        # If CP was used, the initial_state is guaranteed to have been populated in the fwd
-        # Restore the full initial_state tensor from the compressed version.
-        # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
-        initial_state = expand_h0(initial_state, context=cp_context)
-
     if not disable_recompute:
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
@@ -395,6 +389,8 @@ def chunk_gdn2_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
+        if cp_context is not None:
+            initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w_wy,

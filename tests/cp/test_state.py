@@ -11,9 +11,12 @@ import pytest
 import torch
 import triton
 
+from fla.ops.cp import build_cp_context
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
+from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
+from tests.cp.utils import shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -153,3 +156,73 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+def _run_fwd_h_pre_process_boundary(rank: int, world_size: int, layout: str, lengths: list[int], state_v_first: bool):
+    torch.manual_seed(42)
+    T = sum(lengths)
+    H, HV, K, V = 2, 4, 64, 48
+    k_global = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05
+    w_global = torch.randn(1, T, HV, K, device=device, dtype=torch.bfloat16) * 0.05
+    u_global = torch.randn(1, T, HV, V, device=device, dtype=torch.bfloat16)
+    gk_global = -0.05 * torch.rand(1, T, HV, K, device=device, dtype=torch.float32)
+
+    cu_seqlens_global = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device=device, dtype=torch.long)
+    context = build_cp_context(cu_seqlens_global, group=torch.distributed.group.WORLD, layout=layout)
+
+    k_local = shard_tensor(k_global, rank=rank, world_size=world_size, layout=layout)
+    w_local = shard_tensor(w_global, rank=rank, world_size=world_size, layout=layout)
+    u_local = shard_tensor(u_global, rank=rank, world_size=world_size, layout=layout)
+    gk_local = shard_tensor(gk_global, rank=rank, world_size=world_size, layout=layout)
+
+    initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+        k=k_local,
+        w=w_local,
+        u=u_local,
+        gk=gk_local,
+        cu_seqlens=context.cu_seqlens,
+        context=context,
+        state_v_first=state_v_first,
+    )
+
+    if layout == 'contiguous':
+        expected_nonzero = set() if context.is_first_rank else {0}
+    else:
+        expected_nonzero = {
+            idx
+            for idx, is_first in zip((0, context.front_num_seqs), context.is_first_by_part)
+            if not is_first
+        }
+
+    if not expected_nonzero:
+        assert initial_state is None
+        return
+
+    num_local_seqs = len(context.cu_seqlens) - 1
+    expected_shape = (num_local_seqs, HV, V, K) if state_v_first else (num_local_seqs, HV, K, V)
+    assert initial_state is not None and initial_state.shape == expected_shape
+    assert initial_state.isfinite().all()
+    for seq_idx in range(num_local_seqs):
+        if seq_idx in expected_nonzero:
+            assert torch.count_nonzero(initial_state[seq_idx]).item() > 0
+        else:
+            assert torch.count_nonzero(initial_state[seq_idx]).item() == 0
+
+
+@pytest.mark.parametrize(
+    ('layout', 'lengths', 'state_v_first'),
+    [
+        pytest.param('contiguous', [128, 128], False, id='contiguous-chain-first-both-ranks'),
+        pytest.param('contiguous', [192, 64], True, id='contiguous-cut-v-first'),
+        pytest.param('zigzag', [64, 64, 64, 64], False, id='zigzag-chain-first-all-parts'),
+        pytest.param('zigzag', [40, 56, 64, 96], False, id='zigzag-cut-packed'),
+    ],
+)
+def test_fwd_h_pre_process_boundary_states(run_distributed, layout: str, lengths: list[int], state_v_first: bool):
+    run_distributed(
+        worker=_run_fwd_h_pre_process_boundary,
+        world_size=2,
+        layout=layout,
+        lengths=lengths,
+        state_v_first=state_v_first,
+    )
