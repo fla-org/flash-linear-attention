@@ -9,20 +9,38 @@ import inspect
 import math
 from datetime import timedelta
 from itertools import product
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from torch.distributed.tensor.parallel import parallelize_module
 
 from fla import backends
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
+from fla.modules.fused_linear_cross_entropy.ops import LinearLossParallel
 from fla.modules.fused_linear_cross_entropy.ops import logsumexp_fwd as fused_linear_logsumexp_fwd
 from fla.modules.l2warp import l2_warp
 from fla.ops.utils.logsumexp import logsumexp_fwd
 from fla.utils import IS_INTEL, IS_NPU, IS_NVIDIA, assert_close, device, device_torch_lib
+
+
+@pytest.fixture
+def full_bf16_matmul_accumulation():
+    if not IS_NVIDIA:
+        yield
+        return
+    # cuBLAS flags use dynamic attributes; restore through their setter.
+    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
 
 
 @pytest.mark.parametrize(
@@ -345,12 +363,9 @@ def test_fused_linear_cross_entropy(
     confident_target: bool,
     accumulate_grad_in_fp32: bool,
     dtype: torch.dtype,
-    monkeypatch,
+    full_bf16_matmul_accumulation,
 ):
     """Match linear CE loss and input/parameter gradients against the reference implementations."""
-    if IS_NVIDIA:
-        # reduced-precision GEMM accumulation depends on the row chunk size
-        monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_bf16_reduced_precision_reduction', False)
     torch.manual_seed(42)
     if confident_target:
         x = torch.zeros(B * T, D, device=device, dtype=dtype)
@@ -540,6 +555,98 @@ def test_fused_linear_cross_entropy_parallel_ascend_rejection(monkeypatch):
     monkeypatch.setattr(dist, 'get_world_size', lambda group: 2)
     with pytest.raises(NotImplementedError, match="Vocabulary-parallel"):
         fused_linear_cross_entropy_fwd_npu(x=None, target=None, weight=None, process_group=object())
+
+
+def _local_linear_cross_entropy(x, target, weight, bias, ignore_index, reduction, **kwargs):
+    # CPU implementation of the local fused-loss contract, including an ignored shard.
+    logits = F.linear(x, weight, bias)
+    loss = F.cross_entropy(logits, target, ignore_index=ignore_index, reduction='sum')
+    return loss / target.ne(ignore_index).sum().clamp_min(1) if reduction == 'mean' else loss
+
+
+def _run_linear_loss_parallel(rank, init_file, reduction, layout, with_bias, use_local_output, ignored, T, dtype):
+    torch.set_num_threads(1)
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2,
+                            timeout=timedelta(seconds=60))
+    try:
+        torch.manual_seed(42)
+        mesh = init_device_mesh('cpu', (2,))
+        x = torch.randn(2, T, 5, dtype=dtype, requires_grad=True)
+        weight = torch.randn(10, 5, dtype=dtype, requires_grad=True)
+        bias = torch.randn(10, dtype=dtype, requires_grad=True) if with_bias else None
+        target = torch.randint(10, (2, T))
+        target[:, :2] = -100
+        if ignored == 'rank':
+            target[:, :(T + 1) // 2] = -100
+        elif ignored == 'all':
+            target.fill_(-100)
+
+        ref_params = [weight] + ([bias] if with_bias else [])
+        ref_optimizer = torch.optim.SGD(ref_params, lr=0.1)
+        logits = F.linear(x, weight, bias).flatten(0, 1)
+        ref = F.cross_entropy(logits, target.flatten(), reduction='sum' if ignored == 'all' else reduction)
+        (ref * 2).backward()
+
+        # Even sequence shards also exercise the public plain-local-input path.
+        if T % 2 == 0:
+            local_x = x.detach().chunk(2, dim=1)[rank].contiguous().requires_grad_()
+        else:
+            local_x = distribute_tensor(x.detach(), mesh, [Shard(1)]).requires_grad_()
+        params = [p.detach().clone() for p in ref_params]
+        if layout != 'plain':
+            placement = Shard(0) if layout == 'sharded' else Replicate()
+            params = [distribute_tensor(p, mesh, [placement]) for p in params]
+        params = [p.requires_grad_() for p in params]
+        optimizer = torch.optim.SGD(params, lr=0.1)
+        module = parallelize_module(FusedLinearCrossEntropyLoss(reduction=reduction), mesh,
+                                    LinearLossParallel(use_local_output=use_local_output))
+        with patch('fla.modules.fused_linear_cross_entropy.ops.fused_linear_cross_entropy_loss',
+                   new=_local_linear_cross_entropy):
+            actual = module(local_x, target, params[0], params[1] if with_bias else None)
+            assert isinstance(actual, DTensor) is not use_local_output
+            if not use_local_output:
+                assert actual.placements == (Replicate(),)
+            (actual * 2).backward()
+
+        def full(tensor):
+            return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+        expected_dx = x.grad if isinstance(local_x, DTensor) else x.grad.chunk(2, dim=1)[rank]
+        for name, expected, result in zip(
+            ('loss', 'dx', 'dw', 'db'),
+            (ref, expected_dx, *(p.grad for p in ref_params)),
+            (actual, local_x.grad, *(p.grad for p in params)),
+        ):
+            result = full(result)
+            assert torch.isfinite(result).all(), name
+            assert_close(name, expected, result, ratio=1e-5)
+            if ignored == 'all':
+                assert torch.count_nonzero(result) == 0
+        ref_optimizer.step()
+        optimizer.step()
+        for expected, result in zip(ref_params, params):
+            assert_close('SGD update', expected, full(result), ratio=1e-5)
+        with pytest.raises(NotImplementedError, match='use_l2warp=True'):
+            parallelize_module(FusedLinearCrossEntropyLoss(use_l2warp=True), mesh, LinearLossParallel())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason='Requires Gloo')
+@pytest.mark.parametrize(
+    ('reduction', 'layout', 'with_bias', 'use_local_output', 'ignored', 'T', 'dtype'),
+    [
+        pytest.param('mean', 'plain', True, True, 'uneven', 8, torch.float64, id='uneven-plain-mean'),
+        pytest.param('mean', 'sharded', True, False, 'uneven', 7, torch.float32, id='uneven-sharded-mean'),
+        pytest.param('mean', 'replicated', False, True, 'rank', 8, torch.float64, id='ignored-rank-no-bias'),
+        pytest.param('mean', 'sharded', True, False, 'all', 7, torch.float64, id='all-ignored'),
+        pytest.param('sum', 'plain', True, False, 'uneven', 7, torch.float32, id='plain-sum'),
+    ],
+)
+def test_linear_loss_parallel(reduction, layout, with_bias, use_local_output, ignored, T, dtype, tmp_path):
+    mp.spawn(_run_linear_loss_parallel,
+             args=(str(tmp_path / 'init'), reduction, layout, with_bias, use_local_output, ignored, T, dtype),
+             nprocs=2, join=True)
 
 
 @pytest.mark.parametrize(
