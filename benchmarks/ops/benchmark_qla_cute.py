@@ -17,6 +17,7 @@ import statistics
 import subprocess
 import sys
 import traceback
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
@@ -88,6 +89,9 @@ def main():
         "compute_capability": [props.major, props.minor],
         "sm_count": props.multi_processor_count,
         "torch": torch.__version__,
+        "triton": version("triton"),
+        "cutlass_dsl": version("nvidia-cutlass-dsl"),
+        "cuda_bindings": version("cuda-bindings"),
         "protocol": "Cold L2 (512 MiB flush outside measured span), CUPTI full GPU activity span, one complete call per CUDA graph, five eager warmups and three dry-run graph replays per sample; median of seven paired rounds, alternating baseline/candidate order. Compilation, inputs, reference and CPU dispatch excluded.",
         "workloads": "171 checked-in configurations; seed=42+case index; normalized BF16 Q/K, normal V and initial state, FP32 logsigmoid gates divided by 16 with 25% zero-decay heads, sigmoid beta; single-sequence cases use the dense API, others packed int32 offsets.",
         "rows": [],
