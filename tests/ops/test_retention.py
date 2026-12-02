@@ -503,71 +503,54 @@ def test_triton_ascend_chunk_h_portable_tile_selection(monkeypatch, K, V, T, exp
     assert triton_ascend_chunk_h._chunk_h_tile_size(K=K, V=V, T=T) == expected
 
 
+@pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
 @pytest.mark.parametrize(
-    ('portable', 'expected_flags', 'expected_tiles'),
+    ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens'),
     [
-        (False, (False, False, False), (64, 64)),
-        (True, (False, True, True), (16, 16)),
+        pytest.param(64, 64, 64, 64, False, None, id='native'),
+        pytest.param(16, 64, 64, 16, True, None, id='manual-dot'),
+        pytest.param(256, 64, 128, 64, True, None, id='safe-dot'),
+        pytest.param(256, 64, 128, 64, True, [0, 128, 256], id='safe-dot-varlen'),
     ],
 )
-def test_triton_ascend_chunk_h_guarded_flags_and_launch(monkeypatch, portable, expected_flags, expected_tiles):
-    """Capture the state launch so the guarded path is checked on an A2-shaped test host."""
-    calls = []
+def test_chunk_dot_paths(monkeypatch, T, K, V, chunk_size, portable, cu_seqlens):
+    """Run the public chunk path with each guarded dot lowering enabled."""
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
     monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
-    monkeypatch.setattr(triton_ascend_chunk_h, 'get_device_arch', lambda: 'Ascend910_9382')
-    monkeypatch.setattr(
-        triton_ascend_chunk_h,
-        'ascend_compile_kwargs',
-        lambda **kwargs: {'sentinel': True} if portable else {},
-    )
-    monkeypatch.setattr(triton_ascend_chunk_h, 'launch_grid_chunked', lambda **kwargs: calls.append(kwargs))
-
-    k = torch.zeros(1, 16, 1, 16, dtype=torch.float16)
-    v = torch.zeros_like(k)
-    g_gamma = torch.zeros(1, dtype=torch.float32)
-    h, ht = triton_ascend_chunk_h.chunk_fwd_h_npu(k=k, v=v, g_gamma=g_gamma, chunk_size=16)
-
-    assert h.shape == (1, 1, 1, 16, 16)
-    assert ht is None
-    assert len(calls) == 1
-    call = calls[0]
-    assert call['compile_kwargs'] == (
-        {'sentinel': True, 'compile_mode': 'simd', 'disable_tightly_coupled_buffer_reuse': True}
-        if portable else {}
-    )
-    flags = tuple(call['kernel_kwargs'][name] for name in ('USE_NATIVE_DOT', 'USE_SAFE_DOT', 'MANUAL_DOT'))
-    assert flags == expected_flags
-    assert (call['kernel_kwargs']['BK'], call['kernel_kwargs']['BV']) == expected_tiles
-
-
-class _CapturedKernel:
-    def __init__(self):
-        self.calls = []
-
-    def __getitem__(self, grid):
-        def launch(**kwargs):
-            self.calls.append((grid, kwargs))
-
-        return launch
-
-
-@pytest.mark.parametrize('portable', [False, True], ids=['a2-default', 'guarded'])
-def test_triton_ascend_chunk_o_score_materialization_launch(monkeypatch, portable):
-    capture = _CapturedKernel()
     monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
-    monkeypatch.setattr(triton_ascend_chunk_o, 'chunk_bwd_kernel_dv_npu', capture)
 
-    q = torch.zeros(1, 16, 1, 16, dtype=torch.float16)
-    k = torch.zeros_like(q)
-    do = torch.zeros_like(q)
-    dh = torch.zeros(1, 1, 1, 16, 16, dtype=torch.float32)
-    g_gamma = torch.zeros(1, dtype=torch.float32)
-    dv = triton_ascend_chunk_o.chunk_bwd_dv_npu(q=q, k=k, do=do, dh=dh, g_gamma=g_gamma, chunk_size=16)
+    B, H = 1, 1
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(B, T, H, V, dtype=torch.float16, device=device)
+    h0 = torch.randn(N, H, K, V, dtype=torch.float16, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
 
-    assert dv.shape == do.shape
-    assert len(capture.calls) == 1
-    grid, kwargs = capture.calls[0]
-    assert grid == (1, 1)
-    assert kwargs['MATERIALIZE_SCORE'] is portable
-    assert kwargs['SCORE_STRIDE'] == (1 if portable else 0)
-    assert (kwargs['score_sink'] is not kwargs['dv']) is portable
+    def run(fn, **kwargs):
+        q_, k_, v_, h0_ = (x.detach().clone().requires_grad_() for x in (q, k, v, h0))
+        o, ht = fn(
+            q=q_,
+            k=k_,
+            v=v_,
+            initial_state=h0_,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            **kwargs,
+        )
+        ((o * do).sum() + (ht * dht).sum()).backward()
+        return o, ht, q_.grad, k_.grad, v_.grad, h0_.grad
+
+    ref_o, ref_ht, ref_dq, ref_dk, ref_dv, ref_dh0 = run(fused_recurrent_retention)
+    tri_o, tri_ht, tri_dq, tri_dk, tri_dv, tri_dh0 = run(chunk_retention, chunk_size=chunk_size)
+
+    assert_close('o', ref_o, tri_o, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
