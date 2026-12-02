@@ -17,15 +17,19 @@ from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'chunk_size'),
+    ('B', 'T', 'H', 'chunk_size', 'dot_precision', 'method'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-chunk_size{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-chunk_size{}-dot_precision{}-method{}".format(*test))
         for test in [
-            (1, 63, 1, 16),
-            (2, 500, 4, 32),
-            (2, 1000, 5, 64),
-            (3, 1024, 6, 64),
-            (4, 2048, 8, 64),
+            (1, 63, 1, 16, None, None),
+            (2, 500, 4, 32, None, None),
+            (2, 1000, 5, 64, None, None),
+            (4, 2048, 8, 64, None, None),
+            (1, 63, 2, 16, 'ieee', 'recursive_doubling'),
+            (2, 500, 4, 32, 'tf32x3', None),
+            (2, 1000, 4, 64, 'tf32x3', None),
+            (2, 1000, 4, 64, 'bf16x3', None),
+            (2, 500, 4, 64, 'tf32', None),
         ]
     ],
 )
@@ -33,10 +37,17 @@ from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
     device_platform == 'intel',
     reason='Intel Pytorch Failure',
 )
-def test_solve_tril(B, T, H, chunk_size):
+def test_solve_tril(
+    B: int,
+    T: int,
+    H: int,
+    chunk_size: int,
+    dot_precision: str | None,
+    method: str | None,
+):
+    torch.manual_seed(42)
     # do not randomly initialize A otherwise the inverse is not stable
     k = F.normalize(torch.randn((B, H, T, 64), dtype=torch.float32, device=device), dim=-1)
-    # Pad the second-to-last dimension (T) to be a multiple of chunk_size
     padding_size = (chunk_size - T % chunk_size) % chunk_size
     k_padded = F.pad(k, (0, 0, 0, padding_size, 0, 0, 0, 0))
     k_padded = k_padded.reshape(B, H, -1, chunk_size, 64)
@@ -45,21 +56,27 @@ def test_solve_tril(B, T, H, chunk_size):
     ref = torch.inverse(A + torch.eye(A.shape[-1], device=A.device)[None, None, None, ...])
     ref = ref.reshape(B, H, -1, chunk_size)[:, :, :T, :]
 
-    tri = solve_tril(A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2)).transpose(1, 2)
+    tri = solve_tril(
+        A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2),
+        dot_precision=dot_precision,
+        method=method,
+    ).transpose(1, 2)
 
-    assert_close('solve_tril', ref, tri, 0.0001)
+    tol = 0.002 if dot_precision == 'tf32' else 0.0001
+    assert_close('solve_tril', ref, tri, tol)
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'chunk_size', 'cu_seqlens'),
+    ('H', 'D', 'chunk_size', 'cu_seqlens', 'dot_precision', 'method'),
     [
-        pytest.param(*test, id="H{}-D{}-chunk_size{}-cu_seqlens{}".format(*test))
+        pytest.param(*test, id="H{}-D{}-chunk_size{}-cu_seqlens{}-dot_precision{}-method{}".format(*test))
         for test in [
-            (4, 64, 16, [0, 15]),
-            (4, 64, 32, [0, 256, 500, 1000]),
-            (4, 100, 64, [0, 15, 100, 300, 1200, 2000]),
-            (4, 64, 16, [0, 1, 100, 300, 1200, 2048]),
-            (4, 128, 32, [0, 200, 512, 1200, 2048]),
+            (4, 64, 16, [0, 15], None, None),
+            (4, 64, 32, [0, 256, 500, 1000], None, None),
+            (4, 100, 64, [0, 15, 100, 300, 1200, 2000], None, None),
+            (4, 64, 16, [0, 1, 100, 300, 1200, 2048], 'ieee', 'recursive_doubling'),
+            (4, 128, 32, [0, 200, 512, 1200, 2048], 'bf16x3', None),
+            (4, 100, 64, [0, 15, 100, 300, 1200, 2000], 'tf32x3', None),
         ]
     ],
 )
@@ -77,7 +94,10 @@ def test_solve_tril_varlen(
     D: int,
     chunk_size: int,
     cu_seqlens: list[int],
+    dot_precision: str | None,
+    method: str | None,
 ):
+    torch.manual_seed(42)
     T = cu_seqlens[-1]
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
     # Construct the input. otherwise inverse's condition number might be too large to measure the error
@@ -94,8 +114,54 @@ def test_solve_tril_varlen(
                 torch.eye(actual_size, device=A.device, dtype=A.dtype)[None, None, ...],
             ).transpose(1, 2)
 
-    tri = solve_tril(A, cu_seqlens=cu_seqlens)
+    tri = solve_tril(A, cu_seqlens=cu_seqlens, dot_precision=dot_precision, method=method)
     assert_close('solve_tril_varlen', ref, tri, 0.0001)
+
+
+@pytest.mark.parametrize(
+    ('case', 'dot_precision', 'method'),
+    [
+        pytest.param(*test, id="{}-dot_precision{}-method{}".format(*test))
+        for test in [
+            ('rank1_beta2', 'tf32x3', 'recursive_doubling'),
+            ('lowrank_beta2', 'ieee', 'recursive_doubling'),
+            ('bidiag', 'bf16x3', 'recursive_doubling'),
+        ]
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Pytorch Failure',
+)
+def test_solve_tril_ill_conditioned(
+    case: str,
+    dot_precision: str,
+    method: str,
+):
+    torch.manual_seed(42)
+    B, T, H, chunk_size = 2, 150, 4, 64
+    padding_size = (chunk_size - T % chunk_size) % chunk_size
+    NT = (T + padding_size) // chunk_size
+
+    if case == 'rank1_beta2':
+        A = torch.full((B, H, NT, chunk_size, chunk_size), 2.0, dtype=torch.float32, device=device).tril(-1)
+    elif case == 'lowrank_beta2':
+        k = F.normalize(torch.randn((B, H, T, 4), dtype=torch.float32, device=device), dim=-1)
+        k_padded = F.pad(k, (0, 0, 0, padding_size)).reshape(B, H, NT, chunk_size, 4)
+        A = (2.0 * (k_padded @ k_padded.transpose(-1, -2))).tril(-1)
+    elif case == 'bidiag':
+        idx = torch.arange(chunk_size, device=device)
+        A = torch.zeros((B, H, NT, chunk_size, chunk_size), dtype=torch.float32, device=device)
+        A[..., idx[1:], idx[:-1]] = 1.15
+
+    eye = torch.eye(chunk_size, dtype=torch.float64, device=device)
+    ref = torch.inverse(A.double() + eye).float().reshape(B, H, -1, chunk_size)[:, :, :T, :]
+    tri = solve_tril(
+        A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2),
+        dot_precision=dot_precision,
+        method=method,
+    ).transpose(1, 2)
+    assert_close(f'solve_tril_{case}', ref, tri, 0.0001)
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
