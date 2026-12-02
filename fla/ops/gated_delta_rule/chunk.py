@@ -31,7 +31,7 @@ from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
 def chunk_gated_delta_rule_fwd(
@@ -303,6 +303,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             if use_graph:
                 if max_num_seqs is None:
                     max_num_seqs = cu_seqlens.shape[0] - 1
+                assert cu_seqlens.shape[0] - 1 == max_num_seqs, (
+                    f"cu_seqlens must be padded with zero-length tail sequences to "
+                    f"max_num_seqs + 1 entries, got {cu_seqlens.shape[0] - 1} sequences "
+                    f"with max_num_seqs={max_num_seqs}"
+                )
                 nt_max = (q.shape[1] + chunk_size - 1) // chunk_size + max_num_seqs - 1
                 chunk_indices, chunk_offsets = prepare_chunk_indices_static(
                     cu_seqlens=cu_seqlens,
@@ -369,6 +374,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.cp_context = cp_context
         ctx.state_v_first = state_v_first
         ctx.use_gate_in_kernel = use_gate_in_kernel
+        ctx.use_graph = use_graph
         return o.to(q.dtype), final_state
 
     @staticmethod
@@ -379,6 +385,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         do: torch.Tensor,
         dht: torch.Tensor,
     ):
+        if ctx.use_graph:
+            raise NotImplementedError("GDN graph mode supports the forward pass only.")
         (
             q,
             q_rstd,
@@ -528,10 +536,10 @@ def chunk_gated_delta_rule(
             which is beneficial for training small models at the cost of increased memory usage.
             Only the Triton path recomputes; fused backends such as FlashQLA ignore it. Default: `False`.
         use_graph (bool, Optional):
-            Whether to build a fixed-shape varlen chunk list on-device for CUDA/HIP graph capture.
+            Whether to build a fixed-shape varlen chunk list on-device for graph capture.
             Pad `cu_seqlens` with zero-length tail sequences to `max_num_seqs + 1` entries, shape `initial_state`
             as `[max_num_seqs, ...]`, and warm up eagerly before capture; output rows past `cu_seqlens[-1]` are undefined.
-            Runs the Triton forward path only on CUDA/HIP, without `cp_context` or `chunk_indices`. Default: `False`.
+            Supports the Triton forward path only, without Ascend, `cp_context`, or `chunk_indices`. Default: `False`.
         max_num_seqs (int, Optional):
             Static upper bound of the sequence count used together with `use_graph`.
             Uses `cu_seqlens.shape[0] - 1` when omitted. Default: `None`.
@@ -619,17 +627,10 @@ def chunk_gated_delta_rule(
     if chunk_size not in (16, 32, 64):
         raise ValueError(f"`chunk_size` must be 16, 32, or 64 for Gated Delta Rule, got {chunk_size}.")
 
-    if use_graph:
-        if q.device.type != 'cuda' or cp_context is not None or chunk_indices is not None:
-            raise NotImplementedError(
-                "GDN graph mode requires CUDA/HIP without context parallelism or precomputed chunk_indices.",
-            )
-        inputs = (q, k, v, g, beta, initial_state, kwargs.get('A_log'), kwargs.get('dt_bias'))
-        if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in inputs):
-            raise NotImplementedError("GDN graph mode supports the forward pass only.")
-        expected_seqs = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
-        if expected_seqs < 1 or (max_num_seqs is not None and expected_seqs != max_num_seqs):
-            raise ValueError(f"Expected `max_num_seqs` ({max_num_seqs}) to match sequence count ({expected_seqs}) >= 1.")
+    if use_graph and (IS_NPU or cp_context is not None or chunk_indices is not None):
+        raise NotImplementedError(
+            "GDN graph mode is not supported on Ascend, with context parallelism, or with precomputed chunk_indices.",
+        )
 
     if cp_context is not None:
         assert initial_state is None, "Initial state is not supported for CP"

@@ -170,16 +170,12 @@ def chunk_scaled_dot_kkt_fwd_npu(
             The dtype of the output tensor. Default: `torch.float32`.
         chunk_indices (torch.LongTensor, Optional):
             The chunk indices of the input tensor. Default: `None`.
-        use_graph (bool, Optional):
-            Whether `chunk_indices` is a fixed-shape table whose sentinel rows the kernel skips. Default: `False`.
 
     Returns:
         A (torch.Tensor):
             beta * K * K^T of shape `[B, T, HV, BT]` where `BT` is the chunk size.
             For GVA, H < HV and HV % H == 0. For standard attention, H == HV.
     """
-    if use_graph:
-        raise NotImplementedError("Graph mode is not supported on Ascend.")
     B, T, H, K, HV = *k.shape, beta.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:

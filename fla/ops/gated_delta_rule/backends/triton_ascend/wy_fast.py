@@ -891,8 +891,6 @@ def recompute_w_u_fwd_npu(
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if use_graph:
-        raise NotImplementedError("GDN graph mode is not supported on Ascend.")
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]
     BT = A.shape[-1]
