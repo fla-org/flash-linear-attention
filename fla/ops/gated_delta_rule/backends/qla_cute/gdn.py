@@ -86,7 +86,15 @@ def run(
     mqk = torch.empty(nslot * HV * per, dtype=torch.bfloat16, device=dev)
     fac = torch.empty(nslot * HV * 192, dtype=torch.float32, device=dev)
     out = torch.empty((B, T, HV, DV), dtype=torch.bfloat16, device=dev)
-    final = torch.empty((N, HV, DK, DV), dtype=torch.float32, device=dev)
+    if lc > 0:
+        # empty packed sequences have no active context CTA to write their final state
+        final = (
+            initial_state.clone()
+            if initial_state is not None
+            else torch.zeros((N, HV, DK, DV), dtype=torch.float32, device=dev)
+        )
+    else:
+        final = torch.empty((N, HV, DK, DV), dtype=torch.float32, device=dev)
     cu = cu_seqlens if cu_seqlens is not None else _dummy(dev, torch.int32)
     if cu.dtype != torch.int32:
         raise TypeError("cu_seqlens must be int32")

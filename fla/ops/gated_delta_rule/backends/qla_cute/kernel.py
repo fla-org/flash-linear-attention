@@ -14,6 +14,8 @@ context parallelism (pass 1 / combine / pass 2); the context budget keeps the
 active pass-1 CTAs within one wave of the GPU.
 """
 
+import torch
+
 from fla.ops.gated_delta_rule.backends.qla_cute.gdn import run as _run
 
 C = 64
@@ -102,7 +104,35 @@ def tc_context_length(t, n, hv, hq):
     return lc
 
 
+def _validate(q, k, v, g, beta, initial_state, cu_seqlens):
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[1] < 1 or q.shape[2] < 1 or q.shape[-1] != 128 or k.shape != q.shape:
+        raise ValueError("q and k must have matching [1, T, Hq, 128] shapes")
+    if v.ndim != 4 or v.shape[2] < 1 or v.shape[:2] != q.shape[:2] or v.shape[-1] != 128 or v.shape[2] % q.shape[2]:
+        raise ValueError("v must have shape [1, T, Hv, 128] with Hv divisible by Hq")
+    if g.shape != v.shape[:3] or beta.shape != v.shape[:3]:
+        raise ValueError("g and beta must have shape [1, T, Hv]")
+    tensors = [(q, torch.bfloat16), (k, torch.bfloat16), (v, torch.bfloat16), (g, torch.float32), (beta, torch.float32)]
+    if cu_seqlens is not None:
+        if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+            raise ValueError("cu_seqlens must be a one-dimensional packed partition")
+        tensors.append((cu_seqlens, torch.int32))
+    if initial_state is not None:
+        n = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
+        if initial_state.shape != (n, v.shape[2], 128, 128):
+            raise ValueError("initial_state must have shape [N, Hv, 128, 128]")
+        tensors.append((initial_state, torch.float32))
+    for tensor, dtype in tensors:
+        if tensor.dtype != dtype:
+            raise TypeError(f"Expected {dtype}, got {tensor.dtype}")
+        if not tensor.is_cuda or tensor.device != q.device or not tensor.is_contiguous() or tensor.data_ptr() % 16:
+            raise ValueError("Inputs must be contiguous, 16-byte aligned and on one CUDA device")
+    props = torch.cuda.get_device_properties(q.device)
+    if (props.major, props.minor, props.multi_processor_count) != (10, 3, 148):
+        raise ValueError("This runner requires a B300 SM103 GPU with 148 SMs")
+
+
 def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
+    _validate(q, k, v, g, beta, initial_state, cu_seqlens)
     B, T, HQ, _ = q.shape
     HV = v.shape[-2]
     N = B if cu_seqlens is None else cu_seqlens.numel() - 1
