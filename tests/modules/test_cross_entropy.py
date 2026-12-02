@@ -655,24 +655,27 @@ def test_cross_entropy_loss_parallel(backend: str, tmp_path, monkeypatch):
     mp.spawn(fn=run_parallel_cross_entropy_worker, args=(2, str(tmp_path / 'init'), backend), nprocs=2, join=True)
 
 
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16])
-def test_fused_linear_cross_entropy_retain_graph_repeated_backward(dtype: torch.dtype):
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(('V', 'has_bias'), [(128, True), (131, False)])
+def test_fused_linear_cross_entropy_retain_graph_repeated_backward(dtype: torch.dtype, V: int, has_bias: bool):
     """Repeated backward passes with retain_graph=True must not mutate saved gradients in-place."""
     torch.manual_seed(42)
-    B, T, H, V = 2, 8, 64, 128
+    B, T, H = 2, 8, 64
     x = torch.randn(B, T, H, device=device, dtype=dtype, requires_grad=True)
     w = torch.randn(V, H, device=device, dtype=dtype, requires_grad=True)
-    b = torch.randn(V, device=device, dtype=dtype, requires_grad=True)
+    b = torch.randn(V, device=device, dtype=dtype, requires_grad=True) if has_bias else None
     y = torch.randint(0, V, (B, T), device=device)
 
-    ref = F.cross_entropy(F.linear(x.float(), w.float(), b.float()).flatten(0, 1), y.flatten())
+    ref_b = b.float() if b is not None else None
+    ref = F.cross_entropy(F.linear(x.float(), w.float(), ref_b).flatten(0, 1), y.flatten())
     tri = FusedLinearCrossEntropyLoss()(x, y, w, b)
+    inputs = (x, w, b) if b is not None else (x, w)
+    tol = 5e-2 if dtype == torch.bfloat16 else 2e-2
 
-    for scale in (0.0, 2.5, -1.25):
+    for scale in (1.0, 0.0, 2.5, -1.25):
         do_tri = torch.full_like(tri, scale)
         do_ref = torch.full_like(ref, scale)
-        ref_dx, ref_dw, ref_db = torch.autograd.grad(ref, (x, w, b), grad_outputs=do_ref, retain_graph=True)
-        tri_dx, tri_dw, tri_db = torch.autograd.grad(tri, (x, w, b), grad_outputs=do_tri, retain_graph=True)
-        assert_close('dx', ref_dx, tri_dx, 2e-2)
-        assert_close('dw', ref_dw, tri_dw, 2e-2)
-        assert_close('db', ref_db, tri_db, 2e-2)
+        ref_grads = torch.autograd.grad(ref, inputs, grad_outputs=do_ref, retain_graph=True)
+        tri_grads = torch.autograd.grad(tri, inputs, grad_outputs=do_tri, retain_graph=True)
+        for name, rg, tg in zip(('dx', 'dw', 'db'), ref_grads, tri_grads, strict=False):
+            assert_close(name, rg, tg, tol)
