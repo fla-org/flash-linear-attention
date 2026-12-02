@@ -85,8 +85,8 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
         dh=dh,
         dv=dv,
         scale=scale,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
     )

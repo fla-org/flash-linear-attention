@@ -18,6 +18,8 @@ from fla.utils import assert_close, device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
+            (1, 65, 2, 16, torch.float16),
+            (1, 65, 2, 257, torch.float16),
             (1, 63, 1, 60, torch.float16),
             (3, 111, 2, 64, torch.float16),
             (3, 1024, 4, 100, torch.float16),
@@ -80,3 +82,29 @@ def test_based_fp16_normalization_overflow():
             assert torch.isfinite(q.grad).all(), f"{fn.__name__} {dtype} q.grad non-finite"
             assert torch.isfinite(k.grad).all(), f"{fn.__name__} {dtype} k.grad non-finite"
             assert torch.isfinite(v.grad).all(), f"{fn.__name__} {dtype} v.grad non-finite"
+
+
+@pytest.mark.parametrize("fn", [parallel_based, fused_chunk_based])
+@pytest.mark.parametrize("use_norm", [True, False])
+def test_based_backward_last_row(fn, use_norm):
+    shape = (1, 128, 2, 16)
+    magnitude = 3.0 if use_norm else 0.125
+    q = torch.full(shape, magnitude, dtype=torch.float16, device=device, requires_grad=True)
+    pattern = torch.arange(128, device=device).remainder(4) * 0.5
+    # Keep the logits equal while giving the last query a nonzero gradient.
+    shift = ((pattern >= 1).to(q.dtype) - 0.5).view(1, 128, 1) * magnitude
+    k = torch.full_like(q, magnitude)
+    k[..., 0] += shift
+    k[..., 1] -= shift
+    k.requires_grad_()
+    v = pattern.to(q.dtype).view(1, 128, 1, 1).expand(shape).contiguous().requires_grad_()
+    inputs = (q, k, v)
+    ref = naive_parallel_based(*(x.float().transpose(1, 2) for x in inputs), use_norm=use_norm).transpose(1, 2)
+    out = fn(*inputs, use_norm=use_norm)
+    if use_norm:
+        torch.testing.assert_close(out[:, -1], torch.full_like(out[:, -1], 0.75))
+    assert_close("o", ref, out, 0.005)
+    ref_grads = torch.autograd.grad(ref[:, -1].sum(), inputs)
+    grads = torch.autograd.grad(out[:, -1].sum(), inputs)
+    for name, reference, actual in zip(("dq", "dk", "dv"), ref_grads, grads, strict=True):
+        assert_close(name, reference, actual, 0.005)

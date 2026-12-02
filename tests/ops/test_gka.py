@@ -727,3 +727,96 @@ def test_chunk_solve_bwd_fp32_dq_x_reduction(dtype: torch.dtype, scale: float):
 
     assert torch.isfinite(dg).all(), 'dg contains non-finite values'
     assert_close('dg', dg_ref, dg, 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('T', 'gates', 'cu_seqlens', 'use_initial_state'),
+    [
+        pytest.param(64, 'none', None, False, id='dense-none'),
+        pytest.param(65, 'tied', None, True, id='dense-tied-h0'),
+        pytest.param(64, 'tied', [0, 17, 64], False, id='varlen-tied'),
+    ],
+)
+def test_chunk_fp16_small_keys(T: int, gates: str, cu_seqlens: list[int] | None, use_initial_state: bool):
+    """Squared Gram entries below fp16's min subnormal (2^-24) must keep `fro` nonzero in fp32."""
+    from fla.ops.gka.chunk_solve_fwd import chunk_gka_solve_fwd
+
+    torch.manual_seed(42)
+    B, H, K, V = 1, 2, 64, 64
+    dtype = torch.float16
+    q = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    v = torch.zeros(B, T, H, V, dtype=dtype, device=device)
+    q[..., 0] = 1.
+    k[..., 0] = v[..., 0] = 2. ** -7
+    g = torch.full((B, T, H), -0.01, dtype=torch.float32, device=device) if gates == 'tied' else None
+    gk = g if gates == 'tied' else None
+    initial_state = None
+    if use_initial_state:
+        h_kk0 = torch.zeros(B, H, K, K, dtype=torch.float32, device=device)
+        h_kv0 = torch.zeros(B, H, K, V, dtype=torch.float32, device=device)
+        h_kk0[..., 0, 0] = 2. ** -14
+        h_kv0[..., 0, 0] = 2. ** -14
+        initial_state = (h_kk0, h_kv0)
+    bounds = cu_seqlens or [0, T]
+    cu = torch.tensor(bounds, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    inputs = (q, k, v, g, gk, None, initial_state)
+    do = torch.randn(B, T, H, V, device=device)
+    dht = _random_dht(len(bounds) - 1, H, K, V)
+
+    if gates == 'none':
+        h = torch.zeros(B, 1, H, K, K, dtype=dtype, device=device)
+        x, fro = chunk_gka_solve_fwd(q=q, k=k, h=h)
+        fro_ref = (torch.arange(1, T + 1, device=device, dtype=torch.float32) * 2. ** -14)[None, :, None].expand(B, T, H)
+        assert torch.isfinite(fro).all(), 'fro contains non-finite values'
+        assert torch.isfinite(x).all(), 'x contains non-finite values'
+        assert_close('fro', fro_ref, fro, 1e-4)
+
+    tri_o, (tri_hkk, tri_hkv), tri = _grads(chunk_gka, *inputs, do, dht, cu_seqlens=cu)
+
+    refs_o, refs_hkk, refs_hkv = [], [], []
+    q_ref, k_ref, v_ref, g_ref, gk_ref, _, h0_ref = _leaves(*inputs)
+    loss = 0
+    for i in range(len(bounds) - 1):
+        bos, eos = bounds[i], bounds[i + 1]
+        h0_seq = tuple(s[i:i + 1] for s in initial_state) if initial_state is not None else None
+        h0_ref_seq = tuple(s[i:i + 1] for s in h0_ref) if h0_ref is not None else None
+        with torch.no_grad():
+            ref_o, (ref_hkk, ref_hkv) = naive_recurrent_gka_chebyshev(
+                q=q[:, bos:eos],
+                k=k[:, bos:eos],
+                v=v[:, bos:eos],
+                g=g[:, bos:eos] if g is not None else None,
+                gk=gk[:, bos:eos] if gk is not None else None,
+                initial_state=h0_seq,
+                output_final_state=True,
+            )
+        refs_o.append(ref_o)
+        refs_hkk.append(ref_hkk)
+        refs_hkv.append(ref_hkv)
+
+        o, (h_kk, h_kv) = naive_recurrent_gka(
+            q=q_ref[:, bos:eos],
+            k=k_ref[:, bos:eos],
+            v=v_ref[:, bos:eos],
+            g=g_ref[:, bos:eos] if g_ref is not None else None,
+            gk=gk_ref[:, bos:eos] if gk_ref is not None else None,
+            initial_state=h0_ref_seq,
+            output_final_state=True,
+        )
+        loss = loss + (o.float() * do[:, bos:eos]).sum() + (h_kk * dht[0][i]).sum() + (h_kv * dht[1][i]).sum()
+    loss.backward()
+    ref = {'dq': q_ref.grad, 'dk': k_ref.grad, 'dv': v_ref.grad}
+    if g_ref is not None:
+        ref['dg'] = g_ref.grad
+    if h0_ref is not None:
+        ref['dh0_kk'], ref['dh0_kv'] = (s.grad for s in h0_ref)
+
+    assert torch.isfinite(tri_o).all(), 'chunk_gka output contains non-finite values'
+    assert_close('o', torch.cat(refs_o, 1).float(), tri_o.float(), tol(0.01, dtype))
+    assert_close('h_kk_final', torch.cat(refs_hkk, 0), tri_hkk, tol(0.005, dtype))
+    assert_close('h_kv_final', torch.cat(refs_hkv, 0), tri_hkv, tol(0.005, dtype))
+    assert ref.keys() == tri.keys()
+    for name in ref:
+        assert torch.isfinite(tri[name]).all(), f'{name} contains non-finite values'
+        assert_close(name, ref[name].float(), tri[name].float(), tol(0.02 if name in ('dg', 'dgk', 'dh0_kk') else 0.01, dtype))

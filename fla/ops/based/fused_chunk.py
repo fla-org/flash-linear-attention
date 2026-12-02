@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -335,8 +336,8 @@ class FusedChunkBasedFunction(torch.autograd.Function):
             T=T, B=B, H=H, K=K, V=V, BT=BT, BK=BK, BV=BV,
             num_warps=num_warps,
         )
-        o = o.sum(0)
-        z = z.sum(0)
+        o = sum_splits(o)
+        z = sum_splits(z)
         ctx.save_for_backward(q, k, v)
         ctx.scale = scale
         return o, z
@@ -368,9 +369,9 @@ class FusedChunkBasedFunction(torch.autograd.Function):
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        dq = dq.sum(0)
-        dk = dk.sum(0)
-        dv = dv.sum(0)
+        dq = sum_splits(dq)
+        dk = sum_splits(dk)
+        dv = sum_splits(dv)
         return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None
 
 
@@ -387,6 +388,7 @@ def fused_chunk_based(
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = FusedChunkBasedFunction.apply(q, k, v, scale)
     if use_norm:
-        o = o / (z[..., None] + 1e-6)
-    o = o.transpose(1, 2)
-    return o.to(q.dtype)
+        o = BasedNormalizeFunction.apply(o, z, q.dtype)
+    else:
+        o = o.to(q.dtype)
+    return o.transpose(1, 2)
