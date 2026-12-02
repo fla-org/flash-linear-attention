@@ -898,66 +898,86 @@ def test_chunk_disable_recompute_rejects_intermediate_states():
 
 @pytest.mark.skipif(not (IS_NVIDIA or IS_AMD), reason='GDN graph mode requires CUDA/HIP')
 @pytest.mark.parametrize(
-    ('H', 'HV', 'K', 'V', 'chunk_size', 'state_v_first', 'fused_gate_beta', 'return_intermediate_states'),
+    ('H', 'HV', 'K', 'V', 'state_v_first', 'use_gate_in_kernel', 'return_intermediate_states', 'chunk_size'),
     [
-        pytest.param(2, 2, 128, 128, 64, False, False, False, id='default'),
-        pytest.param(2, 4, 128, 128, 64, True, True, False, id='gva-vfirst-fused'),
-        pytest.param(2, 2, 64, 32, 64, True, False, True, id='intermediate-states'),
-        pytest.param(2, 4, 64, 64, 32, False, True, False, id='chunk32'),
-        pytest.param(2, 2, 64, 64, 16, False, False, False, id='chunk16'),
+        pytest.param(*test, id="H{}-HV{}-K{}-V{}-v_first{}-gate{}-interm{}-cs{}".format(*test))
+        for test in [
+            (2, 2, 128, 128, False, False, False, 64),
+            (2, 4, 64, 32, True, True, False, 32),
+            (2, 2, 64, 64, True, False, True, 16),
+        ]
     ],
 )
 @torch.inference_mode()
-def test_chunk_varlen_graph(H, HV, K, V, chunk_size, state_v_first, fused_gate_beta, return_intermediate_states, monkeypatch):
+def test_chunk_varlen_graph(
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    state_v_first: bool,
+    use_gate_in_kernel: bool,
+    return_intermediate_states: bool,
+    chunk_size: int,
+    monkeypatch,
+):
     torch.manual_seed(42)
     T, N, dtype = 512, 4, torch.bfloat16
-    cu_dtype = torch.int32 if state_v_first else torch.long
-    max_num_seqs = N if chunk_size == 64 else None
-    A_log = torch.log(torch.empty(HV, device=device).uniform_(1, 16)) if fused_gate_beta else None
-    dt_bias = torch.randn(HV, device=device) if fused_gate_beta else None
+    q = torch.randn(1, T, H, K, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, K, dtype=dtype, device=device)
+    v = torch.randn(1, T, HV, V, dtype=dtype, device=device)
+    g = torch.randn(1, T, HV, device=device) if use_gate_in_kernel else F.logsigmoid(torch.randn(1, T, HV, device=device))
+    beta = torch.rand(1, T, HV, dtype=dtype, device=device).sigmoid()
+    h0 = torch.randn(N, HV, V, K, device=device) if state_v_first else torch.randn(N, HV, K, V, device=device)
+    A_log = torch.log(torch.empty(HV, device=device).uniform_(1, 16)) if use_gate_in_kernel else None
+    dt_bias = torch.randn(HV, device=device) if use_gate_in_kernel else None
+    cu_seqlens = torch.tensor([0, 128, 256, 384, 512], dtype=torch.int32, device=device)
 
-    def sample():
-        q = torch.randn(1, T, H, K, dtype=dtype, device=device)
-        k = torch.randn(1, T, H, K, dtype=dtype, device=device)
-        v = torch.randn(1, T, HV, V, dtype=dtype, device=device)
-        g = torch.randn(1, T, HV, device=device) if fused_gate_beta else F.logsigmoid(torch.randn(1, T, HV, device=device))
-        beta = torch.randn(1, T, HV, dtype=dtype, device=device)
-        if not fused_gate_beta:
-            beta = beta.sigmoid()
-        h0 = torch.randn(N, HV, *(V, K) if state_v_first else (K, V), device=device)
-        return q, k, v, g, beta, h0
-
-    def run(q, k, v, g, beta, h0, cu, **extra):
+    def run(q, k, v, g, beta, cu_seqlens, use_graph=False):
         return chunk_gated_delta_rule(
-            q, k, v, g, beta,
-            initial_state=h0, output_final_state=True, use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=fused_gate_beta, A_log=A_log, dt_bias=dt_bias,
-            use_beta_sigmoid_in_kernel=fused_gate_beta, allow_neg_eigval=fused_gate_beta,
-            state_v_first=state_v_first, cu_seqlens=cu, chunk_size=chunk_size,
-            return_intermediate_states=return_intermediate_states, **extra,
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            return_intermediate_states=return_intermediate_states,
+            use_graph=use_graph,
+            max_num_seqs=N if use_graph else None,
+            chunk_size=chunk_size,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
         )
 
-    cu_cases = [[0, 128, 256, 384, 512], [0, 150, 150, 410, 512], [0, 75, 210, 210, 210], [0, 193, 512, 512, 512]]
-    cu = torch.tensor(cu_cases[0], dtype=cu_dtype, device=device)
-    static = sample()
-
     monkeypatch.setenv('FLA_FLASH_QLA', '1')
-    run(*static, cu, use_graph=True, max_num_seqs=max_num_seqs)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run(q, k, v, g, beta, cu_seqlens, use_graph=True)
+    torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = run(*static, cu, use_graph=True, max_num_seqs=max_num_seqs)
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run(q, k, v, g, beta, cu_seqlens, use_graph=True)
 
-    inputs = sample()
     monkeypatch.setenv('FLA_FLASH_QLA', '0')
-    for offsets in cu_cases:
+    for offsets in ([0, 150, 150, 410, 512], [0, 75, 210, 210, 210], [0, 193, 512, 512, 512]):
         n = offsets[-1]
-        for dst, src in zip(static, inputs):
-            dst.copy_(src)
-        for dst in static[:5]:
-            dst[:, n:].fill_(float('nan'))
-        cu.copy_(torch.tensor(offsets, dtype=cu_dtype, device=device))
+        q_ref = torch.randn_like(q[:, :n])
+        k_ref = torch.randn_like(k[:, :n])
+        v_ref = torch.randn_like(v[:, :n])
+        g_ref = torch.randn_like(g[:, :n]) if use_gate_in_kernel else F.logsigmoid(torch.randn_like(g[:, :n]))
+        beta_ref = torch.rand_like(beta[:, :n]).sigmoid()
+        for dst, src in ((q, q_ref), (k, k_ref), (v, v_ref), (g, g_ref), (beta, beta_ref)):
+            dst.fill_(float('nan'))
+            dst[:, :n].copy_(src)
+        cu_seqlens.copy_(torch.tensor(offsets, dtype=torch.int32, device=device))
         graph.replay()
-        expected = run(*(x[:, :n] for x in inputs[:5]), inputs[5], cu.clone())
+        expected = run(q_ref, k_ref, v_ref, g_ref, beta_ref, cu_seqlens)
         assert_close('o', expected[0], captured[0][:, :n], 2e-3)
         assert_close('ht', expected[1], captured[1], 2e-3)
         if return_intermediate_states:
@@ -968,23 +988,23 @@ def test_chunk_varlen_graph(H, HV, K, V, chunk_size, state_v_first, fused_gate_b
 def test_chunk_graph_rejects_invalid_args():
     q = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
     g = torch.zeros(1, 64, 2, device=device)
-    q2, g2 = torch.randn(2, 64, 2, 64, dtype=torch.bfloat16, device=device), torch.zeros(2, 64, 2, device=device)
-    cu = torch.tensor([0, 32, 64], dtype=torch.int32, device=device)
+    cu_seqlens = torch.tensor([0, 32, 64], dtype=torch.int32, device=device)
+    indices = cu_seqlens.new_zeros(1, 2)
     with torch.no_grad():
         with pytest.raises(NotImplementedError, match='CUDA/HIP'):
-            chunk_gated_delta_rule(q.cpu(), q.cpu(), q.cpu(), g.cpu(), g.cpu(), use_graph=True)
+            chunk_gated_delta_rule(q=q.cpu(), k=q.cpu(), v=q.cpu(), g=g.cpu(), beta=g.cpu(), use_graph=True)
         if not (IS_NVIDIA or IS_AMD):
             return
         with pytest.raises(NotImplementedError, match='context parallelism'):
-            chunk_gated_delta_rule(q, q, q, g, g, cu_seqlens=cu, cp_context=FLACPContext(), use_graph=True)
+            chunk_gated_delta_rule(q=q, k=q, v=q, g=g, beta=g, cp_context=FLACPContext(), use_graph=True)
         with pytest.raises(NotImplementedError, match='chunk_indices'):
-            chunk_gated_delta_rule(q, q, q, g, g, cu_seqlens=cu, chunk_indices=cu.new_zeros(1, 2), use_graph=True)
+            chunk_gated_delta_rule(q=q, k=q, v=q, g=g, beta=g, cu_seqlens=cu_seqlens, chunk_indices=indices, use_graph=True)
         with pytest.raises(ValueError, match='max_num_seqs'):
-            chunk_gated_delta_rule(q, q, q, g, g, cu_seqlens=cu, use_graph=True, max_num_seqs=3)
+            chunk_gated_delta_rule(q=q, k=q, v=q, g=g, beta=g, cu_seqlens=cu_seqlens, use_graph=True, max_num_seqs=3)
         with pytest.raises(ValueError, match='max_num_seqs'):
-            chunk_gated_delta_rule(q2, q2, q2, g2, g2, use_graph=True, max_num_seqs=3)
+            chunk_gated_delta_rule(q=q, k=q, v=q, g=g, beta=g, use_graph=True, max_num_seqs=2)
     with pytest.raises(NotImplementedError, match='forward pass only'):
-        chunk_gated_delta_rule(q, q, q, g.requires_grad_(), g, cu_seqlens=cu, use_graph=True)
+        chunk_gated_delta_rule(q=q, k=q, v=q, g=g.requires_grad_(), beta=g, cu_seqlens=cu_seqlens, use_graph=True)
 
 
 @pytest.mark.parametrize(

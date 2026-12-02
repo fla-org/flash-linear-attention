@@ -94,8 +94,6 @@ class FlashQLABackend(BaseBackend):
             return False, f"FlashQLA requires V=128, got {v.shape[-1]}"
         if kwargs.get('use_gate_in_kernel'):
             return False, "FlashQLA does not support use_gate_in_kernel"
-        if use_graph:
-            return False, "FlashQLA does not support use_graph"
         if use_beta_sigmoid_in_kernel:
             return False, "FlashQLA does not support use_beta_sigmoid_in_kernel"
         if allow_neg_eigval:
@@ -108,6 +106,8 @@ class FlashQLABackend(BaseBackend):
             return False, "FlashQLA does not support return_intermediate_states"
         if disable_recompute:
             return False, "FlashQLA does not support disable_recompute"
+        if use_graph:
+            return False, "FlashQLA does not support use_graph"
         return True, None
 
     def chunk_gated_delta_rule(
