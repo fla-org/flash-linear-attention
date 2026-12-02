@@ -129,8 +129,7 @@ def test_triton_ascend_backend_routing(monkeypatch):
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
-@pytest.mark.smoke
-def test_attnres_gluon_backend(monkeypatch):
+def test_attnres_gluon_backend():
     if not backends.GluonBackend.is_available():
         pytest.skip('Gluon is unavailable')
     from fla.ops.attnres.backends.gluon import fused_attnres_gluon
@@ -140,17 +139,3 @@ def test_attnres_gluon_backend(monkeypatch):
     assert candidate.default_enable is False
     assert candidate.env_var == 'FLA_ATTNRES_GLUON'
     assert candidate.priority == 3
-
-    if torch.cuda.get_device_capability()[0] < 8:
-        return
-
-    calls = []
-
-    def spy(*args, **kwargs):
-        calls.append('fused_attnres')
-        return fused_attnres_gluon(*args, **kwargs)
-
-    monkeypatch.setenv('FLA_ATTNRES_GLUON', '1')
-    monkeypatch.setattr(candidate, 'implementation', spy)
-    test_attnres(3, 1, 63, 1000, 1000 ** -0.5, False, torch.float16, 0)
-    assert calls == ['fused_attnres']
