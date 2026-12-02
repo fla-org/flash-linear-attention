@@ -169,7 +169,7 @@ def chunk_h_fwd_kernel(
                 p_v_i = v + (bos * H + i_h) * V + tl.cast(t, tl.int64) * (H * V) + o_v
                 b_k_i = tl.load(p_k_i, mask=(o_k < K) & m_i, other=0.0)
                 b_v_i = tl.load(p_v_i, mask=m_i & (o_v < V), other=0.0)
-                b_decay_i = exp2(b_g_last - b_gamma * (i + 1))
+                b_decay_i = tl.where(m_i, exp2(b_g_last - b_gamma * (i + 1)), 0.0)
                 b_h += b_k_i.to(tl.float32)[:, None] * (b_v_i * b_decay_i).to(tl.float32)[None, :]
         elif USE_SAFE_DOT:
             b_h = tl.dot(b_k, b_v, b_h, allow_tf32=False)
@@ -310,7 +310,8 @@ def chunk_h_bwd_kernel(
                 p_do_i = do + qv_base * V + tl.cast(t, tl.int64) * (HQ * V) + o_v
                 b_q_i = tl.load(p_q_i, mask=(o_k < K) & m_i, other=0.0)
                 b_do_i = tl.load(p_do_i, mask=m_i & (o_v < V), other=0.0)
-                b_q_i = b_q_i.to(tl.float32) * scale * exp2(b_gamma * (i + 1))
+                b_decay_i = tl.where(m_i, exp2(b_gamma * (i + 1)), 0.0)
+                b_q_i = b_q_i.to(tl.float32) * scale * b_decay_i
                 b_dh += b_q_i[:, None] * b_do_i.to(tl.float32)[None, :]
         elif USE_SAFE_DOT:
             b_dh = tl.dot(b_q, b_do, b_dh, allow_tf32=False)

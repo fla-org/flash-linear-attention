@@ -447,15 +447,16 @@ def test_chunk_with_chunk_size(
 
 @pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
 @pytest.mark.parametrize(
-    ('T', 'D', 'chunk_size', 'use_gamma', 'portable', 'cu_seqlens'),
+    ('T', 'D', 'chunk_size', 'g_gamma_value', 'portable', 'cu_seqlens'),
     [
-        pytest.param(64, 64, 64, False, False, None, id='native'),
-        pytest.param(16, 64, 16, True, True, None, id='manual-dot'),
-        pytest.param(256, 128, 64, False, True, None, id='safe-dot'),
-        pytest.param(192, 64, 64, False, True, [0, 63, 192], id='safe-dot-varlen'),
+        pytest.param(64, 64, 64, None, False, None, id='native'),
+        pytest.param(16, 64, 16, -0.25, True, None, id='manual-dot'),
+        pytest.param(17, 64, 16, -10.0, True, None, id='manual-dot-partial-tail'),
+        pytest.param(256, 128, 64, None, True, None, id='safe-dot'),
+        pytest.param(192, 64, 64, None, True, [0, 63, 192], id='safe-dot-varlen'),
     ],
 )
-def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, use_gamma, portable, cu_seqlens):
+def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, g_gamma_value, portable, cu_seqlens):
     """Run the public SimpleGLA chunk path with each guarded dot lowering enabled."""
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
@@ -472,9 +473,9 @@ def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, use_gamma, portable, cu_
     h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
     do = torch.randn_like(v)
     dht = torch.randn_like(h0)
-    if use_gamma:
+    if g_gamma_value is not None:
         g = None
-        g_gamma = torch.full((H,), -0.25, dtype=torch.float32, device=device)
+        g_gamma = torch.full((H,), g_gamma_value, dtype=torch.float32, device=device)
     else:
         g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
         g_gamma = None
@@ -507,8 +508,8 @@ def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, use_gamma, portable, cu_
     ):
         if expected is not None:
             assert_close(name, expected, actual, 0.005)
-    assert (ref[5] is None) is use_gamma
-    assert (tri[5] is None) is use_gamma
+    assert (ref[5] is None) is (g_gamma_value is not None)
+    assert (tri[5] is None) is (g_gamma_value is not None)
 
 
 @pytest.mark.parametrize(
