@@ -1,0 +1,12 @@
+{
+  "cases": 171,
+  "geomean_speedup": 1.7260387717415993,
+  "faster": 171,
+  "minimum_speedup": 1.2358620689655175,
+  "maximum_speedup": 3.2913099710537637,
+  "single_sequence": 45,
+  "packed_multi_sequence": 126,
+  "maximum_output_relative_l2": 0.003907341490940601,
+  "maximum_state_relative_l2": 0.0031501043038819013,
+  "baseline_reference_passed": 171
+}

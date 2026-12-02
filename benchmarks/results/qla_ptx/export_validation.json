@@ -1,0 +1,9 @@
+{
+  "passed": true,
+  "bindings": 123,
+  "ptx_programs": 103,
+  "host_adapters": 103,
+  "ptx_and_host_bytes_unchanged_from": "6a40df016170fc5d178e399e379e3acc33333d36",
+  "runtime_tvm_ffi": "0.1.16",
+  "wheel_non_runtime_evidence_excluded": true
+}
