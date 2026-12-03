@@ -104,13 +104,13 @@ def test_fused_recurrent(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005, err_atol=2e-4)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
-    if IS_NPU:
-        assert any(c.kwargs.get('out') is out for c in solve_fwd.call_args_list)
 
     out = torch.empty_like(v)
     with torch.no_grad():
         o_out, ht_out = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, scale=scale,
                                                    initial_state=h0, output_final_state=True, out=out)
+    if IS_NPU:
+        assert any(c.kwargs.get('out') is out for c in solve_fwd.call_args_list)
     assert o_out.data_ptr() == out.data_ptr()
     assert_close('o_out', ref, o_out, 0.005)
     assert_close('ht_out', ref_ht, ht_out, 0.005)
