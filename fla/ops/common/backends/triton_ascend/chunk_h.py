@@ -35,9 +35,13 @@ def _use_portable_lowering() -> bool:
     return IS_NPU and get_device_arch().startswith(("Ascend950", "Ascend910_95"))
 
 
-def _chunk_h_tile_size(K: int, V: int, T: int) -> tuple[int, int]:
-    """Use smaller tiles for large states and restricted dot-lowering targets."""
-    if _use_portable_lowering():
+def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool | None = None) -> tuple[int, int]:
+    """Use smaller tiles for large states and restricted dot-lowering targets.
+
+    The 950 tile rule is only needed by the small manual-dot recurrence; other
+    dot paths keep the tiles the target used before the guarded lowering.
+    """
+    if _use_portable_lowering() if portable_dot is None else portable_dot:
         if T <= 32:
             return 16, 16
         if K <= 64 and V <= 128:
@@ -420,13 +424,13 @@ def chunk_fwd_h_npu(
     h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
     ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
 
-    BK, BV = _chunk_h_tile_size(K=K, V=V, T=T)
     use_portable_lowering = _use_portable_lowering()
+    gamma_only = g_gamma is not None and g is None and gk is None and gv is None
+    BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
     state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=True) if use_portable_lowering else {}
     # manual dot implements the gamma-only decay; gk/gv gating is not applied there
     manual_dot = (
-        g_gamma is not None and g is None
-        and gk is None and gv is None
+        gamma_only
         and k.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
     safe_dot = use_portable_lowering
@@ -549,13 +553,13 @@ def chunk_bwd_dh_npu(
     dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
     dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
 
-    BK, BV = _chunk_h_tile_size(K=K, V=V, T=T)
     use_portable_lowering = _use_portable_lowering()
+    gamma_only = g_gamma is not None and g is None and gk is None and gv is None
+    BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
     state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=True) if use_portable_lowering else {}
     # manual dot implements the gamma-only decay; gk/gv gating is not applied there
     manual_dot = (
-        g_gamma is not None and g is None
-        and gk is None and gv is None
+        gamma_only
         and q.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
     safe_dot = use_portable_lowering
