@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -549,10 +551,26 @@ def fused_attnres(
         p (torch.Tensor):
             Depth softmax probabilities of shape `[L, ...]` if `return_weights=True`, otherwise not returned.
     """
-    if len(residuals) == 0:
-        raise ValueError("residuals must contain at least one source")
     if checkpoint_level not in (0, 1):
         raise ValueError(f"checkpoint_level must be 0 or 1, got {checkpoint_level}")
+    L = len(residuals)
+    if L == 0:
+        raise ValueError("residuals must contain at least one source")
+
+    if L == 1:
+        warnings.warn(
+            "AttnRes with a single residual source has nothing to aggregate. The gradients of query and rms_weight are zero.",
+            stacklevel=2,
+        )
+        o = residuals[0]
+        if output_rms_weight is not None:
+            o = F.rms_norm(o, (o.shape[-1],), output_rms_weight, rms_eps)
+
+        # Keep zero gradients for query and rms_weight without reading their values.
+        o = o + (query[:0].sum() + rms_weight[:0].sum()).to(o)
+        if return_weights:
+            return o, o.new_ones((1, *o.shape[:-1]), dtype=torch.float32)
+        return o
 
     output_shape = residuals[0].shape
     D = output_shape[-1]
@@ -564,7 +582,7 @@ def fused_attnres(
     o = o.view(output_shape)
 
     if return_weights:
-        p = p.view(len(residuals), *output_shape[:-1])
+        p = p.view(L, *output_shape[:-1])
         return o, p
     return o
 
