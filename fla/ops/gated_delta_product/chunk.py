@@ -297,15 +297,15 @@ def chunk_gated_delta_product(
         q (torch.Tensor):
             queries of shape `[B, T, H, K]`.
         k (torch.Tensor):
-            keys of shape `[B, T, H, K]`.
+            keys of shape `[B, T*num_householder, H, K]`, with the `num_householder` keys of each token adjacent.
         v (torch.Tensor):
-            values of shape `[B, T, H, V]`.
+            values of shape `[B, T*num_householder, H, V]`, laid out like `k`.
         g (torch.Tensor):
             (forget) gating tensor (in log space!) of shape `[B, T, H]`.
         beta (torch.Tensor):
-            betas of shape `[B, T, H]`.
+            betas of shape `[B, T*num_householder, H]`, laid out like `k`.
         num_householder (int):
-            Number of householder transformations to apply. Default: `1`.
+            Number of householder transformations to apply per token.
         scale (Optional[float]):
             Scale factor for the RetNet attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
@@ -337,17 +337,17 @@ def chunk_gated_delta_product(
         >>> import torch
         >>> import torch.nn.functional as F
         >>> from einops import rearrange
-        >>> from fla.ops.gated_delta_rule import chunk_gated_delta_product
+        >>> from fla.ops.gated_delta_product import chunk_gated_delta_product
         # inputs with equal lengths
-        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
+        >>> B, T, H, K, V, NH = 4, 2048, 4, 128, 128, 2
         >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
-        >>> k = F.normalize(torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda'), p=2, dim=-1)
-        >>> v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device='cuda')
-        >>> beta = torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda').sigmoid()
+        >>> k = F.normalize(torch.randn(B, T * NH, H, K, dtype=torch.bfloat16, device='cuda'), p=2, dim=-1)
+        >>> v = torch.randn(B, T * NH, H, V, dtype=torch.bfloat16, device='cuda')
+        >>> beta = torch.rand(B, T * NH, H, dtype=torch.bfloat16, device='cuda').sigmoid()
         >>> g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda'))
         >>> h0 = torch.randn(B, H, K, V, dtype=torch.bfloat16, device='cuda')
         >>> o, ht = chunk_gated_delta_product(
-            q, k, v, g, beta,
+            q, k, v, g, beta, NH,
             initial_state=h0,
             output_final_state=True
         )
@@ -356,7 +356,7 @@ def chunk_gated_delta_product(
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
         >>> o, ht = chunk_gated_delta_product(
-            q, k, v, g, beta,
+            q, k, v, g, beta, NH,
             initial_state=h0,
             output_final_state=True,
             cu_seqlens=cu_seqlens
