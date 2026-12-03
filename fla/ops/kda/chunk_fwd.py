@@ -5,11 +5,11 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+
 import torch
 import triton
 
-from fla.backends import _DISPATCH_DISABLED
-from fla.ops.common.backends.intracard import IntraCardCPBackend
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
@@ -61,11 +61,10 @@ def chunk_kda_fwd(
 
     can_fuse = IS_TF32_SUPPORTED and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
     use_intracard_cp = (
-        not _DISPATCH_DISABLED
-        and torch.is_inference_mode_enabled()
-        and cu_seqlens is not None
+        cu_seqlens is not None
         and chunk_offsets is None
-        and IntraCardCPBackend().is_enabled()
+        and torch.is_inference_mode_enabled()
+        and os.environ.get('FLA_INTRACARD_CP', '0') != '0'
     )
     # hopper 4-warp h_o stays faster across all chunk counts for K <= 128;
     # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high chunk counts
