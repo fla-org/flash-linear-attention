@@ -48,17 +48,17 @@ from fla.utils import input_guard
 
 @triton.heuristics(
     {
-        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
-        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "IS_CONTINUOUS_BATCHING": lambda args: args["ssm_state_indices"] is not None,
-        "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
-        "HAS_A": lambda args: args["A_log"] is not None,
-        "HAS_BIAS": lambda args: args["dt_bias"] is not None,
-        "USE_LOWER_BOUND": lambda args: args["lower_bound"] is not None,
+        'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
+        'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
+        'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+        'IS_CONTINUOUS_BATCHING': lambda args: args['ssm_state_indices'] is not None,
+        'IS_SPEC_DECODING': lambda args: args['num_accepted_tokens'] is not None,
+        'HAS_A': lambda args: args['A_log'] is not None,
+        'HAS_BIAS': lambda args: args['dt_bias'] is not None,
+        'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
     }
 )
-@triton.jit(do_not_specialize=["N", "T"])
+@triton.jit(do_not_specialize=['N', 'T'])
 def fused_recurrent_gdn2_fwd_kernel(
     q,
     k,
@@ -289,7 +289,7 @@ def fused_recurrent_gdn2_fwd(
     else:
         assert out.shape == v.shape
     if inplace_final_state:
-        assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        assert initial_state is not None, 'inplace_final_state=True requires an initial_state'
         final_state = initial_state
     elif output_final_state:
         if state_v_first:
@@ -339,8 +339,8 @@ def fused_recurrent_gdn2_fwd(
         stride_final_state_token=stride_final_state_token,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
-        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         INPLACE_FINAL_STATE=inplace_final_state,
+        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         USE_GATE_IN_KERNEL=use_gate_in_kernel,
         STATE_V_FIRST=state_v_first,
         num_warps=4,
@@ -394,41 +394,41 @@ def fused_recurrent_gdn2(
             channel-wise erase gate of shape ``[B, T, HV, K]``.
         w (torch.Tensor):
             channel-wise write gate of shape ``[B, T, HV, V]``.
-        A_log (Optional[torch.Tensor]):
+        A_log (torch.Tensor, Optional):
             decay parameter of shape ``[HV]``.
             When ``use_gate_in_kernel=True`` together with ``lower_bound``,
             may be ``None`` to use ``lower_bound * sigmoid(g + dt_bias)``.
-        dt_bias (Optional[torch.Tensor]):
+        dt_bias (torch.Tensor, Optional):
             per-channel bias of shape ``[HV * K]``, only used when ``use_gate_in_kernel=True``.
-        scale (Optional[float]):
+        scale (float, Optional):
             attention scale. Default: ``1/sqrt(K)``.
-        initial_state (Optional[torch.Tensor]):
+        initial_state (torch.Tensor, Optional):
             ``[N, HV, K, V]`` in float32 (or ``[N, HV, V, K]`` if ``state_v_first=True``).
-        output_final_state (Optional[bool]):
+        output_final_state (bool, Optional):
             whether to output the final state. Default: `False`.
-        use_qk_l2norm_in_kernel (Optional[bool]):
+        use_qk_l2norm_in_kernel (bool, Optional):
             L2-normalize q and k inside the kernel. Default: `False`.
-        use_gate_in_kernel (Optional[bool]):
+        use_gate_in_kernel (bool, Optional):
             compute the gate activation from raw ``g``. Default: `False`.
-        lower_bound (Optional[float]):
+        lower_bound (float, Optional):
             when ``use_gate_in_kernel=True`` and set,
             use ``lower_bound * sigmoid(exp(A_log) * g)`` instead of the softplus activation.
-        state_v_first (Optional[bool]):
+        state_v_first (bool, Optional):
             store state as ``[V, K]`` instead of the default ``[K, V]``. Default: `False`.
-        cu_seqlens (Optional[torch.LongTensor]):
+        cu_seqlens (torch.LongTensor, Optional):
             ``[N+1]`` packed-sequence offsets.
 
     Returns:
         o (torch.Tensor):
             outputs of shape ``[B, T, HV, V]``.
-        final_state (Optional[torch.Tensor]):
+        final_state (torch.Tensor, Optional):
             ``[N, HV, K, V]`` if requested.
     """
     if 'transpose_state_layout' in kwargs:
         if state_v_first:
-            raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
+            raise ValueError('Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.')
         warnings.warn(
-            "`transpose_state_layout` is deprecated and renamed to `state_v_first`.",
+            '`transpose_state_layout` is deprecated and renamed to `state_v_first`.',
             DeprecationWarning,
             stacklevel=2,
         )
@@ -465,21 +465,21 @@ def fused_recurrent_gdn2(
         w=w,
         A_log=A_log,
         dt_bias=dt_bias,
-        scale=scale,
         initial_state=initial_state,
-        inplace_final_state=False,
+        scale=scale,
         output_final_state=output_final_state,
+        inplace_final_state=False,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel,
         lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        state_v_first=state_v_first,
     )
     return o, final_state
 
 
 __all__ = [
-    "fused_recurrent_gdn2",
-    "fused_recurrent_gdn2_fwd",
-    "fused_recurrent_gdn2_fwd_kernel",
+    'fused_recurrent_gdn2',
+    'fused_recurrent_gdn2_fwd',
+    'fused_recurrent_gdn2_fwd_kernel',
 ]
