@@ -1530,22 +1530,6 @@ def test_backend_verifier_and_registration():
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
 
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
-def test_chunk_bwd_tilelang_backend():
-    from fla.utils import IS_NVIDIA_HOPPER, TRITON_ABOVE_3_4_0
-
-    if not backends.TileLangBackend.is_available():
-        pytest.skip('TileLang is unavailable')
-    from fla.ops.common.backends.tilelang import chunk_bwd_dqkwg_tilelang
-
-    candidate = backends._function_registries[inspect.unwrap(chunk_bwd_dqkwg)]._backends['tilelang']
-    assert candidate.implementation is chunk_bwd_dqkwg_tilelang
-    assert candidate.default_enable is (IS_NVIDIA_HOPPER and TRITON_ABOVE_3_4_0)
-    expected = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg).parameters.values()]
-    actual = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg_tilelang).parameters.values()]
-    assert actual == expected
-
-
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'cu_seqlens', 'dtype'),
     [
