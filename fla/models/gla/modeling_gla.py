@@ -70,8 +70,9 @@ class GLABlock(GradientCheckpointingLayer):
             fuse_swiglu=config.fuse_swiglu,
         )
 
-        self.attn_residual = BaseResidual.from_config(config)
-        self.mlp_residual = BaseResidual.from_config(config)
+        num_sublayers = 2 * config.num_hidden_layers
+        self.attn_residual = BaseResidual.from_config(config, sublayer_idx=2 * layer_idx, num_sublayers=num_sublayers)
+        self.mlp_residual = BaseResidual.from_config(config, sublayer_idx=2 * layer_idx + 1, num_sublayers=num_sublayers)
 
     def forward(
         self,
@@ -122,7 +123,9 @@ class GLAModel(GLAPreTrainedModel, FLAModel):
             GLABlock(config=config, layer_idx=layer_idx)
             for layer_idx in range(config.num_hidden_layers)
         ])
-        self.output_residual = BaseResidual.from_config(config)
+
+        num_sublayers = 2 * config.num_hidden_layers
+        self.output_residual = BaseResidual.from_config(config, sublayer_idx=num_sublayers, num_sublayers=num_sublayers)
 
         self.gradient_checkpointing = False
 

@@ -15,6 +15,13 @@ from fla.ops.attnres import naive_attnres
 from fla.utils import assert_close, device, device_platform
 
 
+def test_attnres_constructor_positional_args():
+    residual = AttentionResidual(128, 4, 1e-5)
+    assert residual.block_size == 4
+    assert residual.norm.eps == 1e-5
+    assert (residual.sublayer_idx, residual.num_sublayers) == (0, 0)
+
+
 @pytest.mark.skipif(device_platform == 'cpu', reason='AttnRes requires an accelerator')
 @pytest.mark.parametrize(
     ('block_size', 'dtype', 'input_dtype'),
@@ -37,8 +44,10 @@ def test_attnres(
     allow_tf32 = torch.backends.cuda.matmul.allow_tf32
     request.addfinalizer(lambda: setattr(torch.backends.cuda.matmul, 'allow_tf32', allow_tf32))
     torch.backends.cuda.matmul.allow_tf32 = False
+    num_sublayers = 6
     modules = nn.ModuleList([
-        AttentionResidual(hidden_size=128, block_size=block_size) for _ in range(7)
+        AttentionResidual(hidden_size=128, block_size=block_size, sublayer_idx=index, num_sublayers=num_sublayers)
+        for index in range(num_sublayers + 1)
     ]).to(device=device, dtype=dtype)
     with torch.no_grad():
         for module in modules:

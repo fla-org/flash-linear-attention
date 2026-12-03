@@ -153,9 +153,20 @@ def test_initialization(config_class, block_size, make_model):
 ])
 def test_gla_residual_from_config_overrides(residual_type, overrides):
     config = models.GLAConfig(hidden_size=64, norm_eps=1e-5, fuse_norm=True, residual_type=residual_type)
-    residual = BaseResidual.from_config(config, norm_eps=2e-5, **overrides)
+    residual = BaseResidual.from_config(config, sublayer_idx=3, num_sublayers=2, norm_eps=2e-5, **overrides)
+    assert (residual.sublayer_idx, residual.num_sublayers) == (3, 2)
     assert residual.norm.eps == 2e-5
     assert isinstance(residual.norm, nn.RMSNorm)
+
+
+def test_registered_residual_requires_from_config(monkeypatch):
+    class ResidualWithoutFactory(BaseResidual):
+        pass
+
+    monkeypatch.setitem(BaseResidual._registry, 'custom', ResidualWithoutFactory)
+    config = models.GLAConfig(residual_type='custom')
+    with pytest.raises(NotImplementedError, match=r'ResidualWithoutFactory must implement from_config\(\)'):
+        BaseResidual.from_config(config, sublayer_idx=0, num_sublayers=2)
 
 
 @pytest.mark.parametrize(('residual_type', 'attnres_block_size', 'residual_class', 'expected_block_size'), [
@@ -165,14 +176,16 @@ def test_gla_residual_from_config_overrides(residual_type, overrides):
 def test_gla_residual_selection(residual_type, attnres_block_size, residual_class, expected_block_size, make_model):
     model = make_model(
         models.GLAConfig,
-        num_hidden_layers=1,
+        num_hidden_layers=2,
         residual_type=residual_type,
         attnres_block_size=attnres_block_size,
     ).model
-    layer = model.layers[0]
-    for residual in (layer.attn_residual, layer.mlp_residual, model.output_residual):
+    residuals = [residual for layer in model.layers for residual in (layer.attn_residual, layer.mlp_residual)]
+    residuals.append(model.output_residual)
+    for index, residual in enumerate(residuals):
         assert isinstance(residual, residual_class)
         assert getattr(residual, 'block_size', None) == expected_block_size
+        assert (residual.sublayer_idx, residual.num_sublayers) == (index, 4)
 
 
 def test_gla_rejects_unknown_residual_type():

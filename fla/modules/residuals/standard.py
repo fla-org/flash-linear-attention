@@ -55,19 +55,22 @@ class StandardResidual(BaseResidual[StandardResidualState, torch.Tensor]):
         norm_eps: float = 1e-6,
         fuse_norm: bool = True,
         fuse_residual: bool = False,
+        *,
+        sublayer_idx: int = 0,
+        num_sublayers: int = 0,
     ):
-        super().__init__(hidden_size=hidden_size)
+        super().__init__(hidden_size=hidden_size, sublayer_idx=sublayer_idx, num_sublayers=num_sublayers)
         self.fuse_norm = fuse_norm
         self.norm = (RMSNorm if fuse_norm else nn.RMSNorm)(hidden_size, eps=norm_eps)
         # delaying addition only benefits the fused add-norm path.
         self.fuse_residual = fuse_residual and fuse_norm
 
     @classmethod
-    def from_config(cls, config: 'PretrainedConfig', **kwargs) -> 'StandardResidual':
+    def from_config(cls, config: 'PretrainedConfig', *, sublayer_idx: int, num_sublayers: int, **kwargs) -> 'StandardResidual':
         kwargs.setdefault('norm_eps', config.norm_eps)
         kwargs.setdefault('fuse_norm', config.fuse_norm)
         kwargs.setdefault('fuse_residual', True)
-        return cls(hidden_size=config.hidden_size, **kwargs)
+        return cls(hidden_size=config.hidden_size, sublayer_idx=sublayer_idx, num_sublayers=num_sublayers, **kwargs)
 
     def reset_parameters(self) -> None:
         self.norm.reset_parameters()

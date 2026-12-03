@@ -55,14 +55,29 @@ class BaseResidual(nn.Module, ABC, Generic[StateT, ContextT]):
     The model records intermediate outputs through `state.hidden_states`.
     State and context retain autograd connections and must not be mutated or cached on the module.
     See Section 6.2 of `Attention Residuals <https://arxiv.org/abs/2603.15031>`_.
+
+    Args:
+        hidden_size (int):
+            Size of the last dimension of the residual stream.
+        sublayer_idx (int):
+            Non-negative, zero-based branch index, validated independently of `num_sublayers`.
+            In GLA, the final readout uses `num_sublayers`.
+        num_sublayers (int):
+            Non-negative number of model branches, excluding the final readout.
     """
 
     supports_reentrant_checkpointing = True
     _registry: ClassVar[dict[str, type['BaseResidual']]] = {}
 
-    def __init__(self, hidden_size: int):
+    def __init__(self, hidden_size: int, *, sublayer_idx: int, num_sublayers: int):
         super().__init__()
+        if isinstance(num_sublayers, bool) or not isinstance(num_sublayers, int) or num_sublayers < 0:
+            raise ValueError('num_sublayers must be a non-negative integer')
+        if isinstance(sublayer_idx, bool) or not isinstance(sublayer_idx, int) or sublayer_idx < 0:
+            raise ValueError('sublayer_idx must be a non-negative integer')
         self.hidden_size = hidden_size
+        self.sublayer_idx = sublayer_idx
+        self.num_sublayers = num_sublayers
 
     @classmethod
     def register(cls, residual_type: str, residual_class: type['BaseResidual']) -> None:
@@ -70,19 +85,19 @@ class BaseResidual(nn.Module, ABC, Generic[StateT, ContextT]):
         cls._registry[residual_type] = residual_class
 
     @classmethod
-    def from_config(cls, config: 'PretrainedConfig', **kwargs) -> 'BaseResidual':
+    def from_config(cls, config: 'PretrainedConfig', *, sublayer_idx: int, num_sublayers: int, **kwargs) -> 'BaseResidual':
         """Construct a residual module from model settings.
 
         On `BaseResidual`, `config.residual_type` selects the registered implementation.
-        Concrete classes read their own options from the configuration.
+        Registered implementations must define `from_config` to read their own options.
         Additional keyword arguments supply constructor parameters specific to one branch.
         """
-        if cls is BaseResidual:
-            residual_class = cls._registry.get(config.residual_type)
-            if residual_class is None:
-                raise ValueError(f'Unknown residual type: {config.residual_type}')
-            return residual_class.from_config(config, **kwargs)
-        return cls(hidden_size=config.hidden_size, **kwargs)
+        if cls is not BaseResidual:
+            raise NotImplementedError(f'{cls.__name__} must implement from_config()')
+        residual_class = cls._registry.get(config.residual_type)
+        if residual_class is None:
+            raise ValueError(f'Unknown residual type: {config.residual_type}')
+        return residual_class.from_config(config, sublayer_idx=sublayer_idx, num_sublayers=num_sublayers, **kwargs)
 
     @abstractmethod
     def initialize(self, x: torch.Tensor) -> StateT:
