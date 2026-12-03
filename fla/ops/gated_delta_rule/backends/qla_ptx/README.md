@@ -16,7 +16,7 @@ Numerical qualification uses normalized Q/K, `logsigmoid(randn)/16` decay with 2
 
 ## Runtime and packaging
 
-Install public `apache-tvm-ffi==0.1.16`, PyTorch, Ninja and a C++ compiler, plus a CUDA toolkit and driver supporting SM103a PTX. TVM FFI compiles the host adapters through public `cpp.load_inline(embed_cubin=...)`; the CUDA driver JIT-compiles the PTX. No numerical CUDA source is built. Eagerly warm every exported configuration before graph capture. Initialize and invoke the runner on one host thread and stream; concurrency and model memory headroom are not qualified.
+Install public `apache-tvm-ffi==0.1.16`, PyTorch, Ninja and a C++ compiler, plus a CUDA toolkit and driver supporting SM103a PTX. TVM FFI compiles the host adapters through public `cpp.load_inline(embed_cubin=...)`; the CUDA driver JIT-compiles the PTX. No numerical CUDA source is built. Eagerly warm every exported configuration before graph capture. Immutable whitelist tables are cached per device and exported partition; input offset values are still checked on every call and graph replay. Initialize and invoke the runner on one host thread and stream; concurrency and model memory headroom are not qualified.
 
 `manifest.json` checksums 103 PTX programs and host adapters across 123 launch bindings. Failed initialization can be retried without advancing a binding counter. Runtime wheels include only the implementation, manifest, PTX and required host adapters. Benchmark, measurement and audit evidence is under `benchmarks/results/qla_ptx/` and is excluded from runtime wheels.
 

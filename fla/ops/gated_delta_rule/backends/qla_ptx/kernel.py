@@ -7,6 +7,7 @@
 # Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 
 import math
+from functools import cache
 
 import torch
 
@@ -59,6 +60,13 @@ def check_device(device):
         raise ValueError("The PTX runner requires B300 SM103 with 148 SMs")
 
 
+@cache
+def device_offsets(t, n, device):
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up the exported configuration before CUDA graph capture")
+    return torch.tensor(EXPORTED_OFFSETS[t, n], device=device, dtype=torch.int32)
+
+
 def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
     tensors = (q, k, v, g, beta, initial_state, cu_seqlens)
     if torch.is_grad_enabled() and any(isinstance(x, torch.Tensor) and x.requires_grad for x in (*tensors, scale)):
@@ -92,7 +100,7 @@ def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
             raise ValueError("Packed offsets do not match an exported configuration")
     check_device(q.device)
     if cu_seqlens.is_cuda:
-        expected = torch.tensor(patterns, device=cu_seqlens.device, dtype=cu_seqlens.dtype)
+        expected = device_offsets(t, n, cu_seqlens.device)
         torch._assert_async((cu_seqlens[None, :] == expected).all(dim=1).any(), "Packed offsets were not exported")
     return dispatch(q, k, v, g, beta, scale, initial_state, cu_seqlens)
 

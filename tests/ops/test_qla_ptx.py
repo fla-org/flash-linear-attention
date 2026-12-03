@@ -74,6 +74,10 @@ def test_qla_ptx_forward(name):
     initial_state = torch.randn(len(w["lengths"]), hv, 128, 128, device=device)
     cu_seqlens = torch.tensor(w["cu"], dtype=torch.int32, device=device)
     actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
+    graph.replay()
     expected = fused_recurrent_gated_delta_rule(
         q=q.float(),
         k=k.float(),
