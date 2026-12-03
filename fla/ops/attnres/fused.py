@@ -564,7 +564,7 @@ def fused_attnres(
         )
         o = residuals[0]
         if output_rms_weight is not None:
-            o = F.rms_norm(o, (o.shape[-1],), output_rms_weight, rms_eps)
+            o = F.rms_norm(o.float(), (o.shape[-1],), output_rms_weight.float(), rms_eps).to(o.dtype)
 
         # Keep zero gradients for query and rms_weight without reading their values.
         o = o + (query[:0].sum() + rms_weight[:0].sum()).to(o)
