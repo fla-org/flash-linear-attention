@@ -75,16 +75,10 @@ def chunk_kda_bwd(
 
     # Dispatch across the same 3 axes as chunk_kda_fwd:
     # 1. Backend/mode eligibility: NVIDIA fp16/bf16 without CP
-    # 2. Head tile regime: K <= 64, V <= 64 safe_gate (single-CTA wy+intra+gate), K <= 128 (dhu_dv)
-    # 3. Chunk wave count / V-slab parallelism
-    can_fuse_nvidia = (
-        IS_NVIDIA
-        and cp_context is None
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-        and do.dtype == q.dtype
-    )
+    # 2. Head tile regime: K <= 64, V <= 64 safe_gate (single-CTA wy+intra+gate);
+    #    dhu_dv uses K <= 128 on Blackwell and K <= 64 elsewhere
+    # 3. Chunk wave count / V-slab parallelism (safe_gate <= 2048 on Blackwell, <= 1536 elsewhere)
+    can_fuse_nvidia = IS_NVIDIA and cp_context is None and q.dtype in (torch.bfloat16, torch.float16)
     fuse_wy_intra_safe = (
         can_fuse_nvidia
         and safe_gate

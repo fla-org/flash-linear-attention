@@ -8,6 +8,7 @@
 import torch
 import triton
 
+from fla.backends import _DISPATCH_DISABLED
 from fla.ops.common.backends.intracard import IntraCardCPBackend
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_fwd
@@ -55,17 +56,16 @@ def chunk_kda_fwd(
     )
 
     # Dispatch across 3 axes:
-    # 1. Backend/mode eligibility: NVIDIA fp16/bf16 without CP or active intra-card CP
-    # 2. Head tile regime: K <= 64 safe_gate (single-CTA gate+intra+wy), K <= 128 (h_o + intra_wy)
-    # 3. Chunk wave count (B * NT * HV <= 2048): 1-CTA/SM fused kernels yield to split kernels at high wave counts
-    can_fuse_nvidia = (
-        IS_NVIDIA
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-    )
+    # 1. Backend/mode eligibility: NVIDIA fp16/bf16 (fuse_h_o and fuse_intra_wy_safe also require no CP,
+    #    no active intra-card CP, recompute enabled, and no intermediate state output)
+    # 2. Head tile regime: K <= 64 safe_gate (V <= 64 outside Blackwell) for single-CTA gate+intra+wy,
+    #    K <= 128 for h_o, and K <= 128 (all K on Blackwell) for intra_wy
+    # 3. Chunk wave count (B * NT * HV <= 2048): fused kernels yield to split kernels at high wave counts
+    #    (except Hopper 64 < K <= 128 with disable_recompute, where intra_wy still runs)
+    can_fuse_nvidia = IS_NVIDIA and q.dtype in (torch.bfloat16, torch.float16)
     use_intracard_cp = (
-        torch.is_inference_mode_enabled()
+        not _DISPATCH_DISABLED
+        and torch.is_inference_mode_enabled()
         and cu_seqlens is not None
         and chunk_offsets is None
         and IntraCardCPBackend().is_enabled()
@@ -92,7 +92,7 @@ def chunk_kda_fwd(
         and chunk_size == 64
         and (
             (B * NT * HV <= 2048 and (K <= 128 or IS_NVIDIA_BLACKWELL))
-            or (IS_NVIDIA_HOPPER and 64 < K <= 128 and (disable_recompute or fuse_h_o))
+            or (IS_NVIDIA_HOPPER and 64 < K <= 128 and disable_recompute)
         )
     )
 

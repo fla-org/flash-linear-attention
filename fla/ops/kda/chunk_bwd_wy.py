@@ -198,7 +198,7 @@ def chunk_kda_bwd_kernel_wy_dqkg(
             if USE_DAQK:
                 p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
                 b_do = tl.load(p_do, mask=m_tv, other=0.0)
-                b_dAqk = tl.dot(b_do, tl.trans(b_v_new), b_dAqk)
+                b_dAqk = tl.dot(b_do, tl.trans(b_v_new.to(b_do.dtype)), b_dAqk)
 
     b_dA = tl.where((o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t), -b_dA, 0.0)
     p_dA = dA + o_t[:, None] * (HV * BT) + o_A[None, :]
@@ -207,7 +207,7 @@ def chunk_kda_bwd_kernel_wy_dqkg(
         p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
         if USE_DAQK:
-            b_dAqk = tl.dot(b_do, tl.trans(b_v_new))
+            b_dAqk = tl.dot(b_do, tl.trans(b_v_new.to(b_do.dtype)))
     if USE_DAQK:
         b_dAqk = tl.where((o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t), b_dAqk * scale, 0.0)
         p_dAqk = dAqk + o_t[:, None] * (HV * BT) + o_A[None, :]

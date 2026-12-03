@@ -320,6 +320,8 @@ def chunk_kda_bwd_dhu_dv(
     B, T, HV, K = q.shape
     V = do.shape[-1]
     BT = chunk_size
+    if scale is None:
+        scale = K ** -0.5
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     if cu_seqlens is None:
