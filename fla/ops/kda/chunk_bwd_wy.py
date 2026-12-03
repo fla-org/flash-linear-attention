@@ -524,6 +524,15 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     b_dvb01 = b_dvb01.to(b_v_new01.dtype)
     b_dvb23 = b_dvb23.to(b_v_new23.dtype)
 
+    b_v_new01_T = tl.trans(b_v_new01)
+    b_dAkk01 = tl.where(m_dA01, -tl.dot(b_dvb01, b_v_new01_T), 0.0)
+    b_dAqk01 = tl.where(m_s01, tl.dot(b_do01, b_v_new01_T) * scale, 0.0)
+    b_v_new23_T = tl.trans(b_v_new23)
+    b_dAkk23 = tl.where(m_dA23, -tl.dot(b_dvb23, b_v_new23_T), 0.0)
+    b_dAqk23 = tl.where(m_s23, tl.dot(b_do23, b_v_new23_T) * scale, 0.0)
+    b_dAkk20 = -tl.dot(b_dvb23, b_v_new01_T)
+    b_dAqk20 = tl.dot(b_do23, b_v_new01_T) * scale
+
     m_ck01 = m_tc01[:, None] & m_k[None, :]
     m_ck23 = m_tc23[:, None] & m_k[None, :]
     if STATE_V_FIRST:
@@ -589,10 +598,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     b_dk23_inter = b_dk23_inter - b_dkgb23 * (b_gk23_exp * b_b23[:, None])
 
     # intra backward on two [32, 32] halves (diagonal 16x16 blocks use fixed shift; L1/L2 use boundary anchors)
-    b_v_new01_T = tl.trans(b_v_new01)
-    b_dAkk01 = tl.where(m_dA01, -tl.dot(b_dvb01, b_v_new01_T), 0.0)
-    b_dAqk01 = tl.where(m_s01, tl.dot(b_do01, b_v_new01_T) * scale, 0.0)
-
     b_g0 = tl.sum(tl.where((o_j == 0)[:, None], b_g01, 0.0), axis=0)[None, :]
     b_g16 = tl.sum(tl.where((o_j == BC)[:, None], b_g01, 0.0), axis=0)[None, :]
     b_gm01 = tl.where(m_tc01[:, None], b_g01 - (tl.where((o_s == 0)[:, None], b_g0, b_g16) - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
@@ -631,12 +636,6 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     b_dk23_intra = tl.zeros([2 * BC, BK], dtype=tl.float32)
     b_dkt23 = tl.zeros([2 * BC, BK], dtype=tl.float32)
     if i_tc2 < T:
-        b_v_new23_T = tl.trans(b_v_new23)
-        b_dAkk23 = tl.where(m_dA23, -tl.dot(b_dvb23, b_v_new23_T), 0.0)
-        b_dAqk23 = tl.where(m_s23, tl.dot(b_do23, b_v_new23_T) * scale, 0.0)
-        b_dAkk20 = -tl.dot(b_dvb23, b_v_new01_T)
-        b_dAqk20 = tl.dot(b_do23, b_v_new01_T) * scale
-
         b_g32 = tl.sum(tl.where((o_j == 0)[:, None], b_g23, 0.0), axis=0)[None, :]
         b_g48 = tl.sum(tl.where((o_j == BC)[:, None], b_g23, 0.0), axis=0)[None, :]
         b_gm23 = tl.where(
