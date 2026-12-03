@@ -25,7 +25,17 @@ For documentation-only changes, validate links, examples, and formatting as desc
 
 The dependency helper only lists tests. Check that regression coverage exercises the changed path and that required numerical comparisons passed, including supported gradients. Review new test functions and files against [test organization and naming](../../../CONTRIBUTING.md#test-organization-and-naming); use an existing test case where it fits. Record commands, tested revision, environment, and results; distinguish failures, skips, and unrun checks. Reproduce a failure on the baseline before calling it pre-existing.
 
-For performance-relevant changes, collect same-hardware before/after measurements under [Benchmarking](../../../CONTRIBUTING.md#benchmarking) and the relevant hardware skill. A neutral result needs numbers; explain inapplicable checks. Inspect the final diff for stale comments and unrelated changes, leaving scratch logs and raw profiles outside it.
+For performance-relevant changes, collect same-hardware before/after measurements under [Benchmarking](../../../CONTRIBUTING.md#benchmarking) and the relevant hardware skill. A neutral result needs numbers; explain inapplicable checks.
+
+## Trim and align the diff
+
+Before publishing, do one subtraction and alignment pass over the full diff:
+
+- **Trim tests**: drop low-signal tests (mocked launches, private-attribute or autotuner-config checks, isolated pass-through verifier mocks, redundant unfused-parity tests) when existing entry-point coverage already exercises the change, and fold new cases into existing matrices within their case limits under [test organization and naming](../../../CONTRIBUTING.md#test-organization-and-naming).
+- **Simplify code**: remove one-off wrappers, unnecessary helper layers, reflection checks, stale comments, and edits outside the PR's stated outcome; leave scratch logs and raw profiles outside git.
+- **Align interfaces and naming**: match sibling conventions, parameter order, and keyword calls, and confirm all registered backends and verifiers stay in sync when a public signature changes.
+- **Check package boundaries**: for `fla/ops/` or `fla/modules/` changes, verify `fla-core` import hygiene and exports under [public compatibility](../../../CONTRIBUTING.md#public-api-compatibility), running `tests/test_public_api.py` and `tests/test_split_package_release.py` where relevant.
+- **Final lint check**: rerun `pre-commit run --files ...` and `git diff --check` after the last edit so formatting and line-length wraps are clean before publishing.
 
 ## Prepare and publish
 
