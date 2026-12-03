@@ -165,7 +165,7 @@ def chunk_kda_bwd(
             use_graph=use_graph,
         )
         if fuse_wy_intra_safe:
-            dq, dk, dv, db, dg, dA_log, ddt_bias = chunk_kda_bwd_wy_dqkg_intra_safe(
+            dq, dk, dv, db, dg, dA, dbias = chunk_kda_bwd_wy_dqkg_intra_safe(
                 q=q,
                 k=k,
                 v=v,
@@ -194,7 +194,7 @@ def chunk_kda_bwd(
             if use_qk_l2norm and not fuse_l2norm:
                 dq = l2norm_bwd(q, q_rstd, dq)
                 dk = l2norm_bwd(k, k_rstd, dk)
-            return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias
+            return dq, dk, dv, db, dg, dh0, dA, dbias
 
         dAqk = (
             get_static_buffer("dAv_dA", tuple(Aqk.shape), torch.float, Aqk.device)
@@ -324,7 +324,7 @@ def chunk_kda_bwd(
         dq = l2norm_bwd(q, q_rstd, dq)
         dk = l2norm_bwd(k, k_rstd, dk)
 
-    dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
+    dg, dA, dbias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_org,
         A_log=A_log,
@@ -337,4 +337,4 @@ def chunk_kda_bwd(
         use_graph=use_graph,
     )
 
-    return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias
+    return dq, dk, dv, db, dg, dh0, dA, dbias
