@@ -17,6 +17,20 @@ from pathlib import Path, PurePosixPath
 
 PLATFORMS = {"h100", "ascend-a2", "ascend-a5"}
 
+COLLECT_NODEIDS = """
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+class CollectionPlugin:
+    def pytest_collection_finish(self, session):
+        Path(sys.argv[1]).write_text(json.dumps([item.nodeid for item in session.items]), encoding="utf-8")
+
+raise SystemExit(pytest.main(["--collect-only", "-q", *sys.argv[2:]], plugins=[CollectionPlugin()]))
+"""
+
 
 class AgentCIError(ValueError):
     pass
@@ -98,6 +112,40 @@ def require_evidence(result: dict) -> None:
         raise AgentCIError("All tests were skipped; this is not passing evidence")
 
 
+def collect_targets(repo: Path, targets: list[str], env: dict, output: Path) -> list[str]:
+    paths = list(dict.fromkeys(target.split("::", 1)[0] for target in targets))
+    output = output.resolve()
+    output.unlink(missing_ok=True)
+    completed = subprocess.run(
+        [sys.executable, "-c", COLLECT_NODEIDS, str(output), *paths],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log = output.with_suffix(".log")
+    log.write_text(completed.stdout + completed.stderr, encoding="utf-8")
+    if completed.returncode != 0 or not output.is_file():
+        raise AgentCIError(f"Pytest collection failed (exit {completed.returncode}); see {log}")
+    nodeids = json.loads(output.read_text(encoding="utf-8"))
+    if not nodeids:
+        raise AgentCIError(f"Pytest collected zero tests; see {log}")
+    failures = []
+    for target in targets:
+        path, separator, node = target.partition("::")
+        selector = str(PurePosixPath(path)) + separator + node
+        if any(nodeid == selector or nodeid.startswith((f"{selector}::", f"{selector}[", f"{selector}/")) for nodeid in nodeids):
+            continue
+        prefix = selector.split("[", 1)[0]
+        candidates = [nodeid for nodeid in nodeids if nodeid.startswith(prefix)]
+        available = "\n".join(candidates[:20]) or f"see {output}"
+        failures.append(f"Unknown pytest target: {target}\nCollected node IDs (up to 20):\n{available}")
+    if failures:
+        raise AgentCIError("\n".join(failures))
+    return nodeids
+
+
 def run_targets(catalog: dict, repo: Path, platform: str, suite: str, targets: list[str], dispatch: str, results: Path) -> dict:
     records = []
     failures = []
@@ -105,13 +153,18 @@ def run_targets(catalog: dict, repo: Path, platform: str, suite: str, targets: l
     if platform in {"ascend-a2", "ascend-a5"} and suite != "cp":
         pytest_args = ["-n", "8", "--dist", "load"]
     for mode in validate_dispatch(catalog, suite, dispatch):
+        env = os.environ.copy()
+        if mode == "off":
+            env["FLA_DISABLE_BACKEND_DISPATCH"] = "1"
+        else:
+            env.pop("FLA_DISABLE_BACKEND_DISPATCH", None)
+        try:
+            collect_targets(repo, targets, env, results / f"{mode}-collection.json")
+        except AgentCIError as error:
+            failures.append(f"Pytest collection ({mode}): {error}")
+            continue
         for index, target in enumerate(targets):
             junit = results / f"{mode}-{index}.xml"
-            env = os.environ.copy()
-            if mode == "off":
-                env["FLA_DISABLE_BACKEND_DISPATCH"] = "1"
-            else:
-                env.pop("FLA_DISABLE_BACKEND_DISPATCH", None)
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "-s", "-v", "--exitfirst", *pytest_args, f"--junitxml={junit}", target],
                 cwd=repo,

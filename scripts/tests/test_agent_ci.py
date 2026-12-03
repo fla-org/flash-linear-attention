@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -68,10 +70,108 @@ class AgentCITest(unittest.TestCase):
     def test_both_dispatch_modes(self):
         self.assertEqual(agent_ci.validate_dispatch(self.catalog, "ops", "both"), ["on", "off"])
 
+    def test_invalid_parameter_id_stops_before_any_test_executes(self):
+        (self.repo / "pytest.ini").write_text("[pytest]\n")
+        (self.repo / "tests/ops/test_ok.py").write_text(textwrap.dedent('''\
+            from pathlib import Path
+            import pytest
+
+            @pytest.mark.parametrize("value", [pytest.param(1, id="B2-T1000-H3-D128-scale0.1-False")])
+            def test_ok(value):
+                Path("executed.txt").write_text(str(value))
+        '''))
+        target = "tests/ops/test_ok.py::test_ok[B2-T1000-H3-D128-scale0.1-False]"
+        invalid = target[:-1] + "torch.float16]"
+        results = self.repo / "junit"
+        results.mkdir()
+        summary = agent_ci.run_targets(self.catalog, self.repo, "h100", "ops", [target, invalid], "on", results)
+
+        self.assertFalse((self.repo / "executed.txt").exists())
+        self.assertEqual(summary["test_count"], 0)
+        self.assertIn("Unknown pytest target", summary["failures"][0])
+        self.assertIn(target, summary["failures"][0])
+        self.assertEqual(json.loads((results / "on-collection.json").read_text()), [target])
+
+    def test_collection_accepts_supported_selectors_without_running_tests(self):
+        (self.repo / "pytest.ini").write_text("[pytest]\n")
+        (self.repo / "tests/ops/test_ok.py").write_text(textwrap.dedent('''\
+            import pytest
+
+            @pytest.mark.parametrize("value", [pytest.param(1, id="custom-id")])
+            def test_ok(value):
+                raise AssertionError("collection must not run test bodies")
+
+            class TestGroup:
+                def test_member(self):
+                    raise AssertionError("collection must not run test bodies")
+        '''))
+        for target in (
+            "tests/ops",
+            "tests/ops/./test_ok.py",
+            "tests/ops/test_ok.py::test_ok",
+            "tests/ops/test_ok.py::test_ok[custom-id]",
+            "tests/ops/test_ok.py::TestGroup",
+        ):
+            with self.subTest(target=target):
+                nodeids = agent_ci.collect_targets(self.repo, [target], os.environ.copy(), self.repo / "collection.json")
+                self.assertEqual(nodeids, [
+                    "tests/ops/test_ok.py::test_ok[custom-id]",
+                    "tests/ops/test_ok.py::TestGroup::test_member",
+                ])
+
+    def test_collection_failure_does_not_accept_partial_nodeids(self):
+        (self.repo / "pytest.ini").write_text("[pytest]\n")
+        (self.repo / "tests/ops/test_ok.py").write_text("def test_ok():\n    pass\n")
+        (self.repo / "tests/ops/test_broken.py").write_text("raise ImportError('collection-regression')\n")
+        with self.assertRaisesRegex(agent_ci.AgentCIError, "Pytest collection failed"):
+            agent_ci.collect_targets(self.repo, ["tests/ops"], os.environ.copy(), self.repo / "collection.json")
+        self.assertIn("collection-regression", (self.repo / "collection.log").read_text())
+
+    def test_empty_collection_is_rejected(self):
+        (self.repo / "pytest.ini").write_text("[pytest]\n")
+        with self.assertRaisesRegex(agent_ci.AgentCIError, "Pytest collection failed"):
+            agent_ci.collect_targets(self.repo, ["tests/ops/test_ok.py"], os.environ.copy(), self.repo / "collection.json")
+
+    def test_valid_target_executes_in_both_dispatch_modes(self):
+        (self.repo / "pytest.ini").write_text("[pytest]\n")
+        (self.repo / "tests/ops/test_ok.py").write_text(textwrap.dedent('''\
+            import os
+            from pathlib import Path
+            import pytest
+
+            @pytest.mark.parametrize("value", [pytest.param(1, id="custom-id"), pytest.param(2, id="other-id")])
+            def test_ok(value):
+                assert value == 1
+                with Path("executed.txt").open("a") as output:
+                    output.write(os.environ.get("FLA_DISABLE_BACKEND_DISPATCH", "on") + "\\n")
+        '''))
+        results = self.repo / "junit"
+        results.mkdir()
+        summary = agent_ci.run_targets(
+            self.catalog,
+            self.repo,
+            "h100",
+            "ops",
+            ["tests/ops/test_ok.py::test_ok[custom-id]"],
+            "both",
+            results,
+        )
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual(summary["test_count"], 2)
+        self.assertEqual([record["tests"] for record in summary["results"]], [1, 1])
+        self.assertEqual((self.repo / "executed.txt").read_text().splitlines(), ["on", "1"])
+        self.assertTrue((results / "on-collection.json").is_file())
+        self.assertTrue((results / "off-collection.json").is_file())
+
     def test_failing_leg_does_not_skip_remaining_targets_or_modes(self):
         from unittest import mock
 
-        def fake_pytest(command, cwd, env, check):
+        def fake_pytest(command, cwd, env, check, **kwargs):
+            if command[1] == "-c":
+                Path(command[3]).write_text(json.dumps([
+                    "tests/ops/test_ok.py::test_bad", "tests/ops/test_ok.py::test_ok",
+                ]))
+                return mock.Mock(returncode=0, stdout="", stderr="")
             target = command[-1]
             junit = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")))
             failing = target.endswith("test_bad") and env.get("FLA_DISABLE_BACKEND_DISPATCH") == "1"
@@ -92,7 +192,8 @@ class AgentCITest(unittest.TestCase):
                 results,
             )
 
-        modes = [call.kwargs["env"].get("FLA_DISABLE_BACKEND_DISPATCH") for call in run.call_args_list]
+        test_calls = [call for call in run.call_args_list if call.args[0][1] == "-m"]
+        modes = [call.kwargs["env"].get("FLA_DISABLE_BACKEND_DISPATCH") for call in test_calls]
         self.assertEqual(modes, [None, None, "1", "1"])
         self.assertEqual(summary["test_count"], 4)
         self.assertEqual(len(summary["failures"]), 1)
