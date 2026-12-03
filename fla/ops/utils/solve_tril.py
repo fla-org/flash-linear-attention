@@ -15,10 +15,9 @@ from fla.backends import dispatch
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import make_tensor_descriptor
 from fla.utils import (
-    IS_NPU,
+    IS_BF16X3_SUPPORTED,
     IS_TF32_SUPPORTED,
     IS_TMA_SUPPORTED,
-    TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     input_guard,
 )
@@ -66,9 +65,12 @@ def forward_substitution_16x16(
     o_i = tl.arange(0, 16)
     for i in range(BLOCK_OFFSET + 2, min(BLOCK_OFFSET + 16, T - row_base)):
         # [16]
-        b_a = -tl.load(A + (row_base + i) * H * BT + o_i + BLOCK_OFFSET + col_offset)
-        if MASK_ROW:
-            b_a = tl.where(o_i < i - BLOCK_OFFSET, b_a, 0.)
+        if A is None:
+            b_a = tl.sum(tl.where((o_i == i - BLOCK_OFFSET)[:, None], b_A, 0.), 0)
+        else:
+            b_a = -tl.load(A + (row_base + i) * H * BT + o_i + BLOCK_OFFSET + col_offset)
+            if MASK_ROW:
+                b_a = tl.where(o_i < i - BLOCK_OFFSET, b_a, 0.)
         b_a += tl.sum(b_a[:, None] * b_A, 0)
         b_A = tl.where((o_i == i - BLOCK_OFFSET)[:, None], b_a, b_A)
     return b_A
@@ -162,11 +164,15 @@ def solve_tril_16x16_kernel(
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     METHOD: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
@@ -230,11 +236,15 @@ def merge_16x16_to_32x32_inverse_kernel(
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     METHOD: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
@@ -318,11 +328,15 @@ def merge_16x16_to_64x64_inverse_kernel(
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     METHOD: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
@@ -461,6 +475,7 @@ def solve_tril(
     output_dtype: torch.dtype | None = torch.float,
     dot_precision: str | None = None,
     method: str | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
     """Compute ``M = (I + A)^{-1}`` for a block-wise strictly lower-triangular matrix ``A`` (``A.triu() == 0``).
 
@@ -484,7 +499,7 @@ def solve_tril(
     Supported ``dot_precision`` modes (also configurable via ``FLA_TRIL_PRECISION``, default ``'ieee'``):
         - ``'ieee'``: Full FP32 IEEE 754 ``tl.dot`` (default).
         - ``'tf32x3'``: 3-pass TF32 emulation on NVIDIA Ampere+ Tensor Cores (FP32-level accuracy).
-        - ``'bf16x3'``: 3-pass BF16 emulation on Triton >= 3.6 non-NPU backends.
+        - ``'bf16x3'``: 3-pass BF16 emulation on Triton >= 3.6 (NVIDIA Ampere+, AMD, and Intel backends).
         - ``'tf32'``: Single-pass TF32 on NVIDIA Ampere+ Tensor Cores (fastest, 10-bit mantissa).
         Modes unsupported by the active hardware or Triton version fall back to ``'ieee'``.
 
@@ -504,6 +519,8 @@ def solve_tril(
             Diagonal 16x16 inversion algorithm (``'forward_substitution'`` or ``'recursive_doubling'``).
             If `None`, uses ``'forward_substitution'`` for ``'ieee'`` and ``'recursive_doubling'`` otherwise.
             Default: `None`.
+        use_graph (bool, Optional):
+            Whether ``chunk_indices`` is a fixed-shape table whose sentinel rows the kernels skip. Default: `False`.
 
     Returns:
         torch.Tensor:
@@ -517,7 +534,7 @@ def solve_tril(
         raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
     if (
         (dot_precision in ('tf32', 'tf32x3') and not IS_TF32_SUPPORTED)
-        or (dot_precision == 'bf16x3' and not (TRITON_ABOVE_3_6_0 and not IS_NPU))
+        or (dot_precision == 'bf16x3' and not IS_BF16X3_SUPPORTED)
     ):
         dot_precision = 'ieee'
 
@@ -550,5 +567,6 @@ def solve_tril(
         USE_TMA=IS_TMA_SUPPORTED,
         DOT_PRECISION=dot_precision,
         METHOD=method,
+        USE_GRAPH=use_graph,
     )
     return Ai

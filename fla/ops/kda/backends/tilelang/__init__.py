@@ -12,10 +12,10 @@ from __future__ import annotations
 import torch
 
 from fla.backends import TileLangBackend, register
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_wy_dqkg_fused
+from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 
 
-def chunk_kda_bwd_wy_dqkg_fused_verifier(
+def chunk_kda_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -46,11 +46,11 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
 
 
 @register(
-    chunk_kda_bwd_wy_dqkg_fused,
+    chunk_kda_bwd_wy_dqkg,
     backend=TileLangBackend,
-    verifier=chunk_kda_bwd_wy_dqkg_fused_verifier,
+    verifier=chunk_kda_bwd_wy_dqkg_verifier,
 )
-def chunk_kda_bwd_wy_dqkg_fused_tilelang(
+def chunk_kda_bwd_wy_dqkg_tilelang(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -70,9 +70,9 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from fla.ops.kda.backends.tilelang import chunk_bwd_dqkg
+    from fla.ops.kda.backends.tilelang import chunk_bwd_wy
 
-    return chunk_bwd_dqkg.chunk_kda_bwd_wy_dqkg_fused_tilelang(
+    return chunk_bwd_wy.chunk_kda_bwd_wy_dqkg_tilelang(
         q=q,
         k=k,
         v=v,
@@ -85,8 +85,8 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
         dh=dh,
         dv=dv,
         scale=scale,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
     )

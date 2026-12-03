@@ -42,12 +42,12 @@ from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
+from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -66,6 +66,7 @@ NUM_WARPS_WY = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
         for num_warps in NUM_WARPS_WY
         for num_stages in [2, 3, 4]
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
+        if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
     # NOTE: H is excluded on purpose -- it only scales the grid (NT, B * H) and
     # strides addressing, so it does not shape the work the BK/BV sweep tunes.

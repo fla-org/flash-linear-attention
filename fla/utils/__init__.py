@@ -39,6 +39,7 @@ from fla.utils.hardware import (
     IS_AMD,
     IS_AMD_TMA_ARCH,
     IS_ARM,
+    IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_INTEL,
     IS_INTEL_ALCHEMIST,

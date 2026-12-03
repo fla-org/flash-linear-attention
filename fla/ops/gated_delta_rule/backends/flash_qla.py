@@ -69,6 +69,9 @@ class FlashQLABackend(BaseBackend):
         chunk_indices: torch.LongTensor | None = None,
         cp_context: FLACPContext | None = None,
         return_intermediate_states: bool = False,
+        disable_recompute: bool = False,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
         **kwargs,
     ) -> tuple[bool, str | None]:
         if not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
@@ -101,6 +104,10 @@ class FlashQLABackend(BaseBackend):
             return False, "FlashQLA does not support inter-card context parallel"
         if return_intermediate_states:
             return False, "FlashQLA does not support return_intermediate_states"
+        if disable_recompute:
+            return False, "FlashQLA does not support disable_recompute"
+        if use_graph:
+            return False, "FlashQLA does not support use_graph"
         return True, None
 
     def chunk_gated_delta_rule(
@@ -122,6 +129,9 @@ class FlashQLABackend(BaseBackend):
         chunk_indices: torch.LongTensor | None = None,
         cp_context: FLACPContext | None = None,
         return_intermediate_states: bool = False,
+        disable_recompute: bool = False,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
         **kwargs,
     ):
         import flash_qla

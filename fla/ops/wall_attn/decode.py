@@ -151,7 +151,7 @@ def parallel_wall_attn_decode_kernel(
 
 
 @dispatch('wall_attn')
-def parallel_wall_attn_decode(
+def parallel_wall_attn_decoding(
     q: torch.Tensor,
     v: torch.Tensor,
     p_curr: torch.Tensor,

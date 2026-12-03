@@ -14,12 +14,14 @@ from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.delta_rule import chunk_delta_rule, fused_chunk_delta_rule, fused_recurrent_delta_rule
 from fla.ops.forgetting_attn import parallel_forgetting_attn
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, chunk_gdn, fused_recurrent_gated_delta_rule, fused_recurrent_gdn
+from fla.ops.gated_oja_rule2 import chunk_gated_oja_rule2, fused_recurrent_gated_oja_rule2
 from fla.ops.generalized_delta_rule import (
     chunk_dplr_delta_rule,
     chunk_iplr_delta_rule,
     fused_recurrent_dplr_delta_rule,
     fused_recurrent_iplr_delta_rule,
 )
+from fla.ops.gka import chunk_gka, fused_recurrent_gka
 from fla.ops.gla import chunk_gla, fused_chunk_gla, fused_recurrent_gla
 from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
 from fla.ops.hc import fused_hc_post, fused_hc_pre
@@ -42,9 +44,9 @@ from fla.ops.retention import chunk_retention, fused_chunk_retention, fused_recu
 from fla.ops.rwkv6 import chunk_rwkv6, fused_recurrent_rwkv6
 from fla.ops.rwkv7 import chunk_rwkv7, fused_recurrent_rwkv7
 from fla.ops.simple_gla import chunk_simple_gla, fused_chunk_simple_gla, fused_recurrent_simple_gla, parallel_simple_gla
-from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn
+from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding
 from fla.ops.triadic_gdn import chunk_triadic_gdn
-from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decoding
 
 __all__ = [
     'chunk_abc',
@@ -53,7 +55,9 @@ __all__ = [
     'chunk_delta_rule',
     'chunk_dplr_delta_rule',
     'chunk_gated_delta_rule',
+    'chunk_gated_oja_rule2',
     'chunk_gdn',
+    'chunk_gka',
     'chunk_gla',
     'chunk_gsa',
     'chunk_iplr_delta_rule',
@@ -84,7 +88,9 @@ __all__ = [
     'fused_recurrent_delta_rule',
     'fused_recurrent_dplr_delta_rule',
     'fused_recurrent_gated_delta_rule',
+    'fused_recurrent_gated_oja_rule2',
     'fused_recurrent_gdn',
+    'fused_recurrent_gka',
     'fused_recurrent_gla',
     'fused_recurrent_gsa',
     'fused_recurrent_hgrn',
@@ -108,6 +114,7 @@ __all__ = [
     'parallel_retention',
     'parallel_simple_gla',
     'parallel_stickbreaking_attn',
+    'parallel_stickbreaking_attn_decoding',
     'parallel_wall_attn',
-    'parallel_wall_attn_decode',
+    'parallel_wall_attn_decoding',
 ]

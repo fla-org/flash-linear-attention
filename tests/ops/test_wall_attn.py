@@ -13,7 +13,7 @@ import torch
 
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.ops.wall_attn import build_wall_kv_cache, naive_wall_attn, parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import build_wall_kv_cache, naive_wall_attn, parallel_wall_attn, parallel_wall_attn_decoding
 from fla.utils import assert_close, device
 
 # Wall's log-space `R` factoring and the gate-gradient reverse-cumsum are sensitive
@@ -404,7 +404,7 @@ def _decode_at(t, q, k, v, P, scale, C, *, T_q=1, g_scalar_cumsum=None, window_s
     gsc = g_scalar_cumsum[:, : t + 1].contiguous() if g_scalar_cumsum is not None else None
 
     k_tilde, r_cache = build_wall_kv_cache(k=k_c, g_cumsum=P_c, chunk_size=C)
-    o_dec, _ = parallel_wall_attn_decode(
+    o_dec, _ = parallel_wall_attn_decoding(
         q=q[:, t + 1 - T_q: t + 1].contiguous(),
         v=v_c,
         p_curr=P[:, t + 1 - T_q: t + 1].contiguous(),
@@ -555,7 +555,7 @@ def test_decode_streaming_matches_full_forward(dtype):
 
         T_kv = t + 1
         NC_t = (T_kv + C - 1) // C
-        o_t, _ = parallel_wall_attn_decode(
+        o_t, _ = parallel_wall_attn_decoding(
             q=q[:, t: t + 1].contiguous(),
             v=v_buf[:, :T_kv].contiguous(),
             p_curr=P[:, t: t + 1].contiguous(),

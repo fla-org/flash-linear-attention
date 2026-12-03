@@ -12,7 +12,7 @@ from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
-from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
+from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra
 from fla.ops.utils.constant import RCP_LN2
 
 
@@ -113,10 +113,10 @@ def chunk_kda_fwd(
         A=Aqk,
         h=h,
         scale=scale,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
         use_graph=use_graph,
     )
     if disable_recompute is False:

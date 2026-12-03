@@ -10,7 +10,7 @@ Use this skill for `fla/ops/kda/` and its tests. Public entry points are `chunk_
 ## Code map
 
 - `gate.py` defines gate activations and cumulative decay.
-- `chunk_fwd.py` and `chunk_bwd.py` coordinate training; `chunk_intra.py`, `chunk_intra_token_parallel.py`, and `wy_fast.py` implement the main stages.
+- `chunk_fwd.py` and `chunk_bwd.py` coordinate training; `chunk_fwd_intra.py`, `chunk_fwd_wy.py`, `chunk_bwd_o.py`, `chunk_bwd_wy.py`, and `chunk_bwd_intra.py` implement the forward and backward stages.
 - `backends/` contains alternative implementations and verifiers. Follow [backend dispatch](../fla-dispatch-backends/SKILL.md) when changing routing.
 - `tests/ops/test_kda.py` contains the reference comparisons and supported gate-mode cases.
 
