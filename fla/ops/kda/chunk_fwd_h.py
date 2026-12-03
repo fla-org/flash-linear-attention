@@ -29,11 +29,7 @@ FWD_H_O_NUM_WARPS = (
 def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     max_bv = max(16, triton.next_power_of_2(args['V']))
-    single_stage = not check_shared_mem('ampere')
-    return [
-        config for config in configs
-        if config.kwargs['BV'] <= max_bv and ((config.num_stages == 1) == single_stage)
-    ]
+    return [config for config in configs if config.kwargs['BV'] <= max_bv]
 
 
 @triton.heuristics({
@@ -46,7 +42,7 @@ def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in FWD_H_O_NUM_WARPS
-        for num_stages in ([2, 3, 4, 1] if check_shared_mem('ampere') else [1])
+        for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [1])
         for BV in ([16, 32, 64] if check_shared_mem('ada') else [16, 32])
     ],
     key=['HV', 'K', 'V', 'BT', 'USE_GK_LAST', 'STATE_V_FIRST'],

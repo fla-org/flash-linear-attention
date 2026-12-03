@@ -18,11 +18,9 @@ from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, check_shared_m
 
 def _prune_bwd_dhu_dv_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    single_stage = not check_shared_mem('ampere')
-    configs = [config for config in configs if (config.num_stages == 1) == single_stage]
     if IS_NVIDIA_BLACKWELL and args['K'] > 64:
         # exclude BV=64 with >=4 warps and >=2 stages (exceeds ptxas-blackwell 255-register limit)
-        configs = [
+        return [
             config for config in configs
             if not (config.kwargs['BV'] == 64 and config.num_warps >= 4 and config.num_stages >= 2)
         ]
@@ -38,7 +36,7 @@ def _prune_bwd_dhu_dv_configs(configs, named_args, **kwargs):
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
-        for num_stages in ([2, 3, 1] if check_shared_mem('ampere') else [1])
+        for num_stages in ([2, 3] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
     key=['HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
