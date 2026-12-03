@@ -10,6 +10,7 @@ from transformers.configuration_utils import PreTrainedConfig
 from fla.models.configuration_utils import (
     AttentionConfig,
     AttentionConfigBase,
+    merge_residual_config_overrides,
     validate_attnres_config,
 )
 
@@ -50,6 +51,7 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
         use_l2warp: bool = False,
         vocab_size: int = 32000,
         attnres_block_size: int | None = None,
+        residual_type: str | None = None,
         **kwargs,
     ):
         self.attn_mode = attn_mode
@@ -80,6 +82,9 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
         self.attnres_block_size = attnres_block_size
+        if residual_type is None:
+            residual_type = 'standard' if attnres_block_size is None else 'attnres'
+        self.residual_type = residual_type
 
         if safe_gate and lower_bound is None:
             raise ValueError("`lower_bound` must be specified when `safe_gate=True` (recommended: -5).")
@@ -93,3 +98,8 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+    @classmethod
+    def from_dict(cls, config_dict: dict, **kwargs):
+        config_dict = merge_residual_config_overrides(config_dict, kwargs)
+        return super().from_dict(config_dict, **kwargs)

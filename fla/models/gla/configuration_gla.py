@@ -10,6 +10,7 @@ from transformers.configuration_utils import PreTrainedConfig
 from fla.models.configuration_utils import (
     AttentionConfig,
     AttentionConfigBase,
+    merge_residual_config_overrides,
     validate_attnres_config,
     validate_loss_config,
 )
@@ -105,3 +106,8 @@ class GLAConfig(AttentionConfigBase, PreTrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+    @classmethod
+    def from_dict(cls, config_dict: dict, **kwargs):
+        config_dict = merge_residual_config_overrides(config_dict, kwargs)
+        return super().from_dict(config_dict, **kwargs)

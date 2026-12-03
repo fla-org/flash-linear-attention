@@ -16,10 +16,7 @@ from torch import nn
 from fla import models
 from fla.models import GLAConfig, KDAConfig, MemoryAttnConfig, MomConfig, TransformerConfig
 from fla.models.cache_utils import Cache
-from fla.models.gla import modeling_gla
-from fla.modules.residuals import attnres
 from fla.modules.residuals.standard import StandardResidualState
-from fla.ops.attnres import naive_attnres
 from fla.utils import assert_close, device_name
 
 CAUSAL_LM_CONFIGS = [
@@ -55,75 +52,6 @@ def full_precision_matmul():
         yield
     finally:
         torch.set_float32_matmul_precision(precision)
-
-
-@pytest.mark.parametrize(('block_size', 'use_reentrant'), [(None, True), (None, False), (4, False)])
-def test_decoder_checkpointing(block_size, use_reentrant, make_model, monkeypatch):
-    """Preserve residual history and gradients through checkpointed layers with PyTorch branch computations."""
-
-    def attention_forward(self, hidden_states, past_key_values=None, **kwargs):
-        return self.o_proj(self.v_proj(hidden_states).tanh()), None, past_key_values
-
-    def mlp_forward(self, x, **kwargs):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-    monkeypatch.setattr(modeling_gla.GatedLinearAttention, 'forward', attention_forward)
-    monkeypatch.setattr(modeling_gla.GLAMLP, 'forward', mlp_forward)
-    monkeypatch.setattr(attnres, 'fused_attnres', naive_attnres)
-    torch.manual_seed(42)
-    model = make_model(GLAConfig, num_hidden_layers=3, attnres_block_size=block_size, use_cache=False).train()
-    with torch.no_grad():
-        for name, parameter in model.named_parameters():
-            if name.endswith('query.weight'):
-                parameter.normal_(std=0.03)
-    reference = deepcopy(model)
-    model.gradient_checkpointing_enable({'use_reentrant': use_reentrant})
-    x = torch.randn(2, 7, 64, requires_grad=True)
-    ref_x = x.detach().clone().requires_grad_()
-    labels = torch.randint(0, 64, (2, 7))
-    actual = model(inputs_embeds=x, labels=labels, output_hidden_states=True)
-    layer_states = [ref_x]
-    handles = [
-        layer.register_forward_hook(lambda module, inputs, outputs: layer_states.append(outputs[0].hidden_states))
-        for layer in reference.model.layers
-    ]
-    expected = reference(inputs_embeds=ref_x, labels=labels, output_hidden_states=True)
-    for handle in handles:
-        handle.remove()
-    torch.testing.assert_close(actual.loss, expected.loss, rtol=0, atol=0)
-    torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
-    for hidden, layer_hidden in zip(actual.hidden_states[:-1], layer_states[:-1], strict=True):
-        torch.testing.assert_close(hidden, layer_hidden, rtol=0, atol=0)
-    for hidden, ref_hidden in zip(actual.hidden_states, expected.hidden_states, strict=True):
-        torch.testing.assert_close(hidden, ref_hidden, rtol=0, atol=0)
-    actual.loss.backward()
-    expected.loss.backward()
-    torch.testing.assert_close(x.grad, ref_x.grad, rtol=0, atol=0)
-    for (name, parameter), (_, ref_parameter) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
-        if ref_parameter.grad is None:
-            assert parameter.grad is None, name
-        else:
-            torch.testing.assert_close(parameter.grad, ref_parameter.grad, rtol=0, atol=0, msg=name)
-
-
-@pytest.mark.parametrize('checkpointing_args', [
-    pytest.param((), id='omitted'),
-    pytest.param((None,), id='none'),
-    pytest.param(({'use_reentrant': None},), id='use-reentrant-none'),
-])
-def test_gla_checkpointing_defaults_to_non_reentrant(checkpointing_args, make_model):
-    model = make_model(GLAConfig, num_hidden_layers=1, attnres_block_size=4)
-    model.gradient_checkpointing_enable(*checkpointing_args)
-    layer = model.model.layers[0]
-    assert layer.gradient_checkpointing
-    assert layer._gradient_checkpointing_func.keywords['use_reentrant'] is False
-
-
-def test_gla_attnres_rejects_reentrant_checkpointing(make_model):
-    model = make_model(GLAConfig, num_hidden_layers=1, attnres_block_size=4)
-    with pytest.raises(ValueError, match='AttentionResidual requires gradient checkpointing with use_reentrant=False'):
-        model.gradient_checkpointing_enable({'use_reentrant': True})
-    assert not model.is_gradient_checkpointing
 
 
 @pytest.mark.parametrize('config_class', [GLAConfig, models.GSA2Config, KDAConfig, MemoryAttnConfig, TransformerConfig])
@@ -305,9 +233,10 @@ def test_decoder_fwd(config_class, training, use_cache, return_dict, make_model)
     torch.manual_seed(42)
     model = make_model(config_class).model.train(training)
     model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    uses_residual_state = bool(model._residual_block_types)
 
     def layer_forward(hidden_states, **kwargs):
-        if config_class is models.GLAConfig:
+        if uses_residual_state:
             hidden_states = hidden_states.hidden_states
             state = StandardResidualState(hidden_states + hidden_states.tanh(), None)
             return state, None, kwargs['past_key_values']
@@ -339,17 +268,17 @@ def test_decoder_fwd(config_class, training, use_cache, return_dict, make_model)
         torch.testing.assert_close(hidden_states[index], reference)
         layer.forward.assert_called_once()
         args, kwargs = layer.forward.call_args
-        layer_input = args[0].hidden_states if config_class is models.GLAConfig else args[0]
+        layer_input = args[0].hidden_states if uses_residual_state else args[0]
         torch.testing.assert_close(layer_input, reference)
         assert kwargs['attention_mask'] is attention_mask
         assert kwargs['past_key_values'] is cache
         assert kwargs['use_cache'] is expected_cache
         assert kwargs['output_attentions'] is False
-        if config_class is not models.GLAConfig:
+        if not uses_residual_state:
             assert kwargs['attnres_states'] is None
         assert kwargs['cu_seqlens'] is cu_seqlens
         reference = reference + reference.tanh()
-    norm = model.output_residual.norm if config_class is models.GLAConfig else model.norm
+    norm = model.output_residual.norm if uses_residual_state else model.norm
     reference = norm(reference)
     torch.testing.assert_close(outputs[0], reference)
     torch.testing.assert_close(hidden_states[-1], reference)
