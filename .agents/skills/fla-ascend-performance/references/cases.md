@@ -49,8 +49,8 @@ The common rule is in [TRAPS.md](TRAPS.md#reused-tldot-operands). This index ide
 | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
 | `fla/ops/common/backends/triton_ascend/chunk_o.py`           | Query/key tiles shared by multiple dots; attention tiles reused across value blocks.           |
 | `fla/ops/common/backends/triton_ascend/chunk_delta_h.py`     | Output-gradient and corrected residual tiles reused across K slabs.                            |
-| `fla/ops/gated_delta_rule/backends/triton_ascend/wy_fast.py` | Inverse tiles reused between stages; gradient tiles used first on the left, then on the right. |
-| `fla/ops/kda/backends/triton_ascend/wy_fast.py`              | Inverse tiles reused across the value and key loops.                                           |
+| `fla/ops/gated_delta_rule/backends/triton_ascend/chunk_bwd_wy.py` | Inverse tiles reused between stages; gradient tiles used first on the left, then on the right. |
+| `fla/ops/kda/backends/triton_ascend/chunk_fwd_wy.py`         | Inverse tiles reused across the value and key loops.                                           |
 | `fla/ops/kda/backends/triton_ascend/chunk_intra.py`          | Triangular block merges that reuse operands for several products and final stores.             |
 | `fla/ops/utils/triton_ascend/solve_tril.py`                  | Block inverse operands used in multiple products or stored after a dot.                        |
 | `fla/ops/kda/backends/triton_ascend/chunk_bwd.py`            | Output gradients used as both left and right operands.                                         |

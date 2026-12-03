@@ -18,17 +18,16 @@ from fla.utils import (
     IS_INTEL,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
 
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 
-# TODO: Triton mainline fixes a Blackwell tl.dot recurrence race.
-# Keep this kernel on num_warps=2 for Blackwell until Triton 3.8 is released
-# and we re-validate the wider config space.
+# Triton < 3.8 has a Blackwell tl.dot recurrence race in fwd_h (#945, triton#10590).
 # Intel includes 16 warps in addition to the [2, 4, 8] non-Blackwell config space.
-if IS_NVIDIA_BLACKWELL:
+if IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0:
     GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2]
 elif IS_INTEL:
     GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2, 4, 8, 16]
@@ -332,7 +331,14 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     single_stage = not check_shared_mem('ampere') or (
         args['K'] > 128 and args['q'].dtype == torch.float32 and not check_shared_mem('hopper')
     )
-    return [config for config in configs if (config.num_stages == 1) == single_stage]
+    configs = [config for config in configs if (config.num_stages == 1) == single_stage]
+    if IS_NVIDIA_BLACKWELL and args['K'] > 128:
+        # exclude BV=64 with 4 warps and >=2 stages (hits ptxas-blackwell C7600 255-register limit)
+        configs = [
+            config for config in configs
+            if not (config.kwargs['BV'] == 64 and config.num_warps == 4 and config.num_stages >= 2)
+        ]
+    return configs
 
 
 @triton.heuristics({
@@ -345,8 +351,7 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
 @fla_cache_autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        # TODO: re-validate num_warps > 2 on Blackwell with Triton >= 3.8 (#945, #1327).
-        for num_warps in ([2] if IS_NVIDIA_BLACKWELL else [2, 4, 8])
+        for num_warps in [2, 4, 8]
         for num_stages in ([2, 3, 1] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],

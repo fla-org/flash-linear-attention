@@ -18,7 +18,7 @@ from fla.utils import check_shared_mem
     tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
     tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
 })
-def chunk_kda_bwd_wy_dqkg_fused_kernel(
+def chunk_kda_bwd_kernel_wy_dqkg_tilelang(
     B: int,
     H: int,
     K: int,
@@ -283,7 +283,7 @@ def chunk_kda_bwd_wy_dqkg_fused_kernel(
     return main
 
 
-def chunk_kda_bwd_wy_dqkg_fused_tilelang(
+def chunk_kda_bwd_wy_dqkg_tilelang(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -329,7 +329,7 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
     num_warps = 8 if K <= 64 else 4
 
-    kernel = chunk_kda_bwd_wy_dqkg_fused_kernel(
+    kernel = chunk_kda_bwd_kernel_wy_dqkg_tilelang(
         B=B,
         H=H,
         K=K,
