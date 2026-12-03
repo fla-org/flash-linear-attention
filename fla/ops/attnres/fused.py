@@ -7,15 +7,13 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Sequence
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.backends import _DISPATCH_DISABLED, dispatch
+from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.utils import (
@@ -505,6 +503,59 @@ class FusedAttnresFunction(torch.autograd.Function):
         return (dq, dw, dow, None, None, None, None, *dvs)
 
 
+class FusedAttnresSingleSourceFunction(torch.autograd.Function):
+
+    @staticmethod
+    @input_guard(no_guard_contiguous={'query', 'rms_weight', 'residual'})
+    @autocast_custom_fwd
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        rms_weight: torch.Tensor,
+        residual: torch.Tensor,
+        output_rms_weight: torch.Tensor | None,
+        rms_eps: float,
+    ) -> torch.Tensor:
+        o = residual
+        o_pre = rstd = None
+        if output_rms_weight is not None:
+            # import lazily because fla.modules.residuals imports AttnRes.
+            from fla.modules.norm.layernorm import layer_norm_fwd
+
+            o, _, rstd, o_pre = layer_norm_fwd(
+                x=residual.reshape(-1, residual.shape[-1]).contiguous(),
+                weight=output_rms_weight,
+                bias=None,
+                eps=rms_eps,
+                is_rms_norm=True,
+            )
+            o = o.view_as(residual)
+        ctx.save_for_backward(query, rms_weight, output_rms_weight, o_pre, rstd)
+        return o
+
+    @staticmethod
+    @input_guard(no_guard_contiguous=True)
+    @autocast_custom_bwd
+    def backward(ctx, do: torch.Tensor):
+        query, rms_weight, output_rms_weight, o_pre, rstd = ctx.saved_tensors
+        dv, dow = do, None
+        if output_rms_weight is not None:
+            from fla.modules.norm.layernorm import layer_norm_bwd
+
+            dv, dow, _, _ = layer_norm_bwd(
+                dy=do.reshape_as(o_pre).contiguous(),
+                x=o_pre,
+                weight=output_rms_weight,
+                bias=None,
+                rstd=rstd,
+                is_rms_norm=True,
+            )
+            dv = dv.view_as(do)
+        dq = torch.zeros_like(query) if ctx.needs_input_grad[0] else None
+        dw = torch.zeros_like(rms_weight) if ctx.needs_input_grad[1] else None
+        return dq, dw, dv, dow, None
+
+
 @dispatch
 def fused_attnres(
     query: torch.Tensor,
@@ -523,8 +574,8 @@ def fused_attnres(
     residual-source dimension, and returns the weighted sum of residual sources.
     See `Attention Residuals <https://arxiv.org/abs/2603.15031>`_.
 
-    Passing a single residual source emits a `UserWarning`. Its softmax weight is always one,
-    and the gradients of `query` and `rms_weight` are zero.
+    With a single residual source, the softmax weight is always one.
+    The gradients of `query` and `rms_weight` are zero in this case.
 
     Args:
         query (torch.Tensor):
@@ -559,21 +610,11 @@ def fused_attnres(
     L = len(residuals)
     if L == 0:
         raise ValueError("residuals must contain at least one source")
-
-    if L == 1:
-        warnings.warn(
-            "AttnRes with a single residual source has nothing to aggregate. The gradients of query and rms_weight are zero.",
-            # Enabled dispatch adds the backend wrapper and torch.compiler.disable frames.
-            stacklevel=2 if _DISPATCH_DISABLED else 4,
-        )
-        o = residuals[0]
-        if output_rms_weight is not None:
-            o = F.rms_norm(o.float(), (o.shape[-1],), output_rms_weight.float(), rms_eps).to(o.dtype)
-
-        # Keep zero gradients for query and rms_weight without reading their values.
-        o = o + (query[:0].sum() + rms_weight[:0].sum()).to(o)
+    elif L == 1:
+        o = FusedAttnresSingleSourceFunction.apply(query, rms_weight, residuals[0], output_rms_weight, rms_eps)
         if return_weights:
-            return o, o.new_ones((1, *o.shape[:-1]), dtype=torch.float32)
+            p = o.new_ones((1, *o.shape[:-1]), dtype=torch.float32)
+            return o, p
         return o
 
     output_shape = residuals[0].shape

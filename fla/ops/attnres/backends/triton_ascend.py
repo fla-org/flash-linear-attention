@@ -883,9 +883,9 @@ def fused_attnres_verifier(
 ) -> tuple[bool, str | None]:
     del query, rms_weight, output_rms_weight, rms_eps, scale, return_weights, kwargs
     if isinstance(residuals, torch.Tensor) and residuals.ndim != 4:
-        return False, "stacked AttnRes residuals must have shape [L, B, T, D]"
+        return False, 'stacked AttnRes residuals must have shape [L, B, T, D]'
     if len(residuals) < 2:
-        return False, "Triton-Ascend AttnRes backend requires at least two residual sources (L >= 2)"
+        return False, 'Triton-Ascend AttnRes backend requires at least two residual sources (L >= 2)'
     return True, None
 
 
@@ -900,8 +900,9 @@ def fused_attnres_npu(
     return_weights: bool = False,
     checkpoint_level: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-    if len(residuals) < 2:
-        raise ValueError("residuals must contain at least two sources")
+    if checkpoint_level not in (0, 1):
+        raise ValueError(f'checkpoint_level must be 0 or 1, got {checkpoint_level}')
+
     output_shape = residuals[0].shape
     D = output_shape[-1]
     flat = tuple(_flat_residual(r, D) for r in residuals)

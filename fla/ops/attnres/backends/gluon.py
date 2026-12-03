@@ -724,7 +724,7 @@ def fused_attnres_verifier(
     **kwargs,
 ) -> tuple[bool, str | None]:
     if len(residuals) < 2:
-        return False, "Gluon AttnRes backend requires at least two residual sources (L >= 2)"
+        return False, 'Gluon AttnRes backend requires at least two residual sources (L >= 2)'
     if not residuals[0].is_cuda:
         return False, "gluon AttnRes backend requires CUDA tensors"
     v = residuals[0]
@@ -746,8 +746,9 @@ def fused_attnres_gluon(
     return_weights: bool = False,
     checkpoint_level: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-    if len(residuals) < 2:
-        raise ValueError("residuals must contain at least two sources")
+    if checkpoint_level not in (0, 1):
+        raise ValueError(f'checkpoint_level must be 0 or 1, got {checkpoint_level}')
+
     output_shape = residuals[0].shape
     D = output_shape[-1]
     flat_residuals = tuple(r.reshape(-1, D).contiguous() for r in residuals)
