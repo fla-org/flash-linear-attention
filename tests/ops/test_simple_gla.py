@@ -51,7 +51,7 @@ def test_fused_recurrent(
     monkeypatch,
 ):
     torch.manual_seed(42)
-    if IS_NPU:
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
         from fla.ops.simple_gla.backends.triton_ascend import fused_recurrent as ascend_recurrent
 
         solve_fwd = Mock(wraps=ascend_recurrent.fused_recurrent_fwd)
@@ -109,7 +109,7 @@ def test_fused_recurrent(
     with torch.no_grad():
         o_out, ht_out = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, scale=scale,
                                                    initial_state=h0, output_final_state=True, out=out)
-    if IS_NPU:
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
         assert any(c.kwargs.get('out') is out for c in solve_fwd.call_args_list)
     assert o_out.data_ptr() == out.data_ptr()
     assert_close('o_out', ref, o_out, 0.005)

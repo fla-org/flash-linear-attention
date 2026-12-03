@@ -99,6 +99,7 @@ def fused_recurrent_gka_solve_fwd_kernel(
         tl.store(ht + i_nh * K*K + o_k[:, None] * K + o_k[None, :], b_h.to(ht.dtype.element_ty), mask=m_kk)
 
 
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_gka_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -112,7 +113,7 @@ def fused_recurrent_gka_fwd(
     h_kk0: torch.Tensor | None,
     h_kv0: torch.Tensor | None,
     output_final_state: bool,
-    cu_seqlens: torch.LongTensor | None,
+    cu_seqlens: torch.LongTensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if out is not None:
