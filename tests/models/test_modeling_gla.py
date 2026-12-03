@@ -15,8 +15,10 @@ from fla.models import GLAConfig
 from fla.models.gla.modeling_gla import GLAForCausalLM, GLAModel
 from fla.modules.norm.layernorm import rms_norm_ref
 from fla.modules.residuals.attnres import AttentionResidualQuery
+from fla.modules.residuals.base import BaseResidual
+from fla.modules.residuals.mhc import ManifoldHyperConnection
 from fla.ops.attnres import fused_attnres, naive_attnres
-from fla.utils import assert_close, device, device_platform
+from fla.utils import IS_NVIDIA, assert_close, device, device_platform
 
 from .utils import check_forward, check_generation, create_model_and_config
 
@@ -210,13 +212,20 @@ def test_attention_residual(block_size: int, dtype: torch.dtype, monkeypatch):
 
 
 @pytest.mark.skipif(device_platform == 'cpu', reason='GLA checkpointing requires an accelerator')
-@pytest.mark.parametrize(('block_size', 'use_reentrant', 'dtype'), [
-    pytest.param(None, True, torch.float16, id='standard-reentrant'),
-    pytest.param(4, False, torch.bfloat16, id='attnres-non-reentrant'),
+@pytest.mark.parametrize(('residual_type', 'block_size', 'use_reentrant', 'dtype'), [
+    pytest.param(None, None, True, torch.float16, id='standard-reentrant'),
+    pytest.param(None, 4, False, torch.bfloat16, id='attnres-non-reentrant'),
+    pytest.param(
+        'mhc', None, True, torch.bfloat16,
+        marks=pytest.mark.skipif(not IS_NVIDIA, reason='mHC requires NVIDIA CUDA'),
+        id='mhc-reentrant',
+    ),
 ])
-def test_checkpointing(block_size, use_reentrant, dtype):
-    """Preserve loss and gradients when recomputing three layers from a residual state."""
+def test_checkpointing(residual_type, block_size, use_reentrant, dtype, monkeypatch):
+    """Preserve model outputs and gradients when recomputing three layers from a residual state."""
     torch.manual_seed(42)
+    if residual_type == 'mhc':
+        monkeypatch.setitem(BaseResidual._registry, residual_type, ManifoldHyperConnection)
     model = GLAForCausalLM(GLAConfig(
         hidden_size=128,
         num_hidden_layers=3,
@@ -224,6 +233,7 @@ def test_checkpointing(block_size, use_reentrant, dtype):
         intermediate_size=256,
         vocab_size=128,
         attnres_block_size=block_size,
+        residual_type=residual_type,
         fuse_cross_entropy=False,
         use_cache=False,
     )).to(device=device, dtype=dtype).train()
@@ -236,11 +246,15 @@ def test_checkpointing(block_size, use_reentrant, dtype):
     labels = torch.randint(model.config.vocab_size, (2, 65), device=device)
     x = torch.randn(2, 65, 128, device=device, dtype=dtype, requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
-    actual = model(inputs_embeds=x, labels=labels)
-    expected = reference(inputs_embeds=ref_x, labels=labels)
+    actual = model(inputs_embeds=x, labels=labels, output_hidden_states=True)
+    expected = reference(inputs_embeds=ref_x, labels=labels, output_hidden_states=True)
     actual.loss.backward()
     expected.loss.backward()
     assert_close('loss', expected.loss, actual.loss, 1e-3)
+    assert_close('logits', expected.logits, actual.logits, 1e-3)
+    assert len(actual.hidden_states) == model.config.num_hidden_layers + 1
+    for i, (ref, out) in enumerate(zip(expected.hidden_states, actual.hidden_states, strict=True)):
+        assert_close(f'layer_{i}', ref, out, 1e-3)
     assert_close('dx', ref_x.grad, x.grad, 1e-3)
     for (name, parameter), (_, target) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
         if target.grad is None:
