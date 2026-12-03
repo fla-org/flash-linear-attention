@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from fla.ops.gka import chunk_gka, fused_recurrent_gka, naive_recurrent_gka, naive_recurrent_gka_chebyshev
+from fla.ops.gka.fused_recurrent import fused_recurrent_gka_fwd
 from fla.utils import IS_NPU, assert_close, device
 
 
@@ -484,6 +485,25 @@ def test_fused_recurrent(
     assert_close('h_kk_final', ref_hkk, tri_hkk, tol(0.001, dtype))
     assert_close('h_kv_final', ref_hkv, tri_hkv, tol(0.001, dtype))
 
+    out = torch.empty_like(v)
+    tri_out, _, _ = fused_recurrent_gka_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        gk=gk,
+        alpha=alpha,
+        scale=K ** -0.5,
+        ridge_ratio=0.02,
+        num_iter=30,
+        h_kk0=initial_state[0] if initial_state is not None else None,
+        h_kv0=initial_state[1] if initial_state is not None else None,
+        output_final_state=True,
+        out=out,
+    )
+    assert tri_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref.float(), tri_out.float(), 0.024 if dtype == torch.bfloat16 else 0.002)
+
 
 @pytest.mark.parametrize(
     ('H', 'K', 'gates', 'cu_seqlens', 'dtype'),
@@ -749,6 +769,8 @@ def test_chunk_fp16_small_keys(T: int, gates: str, cu_seqlens: list[int] | None,
     v = torch.zeros(B, T, H, V, dtype=dtype, device=device)
     q[..., 0] = 1.
     k[..., 0] = v[..., 0] = 2. ** -7
+    # avoid a gate-invariant readout whose tied gate gradients cancel to fp16 rounding noise
+    v[:, 1::2, :, 0] = -2. ** -7
     g = torch.full((B, T, H), -0.01, dtype=torch.float32, device=device) if gates == 'tied' else None
     gk = g if gates == 'tied' else None
     initial_state = None
