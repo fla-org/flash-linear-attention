@@ -135,7 +135,7 @@ def fused_linear_cross_entropy_fwd(
     NC = triton.cdiv(N, C)
 
     # [N, H]
-    dx = torch.zeros_like(x, device=device) if need_dx or world_size > 1 else None
+    dx = torch.empty_like(x, device=device) if need_dx or world_size > 1 else None
     grad_dtype = torch.float32 if accumulate_grad_in_fp32 else weight.dtype
     bias_grad_dtype = None
     if bias is not None:
