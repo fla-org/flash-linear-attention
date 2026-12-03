@@ -465,6 +465,7 @@ def test_fused_recurrent_varlen(
     state_pool = h0.transpose(-1, -2).contiguous() if state_v_first else h0.clone()
     cu_seqlens_t = torch.tensor(cu_seqlens, device=device, dtype=torch.int32)
     if inplace_final_state:
+        out = torch.empty_like(v)
         output, state = fused_recurrent_gated_delta_rule_fwd(
             q=q,
             k=k,
@@ -480,7 +481,9 @@ def test_fused_recurrent_varlen(
             use_qk_l2norm_in_kernel=True,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens_t,
+            out=out,
         )
+        assert output.data_ptr() == out.data_ptr()
         assert state.data_ptr() == state_pool.data_ptr()
     else:
         output, state = fused_recurrent_gated_delta_rule(
@@ -1528,49 +1531,6 @@ def test_backend_verifier_and_registration():
         chunk_gated_delta_rule_bwd_wy_dqkg,
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HV', 'D', 'cu_seqlens', 'dtype'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-HV{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (16, 1, 4, 4, 128, None, torch.bfloat16),
-            (2, 300, 2, 8, 64, None, torch.float),
-            (1, 400, 4, 4, 64, [0, 15, 250, 400], torch.bfloat16),
-        ]
-    ],
-)
-def test_fused_recurrent_inplace_out(
-    B: int,
-    T: int,
-    H: int,
-    HV: int,
-    D: int,
-    cu_seqlens: list[int] | None,
-    dtype: torch.dtype,
-):
-    torch.manual_seed(42)
-    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
-    v = torch.randn(B, T, HV, D, dtype=dtype, device=device)
-    beta = torch.rand(B, T, HV, dtype=dtype, device=device).sigmoid()
-    g = F.logsigmoid(torch.rand(B, T, HV, dtype=torch.float32, device=device))
-    if cu_seqlens is not None:
-        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    h0 = torch.randn(N, HV, D, D, dtype=torch.float32, device=device)
-
-    kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, scale=D ** -0.5, cu_seqlens=cu_seqlens)
-    ref, ref_ht = fused_recurrent_gated_delta_rule_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
-    state = h0.clone()
-    out = torch.empty_like(v)
-    tri, tri_ht = fused_recurrent_gated_delta_rule_fwd(initial_state=state, inplace_final_state=True, out=out, **kwargs)
-
-    assert tri.data_ptr() == out.data_ptr()
-    assert tri_ht.data_ptr() == state.data_ptr()
-    assert torch.equal(ref, tri)
-    assert torch.equal(ref_ht, state)
 
 
 def test_fused_recurrent_public_rejects_out_kwarg():

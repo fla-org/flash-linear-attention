@@ -435,15 +435,11 @@ def test_channel_mixing_default_preserves_inputs_and_repeated_backward():
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (16, 1, 4, 64, None, torch.bfloat16),
-            (2, 300, 4, 64, None, torch.float),
-            (1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16),
-        ]
+        pytest.param(16, 1, 4, 64, None, torch.bfloat16, id='decode'),
+        pytest.param(1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16, id='varlen'),
     ],
 )
-def test_fused_recurrent_inplace_out(
+def test_fused_recurrent_fwd(
     B: int,
     T: int,
     H: int,

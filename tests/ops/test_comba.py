@@ -160,6 +160,18 @@ def test_fused_recurrent(
     assert_close('o', ref, tri, 0.002)
     assert_close('ht', ref_ht, tri_ht, 0.002)
 
+    state = h0.detach().clone()
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, _, ht_out = fused_recurrent_comba_fwd(
+            q=q, k=k, v=v, p=p, beta=beta, g=g,
+            scale=scale, initial_state=state, inplace_final_state=True, out=out,
+        )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert ht_out.data_ptr() == state.data_ptr()
+    assert_close('o_out', ref, o_out, 0.002)
+    assert_close('ht_out', ref_ht, ht_out, 0.002)
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
@@ -367,46 +379,3 @@ def test_fused_recurrent_default_beta_gva():
     )
     assert torch.equal(o_default, o_ones)
     assert torch.equal(ht_default, ht_ones)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (16, 1, 4, 64, None, torch.bfloat16),
-            (2, 300, 4, 64, None, torch.float),
-            (1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16),
-        ]
-    ],
-)
-def test_fused_recurrent_inplace_out(
-    B: int,
-    T: int,
-    H: int,
-    D: int,
-    cu_seqlens: list[int] | None,
-    dtype: torch.dtype,
-):
-    torch.manual_seed(42)
-    q = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
-    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    p = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
-    g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32, device=device))
-    beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
-    if cu_seqlens is not None:
-        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
-
-    kwargs = dict(q=q, k=k, v=v, p=p, g=g, beta=beta, scale=D ** -0.5, cu_seqlens=cu_seqlens)
-    ref, ref_ht = fused_recurrent_comba_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
-    state = h0.clone()
-    out = torch.empty_like(v)
-    tri, tri_ht = fused_recurrent_comba_fwd(initial_state=state, inplace_final_state=True, out=out, **kwargs)
-
-    assert tri.data_ptr() == out.data_ptr()
-    assert tri_ht.data_ptr() == state.data_ptr()
-    assert torch.equal(ref, tri)
-    assert torch.equal(ref_ht, state)

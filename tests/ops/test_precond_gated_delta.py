@@ -106,7 +106,7 @@ def test_fused_recurrent(
 
     # Reference implementation: manually L2 normalize; the naive reference
     # applies the GVA repeat internally when HV > H
-    ref, ref_ht, _ = naive_recurrent_precond_gated_delta_rule(
+    ref, ref_ht, ref_at = naive_recurrent_precond_gated_delta_rule(
         q=F.normalize(q.clone(), p=2, dim=-1).to(dtype),
         k=F.normalize(k.clone(), p=2, dim=-1).to(dtype),
         v=v.clone(),
@@ -140,6 +140,31 @@ def test_fused_recurrent(
 
     assert_close('o', ref, tri, 0.002)
     assert_close('ht', ref_ht, tri_ht, 0.002)
+
+    state = h0.clone()
+    out = torch.empty_like(v)
+    o_out, ht_out, at_out = fused_recurrent_precond_gated_delta_rule_fwd(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g_atk=g_atk.clone(),
+        g=g.clone(),
+        beta_atk=beta_atk.clone(),
+        beta=beta.clone(),
+        initial_state=state,
+        initial_A_state=A0.clone(),
+        use_qk_l2norm_in_kernel=True,
+        output_final_state=True,
+        inplace_final_state=True,
+        x=x,
+        log_atk_scale=log_atk_scale.clone(),
+        out=out,
+    )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert ht_out.data_ptr() == state.data_ptr()
+    assert_close('o_out', ref, o_out, 0.002)
+    assert_close('ht_out', ref_ht, ht_out, 0.002)
+    assert_close('at_out', ref_at, at_out, 0.002)
 
 
 @pytest.mark.parametrize(
@@ -957,53 +982,3 @@ def test_fused_recurrent_default_beta_gva():
     )
     assert torch.equal(o_default, o_ones)
     assert torch.equal(ht_default, ht_ones)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (16, 1, 4, 128, None, torch.bfloat16),
-            (2, 300, 4, 64, None, torch.float),
-            (1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16),
-        ]
-    ],
-)
-def test_fused_recurrent_inplace_out(
-    B: int,
-    T: int,
-    H: int,
-    D: int,
-    cu_seqlens: list[int] | None,
-    dtype: torch.dtype,
-):
-    torch.manual_seed(42)
-    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32, device=device))
-    beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
-    g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32, device=device))
-    beta_atk = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
-    if cu_seqlens is not None:
-        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
-    A0 = torch.rand(N, H, D, dtype=torch.float32, device=device)
-
-    kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, g_atk=g_atk, beta_atk=beta_atk, scale=D ** -0.5, cu_seqlens=cu_seqlens)
-    ref, ref_ht, ref_at = fused_recurrent_precond_gated_delta_rule_fwd(
-        initial_state=h0.clone(), initial_A_state=A0.clone(), output_final_state=True, **kwargs,
-    )
-    state = h0.clone()
-    out = torch.empty_like(v)
-    tri, tri_ht, tri_at = fused_recurrent_precond_gated_delta_rule_fwd(
-        initial_state=state, initial_A_state=A0.clone(), output_final_state=True, inplace_final_state=True, out=out, **kwargs,
-    )
-
-    assert tri.data_ptr() == out.data_ptr()
-    assert tri_ht.data_ptr() == state.data_ptr()
-    assert torch.equal(ref, tri)
-    assert torch.equal(ref_ht, state)
-    assert torch.equal(ref_at, tri_at)

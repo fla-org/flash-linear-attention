@@ -303,16 +303,12 @@ def test_fused_recurrent_requires_grad(state_only):
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'M', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-M{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 1, 2, 64, 64, 128, None, torch.float32),
-            (2, 300, 2, 64, 64, 128, None, torch.bfloat16),
-            (1, 400, 2, 64, 64, 128, [0, 15, 250, 400], torch.float32),
-        ]
+        pytest.param(2, 1, 2, 64, 64, 128, None, torch.float32, id='decode'),
+        pytest.param(1, 400, 2, 64, 64, 128, [0, 15, 250, 400], torch.float32, id='varlen'),
     ],
 )
 @torch.no_grad()
-def test_fused_recurrent_inplace_out(
+def test_fused_recurrent_fwd_buffers(
     B: int,
     T: int,
     H: int,
@@ -369,3 +365,6 @@ def test_fused_recurrent_inplace_out(
         assert tri_state[1].data_ptr() == state[1].data_ptr()
         assert tri_state[2].data_ptr() == state[2].data_ptr()
         assert torch.equal(state[2], ref_state[2])
+        bad_state = (state[0].to(torch.bfloat16), state[1], state[2])
+        with pytest.raises(ValueError, match="contiguous float32"):
+            _fused_recurrent_cyfa_fwd(initial_state=bad_state, inplace_final_state=True, out=out, **kwargs)

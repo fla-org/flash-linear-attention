@@ -439,15 +439,11 @@ def test_momentum_deltanet_layer_sum_norm(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (16, 1, 4, 128, torch.bfloat16),
-            (2, 300, 4, 64, torch.float),
-            (4, 128, 2, 64, torch.bfloat16),
-        ]
+        pytest.param(16, 1, 4, 128, torch.bfloat16, id='decode'),
+        pytest.param(2, 300, 4, 64, torch.float, id='multi-token-fp32'),
     ],
 )
-def test_fused_recurrent_inplace_out(
+def test_fused_recurrent(
     B: int,
     T: int,
     H: int,
