@@ -639,7 +639,11 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
 
         b_g32 = tl.sum(tl.where((o_j == 0)[:, None], b_g23, 0.0), axis=0)[None, :]
         b_g48 = tl.sum(tl.where((o_j == BC)[:, None], b_g23, 0.0), axis=0)[None, :]
-        b_gm23 = tl.where(m_tc23[:, None], b_g23 - (tl.where((o_s == 0)[:, None], b_g32, b_g48) - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
+        b_gm23 = tl.where(
+            m_tc23[:, None],
+            b_g23 - (tl.where((o_s == 0)[:, None], b_g32, b_g48) - 0.5 * (BC - 1) * GATE_SHIFT),
+            0.0,
+        )
         b_gq23 = tl.where(m_tc23[:, None], exp2(b_gm23), 0.0)
         b_gk23 = tl.where(m_tc23[:, None], exp2(-b_gm23), 0.0)
         b_kg23_d = b_k23 * b_gk23

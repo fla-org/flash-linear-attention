@@ -572,7 +572,11 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
     b_Akk01_d = tl.dot((b_k01 * b_gq01).reshape(2, BC, BK), b_kgt01_d, input_precision=SAFE_GATE_DOT_PRECISION)
 
     m_t01_16 = m_tc01.reshape(2, BC)
-    b_N01_d = -tl.where(m_strict16 & m_t01_16[:, :, None] & m_t01_16[:, None, :], b_Akk01_d * b_b01.reshape(2, BC)[:, :, None], 0.0)
+    b_N01_d = -tl.where(
+        m_strict16 & m_t01_16[:, :, None] & m_t01_16[:, None, :],
+        b_Akk01_d * b_b01.reshape(2, BC)[:, :, None],
+        0.0,
+    )
     b_Ai01_d = recursive_doubling_16x16(b_N01_d, SOLVE_DIAG_PRECISION)
 
     # embed [2, 16, 16] diagonal blocks into [32, 32] without tl.split or tl.join
@@ -673,7 +677,11 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
             b_gqn32 = tl.where(m_q32[:, None], exp2(tl.where(m_q32[:, None], b_g23 - b_g48, 0.0)), 0.0)
             b_kgt32 = tl.trans(b_k23 * tl.where(m_k32[:, None], exp2(tl.where(m_k32[:, None], b_g48 - b_g23, 0.0)), 0.0))
             b_Aqk23 = tl.where(m_sub, tl.dot(b_q23 * b_gqn32, b_kgt32), b_Aqk23)
-            b_N32 = -tl.where(m_sub & m_tc23[:, None] & m_tc23[None, :], tl.dot(b_k23 * b_gqn32, b_kgt32) * b_b23[:, None], 0.0)
+            b_N32 = -tl.where(
+                m_sub & m_tc23[:, None] & m_tc23[None, :],
+                tl.dot(b_k23 * b_gqn32, b_kgt32) * b_b23[:, None],
+                0.0,
+            )
             b_Ai23 = tl.dot(
                 tl.dot(b_Ai23, b_N32, input_precision=SOLVE_DOT_PRECISION),
                 b_Ai23,
