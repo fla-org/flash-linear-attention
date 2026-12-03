@@ -436,7 +436,11 @@ def test_fused_recurrent_indexed_state(
     q = F.normalize(torch.randn(1, T, H, K, device=device), dim=-1)
     k = F.normalize(torch.randn(1, T, H, K, device=device), dim=-1)
     v = torch.randn(1, T, HV, V, device=device)
-    g = torch.randn(1, T, HV, K, device=device) if use_gate_in_kernel else F.logsigmoid(torch.randn(1, T, HV, K, device=device))
+    g = (
+        torch.randn(1, T, HV, K, device=device)
+        if use_gate_in_kernel
+        else F.logsigmoid(torch.randn(1, T, HV, K, device=device))
+    )
     A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16)) if use_gate_in_kernel else None
     dt_bias = torch.randn(HV * K, dtype=torch.float32, device=device) if use_gate_in_kernel else None
     beta = torch.rand(1, T, HV, device=device)
@@ -491,7 +495,11 @@ def test_fused_recurrent_indexed_state(
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=indices[:, 0].contiguous() if use_gate_in_kernel else indices,
-        num_accepted_tokens=None if use_gate_in_kernel else torch.full((N,), accepted_tokens, dtype=torch.int32, device=device),
+        num_accepted_tokens=(
+            None
+            if use_gate_in_kernel
+            else torch.full((N,), accepted_tokens, dtype=torch.int32, device=device)
+        ),
         use_gate_in_kernel=use_gate_in_kernel,
     )
     assert_close('indexed output', expected_output, output.reshape_as(expected_output), 0.002)
@@ -1304,7 +1312,10 @@ def test_chunk_varlen_graph(
 
         tri, tri_grads = replay(fresh, cu_ref, do, dht)
 
-        ref_in = tuple((t[:, :n] if i < 5 else t).detach().clone().requires_grad_(not return_intermediate_states) for i, t in enumerate(fresh))
+        ref_in = tuple(
+            (t[:, :n] if i < 5 else t).detach().clone().requires_grad_(not return_intermediate_states)
+            for i, t in enumerate(fresh)
+        )
         if return_intermediate_states:
             with torch.no_grad():
                 ref = run(ref_in, cu_ref)
