@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-def _needs_backward(*tensors: torch.Tensor | None) -> bool:
+def needs_backward(*tensors: torch.Tensor | None) -> bool:
     """Whether autograd would later require a backward pass over these inputs."""
     if not torch.is_grad_enabled():
         return False
@@ -44,9 +44,9 @@ class FlashQLABackend(BaseBackend):
     Disable with ``FLA_FLASH_QLA=0``.
     """
 
-    backend_type = "flash_qla"
-    package_name = "flash_qla"
-    env_var = "FLA_FLASH_QLA"
+    backend_type = 'flash_qla'
+    package_name = 'flash_qla'
+    env_var = 'FLA_FLASH_QLA'
     default_enable = True
     priority = 3
 
@@ -75,9 +75,9 @@ class FlashQLABackend(BaseBackend):
         **kwargs,
     ) -> tuple[bool, str | None]:
         if not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
-            return False, "FlashQLA requires NVIDIA SM90, SM100/SM103 or SM120"
-        if IS_NVIDIA_SM120 and _needs_backward(q, k, v, g, beta, initial_state):
-            return False, "FlashQLA on SM120 implements the forward pass only, but an input requires grad"
+            return False, 'FlashQLA requires NVIDIA SM90, SM100/SM103 or SM120'
+        if IS_NVIDIA_SM120 and needs_backward(q, k, v, g, beta, initial_state):
+            return False, 'FlashQLA on SM120 implements the forward pass only, but an input requires grad'
         if q.dtype != torch.float16 and q.dtype != torch.bfloat16:
             return False, f"FlashQLA requires dtype float16 or bfloat16, got {q.dtype}"
         if not (q.dtype == k.dtype == v.dtype):
@@ -87,27 +87,27 @@ class FlashQLABackend(BaseBackend):
         if IS_NVIDIA_SM120 and q.dtype == torch.float16:
             return False, "FlashQLA's SM120 forward kernel does not compile for float16"
         if beta.shape != v.shape[:3]:
-            return False, "FlashQLA requires a headwise beta of shape [B, T, HV]"
+            return False, 'FlashQLA requires a headwise beta of shape [B, T, HV]'
         if q.shape[-1] != 128:
             return False, f"FlashQLA requires K=128, got {q.shape[-1]}"
         if v.shape[-1] != 128:
             return False, f"FlashQLA requires V=128, got {v.shape[-1]}"
         if kwargs.get('use_gate_in_kernel'):
-            return False, "FlashQLA does not support use_gate_in_kernel"
+            return False, 'FlashQLA does not support use_gate_in_kernel'
         if use_beta_sigmoid_in_kernel:
-            return False, "FlashQLA does not support use_beta_sigmoid_in_kernel"
+            return False, 'FlashQLA does not support use_beta_sigmoid_in_kernel'
         if allow_neg_eigval:
-            return False, "FlashQLA does not support allow_neg_eigval"
+            return False, 'FlashQLA does not support allow_neg_eigval'
         if 'transpose_state_layout' in kwargs:
-            return False, "FlashQLA does not support the deprecated transpose_state_layout"
+            return False, 'FlashQLA does not support the deprecated transpose_state_layout'
         if cp_context is not None:
-            return False, "FlashQLA does not support inter-card context parallel"
+            return False, 'FlashQLA does not support inter-card context parallel'
         if return_intermediate_states:
-            return False, "FlashQLA does not support return_intermediate_states"
+            return False, 'FlashQLA does not support return_intermediate_states'
         if disable_recompute:
-            return False, "FlashQLA does not support disable_recompute"
+            return False, 'FlashQLA does not support disable_recompute'
         if use_graph:
-            return False, "FlashQLA does not support use_graph"
+            return False, 'FlashQLA does not support use_graph'
         return True, None
 
     def chunk_gated_delta_rule(
