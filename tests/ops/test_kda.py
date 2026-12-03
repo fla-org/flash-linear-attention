@@ -507,12 +507,35 @@ def test_fused_recurrent_indexed_state(
     assert torch.equal(original_state[untouched], pool_kv[untouched])
     if state_output == 'inplace':
         assert_close('updated pool', expected_pool[~untouched], pool_kv[~untouched], 0.002)
+        last = torch.tensor(lengths, device=device) - 1
+        terminal_states = pool_kv[indices[torch.arange(N, device=device), last].long()]
     else:
         assert torch.equal(original_state, pool_kv)
         if state_output == 'none':
             assert states is None
-        else:
-            assert_close('token states', expected_states, states.transpose(-1, -2) if state_v_first else states, 0.002)
+            return
+        states_kv = states.transpose(-1, -2) if state_v_first else states
+        assert_close('token states', expected_states, states_kv, 0.002)
+        terminal_states = states_kv[torch.tensor(lengths, device=device).cumsum(0) - 1]
+
+    next_inputs = {
+        name: tensor[:, :N].reshape(N, 1, *tensor.shape[2:])
+        for name, tensor in dict(q=q, k=k, v=v, g=g_ref, beta=beta).items()
+    }
+    ref_terminal = expected_states[torch.tensor(lengths, device=device).cumsum(0) - 1]
+    expected_next, expected_final = naive_recurrent_kda(
+        **next_inputs,
+        initial_state=ref_terminal,
+        output_final_state=True,
+    )
+    next_output, next_state = fused_recurrent_kda_fwd(
+        **next_inputs,
+        initial_state=terminal_states.contiguous(),
+        output_final_state=True,
+        inplace_final_state=False,
+    )
+    assert_close('resumed output', expected_next, next_output, 0.002)
+    assert_close('resumed state', expected_final, next_state, 0.002)
 
     # empty-sequence speculative decoding must leave state untouched and output zeros
     if state_output == 'inplace' and not use_gate_in_kernel:
