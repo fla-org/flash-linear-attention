@@ -5,12 +5,11 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from inspect import unwrap
-
 import torch
 import triton
 
-from fla import backends
+from fla.backends import _DISPATCH_DISABLED
+from fla.ops.common.backends.intracard import IntraCardCPBackend
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
@@ -20,7 +19,7 @@ from fla.ops.kda.chunk_fwd_h import chunk_kda_fwd_h_o
 from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_intra_wy, chunk_kda_fwd_intra_wy_safe
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
+from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 FWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
@@ -60,46 +59,25 @@ def chunk_kda_fwd(
     )
     num_chunks = B * NT * HV
 
-    can_fuse = (
-        IS_NVIDIA
-        and IS_TF32_SUPPORTED
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and q.dtype == k.dtype == v.dtype
+    can_fuse = IS_TF32_SUPPORTED and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
+    use_intracard_cp = (
+        not _DISPATCH_DISABLED
+        and torch.is_inference_mode_enabled()
+        and cu_seqlens is not None
+        and chunk_offsets is None
+        and IntraCardCPBackend().is_enabled()
     )
     # hopper 4-warp h_o stays faster across all chunk counts for K <= 128;
     # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high chunk counts
     fuse_h_o = (
         can_fuse
         and cp_context is None
+        and not use_intracard_cp
         and not disable_recompute
         and not return_intermediate_states
         and K <= 128
         and (IS_NVIDIA_HOPPER or num_chunks <= (4096 if K <= 64 else 2048))
     )
-    if fuse_h_o and not backends._DISPATCH_DISABLED:
-        fwd_h_registry = backends._function_registries.get(unwrap(chunk_gated_delta_rule_fwd_h))
-        if fwd_h_registry is not None and any(
-            backend.is_available()
-            and backend.is_enabled()
-            and backend.get_implementation('chunk_gated_delta_rule_fwd_h') is not None
-            and backend.verify(
-                'chunk_gated_delta_rule_fwd_h',
-                k=k,
-                w=k,
-                u=v,
-                gk=g,
-                initial_state=initial_state,
-                output_final_state=output_final_state,
-                chunk_size=chunk_size,
-                state_v_first=state_v_first,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_cpu=cu_seqlens_cpu,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-            )[0]
-            for backend in fwd_h_registry._get_sorted_backends()
-        ):
-            fuse_h_o = False
     fuse_intra_wy_safe = (
         fuse_h_o
         and safe_gate

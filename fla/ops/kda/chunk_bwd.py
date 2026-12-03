@@ -20,7 +20,7 @@ from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg, chunk_kda_bwd_wy_dqk
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
-from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
+from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
@@ -76,8 +76,7 @@ def chunk_kda_bwd(
     use_qk_l2norm = q_rstd is not None and k_rstd is not None
 
     can_fuse = (
-        IS_NVIDIA
-        and IS_TF32_SUPPORTED
+        IS_TF32_SUPPORTED
         and cp_context is None
         and q.dtype in (torch.bfloat16, torch.float16)
         and q.dtype == k.dtype == v.dtype == do.dtype

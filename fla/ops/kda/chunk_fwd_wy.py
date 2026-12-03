@@ -917,7 +917,7 @@ def chunk_kda_fwd_intra_wy(
         K=K,
         V=V,
         BT=BT,
-        SOLVE_TRIL_DOT_PRECISION=SOLVE_TRIL_DOT_PRECISION.value,
+        SOLVE_TRIL_DOT_PRECISION=SOLVE_TRIL_DOT_PRECISION,
         USE_GRAPH=use_graph,
     )
     return w, u, qg, kg, Aqk, Akk
@@ -1010,8 +1010,8 @@ def chunk_kda_fwd_intra_wy_safe(
         V=V,
         BT=BT,
         GATE_SHIFT=2.0 * RCP_LN2,
-        SOLVE_TRIL_DIAG_PRECISION=SOLVE_TRIL_DIAG_PRECISION.value,
-        SOLVE_TRIL_DOT_PRECISION=SOLVE_TRIL_DOT_PRECISION.value,
+        SOLVE_TRIL_DIAG_PRECISION=SOLVE_TRIL_DIAG_PRECISION,
+        SOLVE_TRIL_DOT_PRECISION=SOLVE_TRIL_DOT_PRECISION,
         USE_GATE=use_gate_in_kernel,
         USE_GRAPH=use_graph,
     )
