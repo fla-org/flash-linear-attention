@@ -153,6 +153,7 @@ def test_fused_recurrent(
         beta=beta.clone(),
         initial_state=state,
         initial_A_state=A0.clone(),
+        scale=D ** -0.5,
         use_qk_l2norm_in_kernel=True,
         output_final_state=True,
         inplace_final_state=True,
