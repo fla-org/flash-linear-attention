@@ -24,7 +24,8 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_kv_dma_mask,
 )
 from fla.ops.kda.backends.triton_ascend.wy_tail import wy_tail_only
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv, chunk_kda_bwd_wy_dqkg_fused
+from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
+from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
@@ -1089,7 +1090,7 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
                 tl.store(p_db, tl.load(p_db_acc, mask=m_rows, other=0).to(p_db.dtype.element_ty), mask=m_rows)
 
 
-def chunk_kda_bwd_wy_dqkg_fused_verifier(
+def chunk_kda_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1115,9 +1116,9 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
     return True, None
 
 
-@register(chunk_kda_bwd_wy_dqkg_fused, backend=TritonAscendBackend, verifier=chunk_kda_bwd_wy_dqkg_fused_verifier)
+@register(chunk_kda_bwd_wy_dqkg, backend=TritonAscendBackend, verifier=chunk_kda_bwd_wy_dqkg_verifier)
 @input_guard(no_guard_contiguous=['v', 'dv', 'A'])
-def chunk_kda_bwd_wy_dqkg_fused_npu(
+def chunk_kda_bwd_wy_dqkg_npu(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1152,7 +1153,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
     if padding is not None:
         if _WY_TAIL_ONLY:
             outputs = wy_tail_only(
-                chunk_kda_bwd_wy_dqkg_fused_npu,
+                chunk_kda_bwd_wy_dqkg_npu,
                 dict(q=q, k=k, v=v, v_new=v_new, g=g, beta=beta, A=A, h=h, do=do, dh=dh, dv=dv),
                 scale=scale,
                 state_v_first=state_v_first,
@@ -1165,7 +1166,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
             if outputs is not None:
                 return outputs
         gather, valid, restore, padded_cu, padded_cu_cpu = padding
-        outputs = chunk_kda_bwd_wy_dqkg_fused_npu(
+        outputs = chunk_kda_bwd_wy_dqkg_npu(
             q=_pad_recurrence_tokens(q, gather, valid),
             k=_pad_recurrence_tokens(k, gather, valid),
             v=pack_head_first(v, indices=gather, valid=valid),
@@ -1203,7 +1204,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
 
             state_pad = (0, k_pad - K, 0, v_pad - V) if state_v_first else (0, v_pad - V, 0, k_pad - K)
             # The padded lanes contribute zero to all state and token products.
-            dq, dk, dv2, db, dg, dA = chunk_kda_bwd_wy_dqkg_fused_npu(
+            dq, dk, dv2, db, dg, dA = chunk_kda_bwd_wy_dqkg_npu(
                 q=pad_k(q), k=pad_k(k), v=pack_head_first(v, width=v_pad), v_new=pad_v(v_new),
                 g=pad_k(g), beta=beta, A=A, h=F.pad(h, state_pad),
                 do=pad_v(do), dh=F.pad(dh, state_pad), dv=pack_head_first(dv, width=v_pad),

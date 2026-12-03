@@ -159,7 +159,7 @@ KDA's per-dim gate $\mathrm{Diag}(\alpha_t) \in \mathbb{R}^{d_k \times d_k}$ wou
 
 - **Gate**: $\alpha_t \in [0,1]^{d_k}$, one value per dimension per token
 - **Code**: `g` shape `[B, T, H, K]` where $\alpha = \exp_2(g)$; processed by `chunk_gate_cumsum_fwd`
-- **Pre-gated tensors** (from `chunk_kda_fwd_intra` / `recompute_w_u_fwd`):
+- **Pre-gated tensors** (from `chunk_kda_fwd_intra` / `chunk_kda_fwd_wy`):
   - `kg`: row $r$ is $\boldsymbol{k}^r \odot \gamma^{r \to C}$, i.e., `k * exp2(gk_last - gk)`
   - `qg`: row $r$ is $\boldsymbol{q}^r \odot \gamma^{r}$, i.e., `q * exp2(gk)` (saved for backward)
 - **Kernel input**: Pre-gated `kg` (and `qg` in backward), plus `gk=g` for inter-chunk decay
@@ -312,7 +312,7 @@ h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 
 ```python
 # 1. Recompute WY repr
-w, u, qg, kg = recompute_w_u_fwd(q, k, v, beta, A=Akk, gk=g, ...)
+w, u, qg, kg = chunk_kda_fwd_wy(k=k, v=v, beta=beta, A=Akk, gk=g, q=q, ...)
 # qg = Q ⊙ exp2(γ^r), kg = K ⊙ exp2(γ^{r→C})
 
 # 2. Recompute state
