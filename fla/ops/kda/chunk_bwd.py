@@ -75,16 +75,14 @@ def chunk_kda_bwd(
     waves = B * NT * HV
     use_qk_l2norm = q_rstd is not None and k_rstd is not None
 
-    can_fuse_nvidia = (
+    can_fuse = (
         IS_NVIDIA
         and cp_context is None
         and q.dtype in (torch.bfloat16, torch.float16)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-        and do.dtype == q.dtype
+        and q.dtype == k.dtype == v.dtype == do.dtype
     )
     fuse_wy_intra_safe = (
-        can_fuse_nvidia
+        can_fuse
         and safe_gate
         and chunk_size == 64
         and K <= 64
@@ -92,7 +90,7 @@ def chunk_kda_bwd(
         and waves <= BWD_SAFE_MAX_CHUNKS
     )
     fuse_l2norm = fuse_wy_intra_safe and use_qk_l2norm and HV == H
-    if not can_fuse_nvidia:
+    if not can_fuse:
         fuse_dhu_dv = False
     elif fuse_wy_intra_safe:
         fuse_dhu_dv = True
@@ -215,6 +213,7 @@ def chunk_kda_bwd(
             do=do,
             dh=dh,
             dv=dv,
+            dAqk=dAqk,
             scale=scale,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
@@ -222,7 +221,6 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             use_graph=use_graph,
-            dAqk=dAqk,
         )
     else:
         # dAqk = do @ v.T, dv = A @ do

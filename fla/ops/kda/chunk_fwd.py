@@ -59,12 +59,7 @@ def chunk_kda_fwd(
     )
     waves = B * NT * HV
 
-    can_fuse_nvidia = (
-        IS_NVIDIA
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-    )
+    can_fuse = IS_NVIDIA and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
     use_intracard_cp = (
         not _DISPATCH_DISABLED
         and torch.is_inference_mode_enabled()
@@ -75,7 +70,7 @@ def chunk_kda_fwd(
     # hopper 4-warp h_o stays faster across all wave counts for K <= 128;
     # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high wave counts
     fuse_h_o = (
-        can_fuse_nvidia
+        can_fuse
         and cp_context is None
         and not use_intracard_cp
         and not disable_recompute
@@ -91,7 +86,7 @@ def chunk_kda_fwd(
         and waves <= FWD_SAFE_MAX_CHUNKS
     )
     fuse_intra_wy = (
-        can_fuse_nvidia
+        can_fuse
         and not fuse_intra_wy_safe
         and chunk_size == 64
         and K <= 128

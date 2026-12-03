@@ -1102,6 +1102,7 @@ def chunk_kda_bwd_wy_dqkg_verifier(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -1109,7 +1110,6 @@ def chunk_kda_bwd_wy_dqkg_verifier(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
-    dAqk: torch.Tensor | None = None,
 ) -> tuple[bool, str | None]:
     chunk_size = 64 if chunk_size is None else int(chunk_size)
     if chunk_size % SUB_CHUNK_SIZE != 0:
@@ -1133,6 +1133,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -1140,7 +1141,6 @@ def chunk_kda_bwd_wy_dqkg_npu(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
-    dAqk: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
     _full_chunks: bool = False,
     _feature_padded: bool = False,

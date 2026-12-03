@@ -81,7 +81,7 @@ def recursive_doubling_16x16(
     b_A,
     DOT_PRECISION: tl.constexpr,
 ):
-    """Invert ``(I - b_A)`` on a strictly lower-triangular ``[16, 16]`` tile via recursive block doubling.
+    """Invert ``(I - b_A)`` on a strictly lower-triangular ``[16, 16]`` or batched ``[B, 16, 16]`` tile via recursive block doubling.
 
     Given ``N = b_A`` with ``N[r, c] = 0`` for ``r <= c``, partition ``N`` into disjoint bottom-left
     sub-blocks ``N_0 (0), N_1 (1), N_2 (2), N_3 (3)`` at block sizes ``2, 4, 8, 16`` (``I`` = diagonal 1)::
@@ -108,8 +108,12 @@ def recursive_doubling_16x16(
     Out-of-bounds tail rows zeroed in ``b_A`` form identity rows and do not affect valid rows.
     """
     o = tl.arange(0, 16)
-    r = o[:, None]
-    c = o[None, :]
+    if len(b_A.shape) == 3:
+        r = o[None, :, None]
+        c = o[None, None, :]
+    else:
+        r = o[:, None]
+        c = o[None, :]
     m_I = r == c
 
     # 1 -> 2: bottom-left 1x1 of each 2x2 diagonal block (same 2x2 block index, r > c)

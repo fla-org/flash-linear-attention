@@ -440,16 +440,14 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
 
     o_i = tl.arange(0, BC)
     o_j = tl.arange(0, 2 * BC)
-    o_t = i_tc0 + tl.arange(0, BT)
-    m_t = o_t < T
-    m_tc0 = (i_tc0 + o_i) < T
-    m_tc1 = (i_tc1 + o_i) < T
-    m_tc2 = (i_tc2 + o_i) < T
-    m_tc3 = (i_tc3 + o_i) < T
-    m_tc01 = (i_tc0 + o_j) < T
-    m_tc23 = (i_tc2 + o_j) < T
-    last_idx = min(T, i_tc0 + BT) - 1
-    m_last = o_t == last_idx
+    o_s = o_j // BC
+    o_c01 = i_tc0 + o_j
+    o_c23 = i_tc2 + o_j
+    m_tc01 = o_c01 < T
+    m_tc23 = o_c23 < T
+    i_last = min(T, i_tc0 + BT) - 1
+    m_last01 = o_c01 == i_last
+    m_last23 = o_c23 == i_last
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
@@ -473,63 +471,73 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
         q_rstd += bos * H + i_h
         k_rstd += bos * H + i_h
 
-    b_beta = tl.load(beta + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
+    b_b01 = tl.load(beta + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
 
-    o_A = tl.arange(0, BT)
-    m_A = m_t[:, None] & (o_A[None, :] < BT)
-    m_s = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t[None, :])
-    m_dA = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
-    b_A = tl.load(A + o_t[:, None] * (HV * BT) + o_A[None, :], mask=m_A, other=0.0)
-    b_A = tl.trans(tl.where(m_s, b_A, 0.0)).to(dv.dtype.element_ty)
+    m_s01 = (o_j[:, None] >= o_j[None, :]) & (m_tc01[:, None] & m_tc01[None, :])
+    m_s23 = (o_j[:, None] >= o_j[None, :]) & (m_tc23[:, None] & m_tc23[None, :])
+    m_diag16 = o_i[None, :, None] >= o_i[None, None, :]
+    m_strict16 = o_i[None, :, None] > o_i[None, None, :]
+    m_sub = (o_s[:, None] == 1) & (o_s[None, :] == 0)
+
+    b_A01 = tl.load(A + o_c01[:, None] * (HV * BT) + o_j[None, :], mask=m_tc01[:, None], other=0.0)
+    b_A01_T = tl.trans(tl.where(m_s01, b_A01, 0.0)).to(dv.dtype.element_ty)
 
     o_v = tl.arange(0, BV)
     m_v = o_v < V
-    m_tv = m_t[:, None] & m_v[None, :]
-    b_v = tl.load(v + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0)
-    b_v_new = tl.load(v_new + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0)
-    b_do = tl.load(do + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0)
-    b_dv = tl.load(dv + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0)
+    m_cv01 = m_tc01[:, None] & m_v[None, :]
+    m_cv23 = m_tc23[:, None] & m_v[None, :]
+    b_v01 = tl.load(v + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
+    b_v_new01 = tl.load(v_new + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
+    b_do01 = tl.load(do + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
+    b_dv01 = tl.load(dv + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
 
-    b_dvb = tl.dot(b_A, b_dv)
-    b_dv2 = b_dvb * b_beta[:, None]
-    tl.store(dv2 + o_t[:, None] * (HV * V) + o_v[None, :], b_dv2.to(dv2.dtype.element_ty), mask=m_tv)
-    b_db = tl.sum(b_dvb * b_v, axis=1)
-    b_dvb = b_dvb.to(b_v_new.dtype)
-    b_dAkk = tl.where(m_dA, -tl.dot(b_dvb, tl.trans(b_v_new)), 0.0)
-    b_dAqk = tl.where(m_s, tl.dot(b_do, tl.trans(b_v_new)) * scale, 0.0)
+    b_v23 = tl.load(v + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_cv23, other=0.0)
+    b_v_new23 = tl.load(v_new + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_cv23, other=0.0)
+    b_do23 = tl.load(do + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_cv23, other=0.0)
+    b_dv23 = tl.load(dv + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_cv23, other=0.0)
 
-    b_qk01, b_qk23 = tl.split(tl.permute(tl.reshape(b_dAqk, [2, 2 * BC, BT]), [1, 2, 0]))
-    b_dAqk01, _ = tl.split(tl.permute(tl.reshape(b_qk01, [2 * BC, 2, 2 * BC]), [0, 2, 1]))
-    b_dAqk20, b_dAqk23 = tl.split(tl.permute(tl.reshape(b_qk23, [2 * BC, 2, 2 * BC]), [0, 2, 1]))
-    b_qk0, b_qk1 = tl.split(tl.permute(tl.reshape(b_dAqk01, [2, BC, 2 * BC]), [1, 2, 0]))
-    b_dAqk00, _ = tl.split(tl.permute(tl.reshape(b_qk0, [BC, 2, BC]), [0, 2, 1]))
-    b_dAqk10, b_dAqk11 = tl.split(tl.permute(tl.reshape(b_qk1, [BC, 2, BC]), [0, 2, 1]))
-    b_qk2, b_qk3 = tl.split(tl.permute(tl.reshape(b_dAqk23, [2, BC, 2 * BC]), [1, 2, 0]))
-    b_dAqk22, _ = tl.split(tl.permute(tl.reshape(b_qk2, [BC, 2, BC]), [0, 2, 1]))
-    b_dAqk32, b_dAqk33 = tl.split(tl.permute(tl.reshape(b_qk3, [BC, 2, BC]), [0, 2, 1]))
+    if i_tc2 < T:
+        b_A20 = tl.load(A + o_c23[:, None] * (HV * BT) + o_j[None, :], mask=m_tc23[:, None], other=0.0)
+        b_A20_T = tl.trans(tl.where(m_tc23[:, None] & m_tc01[None, :], b_A20, 0.0)).to(dv.dtype.element_ty)
+        b_A23 = tl.load(A + o_c23[:, None] * (HV * BT) + (2 * BC + o_j)[None, :], mask=m_tc23[:, None], other=0.0)
+        b_A23_T = tl.trans(tl.where(m_s23, b_A23, 0.0)).to(dv.dtype.element_ty)
+        b_dvb01 = tl.dot(b_A01_T, b_dv01, tl.dot(b_A20_T, b_dv23))
+        b_dvb23 = tl.dot(b_A23_T, b_dv23)
+    else:
+        b_dvb01 = tl.dot(b_A01_T, b_dv01)
+        b_dvb23 = tl.zeros([2 * BC, BV], dtype=tl.float32)
 
-    b_kk01, b_kk23 = tl.split(tl.permute(tl.reshape(b_dAkk, [2, 2 * BC, BT]), [1, 2, 0]))
-    b_dAkk01, _ = tl.split(tl.permute(tl.reshape(b_kk01, [2 * BC, 2, 2 * BC]), [0, 2, 1]))
-    b_dAkk20, b_dAkk23 = tl.split(tl.permute(tl.reshape(b_kk23, [2 * BC, 2, 2 * BC]), [0, 2, 1]))
-    b_kk0, b_kk1 = tl.split(tl.permute(tl.reshape(b_dAkk01, [2, BC, 2 * BC]), [1, 2, 0]))
-    b_dAkk00, _ = tl.split(tl.permute(tl.reshape(b_kk0, [BC, 2, BC]), [0, 2, 1]))
-    b_dAkk10, b_dAkk11 = tl.split(tl.permute(tl.reshape(b_kk1, [BC, 2, BC]), [0, 2, 1]))
-    b_kk2, b_kk3 = tl.split(tl.permute(tl.reshape(b_dAkk23, [2, BC, 2 * BC]), [1, 2, 0]))
-    b_dAkk22, _ = tl.split(tl.permute(tl.reshape(b_kk2, [BC, 2, BC]), [0, 2, 1]))
-    b_dAkk32, b_dAkk33 = tl.split(tl.permute(tl.reshape(b_kk3, [BC, 2, BC]), [0, 2, 1]))
+    tl.store(
+        dv2 + o_c01[:, None] * (HV * V) + o_v[None, :],
+        (b_dvb01 * b_b01[:, None]).to(dv2.dtype.element_ty),
+        mask=m_cv01,
+    )
+    tl.store(
+        dv2 + o_c23[:, None] * (HV * V) + o_v[None, :],
+        (b_dvb23 * b_b23[:, None]).to(dv2.dtype.element_ty),
+        mask=m_cv23,
+    )
+    b_db01 = tl.sum(b_dvb01 * b_v01, axis=1)
+    b_db23 = tl.sum(b_dvb23 * b_v23, axis=1)
+    b_dvb01 = b_dvb01.to(b_v_new01.dtype)
+    b_dvb23 = b_dvb23.to(b_v_new23.dtype)
 
-    b_b01, b_b23 = tl.split(tl.permute(tl.reshape(b_beta[:, None], [2, 2 * BC, 1]), [1, 2, 0]))
-    b_b0, b_b1 = tl.split(tl.permute(tl.reshape(b_b01, [2, BC, 1]), [1, 2, 0]))
-    b_b2, b_b3 = tl.split(tl.permute(tl.reshape(b_b23, [2, BC, 1]), [1, 2, 0]))
-
-    m_tk = m_t[:, None] & m_k[None, :]
+    m_ck01 = m_tc01[:, None] & m_k[None, :]
+    m_ck23 = m_tc23[:, None] & m_k[None, :]
     if STATE_V_FIRST:
         m_h = m_v[:, None] & m_k[None, :]
         b_h = tl.load(h + o_v[:, None] * K + o_k[None, :], mask=m_h, other=0.0)
         b_dh = tl.load(dh + o_v[:, None] * K + o_k[None, :], mask=m_h, other=0.0)
-        b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
-        b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
-        b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
+        b_h_do = b_h.to(b_do01.dtype)
+        b_h_v = b_h.to(b_v_new01.dtype)
+        b_dh_v = b_dh.to(b_v_new01.dtype)
+        b_dq01 = tl.dot(b_do01, b_h_do)
+        b_dkgb01 = tl.dot(b_dvb01, b_h_v)
+        b_dk01 = tl.dot(b_v_new01, b_dh_v)
+        b_dq23 = tl.dot(b_do23, b_h_do)
+        b_dkgb23 = tl.dot(b_dvb23, b_h_v)
+        b_dk23 = tl.dot(b_v_new23, b_dh_v)
         b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
     else:
         m_h = m_k[:, None] & m_v[None, :]
@@ -537,189 +545,230 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
         b_dh = tl.load(dh + o_k[:, None] * V + o_v[None, :], mask=m_h, other=0.0)
         b_ht = tl.trans(b_h)
         b_dht = tl.trans(b_dh)
-        b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
-        b_dkgb = tl.dot(b_dvb, b_ht.to(b_v_new.dtype))
-        b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype))
+        b_ht_do = b_ht.to(b_do01.dtype)
+        b_ht_v = b_ht.to(b_v_new01.dtype)
+        b_dht_v = b_dht.to(b_v_new01.dtype)
+        b_dq01 = tl.dot(b_do01, b_ht_do)
+        b_dkgb01 = tl.dot(b_dvb01, b_ht_v)
+        b_dk01 = tl.dot(b_v_new01, b_dht_v)
+        b_dq23 = tl.dot(b_do23, b_ht_do)
+        b_dkgb23 = tl.dot(b_dvb23, b_ht_v)
+        b_dk23 = tl.dot(b_v_new23, b_dht_v)
         b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
-    b_q = tl.load(q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
-    b_k = tl.load(k + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
-    b_g = tl.load(g + o_t[:, None] * (HV * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-    b_gn = tl.load(g + last_idx * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)
+    b_q01 = tl.load(q + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+    b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+    b_g01 = tl.load(g + o_c01[:, None] * (HV * K) + o_k[None, :], mask=m_ck01, other=0.0).to(tl.float32)
+    b_q23 = tl.load(q + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+    b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+    b_g23 = tl.load(g + o_c23[:, None] * (HV * K) + o_k[None, :], mask=m_ck23, other=0.0).to(tl.float32)
+    b_gn = tl.load(g + i_last * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)
 
-    b_gk_exp = tl.where(m_t[:, None], exp2(b_g), 0.0)
-    b_dq_inter = b_dq * b_gk_exp * scale
-    b_dg_inter = b_q * b_dq_inter
-    b_dk_inter = b_dk * tl.where(m_t[:, None], exp2(tl.where(m_t[:, None], b_gn[None, :] - b_g, 0.0)), 0.0)
-    b_kdk = b_k * b_dk_inter
-    b_dgk = b_dgk * exp2(b_gn) + tl.sum(b_kdk, axis=0)
-    b_dg_inter = b_dg_inter - b_kdk + m_last[:, None] * b_dgk
+    b_gk01_exp = tl.where(m_tc01[:, None], exp2(b_g01), 0.0)
+    b_gk23_exp = tl.where(m_tc23[:, None], exp2(b_g23), 0.0)
+    b_dq01_inter = b_dq01 * b_gk01_exp * scale
+    b_dq23_inter = b_dq23 * b_gk23_exp * scale
+    b_dg01_inter = b_q01 * b_dq01_inter
+    b_dg23_inter = b_q23 * b_dq23_inter
+    b_dk01_inter = b_dk01 * tl.where(m_tc01[:, None], exp2(tl.where(m_tc01[:, None], b_gn[None, :] - b_g01, 0.0)), 0.0)
+    b_dk23_inter = b_dk23 * tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_gn[None, :] - b_g23, 0.0)), 0.0)
+    b_kdk01 = b_k01 * b_dk01_inter
+    b_kdk23 = b_k23 * b_dk23_inter
+    b_dgk = b_dgk * exp2(b_gn) + tl.sum(b_kdk01, axis=0) + tl.sum(b_kdk23, axis=0)
+    b_dg01_inter = b_dg01_inter - b_kdk01 + m_last01[:, None] * b_dgk
+    b_dg23_inter = b_dg23_inter - b_kdk23 + m_last23[:, None] * b_dgk
 
-    b_kg = b_k * b_gk_exp
-    b_db -= tl.sum(b_dkgb * b_kg, axis=1)
-    b_dg_inter = b_dg_inter - b_kg * b_dkgb * b_beta[:, None]
-    b_dk_inter = b_dk_inter - b_dkgb * (b_gk_exp * b_beta[:, None])
+    b_kg01 = b_k01 * b_gk01_exp
+    b_kg23 = b_k23 * b_gk23_exp
+    b_db01 -= tl.sum(b_dkgb01 * b_kg01, axis=1)
+    b_db23 -= tl.sum(b_dkgb23 * b_kg23, axis=1)
+    b_dg01_inter = b_dg01_inter - b_kg01 * b_dkgb01 * b_b01[:, None]
+    b_dg23_inter = b_dg23_inter - b_kg23 * b_dkgb23 * b_b23[:, None]
+    b_dk01_inter = b_dk01_inter - b_dkgb01 * (b_gk01_exp * b_b01[:, None])
+    b_dk23_inter = b_dk23_inter - b_dkgb23 * (b_gk23_exp * b_b23[:, None])
 
-    b_q01, b_q23 = tl.split(tl.permute(tl.reshape(b_q, [2, 2 * BC, BK]), [1, 2, 0]))
-    b_k01, b_k23 = tl.split(tl.permute(tl.reshape(b_k, [2, 2 * BC, BK]), [1, 2, 0]))
-    b_g01, b_g23 = tl.split(tl.permute(tl.reshape(b_g, [2, 2 * BC, BK]), [1, 2, 0]))
-    b_q0, b_q1 = tl.split(tl.permute(tl.reshape(b_q01, [2, BC, BK]), [1, 2, 0]))
-    b_k0, b_k1 = tl.split(tl.permute(tl.reshape(b_k01, [2, BC, BK]), [1, 2, 0]))
-    b_g0, b_g1 = tl.split(tl.permute(tl.reshape(b_g01, [2, BC, BK]), [1, 2, 0]))
-    b_q2, b_q3 = tl.split(tl.permute(tl.reshape(b_q23, [2, BC, BK]), [1, 2, 0]))
-    b_k2, b_k3 = tl.split(tl.permute(tl.reshape(b_k23, [2, BC, BK]), [1, 2, 0]))
-    b_g2, b_g3 = tl.split(tl.permute(tl.reshape(b_g23, [2, BC, BK]), [1, 2, 0]))
+    # diagonal 16x16 blocks (00, 11) computed directly in batched [2, 16, 16] without tl.split
+    m_t01_16 = m_tc01.reshape(2, BC)
+    b_v_new01_d = tl.trans(b_v_new01.reshape(2, BC, BV), (0, 2, 1))
+    b_dAqk01_d = tl.where(
+        m_diag16 & m_t01_16[:, :, None] & m_t01_16[:, None, :],
+        tl.dot(b_do01.reshape(2, BC, BV), b_v_new01_d) * scale,
+        0.0,
+    )
+    b_dAkk01_d = tl.where(
+        m_strict16 & m_t01_16[:, :, None] & m_t01_16[:, None, :],
+        -tl.dot(b_dvb01.reshape(2, BC, BV), b_v_new01_d),
+        0.0,
+    )
 
-    b_gn0 = tl.sum(tl.where((o_i == 0)[:, None], b_g0, 0.0), axis=0)[None, :]
-    b_gm0 = tl.where(m_tc0[:, None], b_g0 - (b_gn0 - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
-    b_gq0 = tl.where(m_tc0[:, None], exp2(b_gm0), 0.0)
-    b_gk0 = tl.where(m_tc0[:, None], exp2(-b_gm0), 0.0)
-    b_kg0 = b_k0 * b_gk0
-    b_dq0 = tl.dot(b_dAqk00, b_kg0, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq0
-    b_dk0 = tl.dot(b_dAkk00, b_kg0, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq0
-    b_dkt0 = tl.dot(tl.trans(b_dAqk00), b_q0 * b_gq0, input_precision=SAFE_GATE_DOT_PRECISION)
-    b_dkt0 = tl.dot(
-        tl.trans(b_dAkk00),
-        b_k0 * b_b0 * b_gq0,
-        acc=b_dkt0,
+    b_g0 = tl.sum(tl.where((o_j == 0)[:, None], b_g01, 0.0), axis=0)[None, :]
+    b_g16 = tl.sum(tl.where((o_j == BC)[:, None], b_g01, 0.0), axis=0)[None, :]
+    b_gm01 = tl.where(m_tc01[:, None], b_g01 - (tl.where((o_s == 0)[:, None], b_g0, b_g16) - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
+    b_gq01 = tl.where(m_tc01[:, None], exp2(b_gm01), 0.0)
+    b_gk01 = tl.where(m_tc01[:, None], exp2(-b_gm01), 0.0)
+    b_kg01_d = (b_k01 * b_gk01).reshape(2, BC, BK)
+    b_dq01_intra = tl.dot(b_dAqk01_d, b_kg01_d, input_precision=SAFE_GATE_DOT_PRECISION).reshape(2 * BC, BK) * b_gq01
+    b_dk01_intra = tl.dot(b_dAkk01_d, b_kg01_d, input_precision=SAFE_GATE_DOT_PRECISION).reshape(2 * BC, BK) * b_gq01
+    b_dkt01 = tl.dot(
+        tl.trans(b_dAqk01_d, (0, 2, 1)),
+        (b_q01 * b_gq01).reshape(2, BC, BK),
         input_precision=SAFE_GATE_DOT_PRECISION,
-    ) * b_gk0
+    )
+    b_dkt01 = tl.dot(
+        tl.trans(b_dAkk01_d, (0, 2, 1)),
+        (b_k01 * b_b01[:, None] * b_gq01).reshape(2, BC, BK),
+        acc=b_dkt01,
+        input_precision=SAFE_GATE_DOT_PRECISION,
+    ).reshape(2 * BC, BK) * b_gk01
 
-    b_dq1 = tl.zeros([BC, BK], dtype=tl.float32)
-    b_dk1 = tl.zeros([BC, BK], dtype=tl.float32)
-    b_dkt1 = tl.zeros([BC, BK], dtype=tl.float32)
+    b_v_new01_T = tl.trans(b_v_new01)
     if i_tc1 < T:
-        b_gn1 = tl.sum(tl.where((o_i == 0)[:, None], b_g1, 0.0), axis=0)[None, :]
-        b_gm1 = tl.where(m_tc1[:, None], b_g1 - (b_gn1 - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
-        b_gq1 = tl.where(m_tc1[:, None], exp2(b_gm1), 0.0)
-        b_gk1 = tl.where(m_tc1[:, None], exp2(-b_gm1), 0.0)
-        b_kg1 = b_k1 * b_gk1
-        b_dq1 = tl.dot(b_dAqk11, b_kg1, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq1
-        b_dk1 = tl.dot(b_dAkk11, b_kg1, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq1
-        b_dkt1 = tl.dot(tl.trans(b_dAqk11), b_q1 * b_gq1, input_precision=SAFE_GATE_DOT_PRECISION)
-        b_dkt1 = tl.dot(
-            tl.trans(b_dAkk11),
-            b_k1 * b_b1 * b_gq1,
-            acc=b_dkt1,
-            input_precision=SAFE_GATE_DOT_PRECISION,
-        ) * b_gk1
+        m_q10 = m_tc01 & (o_s == 1)
+        m_k10 = m_tc01 & (o_s == 0)
+        b_dAqk01_l = tl.where(m_sub & m_tc01[:, None] & m_tc01[None, :], tl.dot(b_do01, b_v_new01_T) * scale, 0.0)
+        b_dAkk01_l = tl.where(m_sub & m_tc01[:, None] & m_tc01[None, :], -tl.dot(b_dvb01, b_v_new01_T), 0.0)
+        b_gqn10 = tl.where(m_q10[:, None], exp2(tl.where(m_q10[:, None], b_g01 - b_g16, 0.0)), 0.0)
+        b_gkn10 = tl.where(m_k10[:, None], exp2(tl.where(m_k10[:, None], b_g16 - b_g01, 0.0)), 0.0)
+        b_kg10 = b_k01 * b_gkn10
+        b_dq01_intra += tl.dot(b_dAqk01_l, b_kg10) * b_gqn10
+        b_dk01_intra += tl.dot(b_dAkk01_l, b_kg10) * b_gqn10
+        b_dkt01 += tl.dot(
+            tl.trans(b_dAkk01_l),
+            b_k01 * b_b01[:, None] * b_gqn10,
+            tl.dot(tl.trans(b_dAqk01_l), b_q01 * b_gqn10),
+        ) * b_gkn10
 
-        b_gkn10 = tl.where(m_tc0[:, None], exp2(b_gn1 - b_g0), 0.0)
-        b_gqn1 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_g1 - b_gn1, 0.0)), 0.0)
-        b_kg10 = b_k0 * b_gkn10
-        b_dq1 += tl.dot(b_dAqk10, b_kg10) * b_gqn1
-        b_dk1 += tl.dot(b_dAkk10, b_kg10) * b_gqn1
-        b_kbg1 = b_k1 * b_b1 * b_gqn1
-        b_dkt0 += tl.dot(tl.trans(b_dAkk10), b_kbg1, tl.dot(tl.trans(b_dAqk10), b_q1 * b_gqn1)) * b_gkn10
-
-    b_dq01 = tl.reshape(tl.permute(tl.join(b_dq0, b_dq1), [2, 0, 1]), [2 * BC, BK])
-    b_dk01 = tl.reshape(tl.permute(tl.join(b_dk0, b_dk1), [2, 0, 1]), [2 * BC, BK])
-    b_dkt01 = tl.reshape(tl.permute(tl.join(b_dkt0, b_dkt1), [2, 0, 1]), [2 * BC, BK])
-
-    b_dq23 = tl.zeros([2 * BC, BK], dtype=tl.float32)
-    b_dk23 = tl.zeros([2 * BC, BK], dtype=tl.float32)
+    b_dq23_intra = tl.zeros([2 * BC, BK], dtype=tl.float32)
+    b_dk23_intra = tl.zeros([2 * BC, BK], dtype=tl.float32)
     b_dkt23 = tl.zeros([2 * BC, BK], dtype=tl.float32)
     if i_tc2 < T:
-        b_gn2 = tl.sum(tl.where((o_i == 0)[:, None], b_g2, 0.0), axis=0)[None, :]
-        b_gm2 = tl.where(m_tc2[:, None], b_g2 - (b_gn2 - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
-        b_gq2 = tl.where(m_tc2[:, None], exp2(b_gm2), 0.0)
-        b_gk2 = tl.where(m_tc2[:, None], exp2(-b_gm2), 0.0)
-        b_kg2 = b_k2 * b_gk2
-        b_dq2 = tl.dot(b_dAqk22, b_kg2, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq2
-        b_dk2 = tl.dot(b_dAkk22, b_kg2, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq2
-        b_dkt2 = tl.dot(tl.trans(b_dAqk22), b_q2 * b_gq2, input_precision=SAFE_GATE_DOT_PRECISION)
-        b_dkt2 = tl.dot(
-            tl.trans(b_dAkk22),
-            b_k2 * b_b2 * b_gq2,
-            acc=b_dkt2,
+        m_t23_16 = m_tc23.reshape(2, BC)
+        b_v_new23_d = tl.trans(b_v_new23.reshape(2, BC, BV), (0, 2, 1))
+        b_dAqk23_d = tl.where(
+            m_diag16 & m_t23_16[:, :, None] & m_t23_16[:, None, :],
+            tl.dot(b_do23.reshape(2, BC, BV), b_v_new23_d) * scale,
+            0.0,
+        )
+        b_dAkk23_d = tl.where(
+            m_strict16 & m_t23_16[:, :, None] & m_t23_16[:, None, :],
+            -tl.dot(b_dvb23.reshape(2, BC, BV), b_v_new23_d),
+            0.0,
+        )
+
+        b_g32 = tl.sum(tl.where((o_j == 0)[:, None], b_g23, 0.0), axis=0)[None, :]
+        b_g48 = tl.sum(tl.where((o_j == BC)[:, None], b_g23, 0.0), axis=0)[None, :]
+        b_gm23 = tl.where(m_tc23[:, None], b_g23 - (tl.where((o_s == 0)[:, None], b_g32, b_g48) - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
+        b_gq23 = tl.where(m_tc23[:, None], exp2(b_gm23), 0.0)
+        b_gk23 = tl.where(m_tc23[:, None], exp2(-b_gm23), 0.0)
+        b_kg23_d = (b_k23 * b_gk23).reshape(2, BC, BK)
+        b_dq23_intra = tl.dot(b_dAqk23_d, b_kg23_d, input_precision=SAFE_GATE_DOT_PRECISION).reshape(2 * BC, BK) * b_gq23
+        b_dk23_intra = tl.dot(b_dAkk23_d, b_kg23_d, input_precision=SAFE_GATE_DOT_PRECISION).reshape(2 * BC, BK) * b_gq23
+        b_dkt23 = tl.dot(
+            tl.trans(b_dAqk23_d, (0, 2, 1)),
+            (b_q23 * b_gq23).reshape(2, BC, BK),
             input_precision=SAFE_GATE_DOT_PRECISION,
-        ) * b_gk2
+        )
+        b_dkt23 = tl.dot(
+            tl.trans(b_dAkk23_d, (0, 2, 1)),
+            (b_k23 * b_b23[:, None] * b_gq23).reshape(2, BC, BK),
+            acc=b_dkt23,
+            input_precision=SAFE_GATE_DOT_PRECISION,
+        ).reshape(2 * BC, BK) * b_gk23
 
-        b_dq3 = tl.zeros([BC, BK], dtype=tl.float32)
-        b_dk3 = tl.zeros([BC, BK], dtype=tl.float32)
-        b_dkt3 = tl.zeros([BC, BK], dtype=tl.float32)
         if i_tc3 < T:
-            b_gn3 = tl.sum(tl.where((o_i == 0)[:, None], b_g3, 0.0), axis=0)[None, :]
-            b_gm3 = tl.where(m_tc3[:, None], b_g3 - (b_gn3 - 0.5 * (BC - 1) * GATE_SHIFT), 0.0)
-            b_gq3 = tl.where(m_tc3[:, None], exp2(b_gm3), 0.0)
-            b_gk3 = tl.where(m_tc3[:, None], exp2(-b_gm3), 0.0)
-            b_kg3 = b_k3 * b_gk3
-            b_dq3 = tl.dot(b_dAqk33, b_kg3, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq3
-            b_dk3 = tl.dot(b_dAkk33, b_kg3, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq3
-            b_dkt3 = tl.dot(tl.trans(b_dAqk33), b_q3 * b_gq3, input_precision=SAFE_GATE_DOT_PRECISION)
-            b_dkt3 = tl.dot(
-                tl.trans(b_dAkk33),
-                b_k3 * b_b3 * b_gq3,
-                acc=b_dkt3,
-                input_precision=SAFE_GATE_DOT_PRECISION,
-            ) * b_gk3
+            m_q32 = m_tc23 & (o_s == 1)
+            m_k32 = m_tc23 & (o_s == 0)
+            b_v_new23_T = tl.trans(b_v_new23)
+            b_dAqk23_l = tl.where(m_sub & m_tc23[:, None] & m_tc23[None, :], tl.dot(b_do23, b_v_new23_T) * scale, 0.0)
+            b_dAkk23_l = tl.where(m_sub & m_tc23[:, None] & m_tc23[None, :], -tl.dot(b_dvb23, b_v_new23_T), 0.0)
+            b_gqn32 = tl.where(m_q32[:, None], exp2(tl.where(m_q32[:, None], b_g23 - b_g48, 0.0)), 0.0)
+            b_gkn32 = tl.where(m_k32[:, None], exp2(tl.where(m_k32[:, None], b_g48 - b_g23, 0.0)), 0.0)
+            b_kg32 = b_k23 * b_gkn32
+            b_dq23_intra += tl.dot(b_dAqk23_l, b_kg32) * b_gqn32
+            b_dk23_intra += tl.dot(b_dAkk23_l, b_kg32) * b_gqn32
+            b_dkt23 += tl.dot(
+                tl.trans(b_dAkk23_l),
+                b_k23 * b_b23[:, None] * b_gqn32,
+                tl.dot(tl.trans(b_dAqk23_l), b_q23 * b_gqn32),
+            ) * b_gkn32
 
-            b_gkn32 = exp2(b_gn3 - b_g2)
-            b_gqn3 = tl.where(m_tc3[:, None], exp2(tl.where(m_tc3[:, None], b_g3 - b_gn3, 0.0)), 0.0)
-            b_kg32 = b_k2 * b_gkn32
-            b_dq3 += tl.dot(b_dAqk32, b_kg32) * b_gqn3
-            b_dk3 += tl.dot(b_dAkk32, b_kg32) * b_gqn3
-            b_kbg3 = b_k3 * b_b3 * b_gqn3
-            b_dkt2 += tl.dot(tl.trans(b_dAkk32), b_kbg3, tl.dot(tl.trans(b_dAqk32), b_q3 * b_gqn3)) * b_gkn32
-
-        b_dq23 = tl.reshape(tl.permute(tl.join(b_dq2, b_dq3), [2, 0, 1]), [2 * BC, BK])
-        b_dk23 = tl.reshape(tl.permute(tl.join(b_dk2, b_dk3), [2, 0, 1]), [2 * BC, BK])
-        b_dkt23 = tl.reshape(tl.permute(tl.join(b_dkt2, b_dkt3), [2, 0, 1]), [2 * BC, BK])
-
-        b_gkn20 = tl.where(m_tc01[:, None], exp2(b_gn2 - b_g01), 0.0)
-        b_gqn23 = tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_g23 - b_gn2, 0.0)), 0.0)
+        b_dAkk20 = -tl.dot(b_dvb23, b_v_new01_T)
+        b_dAqk20 = tl.dot(b_do23, b_v_new01_T) * scale
+        b_gqn20 = tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_g23 - b_g32, 0.0)), 0.0)
+        b_gkn20 = exp2(b_g32 - b_g01)
         b_kg20 = b_k01 * b_gkn20
-        b_dq23 += tl.dot(b_dAqk20, b_kg20) * b_gqn23
-        b_dk23 += tl.dot(b_dAkk20, b_kg20) * b_gqn23
-        b_kbg23 = b_k23 * b_b23 * b_gqn23
-        b_dkt01 += tl.dot(tl.trans(b_dAkk20), b_kbg23, tl.dot(tl.trans(b_dAqk20), b_q23 * b_gqn23)) * b_gkn20
+        b_dq23_intra += tl.dot(b_dAqk20, b_kg20) * b_gqn20
+        b_dk23_intra += tl.dot(b_dAkk20, b_kg20) * b_gqn20
+        b_dkt01 += tl.dot(
+            tl.trans(b_dAkk20),
+            b_k23 * b_b23[:, None] * b_gqn20,
+            tl.dot(tl.trans(b_dAqk20), b_q23 * b_gqn20),
+        ) * b_gkn20
 
-    b_dq_intra = tl.reshape(tl.permute(tl.join(b_dq01, b_dq23), [2, 0, 1]), [BT, BK])
-    b_dk_intra = tl.reshape(tl.permute(tl.join(b_dk01, b_dk23), [2, 0, 1]), [BT, BK])
-    b_dkt = tl.reshape(tl.permute(tl.join(b_dkt01, b_dkt23), [2, 0, 1]), [BT, BK])
+    b_db01 += tl.sum(b_dk01_intra * b_k01, axis=1)
+    b_db23 += tl.sum(b_dk23_intra * b_k23, axis=1)
+    b_dk01_intra *= b_b01[:, None]
+    b_dk23_intra *= b_b23[:, None]
 
-    b_db += tl.sum(b_dk_intra * b_k, axis=1)
-    b_dk_intra *= b_beta[:, None]
-
-    b_dg = b_dg_inter + b_q * b_dq_intra + (b_dk_intra - b_dkt) * b_k
-    b_dq = b_dq_inter + b_dq_intra
-    b_dk = b_dk_inter + b_dk_intra + b_dkt
+    b_dg01 = b_dg01_inter + b_q01 * b_dq01_intra + (b_dk01_intra - b_dkt01) * b_k01
+    b_dg23 = b_dg23_inter + b_q23 * b_dq23_intra + (b_dk23_intra - b_dkt23) * b_k23
+    b_dq01 = b_dq01_inter + b_dq01_intra
+    b_dq23 = b_dq23_inter + b_dq23_intra
+    b_dk01 = b_dk01_inter + b_dk01_intra + b_dkt01
+    b_dk23 = b_dk23_inter + b_dk23_intra + b_dkt23
 
     if USE_RSTD:
-        b_q_rstd = tl.load(q_rstd + o_t * H, mask=m_t, other=0.0).to(tl.float32)
-        b_k_rstd = tl.load(k_rstd + o_t * H, mask=m_t, other=0.0).to(tl.float32)
-        b_q = tl.where(m_tk, b_q.to(tl.float32), 0.0)
-        b_k = tl.where(m_tk, b_k.to(tl.float32), 0.0)
-        b_dq = (b_dq - tl.sum(b_dq * b_q, axis=1)[:, None] * b_q) * b_q_rstd[:, None]
-        b_dk = (b_dk - tl.sum(b_dk * b_k, axis=1)[:, None] * b_k) * b_k_rstd[:, None]
+        b_q01_rstd = tl.load(q_rstd + o_c01 * H, mask=m_tc01, other=0.0).to(tl.float32)
+        b_k01_rstd = tl.load(k_rstd + o_c01 * H, mask=m_tc01, other=0.0).to(tl.float32)
+        b_q01_f = tl.where(m_ck01, b_q01.to(tl.float32), 0.0)
+        b_k01_f = tl.where(m_ck01, b_k01.to(tl.float32), 0.0)
+        b_dq01 = (b_dq01 - tl.sum(b_dq01 * b_q01_f, axis=1)[:, None] * b_q01_f) * b_q01_rstd[:, None]
+        b_dk01 = (b_dk01 - tl.sum(b_dk01 * b_k01_f, axis=1)[:, None] * b_k01_f) * b_k01_rstd[:, None]
 
-    tl.store(dq + o_t[:, None] * (HV * K) + o_k[None, :], b_dq.to(dq.dtype.element_ty), mask=m_tk)
-    tl.store(dk + o_t[:, None] * (HV * K) + o_k[None, :], b_dk.to(dk.dtype.element_ty), mask=m_tk)
-    tl.store(db + o_t * HV, b_db.to(db.dtype.element_ty), mask=m_t)
+        b_q23_rstd = tl.load(q_rstd + o_c23 * H, mask=m_tc23, other=0.0).to(tl.float32)
+        b_k23_rstd = tl.load(k_rstd + o_c23 * H, mask=m_tc23, other=0.0).to(tl.float32)
+        b_q23_f = tl.where(m_ck23, b_q23.to(tl.float32), 0.0)
+        b_k23_f = tl.where(m_ck23, b_k23.to(tl.float32), 0.0)
+        b_dq23 = (b_dq23 - tl.sum(b_dq23 * b_q23_f, axis=1)[:, None] * b_q23_f) * b_q23_rstd[:, None]
+        b_dk23 = (b_dk23 - tl.sum(b_dk23 * b_k23_f, axis=1)[:, None] * b_k23_f) * b_k23_rstd[:, None]
 
-    b_dyg = tl.where(m_tk, b_dg, 0.0)
-    b_dyg = tl.cumsum(b_dyg, axis=0, reverse=True)
-    b_dyg = tl.where(m_tk, b_dyg, 0.0)
+    tl.store(dq + o_c01[:, None] * (HV * K) + o_k[None, :], b_dq01.to(dq.dtype.element_ty), mask=m_ck01)
+    tl.store(dq + o_c23[:, None] * (HV * K) + o_k[None, :], b_dq23.to(dq.dtype.element_ty), mask=m_ck23)
+    tl.store(dk + o_c01[:, None] * (HV * K) + o_k[None, :], b_dk01.to(dk.dtype.element_ty), mask=m_ck01)
+    tl.store(dk + o_c23[:, None] * (HV * K) + o_k[None, :], b_dk23.to(dk.dtype.element_ty), mask=m_ck23)
+    tl.store(db + o_c01 * HV, b_db01.to(db.dtype.element_ty), mask=m_tc01)
+    tl.store(db + o_c23 * HV, b_db23.to(db.dtype.element_ty), mask=m_tc23)
+
+    b_dyg23 = tl.where(m_ck23, tl.cumsum(tl.where(m_ck23, b_dg23, 0.0), axis=0, reverse=True), 0.0)
+    b_dyg23_first = tl.sum(tl.where((o_j == 0)[:, None], b_dyg23, 0.0), axis=0)[None, :]
+    b_dyg01 = tl.where(m_ck01, tl.cumsum(tl.where(m_ck01, b_dg01, 0.0), axis=0, reverse=True) + b_dyg23_first, 0.0)
+
     if USE_GATE:
-        b_g = tl.load(g_org + o_t[:, None] * (HV * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+        b_g01_raw = tl.load(g_org + o_c01[:, None] * (HV * K) + o_k[None, :], mask=m_ck01, other=0.0).to(tl.float32)
+        b_g23_raw = tl.load(g_org + o_c23[:, None] * (HV * K) + o_k[None, :], mask=m_ck23, other=0.0).to(tl.float32)
         if USE_BIAS:
             b_bias = tl.load(dt_bias + i_hv * K + o_k, mask=m_k, other=0.0).to(tl.float32)
-            b_g = b_g + b_bias[None, :]
+            b_g01_raw = b_g01_raw + b_bias[None, :]
+            b_g23_raw = b_g23_raw + b_bias[None, :]
         b_A = exp(tl.load(A_log + i_hv).to(tl.float32)) if USE_A else 1.0
-        b_inner = b_A * b_g
         # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
-        b_r = tl.exp(-tl.abs(b_inner))
-        b_inv = 1.0 / (1.0 + b_r)
-        b_dsig = b_r * (b_inv * b_inv)
-        b_dg = b_dyg * (lower_bound * b_dsig) * b_A
+        b_r01 = tl.exp(-tl.abs(b_A * b_g01_raw))
+        b_inv01 = 1.0 / (1.0 + b_r01)
+        b_dg01 = b_dyg01 * (lower_bound * b_r01 * b_inv01 * b_inv01) * b_A
+        b_r23 = tl.exp(-tl.abs(b_A * b_g23_raw))
+        b_inv23 = 1.0 / (1.0 + b_r23)
+        b_dg23 = b_dyg23 * (lower_bound * b_r23 * b_inv23 * b_inv23) * b_A
         if USE_A:
-            b_dA = tl.sum(tl.where(m_tk, b_dg * b_g, 0.0))
+            b_dA = tl.sum(tl.where(m_ck01, b_dg01 * b_g01_raw, 0.0)) + tl.sum(tl.where(m_ck23, b_dg23 * b_g23_raw, 0.0))
             tl.store(dA_log + i_tg * HV + i_hv, b_dA)
         if USE_BIAS:
-            tl.store(ddt_bias + (i_tg * HV + i_hv) * K + o_k, tl.sum(tl.where(m_tk, b_dg, 0.0), axis=0), mask=m_k)
-        tl.store(dg + o_t[:, None] * (HV * K) + o_k[None, :], b_dg.to(dg.dtype.element_ty), mask=m_tk)
+            b_dbias = tl.sum(tl.where(m_ck01, b_dg01, 0.0), axis=0) + tl.sum(tl.where(m_ck23, b_dg23, 0.0), axis=0)
+            tl.store(ddt_bias + (i_tg * HV + i_hv) * K + o_k, b_dbias, mask=m_k)
+        tl.store(dg + o_c01[:, None] * (HV * K) + o_k[None, :], b_dg01.to(dg.dtype.element_ty), mask=m_ck01)
+        tl.store(dg + o_c23[:, None] * (HV * K) + o_k[None, :], b_dg23.to(dg.dtype.element_ty), mask=m_ck23)
     else:
-        tl.store(dg + o_t[:, None] * (HV * K) + o_k[None, :], b_dyg.to(dg.dtype.element_ty), mask=m_tk)
+        tl.store(dg + o_c01[:, None] * (HV * K) + o_k[None, :], b_dyg01.to(dg.dtype.element_ty), mask=m_ck01)
+        tl.store(dg + o_c23[:, None] * (HV * K) + o_k[None, :], b_dyg23.to(dg.dtype.element_ty), mask=m_ck23)
 
 
 @triton.heuristics({
@@ -871,6 +920,7 @@ def chunk_kda_bwd_wy_dqkg(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -878,7 +928,6 @@ def chunk_kda_bwd_wy_dqkg(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
-    dAqk: torch.Tensor | None = None,
 ):
     B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
