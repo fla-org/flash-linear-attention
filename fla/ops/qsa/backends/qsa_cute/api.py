@@ -21,8 +21,8 @@ def validate(q, k, v, scale, indexed):
     if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
         raise ValueError("Requires rank-three Q/K/V and matching K/V")
     rows, heads, dim = q.shape
-    if not 1 <= rows <= 513 or dim != 256 or k.shape != (rows, heads // 12, 256):
-        raise ValueError("Qualified for T=1..513, dimension 256, and 12Q/1KV or 24Q/2KV")
+    if not 17 <= rows <= 513 or dim != 256 or k.shape != (rows, heads // 12, 256):
+        raise ValueError("Qualified for T=17..513, dimension 256, and 12Q/1KV or 24Q/2KV")
     if heads not in ((12,) if indexed else (12, 24)):
         raise ValueError("Unsupported QSA head geometry")
     for tensor in (q, k, v):
