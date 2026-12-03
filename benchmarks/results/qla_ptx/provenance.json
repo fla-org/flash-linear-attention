@@ -3,7 +3,7 @@
     "fla/ops/gated_delta_rule/backends/qla_ptx/_runtime.py": "159926062cdbcccbdb3fd80b57f311c6c08272d8d3552cc4de73617b822490a7",
     "fla/ops/gated_delta_rule/backends/qla_ptx/gdn_cp.py": "b88addc5a1e691aa80832bb6dc8df09be231d080a6070aa0905f1bd949c61700",
     "fla/ops/gated_delta_rule/backends/qla_ptx/gdn.py": "8d47e070640a1315edff93705440ee4379a9c58e906f71a1989d6dc75811895b",
-    "fla/ops/gated_delta_rule/backends/qla_ptx/kernel.py": "70982ff5e2876c4eccb125fe57b6b2d8e7c64dd6906864a2ce3ef5ac92e23a5a",
+    "fla/ops/gated_delta_rule/backends/qla_ptx/kernel.py": "4b537eff075c2ddcf4a988f34f7bfbde4b219577908c920bea455eab0851070e",
     "fla/ops/gated_delta_rule/backends/qla_ptx/__init__.py": "62cf837f6bc348eee0d7b42ffeea323c9e89526becd8a49d87275a56fb4ea684",
     "fla/ops/gated_delta_rule/backends/qla_ptx/manifest.json": "fb00b200f161cc9c5459b0986ee6922c76d6c22378ce1ea0474dbf72dee93720",
     "fla/ops/gated_delta_rule/backends/qla_ptx/ptx/f97fd7283f8b2662fc7098d2.ptx": "003339bc0259b2ca25a652e20d1248d2c0210d3e1b84bac754b9e70b3f452465",
@@ -214,7 +214,7 @@
     "fla/ops/gated_delta_rule/backends/qla_ptx/ptx/0f2fab388565d3a2a47c122b.cpp": "3c93f61b26d992b96ae2fec9ac86bfcde8b318b95546c1ac8a960a52293482f6",
     "benchmarks/ops/benchmark_qla_ptx.py": "a26eab61e912a0aa5ab7041c50e458d27d7463135520c03d5d510344cd8d031d",
     "benchmarks/ops/qla_ptx_timing.py": "27ab22c3cd185bac40447f41e6a7d38f6b608b3e9a24dca99edc2b0180745d2f",
-    "benchmarks/ops/qla_ptx_workloads.json": "56c89eb379de2ef60f3039f6bef0a4e75061e3f5a190c3d1886ac0b016782c49"
+    "benchmarks/ops/qla_ptx_workloads.json": "2179d80592e1636c2e1433cd03b886de24e78456a5fa4b8df8df0a3c0ece3ed1"
   },
-  "results_sha256": "9db852f49fa6bc8f35409f02b0d5c1594832bcf4b1b01e8a2cb84ea52d7d376a"
+  "results_sha256": "fb7de1f6cbba5b36188cc9027ae2e29924e0208453de62f646abdc3314c0ecc0"
 }

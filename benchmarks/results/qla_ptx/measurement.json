@@ -2,7 +2,7 @@
   "baseline": "FLA chunk_gated_delta_rule -> verified FlashQLABackend, auto_cp=True",
   "baseline_commit": "8c3ad4774963d8972879c330b8049049516ab73c",
   "flashqla_commit": "be1dd8e6862cfd6b9a3b86a8de3d4fe380eaacb9",
-  "candidate_commit": "99470dc40c48576d083089f33708f50db31f9812",
+  "candidate_commit": "35c049b7f983ab9ada15de6054ab05dd739b4102",
   "candidate_dirty": false,
   "command": [
     "python",
@@ -18,8 +18,9 @@
     "--baseline-deps",
     ".cache/flashqla-deps",
     "--output",
-    "benchmarks/results/qla_ptx/benchmark_results.json"
+    "results.json"
   ],
+  "command_output_destination_normalized": true,
   "torch": "2.14.1+cu130",
   "gpu": "NVIDIA B300 SXM6 AC",
   "protocol": "Exact CUDA IPC input storage; isolated public TVM FFI runtimes. Cold L2 (512 MiB flush outside measured span), CUPTI full GPU activity span, one call per graph, five eager warmups and three dry-run graph replays per sample; median of seven paired rounds with alternating order. Compilation, inputs, reference and CPU dispatch excluded.",
@@ -38,5 +39,5 @@
       "flashqla": "0.1.4"
     }
   },
-  "teardown_warning": "CUDA IPC producer-lifetime warning after all samples; both workers and the benchmark exited successfully"
+  "teardown_warning": "A CUDA IPC producer-lifetime warning was emitted during process teardown after all 171 samples were recorded. Both workers and the benchmark exited successfully; this warning remains disclosed rather than treated as independent reproduction or warning-free validation."
 }
