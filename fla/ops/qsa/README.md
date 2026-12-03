@@ -17,7 +17,7 @@ natural-log LSE `[Hq,T]`. Selection includes causal and sequence bounds.
 ## Supported inputs
 
 - NVIDIA B300, SM103, 148 SMs; BF16 contiguous, 16-byte-aligned CUDA Q/K/V.
-- Packed Q `[T,Hq,256]`; K/V `[T,Hkv,256]`; `1 <= T <= 513`.
+- Packed Q `[T,Hq,256]`; K/V `[T,Hkv,256]`; `17 <= T <= 513`.
 - Bitmap: `(Hq,Hkv)` is `(12,1)` or `(24,2)`; block size is four.
 - Indexed: `(Hq,Hkv)=(12,1)`; width is a positive multiple of four, at most 2052.
 - Forward only. Gradient-enabled calls with trainable inputs raise an error.

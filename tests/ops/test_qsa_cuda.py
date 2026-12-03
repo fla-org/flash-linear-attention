@@ -55,7 +55,7 @@ def test_forward(gpu, indexed, lengths, heads, scale):
 
 @pytest.mark.parametrize(
     "rows,indexed",
-    [(1, False), (31, False), (32, False), (33, False), (1, True), (31, True), (32, True), (33, True), (513, True)],
+    [(17, False), (31, False), (32, False), (33, False), (17, True), (31, True), (32, True), (33, True), (513, True)],
 )
 def test_boundaries(gpu, rows, indexed):
     data = fixtures._inputs(lengths=(rows,))
@@ -109,6 +109,7 @@ def test_forward_only(gpu, name):
         ("stride", "contiguous"),
         ("width", "multiple of four"),
         ("rows", "Qualified"),
+        ("short", "Qualified"),
     ],
 )
 def test_validation(gpu, mutation, error):
@@ -126,6 +127,8 @@ def test_validation(gpu, mutation, error):
         data["lo"] = data["lo"].long()
     elif mutation == "stride":
         data["q"] = data["q"].transpose(0, 1).contiguous().transpose(0, 1)
+    elif mutation == "short":
+        data = fixtures._inputs(lengths=(16,))
     elif mutation == "rows":
         data = fixtures._inputs(lengths=(514,))
     with pytest.raises((ValueError, NotImplementedError), match=error):
