@@ -74,14 +74,7 @@ class KDABlock(GradientCheckpointingLayer):
 
         num_sublayers = 2 * config.num_hidden_layers
         self.attn_residual = BaseResidual.from_config(config, sublayer_idx=2 * layer_idx, num_sublayers=num_sublayers)
-        # KDA materializes the MLP sum before the next layer's normalization.
-        mlp_residual_kwargs = {'fuse_residual': False} if config.residual_type == 'standard' else {}
-        self.mlp_residual = BaseResidual.from_config(
-            config,
-            sublayer_idx=2 * layer_idx + 1,
-            num_sublayers=num_sublayers,
-            **mlp_residual_kwargs,
-        )
+        self.mlp_residual = BaseResidual.from_config(config, sublayer_idx=2 * layer_idx + 1, num_sublayers=num_sublayers)
 
     def forward(
         self,

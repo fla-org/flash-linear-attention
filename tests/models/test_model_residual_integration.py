@@ -406,10 +406,6 @@ def test_standard_residual(config_class, fuse_norm: bool, dtype: torch.dtype):
             residual = residual + branch_output
             mlp_input = mlp_norm(residual)
         branch_output = layer.mlp(mlp_input)
-        # KDA materializes the sum at layer boundaries, including with fused norm.
-        if config_class is KDAConfig:
-            residual = residual + branch_output
-            branch_output = None
     output_norm = _residual_norm_reference(model.output_residual.norm, dtype)
     ref_hidden_states.append(output_norm(residual if branch_output is None else residual + branch_output))
 
