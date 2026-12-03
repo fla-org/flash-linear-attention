@@ -239,10 +239,18 @@ def test_local_cumsum(
     tri = chunk_local_cumsum(s, chunk_size=C)
     assert_close('local_cumsum', ref, tri, 1e-3)
 
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
     s = torch.randn(B, T, H, D, dtype=dtype).to(device)
     ref = torch.cat([s[:, i:i+C, :].float().cumsum(1) for i in range(0, T, C)], 1)
     tri = chunk_local_cumsum(s, chunk_size=C)
     assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
 
 @pytest.mark.parametrize(
@@ -282,6 +290,13 @@ def test_local_cumsum_varlen(
     tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
     assert_close('local_cumsum', ref, tri, 1e-3)
 
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
     s = torch.randn(1, T, H, D, dtype=dtype).to(device)
     ref = torch.cat([
         torch.cat([s[:, i:min(end, i+C), :].float().cumsum(1) for i in range(start, end, C)], 1)
@@ -289,3 +304,10 @@ def test_local_cumsum_varlen(
     ], 1)
     tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
     assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
