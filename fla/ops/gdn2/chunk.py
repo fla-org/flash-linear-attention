@@ -19,8 +19,8 @@ recovers KDA; further collapsing ``g_t`` to a scalar recovers Gated DeltaNet v1.
 
 This file is the public entry point and the autograd wrapper. Forward and
 backward orchestration live in ``chunk_fwd.py`` and ``chunk_bwd.py``; the
-GDN-2-specific Triton kernels live in ``chunk_intra.py``,
-``chunk_intra_token_parallel.py``, ``wy_fast.py``, and ``chunk_bwd.py``.
+GDN-2-specific Triton kernels live in ``chunk_fwd_intra.py``,
+``chunk_fwd_wy.py``, ``chunk_bwd_wy.py``, and ``chunk_bwd_intra.py``.
 """
 
 from __future__ import annotations
@@ -110,12 +110,6 @@ class ChunkGDN2Function(torch.autograd.Function):
         )
 
         if return_intermediate_states:
-            assert torch.is_inference_mode_enabled(), (
-                "return_intermediate_states is only allowed in inference mode"
-            )
-            assert disable_recompute is False, (
-                "return_intermediate_states must be used with disable_recompute=False"
-            )
             return o.type_as(q), final_state, h
 
         ctx.save_for_backward(
@@ -165,7 +159,12 @@ class ChunkGDN2Function(torch.autograd.Function):
             A_log=A_log,
             dt_bias=dt_bias,
             state_v_first=ctx.state_v_first,
-            w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg, v_new=v_new, h=h,
+            w_wy=w_wy,
+            u_wy=u_wy,
+            qg=qg,
+            kg=kg,
+            v_new=v_new,
+            h=h,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
         )
@@ -248,37 +247,37 @@ def chunk_gdn2(
             channel-wise ERASE gate of shape ``[B, T, H, K]``. Replaces KDA's scalar beta. Typical range: ``[0, 2]``.
         w (torch.Tensor):
             channel-wise WRITE gate of shape ``[B, T, H, V]``. New for GDN-2. Typical range: ``[0, 1]``.
-        scale (Optional[float]):
+        scale (float, Optional):
             attention scale. Default: ``1 / sqrt(K)``.
-        initial_state (Optional[torch.Tensor]):
+        initial_state (torch.Tensor, Optional):
             initial state in float32, of shape ``[N, H, K, V]`` (or ``[N, H, V, K]`` if ``state_v_first=True``).
-        output_final_state (Optional[bool]):
+        output_final_state (bool, Optional):
             whether to output the final recurrent state. Default: `False`.
-        use_qk_l2norm_in_kernel (Optional[bool]):
+        use_qk_l2norm_in_kernel (bool, Optional):
             L2-normalize q and k inside the kernel. Default: `False`.
-        use_gate_in_kernel (Optional[bool]):
+        use_gate_in_kernel (bool, Optional):
             compute the gate activation inside the kernel from raw ``g`` and ``A_log``
             (plus optional ``dt_bias``, ``lower_bound``).
             When ``lower_bound`` is set, ``A_log`` may be ``None``,
             in which case the gate is ``lower_bound * sigmoid(g + dt_bias)``. Default: `False`.
-        cu_seqlens (Optional[torch.LongTensor]):
+        cu_seqlens (torch.LongTensor, Optional):
             ``[N+1]`` packed-sequence offsets. Requires batch size 1.
-        cu_seqlens_cpu (Optional[torch.LongTensor]):
+        cu_seqlens_cpu (torch.LongTensor, Optional):
             CPU mirror of ``cu_seqlens``, forwarded to the state-recurrence kernel.
-        safe_gate (Optional[bool]):
+        safe_gate (bool, Optional):
             use the safe-gate intra kernel variant (M=16 TensorCore path;
             requires gate values in ``[-5, 0)`` if combined with ``use_gate_in_kernel=True``). Default: `False`.
-        lower_bound (Optional[float]):
+        lower_bound (float, Optional):
             when ``safe_gate=True`` and ``use_gate_in_kernel=True``,
             use the bounded gate activation ``lower_bound * sigmoid(exp(A_log) * g)``. Must lie in ``[-5, 0)``.
-        disable_recompute (Optional[bool]):
+        disable_recompute (bool, Optional):
             retain forward intermediates for a faster backward at the cost of memory. Default: `False`.
-        return_intermediate_states (Optional[bool]):
+        return_intermediate_states (bool, Optional):
             when ``True``, also returns the per-chunk pre-states ``h`` (shape ``[B, NT, H, K, V]``).
             Must be used inside ``torch.inference_mode()``. Default: `False`.
-        state_v_first (Optional[bool]):
+        state_v_first (bool, Optional):
             store the recurrent state in ``[V, K]`` layout instead of the default ``[K, V]``. Default: `False`.
-        cp_context (Optional[FLACPContext]):
+        cp_context (FLACPContext, Optional):
             context-parallel context for distributed training across multiple devices.
             When provided, ``initial_state`` and ``output_final_state`` are not supported,
             and ``cu_seqlens`` / ``cu_seqlens_cpu`` are overridden by the context. Default: `None`.
@@ -303,18 +302,18 @@ def chunk_gdn2(
     """
     if 'transpose_state_layout' in kwargs:
         if state_v_first:
-            raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
+            raise ValueError('Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.')
         warnings.warn(
-            "`transpose_state_layout` is deprecated and renamed to `state_v_first`.",
+            '`transpose_state_layout` is deprecated and renamed to `state_v_first`.',
             DeprecationWarning,
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
 
     if cp_context is not None:
-        assert initial_state is None, "Initial state is not supported for CP"
-        assert output_final_state is False, "Output final state is not supported for CP"
-        assert cp_context.cu_seqlens is not None, "cu_seqlens is required for CP"
+        assert initial_state is None, 'Initial state is not supported for CP'
+        assert output_final_state is False, 'Output final state is not supported for CP'
+        assert cp_context.cu_seqlens is not None, 'cu_seqlens is required for CP'
         # Override cu_seqlens and cu_seqlens_cpu with the ones from the context
         cu_seqlens = cp_context.cu_seqlens
         if cp_context.cu_seqlens_cpu is not None:
@@ -332,27 +331,27 @@ def chunk_gdn2(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
             )
     if initial_state is not None:
-        assert initial_state.dtype == torch.float32, "initial_state must be in float32."
+        assert initial_state.dtype == torch.float32, 'initial_state must be in float32.'
 
     A_log, dt_bias = None, None
     if use_gate_in_kernel:
-        A_log, dt_bias = kwargs.get("A_log"), kwargs.get("dt_bias")
+        A_log, dt_bias = kwargs.get('A_log'), kwargs.get('dt_bias')
         if A_log is None and lower_bound is None:
-            raise ValueError("`A_log` must be provided when `use_gate_in_kernel=True` and `lower_bound` is not set.")
+            raise ValueError('`A_log` must be provided when `use_gate_in_kernel=True` and `lower_bound` is not set.')
 
-    chunk_size = kwargs.pop("chunk_size", 64)
+    chunk_size = kwargs.pop('chunk_size', 64)
     if chunk_size != 64:
-        # The blocked solver in chunk_intra is hardcoded to NC=4 sub-chunks of
+        # The blocked solver in chunk_fwd_intra is hardcoded to NC=4 sub-chunks of
         # size 16, which assumes BT == 64.
         raise ValueError(f"`chunk_size` must be 64 for GDN-2, got {chunk_size}.")
 
     if safe_gate and use_gate_in_kernel:
         if lower_bound is None:
-            raise ValueError("`lower_bound` must be specified when `safe_gate=True` and `use_gate_in_kernel=True`.")
+            raise ValueError('`lower_bound` must be specified when `safe_gate=True` and `use_gate_in_kernel=True`.')
         if not (-5 <= lower_bound < 0):
             raise ValueError(f"`lower_bound` must be in the safe range [-5, 0), got {lower_bound}.")
 
-    assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
+    assert q.shape == k.shape == g.shape, 'q, k, g must have the same shape.'
     assert k.shape[-1] <= 256, f"GDN-2 only supports key headdim <= 256, got {k.shape[-1]}."
     assert b.shape == q.shape, (
         f"b (channel-wise erase gate) must have shape [B, T, H, K] matching q; "
@@ -366,6 +365,10 @@ def chunk_gdn2(
         f"v must have shape [B, T, H, V] matching q on (B, T, H); "
         f"got {tuple(v.shape)} vs q {tuple(q.shape)}."
     )
+
+    if return_intermediate_states:
+        assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        assert disable_recompute is False, 'return_intermediate_states must be used with disable_recompute=False'
 
     if scale is None:
         scale = k.shape[-1] ** -0.5

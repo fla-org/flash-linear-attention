@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_NVIDIA_HOPPER, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
 
 
 @triton.heuristics({
@@ -200,6 +200,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     allow_neg_eigval: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -215,9 +216,17 @@ def fused_recurrent_gated_delta_rule_fwd(
         BV = min(8, triton.next_power_of_2(V))
     NV = triton.cdiv(V, BV)
 
-    o = torch.empty_like(v)
+    if out is None:
+        o = torch.empty_like(v)
+    else:
+        assert_inference_only(q, k, v, g, gk, beta, initial_state)
+        assert out.shape == v.shape
+        assert out.is_contiguous()
+        o = out
     if inplace_final_state:
-        assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        assert_inference_only(q, k, v, g, gk, beta, initial_state)
+        assert initial_state is not None, 'inplace_final_state=True requires an initial_state'
+        assert initial_state.is_contiguous()
         # Each program loads its slice of h0 before storing the same slice of ht, so they can alias.
         final_state = initial_state
     elif output_final_state:
@@ -251,11 +260,11 @@ def fused_recurrent_gated_delta_rule_fwd(
         V=V,
         BK=BK,
         BV=BV,
-        IS_BETA_HEADWISE=beta.ndim != v.ndim,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        IS_BETA_HEADWISE=beta.ndim != v.ndim,
+        STATE_V_FIRST=state_v_first,
         APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
         ALLOW_NEG_EIGVAL=allow_neg_eigval,
-        STATE_V_FIRST=state_v_first,
         num_warps=1,
         num_stages=3,
     )
@@ -312,9 +321,9 @@ class FusedRecurrentFunction(torch.autograd.Function):
     @input_guard
     def backward(ctx, do, dht):
         raise NotImplementedError(
-            "Backward pass is not implemented yet and we do not have plans to implement it "
+            'Backward pass is not implemented yet and we do not have plans to implement it '
             "because we haven't figured out how to compute dg without materializing the full "
-            "hidden states for all time steps.",
+            'hidden states for all time steps.',
         )
 
 
@@ -359,36 +368,36 @@ def fused_recurrent_gated_delta_rule(
             gv (decays) of shape `[B, T, HV, V]`. Default: `None`.
         beta (torch.Tensor):
             betas of shape `[B, T, HV]`.
-        scale (Optional[float]):
+        scale (float, Optional):
             Scale factor for the RetNet attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
-        initial_state (Optional[torch.Tensor]):
+        initial_state (torch.Tensor, Optional):
             Initial state of shape `[N, HV, K, V]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
             Default: `None`.
-        output_final_state (Optional[bool]):
+        output_final_state (bool, Optional):
             Whether to output the final state of shape `[N, HV, K, V]`. Default: `False`.
-        use_qk_l2norm_in_kernel (Optional[bool]):
+        use_qk_l2norm_in_kernel (bool, Optional):
             Whether to use L2 normalization in the kernel. Default: `False`.
         use_gate_in_kernel (bool):
             Whether to compute the log-space GDN decay internally.
             When `True`, `g` is the raw input and `A_log` must be provided; the kernel fuses
             gate activation into the recurrence. Default: `False`.
-        A_log (Optional[torch.Tensor]):
+        A_log (torch.Tensor, Optional):
             Decay parameter of shape `[HV]`. Required when `use_gate_in_kernel=True`.
-        dt_bias (Optional[torch.Tensor]):
+        dt_bias (torch.Tensor, Optional):
             Bias added to `g` before activation, of shape `[HV]`.
             Only used when `use_gate_in_kernel=True`.
-        use_beta_sigmoid_in_kernel (Optional[bool]):
+        use_beta_sigmoid_in_kernel (bool, Optional):
             Whether to apply `torch.sigmoid(beta)` inside the kernel.
             - If `True`, the passed `beta` acts as the raw beta logits.
             - If `False`, `beta` is expected to already be in post-sigmoid space.
             Default: `False`.
-        allow_neg_eigval (Optional[bool]):
+        allow_neg_eigval (bool, Optional):
             Whether to allow negative eigenvalues by scaling `beta` to `[0, 2)`.
             Only takes effect together with `use_beta_sigmoid_in_kernel=True`, in which case
             the kernel computes `2 * sigmoid(beta)` instead of `sigmoid(beta)`. Default: `False`.
-        state_v_first (Optional[bool]):
+        state_v_first (bool, Optional):
             Store the recurrent state in V-first ``[V, K]`` layout instead of the default ``[K, V]``. Default: ``False``.
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
@@ -431,13 +440,15 @@ def fused_recurrent_gated_delta_rule(
     """
     if 'transpose_state_layout' in kwargs:
         if state_v_first:
-            raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
+            raise ValueError('Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.')
         warnings.warn(
-            "`transpose_state_layout` is deprecated and renamed to `state_v_first`.",
+            '`transpose_state_layout` is deprecated and renamed to `state_v_first`.',
             DeprecationWarning,
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
+    if kwargs:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:
@@ -462,14 +473,14 @@ def fused_recurrent_gated_delta_rule(
         beta = torch.ones_like(v[..., 0])
     if use_gate_in_kernel:
         if A_log is None:
-            raise ValueError("`A_log` must be provided when `use_gate_in_kernel=True`.")
+            raise ValueError('`A_log` must be provided when `use_gate_in_kernel=True`.')
         if g is None:
-            raise ValueError("`g` (raw pre-activation) must be provided when `use_gate_in_kernel=True`.")
+            raise ValueError('`g` (raw pre-activation) must be provided when `use_gate_in_kernel=True`.')
     else:
         A_log = None
         dt_bias = None
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
-        raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
+        raise ValueError('`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.')
 
     o, final_state = FusedRecurrentFunction.apply(
         q,
