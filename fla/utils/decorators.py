@@ -160,6 +160,14 @@ def input_guard(
     return decorator
 
 
+def assert_inference_only(*tensors: torch.Tensor | None) -> None:
+    """Reject autograd-enabled inputs on inference-only in-place buffer paths."""
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors):
+        raise NotImplementedError(
+            "`out=` and `inplace_final_state=True` are inference-only; run under `torch.no_grad()` or use chunk mode for training."
+        )
+
+
 def contiguous(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     """Alias for input_guard() without parameters."""
     return input_guard(fn)

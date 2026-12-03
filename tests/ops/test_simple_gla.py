@@ -7,6 +7,7 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -19,7 +20,7 @@ from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_parallel_simple_gla, naive_recurrent_simple_gla
 from fla.ops.simple_gla.parallel import parallel_simple_gla
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -35,6 +36,7 @@ from fla.utils import assert_close, device
             (4, 2048, 8, 64, 0.1, 1, torch.float),
             (2, 1024, 8, 128, 1, 0.1, torch.float16),
             (2, 1024, 8, 128, 1, 10, torch.float16),
+            (2, 63, 4, 128, 1, 1, torch.bfloat16),
         ]
     ],
 )
@@ -46,8 +48,14 @@ def test_fused_recurrent(
     scale: float,
     gate_logit_normalizer: float,
     dtype: torch.dtype,
+    monkeypatch,
 ):
     torch.manual_seed(42)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.simple_gla.backends.triton_ascend import fused_recurrent as ascend_recurrent
+
+        solve_fwd = Mock(wraps=ascend_recurrent.fused_recurrent_fwd)
+        monkeypatch.setattr(ascend_recurrent, 'fused_recurrent_fwd', solve_fwd)
 
     q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -96,6 +104,16 @@ def test_fused_recurrent(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005, err_atol=2e-4)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, scale=scale,
+                                                   initial_state=h0, output_final_state=True, out=out)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        assert any(c.kwargs.get('out') is out for c in solve_fwd.call_args_list)
+    assert o_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref, o_out, 0.005)
+    assert_close('ht_out', ref_ht, ht_out, 0.005)
 
 
 @pytest.mark.parametrize(
