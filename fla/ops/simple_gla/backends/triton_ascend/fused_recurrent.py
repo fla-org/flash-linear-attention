@@ -20,7 +20,14 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import (
+    ascend_compile_kwargs,
+    assert_inference_only,
+    autocast_custom_bwd,
+    autocast_custom_fwd,
+    autotune_cache_kwargs,
+    input_guard,
+)
 from fla.utils.ascend_ub_manager import ASCEND_LAUNCH_BLOCK_BUDGET, launch_grid_chunked
 
 
@@ -444,6 +451,7 @@ def fused_recurrent_fwd(
     if out is None:
         o = q.new_empty(NK, *v.shape, dtype=torch.float32)
     else:
+        assert_inference_only(q, k, v, g, g_gamma, gk, gv, initial_state)
         assert out.shape == v.shape
         assert out.is_contiguous()
         o = out.unsqueeze(0) if NK == 1 else q.new_empty(NK, *v.shape, dtype=torch.float32)
@@ -722,6 +730,8 @@ def fused_recurrent_simple_gla_npu(
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
+    if kwargs:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:

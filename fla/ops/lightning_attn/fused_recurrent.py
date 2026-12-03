@@ -51,6 +51,9 @@ def fused_recurrent_lightning_attn(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        out (torch.Tensor, Optional):
+            Contiguous caller buffer of shape `[B, T, H, V]` overwritten in place; returned output takes
+            `out`'s dtype on the common path. Inference-only: raises if inputs require grad under grad mode. Default: `None`.
 
     Returns:
         o (torch.Tensor):

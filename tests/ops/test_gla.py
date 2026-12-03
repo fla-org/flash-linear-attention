@@ -522,3 +522,20 @@ def test_fused_recurrent_out_non_contiguous():
     assert not out.is_contiguous()
     with pytest.raises(AssertionError):
         fused_recurrent_gla(q=q, k=k, v=v, gk=gk, out=out)
+
+
+def test_fused_recurrent_out_inference_only():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 1, 4, 64
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    gk = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device))
+    out = torch.empty_like(v)
+
+    with pytest.raises(NotImplementedError):
+        fused_recurrent_gla(q=q, k=k, v=v, gk=gk, out=out)
+
+    with torch.no_grad():
+        o, _ = fused_recurrent_gla(q=q.detach(), k=k, v=v, gk=gk, out=out)
+    assert o.data_ptr() == out.data_ptr()

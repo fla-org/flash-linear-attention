@@ -13,7 +13,7 @@ from fla.backends import dispatch
 from fla.ops.gka.chunk import check_gka_inputs
 from fla.ops.simple_gla import fused_recurrent_simple_gla
 from fla.ops.utils.op import exp
-from fla.utils import input_guard
+from fla.utils import assert_inference_only, input_guard
 
 
 @triton.heuristics({
@@ -115,6 +115,8 @@ def fused_recurrent_gka_fwd(
     cu_seqlens: torch.LongTensor | None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if out is not None:
+        assert_inference_only(q, k, v, g, gk, alpha, h_kk0, h_kv0)
     B, T, H, K = q.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     x = torch.empty_like(q)

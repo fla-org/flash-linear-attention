@@ -21,7 +21,14 @@ import triton.language as tl
 from fla.ops.common.chunk_o import NUM_WARPS
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
-from fla.utils import IS_NVIDIA, autotune_cache_kwargs, check_shared_mem, get_device_capability, input_guard
+from fla.utils import (
+    IS_NVIDIA,
+    assert_inference_only,
+    autotune_cache_kwargs,
+    check_shared_mem,
+    get_device_capability,
+    input_guard,
+)
 
 from .qk_norm import qk_rmsnorm_fwd
 from .utils import (
@@ -665,6 +672,11 @@ def _fused_recurrent_cyfa_decode_fwd(
     d_v = v.shape[-1]
     num_slots = readout_table.shape[-1]
     use_pdl = _device_supports_pdl(q.device.index)
+    if inplace_final_state:
+        assert_inference_only(q, k, v, g, delta, beta, q_norm_weight, k_norm_weight, *(initial_state or ()))
+        assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        if any(x.dtype != torch.float32 or not x.is_contiguous() or x.device != q.device for x in initial_state):
+            raise ValueError("`inplace_final_state=True` requires contiguous float32 `initial_state` tensors on the input device.")
     state = validate_initial_state(
         initial_state,
         batch=batch,
@@ -794,6 +806,8 @@ def _fused_recurrent_cyfa_fwd(
     batch, seq_len, n_heads, d_k = q.shape
     d_v = v.shape[-1]
     num_slots = readout_table.shape[-1]
+    if out is not None or inplace_final_state:
+        assert_inference_only(q, k, v, g, delta, beta, q_norm_weight, k_norm_weight, *(initial_state or ()))
     if seq_len == 1 and cu_seqlens is None:
         return _fused_recurrent_cyfa_decode_fwd(
             q=q,

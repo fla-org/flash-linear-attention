@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.precond_gated_delta_rule.fused_recurrent import fused_recurrent_precond_gated_delta_rule_fwd
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs
+from fla.utils import ascend_compile_kwargs, assert_inference_only
 
 
 @triton.heuristics({
@@ -270,11 +270,14 @@ def fused_recurrent_precond_gated_delta_rule_fwd_npu(
     if out is None:
         o = torch.empty_like(v)
     else:
+        assert_inference_only(q, k, v, g, gk, gv, beta, g_atk, beta_atk, initial_state, initial_A_state)
         assert out.shape == v.shape
         assert out.is_contiguous()
         o = out
     if inplace_final_state:
+        assert_inference_only(q, k, v, g, gk, gv, beta, g_atk, beta_atk, initial_state, initial_A_state)
         assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        assert initial_state.is_contiguous()
         final_state = initial_state
     elif output_final_state:
         if transpose_state_layout:

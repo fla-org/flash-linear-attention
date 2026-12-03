@@ -1632,3 +1632,17 @@ def test_fused_recurrent_inplace_out(
     assert tri_ht.data_ptr() == state.data_ptr()
     assert torch.equal(ref, tri)
     assert torch.equal(ref_ht, state)
+
+
+def test_fused_recurrent_public_rejects_out_kwarg():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 1, 4, 64
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(v)
+
+    with pytest.raises(TypeError, match="Unexpected keyword argument"):
+        fused_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, out=out)

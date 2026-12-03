@@ -7,6 +7,7 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -20,7 +21,7 @@ from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_parallel_simple_gla, naive_recurrent_simple_gla
 from fla.ops.simple_gla.parallel import parallel_simple_gla
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -1035,6 +1036,7 @@ def test_fused_recurrent_inplace_out(
     D: int,
     cu_seqlens: list[int] | None,
     dtype: torch.dtype,
+    monkeypatch,
 ):
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype, device=device)
@@ -1046,10 +1048,18 @@ def test_fused_recurrent_inplace_out(
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
 
+    if IS_NPU:
+        from fla.ops.simple_gla.backends.triton_ascend import fused_recurrent as ascend_recurrent
+
+        solve_fwd = Mock(wraps=ascend_recurrent.fused_recurrent_fwd)
+        monkeypatch.setattr(ascend_recurrent, 'fused_recurrent_fwd', solve_fwd)
+
     kwargs = dict(q=q, k=k, v=v, g=g, scale=D ** -0.5, cu_seqlens=cu_seqlens)
     ref, ref_ht = fused_recurrent_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
     out = torch.empty_like(v, dtype=torch.float32)
-    tri, tri_ht = fused_recurrent_fwd(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
+    tri, tri_ht = fused_recurrent_simple_gla(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
+    if IS_NPU:
+        solve_fwd.assert_called_once()
 
     assert tri.data_ptr() == out.data_ptr()
     assert torch.equal(ref, tri)
@@ -1068,7 +1078,7 @@ def test_fused_recurrent_inplace_out_bf16_sum():
     kwargs = dict(q=q, k=k, v=v, g=g, scale=D ** -0.5)
     ref, ref_ht = fused_recurrent_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
     out = torch.empty_like(v)
-    tri, tri_ht = fused_recurrent_fwd(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
+    tri, tri_ht = fused_recurrent_simple_gla(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
 
     assert tri.data_ptr() == out.data_ptr()
     assert torch.equal(ref.to(torch.bfloat16), tri)

@@ -63,6 +63,9 @@ def fused_recurrent_simple_gla(
         cu_seqlens (torch.LongTensor, Optional):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API. Default: `None`.
+        out (torch.Tensor, Optional):
+            Contiguous caller buffer of shape `[B, T, H, V]` overwritten in place; returned output takes
+            `out`'s dtype on the common path. Inference-only: raises if inputs require grad under grad mode. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -106,6 +109,8 @@ def fused_recurrent_simple_gla(
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
+    if kwargs:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:

@@ -20,7 +20,7 @@ import torch
 
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.momentum_delta_rule.naive import recurrent_momentum_delta_rule_ref
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import assert_inference_only, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
 class FusedRecurrentMomentumDeltaRuleFunctionNPU(torch.autograd.Function):
@@ -107,6 +107,8 @@ def fused_recurrent_momentum_delta_rule_npu(q, k, v, log_alpha, log_mu, p=None, 
     eta = torch.ones_like(q[..., 0]) if eta is None else eta
     p = k if p is None else p
     initial_S, initial_M = (initial_state[0], initial_state[1]) if initial_state is not None else (None, None)
+    if out is not None or inplace_final_state:
+        assert_inference_only(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
     if inplace_final_state:
         assert initial_state is not None, "inplace_final_state=True requires an initial_state"
     o, final_S, final_M = FusedRecurrentMomentumDeltaRuleFunctionNPU.apply(

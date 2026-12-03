@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.generalized_delta_rule import fused_recurrent_dplr_delta_rule
 from fla.ops.utils.op import exp
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import assert_inference_only, autotune_cache_kwargs, input_guard
 
 
 @triton.heuristics({
@@ -161,6 +161,7 @@ def fused_recurrent_rwkv7_fwd(
     if out is None:
         o = torch.empty_like(v)
     else:
+        assert_inference_only(r, k, v, w, kk, a, initial_state)
         assert out.shape == v.shape
         assert out.is_contiguous()
         o = out

@@ -36,6 +36,8 @@ def fused_recurrent_retention(
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
+    if kwargs:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:

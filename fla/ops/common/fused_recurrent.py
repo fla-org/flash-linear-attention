@@ -15,6 +15,7 @@ from fla.ops.utils.op import exp
 from fla.utils import (
     IS_NVIDIA,
     ascend_compile_kwargs,
+    assert_inference_only,
     autocast_custom_bwd,
     autocast_custom_fwd,
     autotune_cache_kwargs,
@@ -446,6 +447,7 @@ def fused_recurrent_fwd(
     if out is None:
         o = q.new_empty((NK, *v.shape) if NK > 1 else v.shape, dtype=torch.float32)
     else:
+        assert_inference_only(q, k, v, g, g_gamma, gk, gv, initial_state)
         assert out.shape == v.shape
         assert out.is_contiguous()
         o = out if NK == 1 else q.new_empty((NK, *v.shape), dtype=torch.float32)
