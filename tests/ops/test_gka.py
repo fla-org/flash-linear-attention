@@ -749,6 +749,8 @@ def test_chunk_fp16_small_keys(T: int, gates: str, cu_seqlens: list[int] | None,
     v = torch.zeros(B, T, H, V, dtype=dtype, device=device)
     q[..., 0] = 1.
     k[..., 0] = v[..., 0] = 2. ** -7
+    # avoid a gate-invariant readout whose tied gate gradients cancel to fp16 rounding noise
+    v[:, 1::2, :, 0] = -2. ** -7
     g = torch.full((B, T, H), -0.01, dtype=torch.float32, device=device) if gates == 'tied' else None
     gk = g if gates == 'tied' else None
     initial_state = None
