@@ -24,19 +24,19 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_kv_dma_mask,
     time_axis_needs_mask,
 )
-from fla.ops.kda.wy_fast import recompute_w_u_fwd
+from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
-# recompute_w_u_fwd: peak UB is max(u-slab, w-slab), not sum — tile BK/BV independently.
+# chunk_kda_fwd_wy: peak UB is max(u-slab, w-slab), not sum — tile BK/BV independently.
 # u-slab: b_A[BT,BT] + b_v/b_vb/b_u[BT,BV]  (~3.5× BT×BV + BT×BT)
 # w-slab: b_A + b_k/b_kb/b_gk/b_kg[/b_q/b_qg][BT,BK]  (4.5× or 6.5× BT×BK + BT×BT)
-RECOMPUTE_FWD_U_MEM_MULT = 3.5
-RECOMPUTE_FWD_W_MEM_MULT = 4.5
-RECOMPUTE_FWD_W_MEM_MULT_QG = 6.5
+FWD_WY_U_MEM_MULT = 3.5
+FWD_WY_W_MEM_MULT = 4.5
+FWD_WY_W_MEM_MULT_QG = 6.5
 SAFETY_MARGIN = 0.75
 FALLBACK_TILE = 8
 MAX_TILE_FWD = 128
@@ -89,9 +89,9 @@ def get_fwd_block_sizes(dim: int) -> list[int]:
     return tiles or [FALLBACK_TILE]
 
 
-def get_fwd_tiles(BT: int, K: int, V: int, *, store_qg: bool) -> tuple[int, int]:
+def get_fwd_tiles(BT: int, K: int, V: int, *, use_qg: bool) -> tuple[int, int]:
     """Minimize V/K slab iterations under independent UB budgets for u- and w-slabs."""
-    w_mult = RECOMPUTE_FWD_W_MEM_MULT_QG if store_qg else RECOMPUTE_FWD_W_MEM_MULT
+    w_mult = FWD_WY_W_MEM_MULT_QG if use_qg else FWD_WY_W_MEM_MULT
 
     def get_max_tile(fixed_dim: int, mem_mult: float) -> int:
         return compute_row_tile_block_size(
@@ -106,7 +106,7 @@ def get_fwd_tiles(BT: int, K: int, V: int, *, store_qg: bool) -> tuple[int, int]
         )
 
     max_bk = get_max_tile(K, w_mult)
-    max_bv = get_max_tile(V, RECOMPUTE_FWD_U_MEM_MULT)
+    max_bv = get_max_tile(V, FWD_WY_U_MEM_MULT)
 
     best_cost = None
     best_bk = max(8, min(max_bk, triton.next_power_of_2(K)))
@@ -156,7 +156,7 @@ def _gk_tile_ptr(
     "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
 })
 @triton.jit(do_not_specialize=["T", "B", "task_num", "num_core"])
-def recompute_w_u_fwd_kda_kernel_npu(
+def chunk_kda_fwd_kernel_wy_npu(
     q,
     k,
     qg,
@@ -299,9 +299,9 @@ def recompute_w_u_fwd_kda_kernel_npu(
                 mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
 
 
-@register(recompute_w_u_fwd, backend=TritonAscendBackend)
+@register(chunk_kda_fwd_wy, backend=TritonAscendBackend)
 @input_guard
-def recompute_w_u_fwd_kda_npu(
+def chunk_kda_fwd_wy_npu(
     k: torch.Tensor,
     v: torch.Tensor,
     beta: torch.Tensor,
@@ -322,16 +322,16 @@ def recompute_w_u_fwd_kda_npu(
             def pad_k(x):
                 return F.pad(x, (0, k_pad - K)) if k_pad != K else x
 
-            w, u, qg, kg = recompute_w_u_fwd_kda_npu(
+            w, u, qg, kg = chunk_kda_fwd_wy_npu(
                 k=pad_k(k), v=F.pad(v, (0, v_pad - V)) if v_pad != V else v,
                 beta=beta, A=A, gk=pad_k(gk), q=pad_k(q) if q is not None else None,
                 chunk_indices=chunk_indices,
             )
             return (_zero_padded_view(w, K), _zero_padded_view(u, V),
                     _zero_padded_view(qg, K) if qg is not None else None, _zero_padded_view(kg, K))
-    store_qg = q is not None
-    BK, BV = get_fwd_tiles(BT, K, V, store_qg=store_qg)
-    if (not use_graph and store_qg and BT == 64 and K == V == 128
+    use_qg = q is not None
+    BK, BV = get_fwd_tiles(BT, K, V, use_qg=use_qg)
+    if (not use_graph and use_qg and BT == 64 and K == V == 128
             and (_full_chunks or (cu_seqlens is not None and not time_axis_needs_mask(
                 T, BT, cu_seqlens, ensure_cu_seqlens_cpu(cu_seqlens))))):
         BK, BV = 128, 64
@@ -345,11 +345,11 @@ def recompute_w_u_fwd_kda_npu(
 
     w = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K)
     u = (torch.zeros_like if use_graph else torch.empty_like)(v)
-    qg = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K) if store_qg else None
+    qg = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K) if use_qg else None
     kg = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K)
 
     launch_wy_core_grid(
-        recompute_w_u_fwd_kda_kernel_npu,
+        chunk_kda_fwd_kernel_wy_npu,
         task_num=NT * B * HV,
         full_chunks=_full_chunks and not use_graph,
         kernel_kwargs=dict(
