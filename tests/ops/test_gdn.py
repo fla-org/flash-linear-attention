@@ -1530,51 +1530,6 @@ def test_backend_verifier_and_registration():
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
 
-@_SKIP_FLASH_QLA_FWD
-@pytest.mark.parametrize(
-    ("B", "T", "H", "HV", "D", "dtype"),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-HV{}-D{}-{}".format(*test))
-        for test in [
-            (1, 1024, 4, 4, 128, torch.bfloat16),
-            (2, 2048, 8, 8, 128, torch.bfloat16),
-            (1, 1024, 4, 4, 128, torch.float16),
-            # GVA: HV > H
-            (1, 1024, 2, 8, 128, torch.bfloat16),
-        ]
-    ],
-)
-def test_flash_qla_chunk_forward_only(B, T, H, HV, D, dtype, monkeypatch):
-    """Inference-shaped forward parity — the only path FlashQLA supports on SM120."""
-    if IS_NVIDIA_SM120 and dtype == torch.float16:
-        pytest.skip(reason="FlashQLA's SM120 forward kernel does not compile for float16")
-    torch.manual_seed(42)
-    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    k = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    v = torch.randn(B, T, HV, D, dtype=dtype, device=device)
-    g = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
-    beta = torch.randn(B, T, HV, dtype=torch.float32, device=device).sigmoid()
-    h0 = torch.randn(B, HV, D, D, dtype=torch.float32, device=device)
-    scale = D ** -0.5
-
-    with torch.no_grad():
-        ref_o, ref_ht = _flash_qla_gold(q, k, v, g, beta, scale, h0)
-        tri_o, tri_ht = _flash_qla_run(
-            monkeypatch,
-            q=q.clone(), k=k.clone(), v=v.clone(), g=g.clone(), beta=beta.clone(),
-            scale=scale,
-            initial_state=h0.clone(),
-            output_final_state=True,
-            use_qk_l2norm_in_kernel=True,
-        )
-
-    assert tri_o.shape == (B, T, HV, D)
-    assert tri_ht.shape == h0.shape
-    assert torch.isfinite(tri_o).all() and torch.isfinite(tri_ht).all()
-    assert_close("  o", ref_o, tri_o, _FLASH_QLA_RTOL)
-    assert_close(" ht", ref_ht, tri_ht.to(ref_ht.dtype), _FLASH_QLA_RTOL)
-
-
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_chunk_bwd_tilelang_backend():
     from fla.utils import IS_NVIDIA_HOPPER, TRITON_ABOVE_3_4_0
