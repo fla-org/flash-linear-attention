@@ -29,7 +29,7 @@ FWD_H_O_NUM_WARPS = (
 def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     max_bv = max(16, triton.next_power_of_2(args['V']))
-    single_stage = not check_shared_mem('ampere') or (args['K'] > 128 and args['u'].dtype == torch.float32)
+    single_stage = not check_shared_mem('ampere')
     return [
         config for config in configs
         if config.kwargs['BV'] <= max_bv and ((config.num_stages == 1) == single_stage)
@@ -49,7 +49,7 @@ def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
         for num_stages in ([2, 3, 4, 1] if check_shared_mem('ampere') else [1])
         for BV in ([16, 32, 64] if check_shared_mem('ada') else [16, 32])
     ],
-    key=['HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    key=['HV', 'K', 'V', 'BT', 'USE_GK_LAST', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_fwd_h_o_configs},
     **autotune_cache_kwargs,
 )
@@ -65,9 +65,9 @@ def chunk_kda_fwd_kernel_h_o(
     h0,
     o,
     ht,
+    scale,
     cu_seqlens,
     chunk_offsets,
-    scale,
     T,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -98,10 +98,6 @@ def chunk_kda_fwd_kernel_h_o(
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
     if K > 64:
         b_h2 = tl.zeros([64, BV], dtype=tl.float32)
-    if K > 128:
-        b_h3 = tl.zeros([64, BV], dtype=tl.float32)
-    if K > 192:
-        b_h4 = tl.zeros([64, BV], dtype=tl.float32)
 
     q += (bos * HV + i_h) * K
     k += (bos * HV + i_h) * K
@@ -124,49 +120,23 @@ def chunk_kda_fwd_kernel_h_o(
     m_k1 = o_k1 < K
     o_k2 = 64 + o_k1
     m_k2 = o_k2 < K
-    o_k3 = 128 + o_k1
-    m_k3 = o_k3 < K
-    o_k4 = 192 + o_k1
-    m_k4 = o_k4 < K
     o_i = tl.arange(0, BT)
     m_s = o_i[:, None] >= o_i[None, :]
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
             p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
-            m_h0_1 = m_v[:, None] & m_k1[None, :]
-            b_h1 += tl.trans(tl.load(p_h0_1, mask=m_h0_1, other=0.0)).to(tl.float32)
+            b_h1 += tl.trans(tl.load(p_h0_1, mask=m_v[:, None] & m_k1[None, :], other=0.0)).to(tl.float32)
         else:
             p_h0_1 = h0 + o_k1[:, None] * V + o_v[None, :]
-            m_h0_1 = m_k1[:, None] & m_v[None, :]
-            b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
+            b_h1 += tl.load(p_h0_1, mask=m_k1[:, None] & m_v[None, :], other=0.0).to(tl.float32)
         if K > 64:
             if STATE_V_FIRST:
                 p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
-                m_h0_2 = m_v[:, None] & m_k2[None, :]
-                b_h2 += tl.trans(tl.load(p_h0_2, mask=m_h0_2, other=0.0)).to(tl.float32)
+                b_h2 += tl.trans(tl.load(p_h0_2, mask=m_v[:, None] & m_k2[None, :], other=0.0)).to(tl.float32)
             else:
                 p_h0_2 = h0 + o_k2[:, None] * V + o_v[None, :]
-                m_h0_2 = m_k2[:, None] & m_v[None, :]
-                b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
-        if K > 128:
-            if STATE_V_FIRST:
-                p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
-                m_h0_3 = m_v[:, None] & m_k3[None, :]
-                b_h3 += tl.trans(tl.load(p_h0_3, mask=m_h0_3, other=0.0)).to(tl.float32)
-            else:
-                p_h0_3 = h0 + o_k3[:, None] * V + o_v[None, :]
-                m_h0_3 = m_k3[:, None] & m_v[None, :]
-                b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
-        if K > 192:
-            if STATE_V_FIRST:
-                p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
-                m_h0_4 = m_v[:, None] & m_k4[None, :]
-                b_h4 += tl.trans(tl.load(p_h0_4, mask=m_h0_4, other=0.0)).to(tl.float32)
-            else:
-                p_h0_4 = h0 + o_k4[:, None] * V + o_v[None, :]
-                m_h0_4 = m_k4[:, None] & m_v[None, :]
-                b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
+                b_h2 += tl.load(p_h0_2, mask=m_k2[:, None] & m_v[None, :], other=0.0).to(tl.float32)
 
     for i_t in range(NT):
         i_t_int64 = i_t.to(tl.int64)
@@ -193,22 +163,6 @@ def chunk_kda_fwd_kernel_h_o(
             b_v -= tl.dot(b_w, b_h2.to(b_w.dtype))
             b_o = tl.dot(b_q, b_h2.to(b_q.dtype), b_o)
 
-        if K > 128:
-            p_w = w + o_t[:, None] * (HV * K) + o_k3[None, :]
-            p_q = q + o_t[:, None] * (HV * K) + o_k3[None, :]
-            b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
-            b_q = tl.load(p_q, mask=m_t[:, None] & m_k3[None, :], other=0.0)
-            b_v -= tl.dot(b_w, b_h3.to(b_w.dtype))
-            b_o = tl.dot(b_q, b_h3.to(b_q.dtype), b_o)
-
-        if K > 192:
-            p_w = w + o_t[:, None] * (HV * K) + o_k4[None, :]
-            p_q = q + o_t[:, None] * (HV * K) + o_k4[None, :]
-            b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
-            b_q = tl.load(p_q, mask=m_t[:, None] & m_k4[None, :], other=0.0)
-            b_v -= tl.dot(b_w, b_h4.to(b_w.dtype))
-            b_o = tl.dot(b_q, b_h4.to(b_q.dtype), b_o)
-
         b_v = b_v.to(u.dtype.element_ty)
         p_Aqk = Aqk + o_t[:, None] * (HV * BT) + o_i[None, :]
         b_Aqk = tl.load(p_Aqk, mask=m_t[:, None], other=0.0)
@@ -229,55 +183,21 @@ def chunk_kda_fwd_kernel_h_o(
             b_gk_last2 = tl.load(p_gk_last + o_k2, mask=m_k2, other=0.0).to(tl.float32)
             b_h2 *= exp2(b_gk_last2)[:, None]
             b_h2 = tl.dot(b_k, b_v, b_h2)
-        if K > 128:
-            p_k = k + o_k3[:, None] + o_t[None, :] * (HV * K)
-            b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
-            b_gk_last3 = tl.load(p_gk_last + o_k3, mask=m_k3, other=0.0).to(tl.float32)
-            b_h3 *= exp2(b_gk_last3)[:, None]
-            b_h3 = tl.dot(b_k, b_v, b_h3)
-        if K > 192:
-            p_k = k + o_k4[:, None] + o_t[None, :] * (HV * K)
-            b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
-            b_gk_last4 = tl.load(p_gk_last + o_k4, mask=m_k4, other=0.0).to(tl.float32)
-            b_h4 *= exp2(b_gk_last4)[:, None]
-            b_h4 = tl.dot(b_k, b_v, b_h4)
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:
             p_ht = ht + o_v[:, None] * K + o_k1[None, :]
-            m_ht = m_v[:, None] & m_k1[None, :]
-            tl.store(p_ht, tl.trans(b_h1.to(p_ht.dtype.element_ty)), mask=m_ht)
+            tl.store(p_ht, tl.trans(b_h1.to(p_ht.dtype.element_ty)), mask=m_v[:, None] & m_k1[None, :])
         else:
             p_ht = ht + o_k1[:, None] * V + o_v[None, :]
-            m_ht = m_k1[:, None] & m_v[None, :]
-            tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_ht)
+            tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
         if K > 64:
             if STATE_V_FIRST:
                 p_ht = ht + o_v[:, None] * K + o_k2[None, :]
-                m_ht = m_v[:, None] & m_k2[None, :]
-                tl.store(p_ht, tl.trans(b_h2.to(p_ht.dtype.element_ty)), mask=m_ht)
+                tl.store(p_ht, tl.trans(b_h2.to(p_ht.dtype.element_ty)), mask=m_v[:, None] & m_k2[None, :])
             else:
                 p_ht = ht + o_k2[:, None] * V + o_v[None, :]
-                m_ht = m_k2[:, None] & m_v[None, :]
-                tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_ht)
-        if K > 128:
-            if STATE_V_FIRST:
-                p_ht = ht + o_v[:, None] * K + o_k3[None, :]
-                m_ht = m_v[:, None] & m_k3[None, :]
-                tl.store(p_ht, tl.trans(b_h3.to(p_ht.dtype.element_ty)), mask=m_ht)
-            else:
-                p_ht = ht + o_k3[:, None] * V + o_v[None, :]
-                m_ht = m_k3[:, None] & m_v[None, :]
-                tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_ht)
-        if K > 192:
-            if STATE_V_FIRST:
-                p_ht = ht + o_v[:, None] * K + o_k4[None, :]
-                m_ht = m_v[:, None] & m_k4[None, :]
-                tl.store(p_ht, tl.trans(b_h4.to(p_ht.dtype.element_ty)), mask=m_ht)
-            else:
-                p_ht = ht + o_k4[:, None] * V + o_v[None, :]
-                m_ht = m_k4[:, None] & m_v[None, :]
-                tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
+                tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_k2[:, None] & m_v[None, :])
 
 
 def chunk_kda_fwd_h_o(
@@ -288,15 +208,16 @@ def chunk_kda_fwd_h_o(
     Aqk: torch.Tensor,
     gk: torch.Tensor | None = None,
     gk_last: torch.Tensor | None = None,
+    scale: float = 1.0,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
-    scale: float = 1.0,
-    chunk_size: int = 64,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
+    chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     B, T, HV, K = q.shape
+    assert K <= 128, f"chunk_kda_fwd_h_o only supports K <= 128, got {K}"
     V = u.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     if cu_seqlens is not None and chunk_offsets is None:
@@ -324,9 +245,9 @@ def chunk_kda_fwd_h_o(
         h0=initial_state,
         o=o,
         ht=final_state,
+        scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
-        scale=scale,
         T=T,
         HV=HV,
         K=K,

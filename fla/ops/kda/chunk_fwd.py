@@ -21,6 +21,8 @@ from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_intra_wy, chunk_kda_fwd_intra
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER
 
+FWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
+
 
 def chunk_kda_fwd(
     q: torch.Tensor,
@@ -31,38 +33,38 @@ def chunk_kda_fwd(
     scale: float,
     initial_state: torch.Tensor,
     output_final_state: bool,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    use_gate_in_kernel: bool = False,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
+    disable_recompute: bool = False,
+    return_intermediate_states: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    chunk_offsets: torch.LongTensor | None = None,
     chunk_size: int = 64,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    use_gate_in_kernel: bool = False,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    disable_recompute: bool = False,
-    return_intermediate_states: bool = False,
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
-    chunk_offsets: torch.LongTensor | None = None,
 ):
-    B, T, _, K, HV, V = *q.shape, v.shape[2], v.shape[-1]
+    B, T, _, K = q.shape
+    HV = v.shape[2]
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
     NT = (
         triton.cdiv(T, chunk_size)
         if cu_seqlens is None
         else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
     )
+    waves = B * NT * HV
 
-    # Dispatch across 3 axes:
-    # 1. Backend/mode eligibility: NVIDIA fp16/bf16 (fuse_h_o and fuse_intra_wy_safe also require no CP,
-    #    no active intra-card CP, recompute enabled, and no intermediate state output)
-    # 2. Head tile regime: K <= 64 safe_gate (V <= 64 outside Blackwell) for single-CTA gate+intra+wy,
-    #    K <= 128 for h_o, and K <= 128 (all K on Blackwell) for intra_wy
-    # 3. Chunk wave count (B * NT * HV <= 2048): fused kernels yield to split kernels at high wave counts
-    #    (except Hopper 64 < K <= 128 with disable_recompute, where intra_wy still runs)
-    can_fuse_nvidia = IS_NVIDIA and q.dtype in (torch.bfloat16, torch.float16)
+    can_fuse_nvidia = (
+        IS_NVIDIA
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+    )
     use_intracard_cp = (
         not _DISPATCH_DISABLED
         and torch.is_inference_mode_enabled()
@@ -70,6 +72,8 @@ def chunk_kda_fwd(
         and chunk_offsets is None
         and IntraCardCPBackend().is_enabled()
     )
+    # hopper 4-warp h_o stays faster across all wave counts for K <= 128;
+    # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high wave counts
     fuse_h_o = (
         can_fuse_nvidia
         and cp_context is None
@@ -77,26 +81,23 @@ def chunk_kda_fwd(
         and not disable_recompute
         and not return_intermediate_states
         and K <= 128
-        and B * NT * HV <= 2048
+        and (IS_NVIDIA_HOPPER or waves <= (4096 if K <= 64 else 2048))
     )
     fuse_intra_wy_safe = (
         fuse_h_o
         and safe_gate
         and chunk_size == 64
         and K <= 64
-        and (IS_NVIDIA_BLACKWELL or V <= 64)
+        and waves <= FWD_SAFE_MAX_CHUNKS
     )
     fuse_intra_wy = (
         can_fuse_nvidia
         and not fuse_intra_wy_safe
         and chunk_size == 64
-        and (
-            (B * NT * HV <= 2048 and (K <= 128 or IS_NVIDIA_BLACKWELL))
-            or (IS_NVIDIA_HOPPER and 64 < K <= 128 and disable_recompute)
-        )
+        and K <= 128
+        and waves <= (2048 if (K <= 64 or safe_gate) else 1024)
     )
 
-    # Stage 1 + 2: Gate cumsum + Intra solve + WY representation
     gk_last = None
     if fuse_intra_wy_safe:
         w, u, qg, kg, Aqk, Akk, g, gk_last = chunk_kda_fwd_intra_wy_safe(
@@ -108,11 +109,11 @@ def chunk_kda_fwd(
             A_log=A_log,
             dt_bias=dt_bias,
             scale=scale,
+            use_gate_in_kernel=use_gate_in_kernel,
             lower_bound=lower_bound,
             cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            use_gate_in_kernel=use_gate_in_kernel,
+            chunk_size=chunk_size,
             use_graph=use_graph,
         )
     else:
@@ -136,11 +137,11 @@ def chunk_kda_fwd(
                 gk=g,
                 beta=beta,
                 scale=scale,
-                cu_seqlens=cu_seqlens,
-                chunk_size=chunk_size,
-                chunk_indices=chunk_indices,
                 safe_gate=safe_gate,
                 use_qg=disable_recompute or fuse_h_o,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
                 use_graph=use_graph,
             )
         else:
@@ -159,7 +160,6 @@ def chunk_kda_fwd(
                 use_graph=use_graph,
             )
 
-    # Stage 3 + 4: Inter-chunk state propagation + Output projection
     if fuse_h_o:
         o, final_state = chunk_kda_fwd_h_o(
             q=qg,
@@ -169,13 +169,13 @@ def chunk_kda_fwd(
             Aqk=Aqk,
             gk=g,
             gk_last=gk_last,
+            scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            scale=scale,
-            chunk_size=chunk_size,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_offsets=chunk_offsets,
+            chunk_size=chunk_size,
         )
         w, u, qg, kg, v_new, h = None, None, None, None, None, None
         if use_gate_in_kernel:

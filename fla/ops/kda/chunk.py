@@ -96,21 +96,21 @@ class ChunkKDAFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            use_gate_in_kernel=use_gate_in_kernel,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            return_intermediate_states=return_intermediate_states,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
-            safe_gate=safe_gate,
-            lower_bound=lower_bound,
-            use_gate_in_kernel=use_gate_in_kernel,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            disable_recompute=disable_recompute,
-            return_intermediate_states=return_intermediate_states,
             cp_context=cp_context,
             use_graph=use_graph,
-            chunk_offsets=chunk_offsets,
         )
 
         if return_intermediate_states:
@@ -159,33 +159,13 @@ class ChunkKDAFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
-        (
-            q,
-            q_rstd,
-            k,
-            k_rstd,
-            v,
-            g_cumsum,
-            g_input,
-            beta_raw,
-            beta,
-            A_log,
-            dt_bias,
-            Aqk,
-            Akk,
-            w,
-            u,
-            qg,
-            kg,
-            v_new,
-            h,
-            initial_state,
-            cu_seqlens,
-            chunk_indices,
-            chunk_offsets,
-        ) = ctx.saved_tensors
+        (q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
+         w, u, qg, kg, v_new, h,
+         initial_state, cu_seqlens, chunk_indices, chunk_offsets) = (
+            ctx.saved_tensors
+        )
 
-        dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_kda_bwd(
+        dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
             v=v,
@@ -198,48 +178,39 @@ class ChunkKDAFunction(torch.autograd.Function):
             dht=dht,
             g=g_cumsum,
             g_org=g_input if ctx.use_gate_in_kernel else None,
-            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
-            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
-            state_v_first=ctx.state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_size=ctx.chunk_size,
-            safe_gate=ctx.safe_gate,
-            lower_bound=ctx.lower_bound,
-            use_gate_in_kernel=ctx.use_gate_in_kernel,
             A_log=A_log,
             dt_bias=dt_bias,
-            disable_recompute=ctx.disable_recompute,
-            cp_context=ctx.cp_context,
-            use_graph=ctx.use_graph,
-            chunk_offsets=chunk_offsets,
-            output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
+            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
             w=w,
             u=u,
             qg=qg,
             kg=kg,
             v_new=v_new,
             h=h,
+            use_gate_in_kernel=ctx.use_gate_in_kernel,
+            safe_gate=ctx.safe_gate,
+            lower_bound=ctx.lower_bound,
+            disable_recompute=ctx.disable_recompute,
+            state_v_first=ctx.state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+            chunk_size=ctx.chunk_size,
+            cp_context=ctx.cp_context,
+            use_graph=ctx.use_graph,
+            output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
         )
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
 
-        # graph scratch buffers may be reused before autograd accumulates these gradients
+        # graph scratch buffers may be reused before autograd accumulates these gradients.
         if dh0 is not None and ctx.use_graph:
             dh0 = dh0.clone()
-        return (
-            dq.to(q, copy=ctx.use_graph),
-            dk.to(k, copy=ctx.use_graph),
-            dv.to(v, copy=ctx.use_graph),
-            dg.to(g_input),
-            db.to(beta_raw),
-            dA_log,
-            ddt_bias,
-            None,
-            dh0,
-            None, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None, None,
-        )
+        return (dq.to(q, copy=ctx.use_graph), dk.to(k, copy=ctx.use_graph), dv.to(v, copy=ctx.use_graph),
+                dg.to(g_input), db.to(beta_raw), dA, dbias, None, dh0,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None)
 
 
 @torch.compiler.disable

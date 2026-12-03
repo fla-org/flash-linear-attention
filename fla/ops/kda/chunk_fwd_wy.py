@@ -14,7 +14,6 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp, exp2, unflatten_program_id
-from fla.ops.utils.softplus import softplus
 from fla.ops.utils.solve_tril import forward_substitution_16x16, recursive_doubling_16x16
 from fla.utils import (
     IS_BF16X3_SUPPORTED,
@@ -26,6 +25,7 @@ from fla.utils import (
 
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
+RCP_LN2_CONST = tl.constexpr(RCP_LN2)
 BKV_LIST = [64, 128] if check_shared_mem('ampere') else [64]
 
 
@@ -117,14 +117,14 @@ def chunk_kda_fwd_kernel_wy(
 
     o_A = tl.arange(0, BT)
     m_A = m_t[:, None] & (o_A[None, :] < BT)
-    p_A = A + o_t[:, None] * (HV * BT) + o_A[None, :]
+    p_A = A + o_t[:, None] * (HV*BT) + o_A[None, :]
     b_A = tl.load(p_A, mask=m_A, other=0.0)
 
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
-        p_v = v + o_t[:, None] * (HV * V) + o_v[None, :]
-        p_u = u + o_t[:, None] * (HV * V) + o_v[None, :]
+        p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+        p_u = u + o_t[:, None] * (HV*V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb)
@@ -134,26 +134,26 @@ def chunk_kda_fwd_kernel_wy(
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
-        p_w = w + o_t[:, None] * (HV * K) + o_k[None, :]
-        p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
+        p_w = w + o_t[:, None] * (HV*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
         b_k = tl.load(p_k, mask=m_tk, other=0.0)
         b_kb = b_k * b_b[:, None]
 
-        p_gk = gk + o_t[:, None] * (HV * K) + o_k[None, :]
+        p_gk = gk + o_t[:, None] * (HV*K) + o_k[None, :]
         b_gk = tl.load(p_gk, mask=m_tk, other=0.0).to(tl.float32)
         b_gk_exp = exp2(b_gk)
         b_kb *= b_gk_exp
         if STORE_QG:
-            p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
-            p_qg = qg + o_t[:, None] * (HV * K) + o_k[None, :]
+            p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+            p_qg = qg + o_t[:, None] * (HV*K) + o_k[None, :]
             b_q = tl.load(p_q, mask=m_tk, other=0.0)
             b_qg = b_q * b_gk_exp
             tl.store(p_qg, b_qg.to(p_qg.dtype.element_ty), mask=m_tk)
         if STORE_KG:
             last_idx = min(i_t * BT + BT, T) - 1
-            b_gn = tl.load(gk + last_idx * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)
-            b_kg = b_k * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_gk), 0.0)
-            p_kg = kg + o_t[:, None] * (HV * K) + o_k[None, :]
+            b_gn = tl.load(gk + last_idx * HV*K + o_k, mask=m_k, other=0.).to(tl.float32)
+            b_kg = b_k * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_gk), 0)
+            p_kg = kg + o_t[:, None] * (HV*K) + o_k[None, :]
             tl.store(p_kg, b_kg.to(p_kg.dtype.element_ty), mask=m_tk)
 
         b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
@@ -420,7 +420,6 @@ def chunk_kda_fwd_kernel_inter_solve_wy(
 @triton.heuristics({
     'USE_A': lambda args: args['A_log'] is not None,
     'USE_BIAS': lambda args: args['dt_bias'] is not None,
-    'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -451,9 +450,9 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
     k,
     v,
     g,
+    beta,
     A_log,
     dt_bias,
-    beta,
     Aqk,
     Akk,
     w,
@@ -481,7 +480,6 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
     USE_GATE: tl.constexpr,
     USE_A: tl.constexpr,
     USE_BIAS: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
@@ -509,7 +507,6 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
         return
     BC: tl.constexpr = 16
     BK: tl.constexpr = 64
-    RCP_LN2: tl.constexpr = 1.4426950216
     i_tc1 = i_tc0 + BC
     i_tc2 = i_tc0 + 2 * BC
     i_tc3 = i_tc0 + 3 * BC
@@ -566,12 +563,9 @@ def chunk_kda_fwd_kernel_intra_wy_safe(
         if USE_BIAS:
             b_bias = tl.load(dt_bias + i_hv * K + o_k, mask=m_k, other=0.0).to(tl.float32)
             b_g = b_g + b_bias[None, :]
-        if USE_LOWER_BOUND:
-            b_g = lower_bound * tl.sigmoid(b_A * b_g)
-        else:
-            b_g = -b_A * softplus(b_g)
+        b_g = lower_bound * tl.sigmoid(b_A * b_g)
     b_g = tl.where(m_tk, b_g, 0.0)
-    b_g = tl.cumsum(b_g, axis=0) * RCP_LN2
+    b_g = tl.cumsum(b_g, axis=0) * RCP_LN2_CONST
 
     b_q01, b_q23 = tl.split(tl.permute(tl.reshape(b_q, [2, 2 * BC, BK]), [1, 2, 0]))
     b_k01, b_k23 = tl.split(tl.permute(tl.reshape(b_k, [2, 2 * BC, BK]), [1, 2, 0]))
@@ -773,7 +767,7 @@ def chunk_kda_fwd_wy(
     u = torch.empty_like(v)
     qg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype) if q is not None else None
     kg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
-    chunk_kda_fwd_kernel_wy[(NT, B * HV)](
+    chunk_kda_fwd_kernel_wy[(NT, B*HV)](
         q=q,
         k=k,
         qg=qg,
@@ -804,12 +798,12 @@ def chunk_kda_fwd_intra_wy(
     gk: torch.Tensor,
     beta: torch.Tensor,
     scale: float,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_qg: bool = True,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 64,
     use_graph: bool = False,
 ):
     """Solve ``BT == 64`` intra-chunk ``Aqk`` / ``Akk`` and fuse the off-diagonal merge with WY ``w, u, qg, kg``."""
@@ -831,6 +825,13 @@ def chunk_kda_fwd_intra_wy(
 
     Aqk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
     Akk = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    w = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
+    u = torch.empty_like(v)
+    qg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype) if use_qg else None
+    kg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
+    if NT == 0:
+        return w, u, qg, kg, Aqk, Akk
+
     Akkd = None
     if not safe_gate:
         Akkd = torch.empty(B, T, HV, BC, device=k.device, dtype=torch.float32)
@@ -873,10 +874,6 @@ def chunk_kda_fwd_intra_wy(
         USE_GRAPH=use_graph,
     )
 
-    w = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
-    u = torch.empty_like(v)
-    qg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype) if use_qg else None
-    kg = torch.empty(B, T, HV, K, device=k.device, dtype=k.dtype)
     chunk_kda_fwd_kernel_inter_solve_wy[(B * HV * NT,)](
         q=q,
         k=k,
@@ -915,11 +912,11 @@ def chunk_kda_fwd_intra_wy_safe(
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     scale: float | None = None,
+    use_gate_in_kernel: bool = False,
     lower_bound: float | None = None,
     cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-    use_gate_in_kernel: bool = False,
+    chunk_size: int = 64,
     use_graph: bool = False,
 ):
     from fla.ops.kda.chunk_fwd_intra import (
@@ -932,6 +929,7 @@ def chunk_kda_fwd_intra_wy_safe(
     HV, V = g.shape[2], v.shape[-1]
     BT = chunk_size
     assert BT == 64 and K <= 64
+    assert not use_gate_in_kernel or lower_bound is not None
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -950,15 +948,18 @@ def chunk_kda_fwd_intra_wy_safe(
         gk = (torch.zeros if use_graph else torch.empty)(B, T, HV, K, device=k.device, dtype=torch.float32)
         gk_last = None
 
+    if NT == 0:
+        return w, u, qg, kg, Aqk, Akk, gk, gk_last
+
     # chunk_kda calls intra with default shift s=2 so query/key anchor matches chunk_kda_fwd_intra
     chunk_kda_fwd_kernel_intra_wy_safe[(B * HV * NT,)](
         q=q,
         k=k,
         v=v,
         g=g,
+        beta=beta,
         A_log=A_log,
         dt_bias=dt_bias,
-        beta=beta,
         Aqk=Aqk,
         Akk=Akk,
         w=w,

@@ -27,7 +27,6 @@ def chunk_kda_bwd_wy_dqkg_verifier(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
-    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -35,6 +34,7 @@ def chunk_kda_bwd_wy_dqkg_verifier(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
+    dAqk: torch.Tensor | None = None,
 ) -> tuple[bool, str | None]:
     if dAqk is not None:
         return False, "TileLang backend does not support fused dAqk output; fall back to Triton"
@@ -65,7 +65,6 @@ def chunk_kda_bwd_wy_dqkg_tilelang(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
-    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -73,6 +72,7 @@ def chunk_kda_bwd_wy_dqkg_tilelang(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
+    dAqk: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     from fla.ops.kda.backends.tilelang import chunk_bwd_wy
 

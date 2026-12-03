@@ -22,7 +22,7 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER
 
-BWD_SAFE_MAX_CHUNKS = 2048 if IS_NVIDIA_BLACKWELL else 1536
+BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
 
 def chunk_kda_bwd(
@@ -38,31 +38,32 @@ def chunk_kda_bwd(
     dht: torch.Tensor,
     g: torch.Tensor | None = None,
     g_org: torch.Tensor | None = None,
-    q_rstd: torch.Tensor | None = None,
-    k_rstd: torch.Tensor | None = None,
-    state_v_first: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    use_gate_in_kernel: bool = False,
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
-    disable_recompute: bool = False,
-    cp_context: FLACPContext | None = None,
-    use_graph: bool = False,
-    chunk_offsets: torch.LongTensor | None = None,
-    output_dtype: torch.dtype | None = None,
+    q_rstd: torch.Tensor | None = None,
+    k_rstd: torch.Tensor | None = None,
     w: torch.Tensor | None = None,
     u: torch.Tensor | None = None,
     qg: torch.Tensor | None = None,
     kg: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    use_gate_in_kernel: bool = False,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
+    disable_recompute: bool = False,
+    state_v_first: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_offsets: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    cp_context: FLACPContext | None = None,
+    use_graph: bool = False,
+    output_dtype: torch.dtype | None = None,
     **kwargs,
 ):
-    B, T, H, K, HV, V = *q.shape, v.shape[2], v.shape[-1]
+    B, T, H, K = q.shape
+    HV, V = v.shape[2], v.shape[-1]
     G = HV // H
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
     NT = (
@@ -71,33 +72,34 @@ def chunk_kda_bwd(
         else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
     )
     NV = triton.cdiv(V, 32)
+    waves = B * NT * HV
     use_qk_l2norm = q_rstd is not None and k_rstd is not None
 
-    # Dispatch across the same 3 axes as chunk_kda_fwd:
-    # 1. Backend/mode eligibility: NVIDIA fp16/bf16 without CP
-    # 2. Head tile regime: K <= 64, V <= 64 safe_gate (single-CTA wy+intra+gate);
-    #    dhu_dv uses K <= 128 on Blackwell and K <= 64 elsewhere
-    # 3. Chunk wave count / V-slab parallelism (safe_gate <= 2048 on Blackwell, <= 1536 elsewhere)
-    can_fuse_nvidia = IS_NVIDIA and cp_context is None and q.dtype in (torch.bfloat16, torch.float16)
+    can_fuse_nvidia = (
+        IS_NVIDIA
+        and cp_context is None
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and do.dtype == q.dtype
+    )
     fuse_wy_intra_safe = (
         can_fuse_nvidia
         and safe_gate
         and chunk_size == 64
         and K <= 64
         and V <= 64
-        and B * NT * HV <= BWD_SAFE_MAX_CHUNKS
+        and waves <= BWD_SAFE_MAX_CHUNKS
     )
     fuse_l2norm = fuse_wy_intra_safe and use_qk_l2norm and HV == H
     if not can_fuse_nvidia:
         fuse_dhu_dv = False
     elif fuse_wy_intra_safe:
         fuse_dhu_dv = True
-    elif IS_NVIDIA_BLACKWELL:
-        fuse_dhu_dv = K <= 128 and B * NT * HV <= 2048
     elif IS_NVIDIA_HOPPER:
-        fuse_dhu_dv = K <= 64 and (B * NT * HV <= 2048 or N * HV * NV >= 256)
+        fuse_dhu_dv = K <= 64 or (K <= 128 and (waves <= 3072 or N * HV * NV >= 256))
     else:
-        fuse_dhu_dv = K <= 64
+        fuse_dhu_dv = K <= 128 and waves <= (3072 if K <= 64 else 2048)
 
     if disable_recompute is False:
         if use_gate_in_kernel:
@@ -151,17 +153,17 @@ def chunk_kda_bwd(
             q=qg,
             k=kg,
             w=w,
-            do=do,
             Aqk=Aqk,
             gk=g,
+            do=do,
+            scale=scale,
             h0=initial_state,
             dht=dht,
-            scale=scale,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            chunk_size=chunk_size,
             use_graph=use_graph,
         )
         if fuse_wy_intra_safe:
@@ -186,8 +188,8 @@ def chunk_kda_bwd(
                 lower_bound=lower_bound,
                 state_v_first=state_v_first,
                 cu_seqlens=cu_seqlens,
-                chunk_size=chunk_size,
                 chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
                 use_graph=use_graph,
                 output_dtype=q.dtype if fuse_l2norm else output_dtype,
             )
@@ -213,7 +215,6 @@ def chunk_kda_bwd(
             do=do,
             dh=dh,
             dv=dv,
-            dAqk=dAqk,
             scale=scale,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
@@ -221,6 +222,7 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             use_graph=use_graph,
+            dAqk=dAqk,
         )
     else:
         # dAqk = do @ v.T, dv = A @ do
