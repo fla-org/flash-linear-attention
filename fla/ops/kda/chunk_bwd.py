@@ -72,7 +72,7 @@ def chunk_kda_bwd(
         else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
     )
     NV = triton.cdiv(V, 32)
-    waves = B * NT * HV
+    num_chunks = B * NT * HV
     use_qk_l2norm = q_rstd is not None and k_rstd is not None
 
     can_fuse = (
@@ -81,25 +81,31 @@ def chunk_kda_bwd(
         and q.dtype in (torch.bfloat16, torch.float16)
         and q.dtype == k.dtype == v.dtype == do.dtype
     )
-    fuse_wy_intra_safe = (
+    fuse_dhu_dv = (
         can_fuse
+        and K <= 128
+        and (
+            (K <= 64 or num_chunks <= 3072 or N * HV * NV >= 256)
+            if IS_NVIDIA_HOPPER
+            else num_chunks <= (3072 if K <= 64 else 2048)
+        )
+    )
+    fuse_wy_intra_safe = (
+        fuse_dhu_dv
         and safe_gate
         and chunk_size == 64
         and K <= 64
         and V <= 64
-        and waves <= BWD_SAFE_MAX_CHUNKS
+        and num_chunks <= BWD_SAFE_MAX_CHUNKS
     )
     fuse_l2norm = fuse_wy_intra_safe and use_qk_l2norm and HV == H
-    if not can_fuse:
-        fuse_dhu_dv = False
-    elif fuse_wy_intra_safe:
-        fuse_dhu_dv = True
-    elif IS_NVIDIA_HOPPER:
-        fuse_dhu_dv = K <= 64 or (K <= 128 and (waves <= 3072 or N * HV * NV >= 256))
-    else:
-        fuse_dhu_dv = K <= 128 and waves <= (3072 if K <= 64 else 2048)
 
-    if disable_recompute is False:
+    if cp_context is not None:
+        # Restore the full initial_state tensor from the compressed version.
+        # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
+        initial_state = expand_h0(initial_state, context=cp_context)
+
+    if not disable_recompute:
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
                 g=g_org,
@@ -124,10 +130,6 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             use_graph=use_graph,
         )
-        if cp_context is not None:
-            # Restore the full initial_state tensor from the compressed version.
-            # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
-            initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w,
@@ -141,10 +143,6 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
         )
-    elif cp_context is not None:
-        # Restore the full initial_state tensor from the compressed version.
-        # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
-        initial_state = expand_h0(initial_state, context=cp_context)
 
     if fuse_dhu_dv:
         dh, dh0, dv = chunk_kda_bwd_dhu_dv(
@@ -201,27 +199,6 @@ def chunk_kda_bwd(
             if use_graph
             else torch.empty_like(Aqk, dtype=torch.float)
         )
-        dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
-            q=q,
-            k=k,
-            v=v,
-            v_new=v_new,
-            g=g,
-            beta=beta,
-            A=Akk,
-            h=h,
-            do=do,
-            dh=dh,
-            dv=dv,
-            dAqk=dAqk,
-            scale=scale,
-            state_v_first=state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            chunk_offsets=chunk_offsets,
-            use_graph=use_graph,
-        )
     else:
         # dAqk = do @ v.T, dv = A @ do
         dAqk, dv = chunk_kda_bwd_dAv(
@@ -275,26 +252,27 @@ def chunk_kda_bwd(
             use_graph=use_graph,
         )
 
-        dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
-            q=q,
-            k=k,
-            v=v,
-            v_new=v_new,
-            g=g,
-            beta=beta,
-            A=Akk,
-            h=h,
-            do=do,
-            dh=dh,
-            dv=dv,
-            scale=scale,
-            state_v_first=state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            chunk_offsets=chunk_offsets,
-            use_graph=use_graph,
-        )
+    dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
+        q=q,
+        k=k,
+        v=v,
+        v_new=v_new,
+        g=g,
+        beta=beta,
+        A=Akk,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        dAqk=dAqk if fuse_dhu_dv else None,
+        scale=scale,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        use_graph=use_graph,
+    )
 
     dq, dk, db, dg = chunk_kda_bwd_intra(
         q=q,

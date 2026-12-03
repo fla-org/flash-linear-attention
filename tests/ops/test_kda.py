@@ -516,17 +516,25 @@ def test_fused_recurrent_indexed_state(
 
     # empty-sequence speculative decoding must leave state untouched and output zeros
     if state_output == 'inplace' and not use_gate_in_kernel:
-        z_q = torch.zeros(1, 1, H, K, device=device)
-        z_s = torch.randn(1, HV, K, K, device=device)
-        z_ref = z_s.clone()
-        z_o, z_ht = fused_recurrent_kda_fwd(
-            q=z_q, k=z_q, v=z_q, g=z_q, beta=torch.zeros(1, 1, HV, device=device),
-            initial_state=z_s, output_final_state=False, inplace_final_state=True,
+        empty_q = torch.zeros(1, 1, H, K, device=device)
+        empty_state = torch.randn(1, HV, K, K, device=device)
+        empty_state_ref = empty_state.clone()
+        empty_o, empty_ht = fused_recurrent_kda_fwd(
+            q=empty_q,
+            k=empty_q,
+            v=empty_q,
+            g=empty_q,
+            beta=torch.zeros(1, 1, HV, device=device),
+            initial_state=empty_state,
+            output_final_state=False,
+            inplace_final_state=True,
             cu_seqlens=torch.tensor([0, 0], dtype=torch.int32, device=device),
             ssm_state_indices=torch.tensor([1 << 30, 0], dtype=torch.int32, device=device)[1:],
             num_accepted_tokens=torch.zeros(1, dtype=torch.int32, device=device),
         )
-        assert z_ht is z_s and torch.equal(z_o, torch.zeros_like(z_o)) and torch.equal(z_s, z_ref)
+        assert empty_ht is empty_state
+        assert torch.equal(empty_o, torch.zeros_like(empty_o))
+        assert torch.equal(empty_state, empty_state_ref)
 
 
 def test_chunk_invalid_args():

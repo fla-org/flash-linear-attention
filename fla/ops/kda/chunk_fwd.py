@@ -57,7 +57,7 @@ def chunk_kda_fwd(
         if cu_seqlens is None
         else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
     )
-    waves = B * NT * HV
+    num_chunks = B * NT * HV
 
     can_fuse = IS_NVIDIA and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
     use_intracard_cp = (
@@ -67,8 +67,8 @@ def chunk_kda_fwd(
         and chunk_offsets is None
         and IntraCardCPBackend().is_enabled()
     )
-    # hopper 4-warp h_o stays faster across all wave counts for K <= 128;
-    # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high wave counts
+    # hopper 4-warp h_o stays faster across all chunk counts for K <= 128;
+    # blackwell caps h_o to 2 warps on triton < 3.8, so split h + o catches up at high chunk counts
     fuse_h_o = (
         can_fuse
         and cp_context is None
@@ -76,21 +76,21 @@ def chunk_kda_fwd(
         and not disable_recompute
         and not return_intermediate_states
         and K <= 128
-        and (IS_NVIDIA_HOPPER or waves <= (4096 if K <= 64 else 2048))
+        and (IS_NVIDIA_HOPPER or num_chunks <= (4096 if K <= 64 else 2048))
     )
     fuse_intra_wy_safe = (
         fuse_h_o
         and safe_gate
         and chunk_size == 64
         and K <= 64
-        and waves <= FWD_SAFE_MAX_CHUNKS
+        and num_chunks <= FWD_SAFE_MAX_CHUNKS
     )
     fuse_intra_wy = (
         can_fuse
         and not fuse_intra_wy_safe
         and chunk_size == 64
         and K <= 128
-        and waves <= (2048 if (K <= 64 or safe_gate) else 1024)
+        and num_chunks <= (2048 if (K <= 64 or safe_gate) else 1024)
     )
 
     gk_last = None
@@ -133,7 +133,7 @@ def chunk_kda_fwd(
                 beta=beta,
                 scale=scale,
                 safe_gate=safe_gate,
-                use_qg=disable_recompute or fuse_h_o,
+                store_qg=disable_recompute or fuse_h_o,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
                 chunk_size=chunk_size,
@@ -172,61 +172,59 @@ def chunk_kda_fwd(
             chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
         )
-        w, u, qg, kg, v_new, h = None, None, None, None, None, None
-        if use_gate_in_kernel:
-            g = None
-        return o, final_state, g, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state
+        h, v_new = None, None
+    else:
+        if cp_context is not None:
+            initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+                k=kg,
+                w=w,
+                u=u,
+                gk=g,
+                chunk_size=chunk_size,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                initial_state=initial_state,
+                context=cp_context,
+                use_graph=use_graph,
+            )
 
-    if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w,
             u=u,
             gk=g,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
             chunk_size=chunk_size,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
-            initial_state=initial_state,
-            context=cp_context,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+        )
+
+        if cp_context is not None:
+            # In Context Parallel (CP) mode, global initial states are not supported at the entry point.
+            # The `initial_state` here is computed internally via inter-rank communication.
+            # Since only the first sequence in the local batch can be a continuation of a cross-rank sequence,
+            # only the first state in the tensor is relevant. We compress it to optimize memory for `save_for_backward`.
+            initial_state = compress_h0(initial_state, context=cp_context)
+
+        o = chunk_gla_fwd_o_gk(
+            q=q,
+            v=v_new,
+            g=g,
+            A=Aqk,
+            h=h,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
             use_graph=use_graph,
         )
 
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
-        k=kg,
-        w=w,
-        u=u,
-        gk=g,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        chunk_size=chunk_size,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        cu_seqlens_cpu=cu_seqlens_cpu,
-        chunk_indices=chunk_indices,
-        chunk_offsets=chunk_offsets,
-    )
-
-    if cp_context is not None:
-        # In Context Parallel (CP) mode, global initial states are not supported at the entry point.
-        # The `initial_state` here is computed internally via inter-rank communication.
-        # Since only the first sequence in the local batch can be a continuation of a cross-rank sequence,
-        # only the first state in the tensor is relevant. We compress it to optimize memory for `save_for_backward`.
-        initial_state = compress_h0(initial_state, context=cp_context)
-
-    o = chunk_gla_fwd_o_gk(
-        q=q,
-        v=v_new,
-        g=g,
-        A=Aqk,
-        h=h,
-        scale=scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-        use_graph=use_graph,
-    )
-    if disable_recompute is False:
+    if not disable_recompute:
         w, u, qg, kg, v_new = None, None, None, None, None
         if not return_intermediate_states:
             h = None

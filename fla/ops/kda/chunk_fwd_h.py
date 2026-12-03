@@ -21,7 +21,7 @@ from fla.utils import (
 )
 
 # Triton < 3.8 has a Blackwell tl.dot recurrence race in forward state scans (#945, triton#10590).
-FWD_H_O_NUM_WARPS = (
+NUM_WARPS = (
     [2] if IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0 else ([2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8])
 )
 
@@ -41,7 +41,7 @@ def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
 @fla_cache_autotune(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in FWD_H_O_NUM_WARPS
+        for num_warps in NUM_WARPS
         for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [1])
         for BV in ([16, 32, 64] if check_shared_mem('ada') else [16, 32])
     ],
@@ -84,12 +84,14 @@ def chunk_kda_fwd_kernel_h_o(
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         NT = tl.cdiv(T, BT)
-        boh = tl.load(chunk_offsets + i_n).to(tl.int64)
+        if USE_GK_LAST:
+            boh = tl.load(chunk_offsets + i_n).to(tl.int64)
     else:
         T = T.to(tl.int64)
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
-        boh = i_n * NT
+        if USE_GK_LAST:
+            boh = i_n * NT
 
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
     if K > 64:
@@ -117,7 +119,7 @@ def chunk_kda_fwd_kernel_h_o(
     o_k2 = 64 + o_k1
     m_k2 = o_k2 < K
     o_i = tl.arange(0, BT)
-    m_s = o_i[:, None] >= o_i[None, :]
+    m_A = o_i[:, None] >= o_i[None, :]
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
@@ -162,7 +164,7 @@ def chunk_kda_fwd_kernel_h_o(
         b_v = b_v.to(u.dtype.element_ty)
         p_Aqk = Aqk + o_t[:, None] * (HV * BT) + o_i[None, :]
         b_Aqk = tl.load(p_Aqk, mask=m_t[:, None], other=0.0)
-        b_Aqk = tl.where(m_t[:, None] & m_s, b_Aqk, 0.0).to(b_v.dtype)
+        b_Aqk = tl.where(m_t[:, None] & m_A, b_Aqk, 0.0).to(b_v.dtype)
         b_o = tl.dot(b_Aqk, b_v, b_o * scale)
         p_o = o + o_t[:, None] * (HV * V) + o_v[None, :]
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
@@ -204,7 +206,7 @@ def chunk_kda_fwd_h_o(
     Aqk: torch.Tensor,
     gk: torch.Tensor | None = None,
     gk_last: torch.Tensor | None = None,
-    scale: float = 1.0,
+    scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
     state_v_first: bool = False,
@@ -214,9 +216,12 @@ def chunk_kda_fwd_h_o(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     B, T, HV, K = q.shape
     assert K <= 128, f"chunk_kda_fwd_h_o only supports K <= 128, got {K}"
+    assert gk is not None or gk_last is not None, "Either `gk` or `gk_last` must be provided."
     V = u.shape[-1]
+    if scale is None:
+        scale = K ** -0.5
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    if cu_seqlens is not None and chunk_offsets is None:
+    if cu_seqlens is not None and gk_last is not None and chunk_offsets is None:
         chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
 
     # varlen calls keep zeros: vllm pads u, and the graph path skips padding chunks;
