@@ -17,7 +17,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
-from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard, validate_gva_tensors
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -356,17 +356,7 @@ def chunk_gated_delta_rule(
         raise ValueError(f"beta must have shape [B, T, HV]={list(v.shape[:3])}, got {list(beta.shape)}.")
 
     # Validate head dimensions
-    if q.shape[2] != k.shape[2]:
-        raise ValueError(
-            f"q and k must have the same number of heads, "
-            f"but got q.shape[2]={q.shape[2]} and k.shape[2]={k.shape[2]}"
-        )
-    H, HV = q.shape[2], v.shape[2]
-    if HV % H != 0:
-        raise ValueError(
-            f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
-            f"num_heads (H={H}), but got HV % H = {HV % H}"
-        )
+    validate_gva_tensors(q, k, v)
 
     if 'head_first' in kwargs:
         raise DeprecationWarning(

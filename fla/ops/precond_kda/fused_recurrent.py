@@ -15,7 +15,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import input_guard
+from fla.utils import input_guard, validate_gva_tensors
 
 
 @triton.heuristics(
@@ -324,8 +324,8 @@ def fused_recurrent_precond_kda_fwd(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     BV = 32

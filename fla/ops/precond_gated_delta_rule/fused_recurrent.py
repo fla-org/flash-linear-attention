@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, unflatten_program_id
-from fla.utils import IS_NVIDIA_HOPPER, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, input_guard, validate_gva_tensors
 
 
 @triton.heuristics({
@@ -229,8 +229,8 @@ def fused_recurrent_precond_gated_delta_rule_fwd(
     eps: float = 1e-6,
     log_atk_scale: torch.Tensor = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     # BV = 16 on H100/H200 for the default [K, V] layout: see fla-org/flash-linear-attention#1609.
