@@ -163,7 +163,7 @@ def test_fused_recurrent(
     state = h0.detach().clone()
     out = torch.empty_like(v)
     with torch.no_grad():
-        o_out, _, ht_out = fused_recurrent_comba_fwd(
+        o_out, ht_out = fused_recurrent_comba_fwd(
             q=q, k=k, v=v, p=p, beta=beta, g=g,
             scale=scale, initial_state=state, inplace_final_state=True, out=out,
         )
