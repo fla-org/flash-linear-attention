@@ -54,7 +54,7 @@ arithmetic. BF16/TF32 staging and transition truncation introduce numerical
 approximations, so benchmark qualification is not a general accuracy guarantee.
 The initial-state, gate and beta conventions match FLA FlashQLA.
 
-See the companion unpublished PR description for exact-revision validation and
+See the accompanying pull request description for exact-revision validation and
 performance evidence. The existing PTX proposal is
 [FLA #1845](https://github.com/fla-org/flash-linear-attention/pull/1845);
 this proposal instead provides CUDA numerical sources rebuilt with public tools.
