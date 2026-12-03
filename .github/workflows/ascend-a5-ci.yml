@@ -216,6 +216,8 @@ jobs:
             tests/ops/test_comba.py \
             tests/ops/test_deltaformer.py \
             tests/ops/test_forgetting_attn.py \
+            tests/ops/test_gdn.py \
+            tests/ops/test_kda.py::test_chunk_varlen_graph \
             tests/ops/test_lightning_attn.py \
             tests/ops/test_oja.py \
             tests/ops/test_parallax.py \
