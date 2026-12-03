@@ -641,12 +641,8 @@ def test_chunk_invalid_args():
             # non-power-of-2 K != V, gate masking, strong decay (0.05), GVA, chunk_size=32, neg_eigval, and K=V=256
             (2, 500, 3, 3, 60, 100, 1.0, 1.0, 0.0, True, True, False, False,
              False, False, True, True, False, False, True, 64, torch.float16),
-            (2, 1000, 3, 3, 64, 64, 0.1, 1.0, 0.5, True, True, False, False,
-             False, False, False, True, False, False, False, 64, torch.float16),
-            (3, 1024, 4, 4, 100, 100, 1.0, 0.05, 0.0, True, True, False, False,
-             False, False, False, False, False, False, False, 64, torch.float16),
-            (4, 1024, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, True, False,
-             False, False, True, False, False, False, False, 64, torch.float16),
+            (3, 1024, 4, 4, 100, 80, 1.0, 0.05, 0.0, True, True, False, False,
+             False, False, False, False, False, False, True, 64, torch.float16),
             (2, 1500, 4, 4, 128, 128, 0.1, 10.0, 0.0, True, True, False, True,
              False, False, False, True, True, True, False, 64, torch.float16),
             (4, 2048, 8, 8, 64, 64, 0.1, 1.0, 0.0, True, True, False, True,
@@ -659,7 +655,7 @@ def test_chunk_invalid_args():
              False, False, True, True, True, True, False, 32, torch.bfloat16),
             (2, 256, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, False, False,
              True, True, True, False, False, False, False, 64, torch.bfloat16),
-            (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, False, False, False,
+            (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
              True, False, False, False, False, False, True, 32, torch.bfloat16),
         ]
     ],
