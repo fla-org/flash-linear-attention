@@ -15,7 +15,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.backends import dispatch
+from fla.backends import _DISPATCH_DISABLED, dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.utils import (
@@ -523,6 +523,9 @@ def fused_attnres(
     residual-source dimension, and returns the weighted sum of residual sources.
     See `Attention Residuals <https://arxiv.org/abs/2603.15031>`_.
 
+    Passing a single residual source emits a `UserWarning`. Its softmax weight is always one,
+    and the gradients of `query` and `rms_weight` are zero.
+
     Args:
         query (torch.Tensor):
             Per-layer pseudo-query of shape `[D]` or `[D, 1]`, where `D` is the hidden size.
@@ -560,7 +563,8 @@ def fused_attnres(
     if L == 1:
         warnings.warn(
             "AttnRes with a single residual source has nothing to aggregate. The gradients of query and rms_weight are zero.",
-            stacklevel=2,
+            # Enabled dispatch adds the backend wrapper and torch.compiler.disable frames.
+            stacklevel=2 if _DISPATCH_DISABLED else 4,
         )
         o = residuals[0]
         if output_rms_weight is not None:
