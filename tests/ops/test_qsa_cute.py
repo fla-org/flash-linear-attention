@@ -1,0 +1,147 @@
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+# For a list of all contributors, visit:
+#   https://github.com/fla-org/flash-linear-attention/graphs/contributors
+# Copyright 2026 Co-developed by KDA (Kernel Design Agents)
+
+"""Qualified QSA forward, validation and graph contracts."""
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+import torch
+
+from fla.ops.qsa.backends.qsa_cute import qsa_forward, qsa_indexed_forward
+from fla.ops.qsa.naive import naive_qsa
+
+spec = importlib.util.spec_from_file_location("qsa_cases", Path(__file__).with_name("qsa_cases.py"))
+fixtures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixtures)
+
+
+@pytest.fixture
+def gpu():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    p = torch.cuda.get_device_properties(0)
+    if (p.major, p.minor, p.multi_processor_count) != (10, 3, 148):
+        pytest.skip("Qualified only on B300 SM103 with 148 SMs")
+
+
+def call(data, indexed, scale=1 / 16, indices=None):
+    if indexed:
+        return qsa_indexed_forward(
+            data["q"], data["k"], data["v"], fixtures._indices(data) if indices is None else indices, scale=scale
+        )
+    return qsa_forward(**data, scale=scale)
+
+
+def assert_outputs(actual, expected):
+    for result, target in zip(actual, expected, strict=True):
+        assert result.shape == target.shape and result.dtype == target.dtype
+        torch.testing.assert_close(result, target, atol=0.02, rtol=0.02)
+        assert torch.equal(torch.isneginf(result), torch.isneginf(target))
+
+
+@pytest.mark.parametrize("indexed,lengths,heads,scale", fixtures.CASES)
+def test_forward(gpu, indexed, lengths, heads, scale):
+    data = fixtures._inputs(lengths=lengths, heads=heads)
+    expected = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data), scale)
+    assert_outputs(call(data, indexed, scale), expected)
+
+
+@pytest.mark.parametrize(
+    "rows,indexed",
+    [(1, False), (31, False), (32, False), (33, False), (1, True), (31, True), (32, True), (33, True), (513, True)],
+)
+def test_boundaries(gpu, rows, indexed):
+    data = fixtures._inputs(lengths=(rows,))
+    expected = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data))
+    assert_outputs(call(data, indexed), expected)
+
+
+@pytest.mark.parametrize("rows,indexed", [(17, False), (194, False), (17, True), (194, True)])
+def test_changed_selection_graph(gpu, rows, indexed):
+    data = fixtures._inputs(lengths=(rows,))
+    indices = fixtures._indices(data)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call(data, indexed, indices=indices)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outputs = call(data, indexed, indices=indices)
+    graph.replay()
+    expected = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data))
+    assert_outputs(outputs, expected)
+    if indexed:
+        indices.fill_(-1)
+    else:
+        data["sel_blocks"].zero_()
+    graph.replay()
+    assert torch.count_nonzero(outputs[0]) == 0
+    assert torch.count_nonzero(outputs[1]) == 0
+    assert torch.isneginf(outputs[2]).all()
+
+
+@pytest.mark.parametrize("name", ["q", "k", "v"])
+def test_forward_only(gpu, name):
+    data = fixtures._inputs()
+    data[name].requires_grad_(True)
+    with pytest.raises(ValueError, match="forward-only"):
+        call(data, False)
+    with torch.no_grad():
+        assert_outputs(call(data, False), naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data)))
+
+
+@pytest.mark.parametrize(
+    "mutation,error",
+    [
+        ("scale", "finite"),
+        ("dtype", "BF16"),
+        ("block_size", "block_size"),
+        ("heads", "geometry"),
+        ("metadata", "metadata"),
+        ("stride", "contiguous"),
+        ("width", "multiple of four"),
+        ("rows", "Qualified"),
+    ],
+)
+def test_validation(gpu, mutation, error):
+    data = fixtures._inputs()
+    kwargs = {}
+    if mutation == "scale":
+        kwargs["scale"] = float("nan")
+    elif mutation == "dtype":
+        data["q"] = data["q"].float()
+    elif mutation == "block_size":
+        kwargs["block_size"] = 8
+    elif mutation == "heads":
+        data["q"] = torch.empty((17, 13, 256), dtype=torch.bfloat16, device="cuda")
+    elif mutation == "metadata":
+        data["lo"] = data["lo"].long()
+    elif mutation == "stride":
+        data["q"] = data["q"].transpose(0, 1).contiguous().transpose(0, 1)
+    elif mutation == "rows":
+        data = fixtures._inputs(lengths=(514,))
+    with pytest.raises((ValueError, NotImplementedError), match=error):
+        if mutation == "width":
+            qsa_indexed_forward(data["q"], data["k"], data["v"], torch.empty((17, 3), dtype=torch.int32, device="cuda"))
+        else:
+            qsa_forward(**data, **kwargs)
+
+
+def test_cpu_rejected():
+    with pytest.raises(ValueError, match="CUDA"):
+        qsa_forward(**fixtures._inputs(device="cpu"))
+
+
+def test_naive_empty_rows():
+    data = fixtures._inputs(lengths=(1,), device="cpu")
+    outputs = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data))
+    assert torch.count_nonzero(outputs[0]) == torch.count_nonzero(outputs[1]) == 0
+    assert torch.isneginf(outputs[2]).all()
