@@ -10,11 +10,12 @@ import os
 import pytest
 import torch
 
+from fla import backends
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -102,15 +103,18 @@ def test_chunk_gate_cumsum(
 
 
 @pytest.mark.parametrize(
-    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'use_graph', 'dtype'),
+    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'use_graph', 'dtype', 'pad_capacity'),
     [
-        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-graph{}-{}".format(*test))
+        pytest.param(*test, False, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-graph{}-{}".format(*test))
         for test in [
             (4, 64, None, [0, 15, 100, 100, 260], None, False, torch.bfloat16),
             (4, 64, None, [0, 64, 193], -5.0, True, torch.float32),
             (4, 64, 128, [0, 15, 100, 100, 260], None, True, torch.bfloat16),
             (4, 64, 100, [0, 1, 65, 193, 300], -5.0, False, torch.bfloat16),
         ]
+    ] + [
+        pytest.param(4, 64, None, [0, 0, 15, 70, 70], None, False, torch.bfloat16, True, id='eager-scalar-padded'),
+        pytest.param(4, 64, 100, [0, 1, 65, 129, 129], -5.0, False, torch.bfloat16, True, id='eager-vector-padded'),
     ],
 )
 @pytest.mark.skipif(
@@ -125,6 +129,7 @@ def test_chunk_gate_cumsum_varlen(
     lower_bound: float | None,
     use_graph: bool,
     dtype: torch.dtype,
+    pad_capacity: bool,
 ):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
@@ -140,6 +145,8 @@ def test_chunk_gate_cumsum_varlen(
     if use_graph:
         chunk_indices = prepare_chunk_indices(cu_seqlens, C)
         chunk_indices = torch.cat([chunk_indices, chunk_indices.new_full((2, 2), -1)], dim=0)
+    has_padding = use_graph or pad_capacity
+    if has_padding:
         g_pad = g_in.new_empty((1, C, *shape[2:]))
         g_pad[:, :C // 2] = float('inf')
         g_pad[:, C // 2:] = float('nan')
@@ -169,9 +176,11 @@ def test_chunk_gate_cumsum_varlen(
         chunk_indices=chunk_indices,
         use_graph=use_graph,
     )
-    if use_graph:
-        assert torch.equal(tri[:, T:], torch.zeros_like(tri[:, T:]))
-        assert torch.equal(tri_dg[:, T:], torch.zeros_like(tri_dg[:, T:]))
+    if has_padding:
+        if use_graph:
+            assert torch.equal(tri[:, T:], torch.zeros_like(tri[:, T:]))
+        if use_graph or (IS_NPU and not backends._DISPATCH_DISABLED):
+            assert torch.equal(tri_dg[:, T:], torch.zeros_like(tri_dg[:, T:]))
         tri, tri_dg = tri[:, :T], tri_dg[:, :T]
 
     g_ref = g.unsqueeze(-1) if D is None else g
