@@ -140,6 +140,8 @@ jobs:
           python -m pip install -U pip setuptools wheel
           python -m pip install pybind11 cmake attrs sympy pyyaml scipy decorator einops
           python -m pip install ".[npu,test]" \
+            "torch==2.10.0+cpu" "torchvision==0.25.0+cpu" \
+            --extra-index-url=https://download.pytorch.org/whl/cpu \
             --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
 
       - name: Verify NPU environment
