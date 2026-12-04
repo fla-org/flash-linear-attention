@@ -1217,6 +1217,51 @@ def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_in
             assert torch.equal(ref[2], tri[2][:, :ref[2].shape[1]])
 
 
+@pytest.mark.skipif(not IS_NPU, reason="Ascend WY backward regression")
+def test_chunk_varlen_wy_gate_gradient():
+    torch.manual_seed(42)
+    offsets = [0, 256, 500, 1000]
+    shape = (1, offsets[-1], 4, 64)
+    q, k, v = (torch.randn(shape, dtype=torch.float16) for _ in range(3))
+    beta = torch.rand(shape[:-1], dtype=torch.float32).sigmoid()
+    g = torch.randn(shape[:-1], dtype=torch.float32)
+    A_log = torch.randn(shape[2], dtype=torch.float32)
+    h0 = torch.randn(len(offsets) - 1, shape[2], shape[3], shape[3], dtype=torch.float32)
+    inputs = tuple(x.to(device).requires_grad_() for x in (q, k, v, beta, g, A_log, h0))
+    q, k, v, beta, g, A_log, h0 = inputs
+    do, dht = torch.randn_like(v), torch.rand_like(h0)
+    cu_seqlens = torch.tensor(offsets, dtype=torch.long, device=device)
+
+    actual, actual_ht = chunk_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, initial_state=h0,
+        cu_seqlens=cu_seqlens, output_final_state=True,
+        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+    )
+    actual_grads = torch.autograd.grad((actual, actual_ht), inputs, (do, dht))
+
+    q_ref, k_ref = (F.normalize(x.float(), dim=-1).to(x.dtype) for x in (q, k))
+    g_ref = naive_gdn_gate(g, A_log)
+    segments = [
+        naive_recurrent_gated_delta_rule(
+            q=q_ref[:, lo:hi], k=k_ref[:, lo:hi], v=v[:, lo:hi],
+            beta=beta[:, lo:hi], g=g_ref[:, lo:hi],
+            initial_state=h0[i:i + 1], output_final_state=True,
+        )
+        for i, (lo, hi) in enumerate(zip(offsets, offsets[1:]))
+    ]
+    ref = torch.cat([o for o, _ in segments], dim=1)
+    ref_ht = torch.cat([ht for _, ht in segments], dim=0)
+    ref_grads = torch.autograd.grad((ref, ref_ht), inputs, (do.float(), dht))
+
+    assert_close('o', ref, actual, 0.005)
+    assert_close('ht', ref_ht, actual_ht, 0.005)
+    for name, expected, result, tolerance in zip(
+        ('dq', 'dk', 'dv', 'db', 'dg', 'dA', 'dh0'), ref_grads, actual_grads,
+        (0.008, 0.008, 0.008, 0.02, 0.02, 0.02, 0.008),
+    ):
+        assert_close(name, expected, result, tolerance)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D'),
     [
