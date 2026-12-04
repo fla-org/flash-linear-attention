@@ -209,8 +209,8 @@ def test_attnres_gluon_misaligned_grad_output(
     )
     # pass grad_outputs directly: multiplying by do first would materialize a fresh aligned gradient
     buf = torch.randn(o.numel() + 8, dtype=dtype, device=device)
-    do_aligned = buf[8:].view_as(o)
     do = buf[1:1 + o.numel()].view_as(o)
+    do_aligned = do.clone()
     assert do_aligned.is_contiguous() and do_aligned.data_ptr() % 16 == 0
     assert do.is_contiguous() and do.data_ptr() % 16 != 0
 
