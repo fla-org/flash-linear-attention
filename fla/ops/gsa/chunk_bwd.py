@@ -14,14 +14,16 @@ from fla.ops.gla.chunk import chunk_gla_bwd
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, softmax_bwd
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_NPU, ascend_compile_kwargs, autotune_cache_kwargs
+
+GSA_ASCEND = tl.constexpr(IS_NPU)
 
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
+    configs=[triton.Config({})] if IS_NPU else [
         triton.Config({}, num_warps=num_warps)
         for num_warps in [2, 4, 8]
     ],
@@ -88,11 +90,18 @@ def chunk_gsa_bwd_kernel_dA(
         # [BC, BV]
         b_g = tl.load(p_g, mask=m_cv, other=0.0)
         b_do = tl.load(p_do, mask=m_cv, other=0.0)
-        b_do = (b_do * exp2(b_g - b_gn[None, :])).to(b_do.dtype)
+        # exclude DMA padding after gate scaling, before matrix multiplication.
+        if GSA_ASCEND:
+            b_do = tl.where(m_cv, b_do * exp2(b_g - b_gn[None, :]), 0.).to(b_do.dtype)
+        else:
+            b_do = (b_do * exp2(b_g - b_gn[None, :])).to(b_do.dtype)
         # [BV, BC]
         b_v = tl.load(p_v, mask=m_vj, other=0.0)
         b_gv = tl.load(p_gv, mask=m_vj, other=0.0)
-        b_vg = (b_v * exp2(b_gn[:, None] - b_gv)).to(b_v.dtype)
+        if GSA_ASCEND:
+            b_vg = tl.where(m_vj, b_v * exp2(b_gn[:, None] - b_gv), 0.).to(b_v.dtype)
+        else:
+            b_vg = (b_v * exp2(b_gn[:, None] - b_gv)).to(b_v.dtype)
         # [BC, BC]
         b_dA = tl.dot(b_do, b_vg) * scale
     elif i_i == i_j:
@@ -113,7 +122,10 @@ def chunk_gsa_bwd_kernel_dA(
             b_v = tl.load(p_v, mask=m_v, other=0).to(tl.float32)
             b_gv = tl.load(p_gv, mask=m_v, other=0).to(tl.float32)
             # [BC,]
-            b_dAj = tl.sum(b_do * b_v[None, :] * exp2(b_g - b_gv[None, :]), 1)
+            if GSA_ASCEND:
+                b_dAj = tl.sum(tl.where(m_cv, b_do * b_v[None, :] * exp2(b_g - b_gv[None, :]), 0.), 1)
+            else:
+                b_dAj = tl.sum(b_do * b_v[None, :] * exp2(b_g - b_gv[None, :]), 1)
             b_dA = tl.where((o_i == j)[None, :], b_dAj[:, None], b_dA)
 
             p_v += H*V
@@ -126,7 +138,7 @@ def chunk_gsa_bwd_kernel_dA(
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
+    configs=[triton.Config({})] if IS_NPU else [
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
@@ -197,8 +209,13 @@ def chunk_gsa_bwd_kernel_dqkvg(
     # [BT, BK]
     b_q = tl.load(p_q, mask=m_qk, other=0.0)
     b_k = tl.load(p_k, mask=m_qk, other=0.0)
+    if GSA_ASCEND:
+        b_q_A = b_q + 0.0
     # [BT, BT]
-    b_A = tl.dot((b_q * scale).to(b_q.dtype), tl.trans(b_k))
+    if GSA_ASCEND:
+        b_A = tl.dot((b_q_A * scale).to(b_q.dtype), tl.trans(b_k))
+    else:
+        b_A = tl.dot((b_q * scale).to(b_q.dtype), tl.trans(b_k))
     b_A = tl.where(m_s, b_A, 0.)
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_A)
 
@@ -243,14 +260,23 @@ def chunk_gsa_bwd_kernel_dqkvg(
             b_dg = tl.sum(tl.trans(b_h) * b_dh, 0) * exp2(b_gn)
 
         b_dh = b_dh.to(b_k.dtype)
+        if GSA_ASCEND:
+            # each value tile consumes a private key tile on Ascend
+            b_k_dv = b_k + 0.0
+        else:
+            b_k_dv = b_k
         # [BT, BK]
-        b_dq += tl.dot(b_do, b_h.to(b_k.dtype)) * scale
+        if GSA_ASCEND:
+            # keep the fp32 dot accumulator across value tiles.
+            b_dq = tl.dot(b_do, b_h.to(b_k.dtype), b_dq)
+        else:
+            b_dq += tl.dot(b_do, b_h.to(b_k.dtype)) * scale
         if STATE_V_FIRST:
             b_dk = tl.dot((b_v * b_gv).to(b_v.dtype), b_dh, b_dk)
-            b_dv = tl.dot(b_k, tl.trans(b_dh)) * b_gv
+            b_dv = tl.dot(b_k_dv, tl.trans(b_dh)) * b_gv
         else:
             b_dk = tl.dot((b_v * b_gv).to(b_v.dtype), tl.trans(b_dh), b_dk)
-            b_dv = tl.dot(b_k, b_dh) * b_gv
+            b_dv = tl.dot(b_k_dv, b_dh) * b_gv
         # [BV]
         b_dg += tl.sum(b_dv * b_v, 0)
 
@@ -261,14 +287,20 @@ def chunk_gsa_bwd_kernel_dqkvg(
 
         tl.store(p_dgv, b_dgv.to(p_dgv.dtype.element_ty), mask=m_qv)
         tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_qv)
+    if GSA_ASCEND:
+        b_dq *= scale
     p_dA = dA + (bos*H + i_h) * BT + o_q[:, None] * (H*BT) + o_i[None, :]
     p_dq = dq + (bos*H + i_h) * K + o_q[:, None] * (H*K) + o_k[None, :]
     p_dk = dk + (bos*H + i_h) * K + o_q[:, None] * (H*K) + o_k[None, :]
     # [BT, BT]
     b_dA = tl.load(p_dA, mask=m_A, other=0.0)
+    if GSA_ASCEND:
+        b_dA_dk = b_dA + 0.0
+    else:
+        b_dA_dk = b_dA
     # [BT, BK]
     b_dq = tl.dot(b_dA, b_k, b_dq)
-    b_dk = tl.dot(tl.trans(b_dA).to(b_k.dtype), b_q, b_dk)
+    b_dk = tl.dot(tl.trans(b_dA_dk).to(b_k.dtype), b_q, b_dk)
 
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
@@ -325,23 +357,29 @@ def chunk_gsa_bwd_kernel_intra_dvg(
     # [BC, BV]
     b_gv = tl.load(p_gv, mask=m_cv, other=0.0)
     b_dv = tl.zeros([BC, BV], dtype=tl.float32)
-    for i_j in range(i_i + 1, NC):
-        o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
-        o_iA = i_i * BC + tl.arange(0, BC)
-        m_j = (i_t * BT + i_j * BC + o_i) < T
-        m_jv = m_j[:, None] & m_v[None, :]
-        m_A = (o_iA[:, None] < BT) & m_j[None, :]
-        p_g = g + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
-        p_A = A + (bos*H+i_h) * BT + o_iA[:, None] + o_j[None, :] * (H*BT)
-        p_do = do + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
-        # [BC, BV]
-        b_g = tl.load(p_g, mask=m_jv, other=0.0)
-        b_do = tl.load(p_do, mask=m_jv, other=0.0) * tl.where(m_j[:, None], exp2(b_g - b_gn[None, :]), 0)
-        # [BC, BC]
-        b_A = tl.load(p_A, mask=m_A, other=0.0)
-        # [BC, BV]
-        b_dv = tl.dot(b_A, b_do.to(b_A.dtype), b_dv)
-    b_dv *= exp2(b_gn[None, :] - b_gv)
+    # exclude absent later subchunks before the dot loop on Ascend.
+    if GSA_ASCEND:
+        n_subchunks = tl.cdiv(min(BT, T - i_t * BT), BC)
+    else:
+        n_subchunks = NC
+    if not GSA_ASCEND or i_i + 1 < n_subchunks:
+        for i_j in range(i_i + 1, n_subchunks):
+            o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
+            o_iA = i_i * BC + tl.arange(0, BC)
+            m_j = (i_t * BT + i_j * BC + o_i) < T
+            m_jv = m_j[:, None] & m_v[None, :]
+            m_A = (o_iA[:, None] < BT) & m_j[None, :]
+            p_g = g + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
+            p_A = A + (bos*H+i_h) * BT + o_iA[:, None] + o_j[None, :] * (H*BT)
+            p_do = do + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
+            # [BC, BV]
+            b_g = tl.load(p_g, mask=m_jv, other=0.0)
+            b_do = tl.load(p_do, mask=m_jv, other=0.0) * tl.where(m_j[:, None], exp2(b_g - b_gn[None, :]), 0)
+            # [BC, BC]
+            b_A = tl.load(p_A, mask=m_A, other=0.0)
+            # [BC, BV]
+            b_dv = tl.dot(b_A, b_do.to(b_A.dtype), b_dv)
+        b_dv *= exp2(b_gn[None, :] - b_gv)
 
     p_g = g + (bos + i_t * BT + i_i * BC) * H*V + i_h * V + o_v
     p_A = A + (bos + i_t*BT + i_i*BC) * H*BT + i_h * BT + i_i * BC + o_i
@@ -394,8 +432,8 @@ def chunk_gsa_bwd_k(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
-    BV = min(64, triton.next_power_of_2(V))
+    BK = min(32 if IS_NPU else 64, triton.next_power_of_2(K))
+    BV = min(32 if IS_NPU else 64, triton.next_power_of_2(V))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -454,6 +492,7 @@ def chunk_gsa_bwd_k(
         BC=BC,
         BV=BV,
         NC=NC,
+        **ascend_compile_kwargs(),
     )
     dA = dA.sum(0, dtype=dA.dtype) if NV > 1 else dA.squeeze(0)
 
@@ -490,6 +529,7 @@ def chunk_gsa_bwd_k(
         BK=BK,
         BV=BV,
         STATE_V_FIRST=state_v_first,
+        **ascend_compile_kwargs(),
     )
     A = A.sum(0, dtype=A.dtype) if NK > 1 else A.squeeze(0)
     dv = dv.sum(0, dtype=dv.dtype) if NK > 1 else dv.squeeze(0)
@@ -513,8 +553,7 @@ def chunk_gsa_bwd_k(
         BC=BC,
         BV=BV,
         NC=NC,
-        num_warps=4,
-        num_stages=2,
+        **(ascend_compile_kwargs() if IS_NPU else {'num_warps': 4, 'num_stages': 2}),
     )
     dg = dgv.add_(
         chunk_local_cumsum(
