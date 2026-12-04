@@ -11,7 +11,12 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-from fla.utils import IS_GATHER_SUPPORTED, IS_NVIDIA_BLACKWELL
+from fla.utils import IS_GATHER_SUPPORTED, IS_NPU, IS_NVIDIA_BLACKWELL
+
+if IS_NPU:
+    from triton.language.extra.cann import libdevice as logaddexp_libdevice
+else:
+    logaddexp_libdevice = tldevice
 
 
 @triton.jit
@@ -57,7 +62,7 @@ else:
 def logaddexp(a, b):
     maximum = tl.maximum(a, b)
     difference = tl.where(maximum == float('-inf'), 0., -tl.abs(a - b))
-    return maximum + tldevice.log1p(exp(difference))
+    return maximum + logaddexp_libdevice.log1p(exp(difference))
 
 
 if IS_NVIDIA_BLACKWELL:
