@@ -43,6 +43,7 @@ def _sms(device):
 
 
 def _call(key, fn, args, consts, stream):
+    key = (torch.cuda.current_device(), *key)
     if key not in _COMPILED:
         _COMPILED[key] = cute.compile(fn, *args, *consts, stream)
     _COMPILED[key](*args, stream)

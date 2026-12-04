@@ -16,8 +16,6 @@ active pass-1 CTAs within one wave of the GPU.
 
 import torch
 
-from fla.ops.gated_delta_rule.backends.qla_cute.gdn import run as _run
-
 C = 64
 LC_MIN = 16
 
@@ -124,35 +122,50 @@ def _validate(q, k, v, g, beta, initial_state, cu_seqlens):
     for tensor, dtype in tensors:
         if tensor.dtype != dtype:
             raise TypeError(f"Expected {dtype}, got {tensor.dtype}")
-        if not tensor.is_cuda or tensor.device != q.device or not tensor.is_contiguous() or tensor.data_ptr() % 16:
-            raise ValueError("Inputs must be contiguous, 16-byte aligned and on one CUDA device")
-    props = torch.cuda.get_device_properties(q.device)
+        if not tensor.is_contiguous() or tensor.device.type != "meta" and tensor.data_ptr() % 16:
+            raise ValueError("Inputs must be contiguous and 16-byte aligned")
+    if any(not tensor.is_cuda or tensor.device != q.device for tensor, _ in tensors):
+        raise ValueError("Inputs must be on one CUDA device")
+    _check_device(q.device)
+
+
+def _check_device(device):
+    if device.type != "cuda":
+        raise ValueError("This runner requires a B300 CUDA device")
+    props = torch.cuda.get_device_properties(device)
     if (props.major, props.minor, props.multi_processor_count) != (10, 3, 148):
         raise ValueError("This runner requires a B300 SM103 GPU with 148 SMs")
 
 
 def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
+    """Return forward output/state on the input device; backward is unsupported."""
+    tensors = (q, k, v, g, beta, initial_state)
+    if torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors):
+        raise RuntimeError("This CuTe runner is inference-only; disable grad mode for trainable inputs")
     _validate(q, k, v, g, beta, initial_state, cu_seqlens)
-    B, T, HQ, _ = q.shape
-    HV = v.shape[-2]
-    N = B if cu_seqlens is None else cu_seqlens.numel() - 1
-    lct = tc_context_length(B * T, N, HV, HQ)
-    if lct:
-        pk = HV >= 48 or (HV >= 32 and B * T < 256 * C)
-        cpick = 3 if N == 2 and cu_seqlens is not None and pk else 0
-        return _run(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale,
-            initial_state,
-            cu_seqlens,
-            lc=lct,
-            tccp=True,
-            cpick=cpick,
-        )
+    with torch.cuda.device(q.device):
+        from fla.ops.gated_delta_rule.backends.qla_cute.gdn import run as _run
 
-    lc = context_length(B * T, N, HV)
-    return _run(q, k, v, g, beta, scale, initial_state, cu_seqlens, lc=lc, tc=lc == 0)
+        B, T, HQ, _ = q.shape
+        HV = v.shape[-2]
+        N = B if cu_seqlens is None else cu_seqlens.numel() - 1
+        lct = tc_context_length(B * T, N, HV, HQ)
+        if lct:
+            pk = HV >= 48 or (HV >= 32 and B * T < 256 * C)
+            cpick = 3 if N == 2 and cu_seqlens is not None and pk else 0
+            return _run(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale,
+                initial_state,
+                cu_seqlens,
+                lc=lct,
+                tccp=True,
+                cpick=cpick,
+            )
+
+        lc = context_length(B * T, N, HV)
+        return _run(q, k, v, g, beta, scale, initial_state, cu_seqlens, lc=lc, tc=lc == 0)

@@ -1,5 +1,4 @@
 {
-  "baseline_commit": "a14dbf3474514e1674526431e960325f72081e9f",
   "official_script_sha256": "c0e7c8d8c5b127ad1a199dafbcac0f0d7a5e56e35800e77c098a28c2e65ef9c1",
   "seed": 42,
   "initial_states": [
@@ -3630,8 +3629,8 @@
     }
   ],
   "warmup_calls": 5,
-  "samples": 3,
-  "calls_per_graph": 16,
+  "samples": 7,
+  "calls_per_graph": 1,
   "warmup_graph_replays": 3,
-  "timing_definition": "CUPTI GPU activity span from first device activity start to last activity end for 16 complete captured calls, divided by 16; median of three profiled graph replays. Overlapping kernel durations are not summed."
+  "timing_definition": "CUPTI full GPU activity span for one complete captured call; median of seven paired rounds with alternating baseline/candidate order. Cold L2 uses a synchronized 512 MiB flush outside the timed span. Overlapping kernel durations are not summed."
 }
