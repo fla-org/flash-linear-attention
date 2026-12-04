@@ -252,7 +252,7 @@ The following examples show how CP integrates with the existing kernel interface
 
 ```python
 g = chunk_local_cumsum(g, chunk_size=64, scale=RCP_LN2)
-w, u = recompute_w_u_fwd(k, v, beta, A, g=g)
+w, u = chunk_gated_delta_rule_fwd_wy(k, v, beta, A, g=g)
 
 # CP pre-process: original k, scalar g
 initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
@@ -270,7 +270,7 @@ h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 ### GDN Backward
 
 ```python
-w, u = recompute_w_u_fwd(k, v, beta, A, g=g)
+w, u = chunk_gated_delta_rule_fwd_wy(k, v, beta, A, g=g)
 h, v_new, _ = chunk_gated_delta_rule_fwd_h(k=k, w=w, u=u, g=g, ...)
 dv = chunk_bwd_dv_local(q=q, k=k, g=g, do=do, ...)
 

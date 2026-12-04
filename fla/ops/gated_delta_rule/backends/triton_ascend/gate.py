@@ -210,45 +210,6 @@ def gdn_gate_bwd_kernel_npu(
         tl.store(dbias + i_t * H + i_h, b_dbias)
 
 
-def _launch_gate_bwd(
-    *,
-    g: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor | None,
-    dyg: torch.Tensor,
-    dg: torch.Tensor,
-    dA: torch.Tensor,
-    dbias: torch.Tensor | None,
-    T: int,
-    H: int,
-    BT: int,
-) -> None:
-    NT = triton.cdiv(T, BT)
-    kernel_kwargs = dict(
-        g=g,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        dyg=dyg,
-        dg=dg,
-        dA=dA,
-        dbias=dbias,
-        T=T,
-        H=H,
-        BT=BT,
-    )
-    max_nt = max_grid_axis_chunks(NT, H, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, NT, max_nt):
-        nt_len = min(max_nt, NT - nt_off)
-        max_h = max_grid_axis_chunks(H, nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for h_off in range(0, H, max_h):
-            h_len = min(max_h, H - h_off)
-            gdn_gate_bwd_kernel_npu[(nt_len, h_len)](
-                **kernel_kwargs,
-                NT_OFFSET=nt_off,
-                H_OFFSET=h_off,
-            )
-
-
 @register(gdn_gate_bwd, backend=TritonAscendBackend)
 def gdn_gate_bwd_npu(
     g: torch.Tensor,
