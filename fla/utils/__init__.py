@@ -7,6 +7,7 @@
 
 from fla.utils.decorators import (
     Action,
+    assert_inference_only,
     checkpoint,
     contiguous,
     deprecate_kwarg,
