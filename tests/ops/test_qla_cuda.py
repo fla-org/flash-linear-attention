@@ -18,7 +18,12 @@ import torch.nn.functional as F
 
 from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
 from fla.ops.gated_delta_rule.backends.qla_cuda import _runtime, gdn_cp, run
-from fla.utils import assert_close, device, get_device_capability
+from fla.utils import device, get_device_capability
+
+
+def assert_relative_l2(expected, actual):
+    error = (actual.double() - expected.double()).norm() / expected.double().norm().clamp_min(1e-30)
+    assert torch.isfinite(actual).all() and error.item() <= 0.005
 
 
 def test_qla_cuda_assets():
@@ -51,6 +56,45 @@ def test_qla_cuda_retry(monkeypatch):
         gdn_cp.modules.cache_clear()
 
 
+def check_forward(name, decay=None):
+    pytest.importorskip("tvm_ffi")
+    torch.manual_seed(42)
+    config = json.loads((_runtime.ROOT / "workloads.json").read_text())
+    w = next(w for w in config["workloads"] if w["name"] == name)
+    t, hq, hv = (w[key] for key in ("T", "Hq", "Hv"))
+    q, k = [F.normalize(torch.randn(1, t, hq, 128, device=device), dim=-1).bfloat16() for _ in range(2)]
+    v = torch.randn(1, t, hv, 128, device=device, dtype=torch.bfloat16)
+    g = F.logsigmoid(torch.randn(1, t, hv, device=device)) / 16
+    mask = torch.zeros(hv, dtype=torch.bool, device=device)
+    mask[: math.ceil(0.75 * hv)] = True
+    mask = mask[torch.randperm(hv, device=device)]
+    g[:, :, ~mask] = 0
+    if decay is not None:
+        g.fill_(decay)
+    beta = torch.randn(1, t, hv, device=device).sigmoid()
+    initial_state = torch.randn(len(w["lengths"]), hv, 128, 128, device=device)
+    cu_seqlens = torch.tensor(w["cu"], dtype=torch.int32, device=device)
+    actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
+    graph.replay()
+    expected = fused_recurrent_gated_delta_rule(
+        q=q.float(),
+        k=k.float(),
+        v=v.float(),
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+    )
+    assert actual[0].dtype == torch.bfloat16 and actual[1].dtype == torch.float32
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+    assert_relative_l2(expected[0], actual[0].float())
+    assert_relative_l2(expected[1], actual[1])
+
+
 @pytest.mark.skipif(
     device != "cuda" or get_device_capability() != (10, 3),
     reason="requires NVIDIA SM103",
@@ -72,40 +116,14 @@ def test_qla_cuda_retry(monkeypatch):
 )
 @torch.inference_mode()
 def test_qla_cuda_forward(name):
-    pytest.importorskip("tvm_ffi")
-    torch.manual_seed(42)
-    config = json.loads((_runtime.ROOT / "workloads.json").read_text())
-    w = next(w for w in config["workloads"] if w["name"] == name)
-    t, hq, hv = (w[key] for key in ("T", "Hq", "Hv"))
-    q, k = [F.normalize(torch.randn(1, t, hq, 128, device=device), dim=-1).bfloat16() for _ in range(2)]
-    v = torch.randn(1, t, hv, 128, device=device, dtype=torch.bfloat16)
-    g = F.logsigmoid(torch.randn(1, t, hv, device=device)) / 16
-    mask = torch.zeros(hv, dtype=torch.bool, device=device)
-    mask[: math.ceil(0.75 * hv)] = True
-    mask = mask[torch.randperm(hv, device=device)]
-    g[:, :, ~mask] = 0
-    beta = torch.randn(1, t, hv, device=device).sigmoid()
-    initial_state = torch.randn(len(w["lengths"]), hv, 128, 128, device=device)
-    cu_seqlens = torch.tensor(w["cu"], dtype=torch.int32, device=device)
-    actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual = run(q, k, v, g, beta, 128**-0.5, initial_state, cu_seqlens)
-    graph.replay()
-    expected = fused_recurrent_gated_delta_rule(
-        q=q.float(),
-        k=k.float(),
-        v=v.float(),
-        g=g,
-        beta=beta,
-        initial_state=initial_state,
-        output_final_state=True,
-        cu_seqlens=cu_seqlens,
-    )
-    assert actual[0].dtype == torch.bfloat16 and actual[1].dtype == torch.float32
-    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
-    assert_close("output", expected[0], actual[0].float(), 0.005)
-    assert_close("final_state", expected[1], actual[1], 0.005)
+    check_forward(name)
+
+
+@pytest.mark.skipif(device != "cuda" or get_device_capability() != (10, 3), reason="requires NVIDIA SM103")
+@pytest.mark.parametrize("name", ["m00_s04", "m00_s00"])
+@torch.inference_mode()
+def test_qla_cuda_strong_decay(name):
+    check_forward(name, decay=-1.0)
 
 
 def contract_inputs(t=2048, hq=2, hv=8, offsets=(0, 2048)):
@@ -121,53 +139,7 @@ def contract_inputs(t=2048, hq=2, hv=8, offsets=(0, 2048)):
     }
 
 
-@pytest.mark.parametrize(
-    "field,value,error",
-    [
-        ("q", (2, 2048, 2, 128), "batch size one"),
-        ("k", (2, 2048, 2, 128), "batch size one"),
-        ("v", (2, 2048, 8, 128), "batch size one"),
-        ("q", (2048, 2, 128), "batch size one"),
-        ("k", (2048, 2, 128), "batch size one"),
-        ("v", (2048, 8, 128), "batch size one"),
-        ("q", "grad", "inference-only"),
-        ("k", "grad", "inference-only"),
-        ("v", "grad", "inference-only"),
-        ("g", "grad", "inference-only"),
-        ("beta", "grad", "inference-only"),
-        ("initial_state", "grad", "inference-only"),
-        ("q", (1, 2049, 2, 128), "not exported"),
-        ("q", (1, 2048, 0, 128), "not exported"),
-        ("q", (1, 2048, 2, 64), "Q/K/V shapes"),
-        ("k", (1, 2047, 2, 128), "Q/K/V shapes"),
-        ("v", (1, 2047, 8, 128), "Q/K/V shapes"),
-        ("g", (1, 2047, 8), "g and beta"),
-        ("beta", (1, 2048, 7), "g and beta"),
-        ("initial_state", (0, 8, 128, 128), "initial_state"),
-        ("initial_state", (1, 8, 64, 128), "initial_state"),
-        ("initial_state", None, "requires tensor inputs"),
-        ("cu_seqlens", None, "requires tensor inputs"),
-        ("q", torch.float32, "BF16"),
-        ("k", torch.float16, "BF16"),
-        ("v", torch.float16, "BF16"),
-        ("g", torch.float16, "g and beta"),
-        ("beta", torch.bfloat16, "g and beta"),
-        ("initial_state", torch.bfloat16, "initial_state"),
-        ("cu_seqlens", torch.int64, "int32 packed partition"),
-        ("cu_seqlens", [0], "nonempty int32 packed partition"),
-        ("cu_seqlens", (1, 2), "int32 packed partition"),
-        ("cu_seqlens", [-1, 2048], "Packed offsets"),
-        ("cu_seqlens", [1, 2048], "Packed offsets"),
-        ("cu_seqlens", [0, 2049], "Packed offsets"),
-        ("cu_seqlens", [2048, 0], "Packed offsets"),
-        ("cu_seqlens", [0, 0], "Packed offsets"),
-        ("k", "noncontiguous", "contiguous"),
-        ("g", "misaligned", "16-byte aligned"),
-        ("g", "meta", "same device"),
-        ("scale", float("nan"), "finite number"),
-    ],
-)
-def test_qla_cuda_input_contract(field, value, error):
+def check_input_contract(field, value, error):
     data = contract_inputs()
     if value == "grad":
         data[field].requires_grad_()
@@ -187,6 +159,106 @@ def test_qla_cuda_input_contract(field, value, error):
         data[field] = value
     with pytest.raises((ValueError, RuntimeError), match=error):
         run(**data)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("q", (2, 2048, 2, 128), "batch size one"),
+        ("k", (2, 2048, 2, 128), "batch size one"),
+        ("v", (2, 2048, 8, 128), "batch size one"),
+        ("q", (2048, 2, 128), "batch size one"),
+        ("k", (2048, 2, 128), "batch size one"),
+        ("v", (2048, 8, 128), "batch size one"),
+        ("initial_state", (0, 8, 128, 128), "initial_state"),
+    ],
+)
+def test_qla_cuda_ranks(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("q", "grad", "inference-only"),
+        ("k", "grad", "inference-only"),
+        ("v", "grad", "inference-only"),
+        ("g", "grad", "inference-only"),
+        ("beta", "grad", "inference-only"),
+        ("initial_state", "grad", "inference-only"),
+    ],
+)
+def test_qla_cuda_gradients(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("q", (1, 2049, 2, 128), "not exported"),
+        ("q", (1, 2048, 0, 128), "not exported"),
+        ("q", (1, 2048, 2, 64), "Q/K/V shapes"),
+        ("k", (1, 2047, 2, 128), "Q/K/V shapes"),
+        ("v", (1, 2047, 8, 128), "Q/K/V shapes"),
+        ("g", (1, 2047, 8), "g and beta"),
+        ("beta", (1, 2048, 7), "g and beta"),
+        ("initial_state", (1, 8, 64, 128), "initial_state"),
+    ],
+)
+def test_qla_cuda_shapes(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error", [("initial_state", None, "requires tensor inputs"), ("cu_seqlens", None, "requires tensor inputs")]
+)
+def test_qla_cuda_required_inputs(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("q", torch.float32, "BF16"),
+        ("k", torch.float16, "BF16"),
+        ("v", torch.float16, "BF16"),
+        ("g", torch.float16, "g and beta"),
+        ("beta", torch.bfloat16, "g and beta"),
+        ("initial_state", torch.bfloat16, "initial_state"),
+    ],
+)
+def test_qla_cuda_dtypes(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("cu_seqlens", torch.int64, "int32 packed partition"),
+        ("cu_seqlens", [0], "nonempty int32 packed partition"),
+        ("cu_seqlens", (1, 2), "int32 packed partition"),
+        ("cu_seqlens", [-1, 2048], "Packed offsets"),
+        ("cu_seqlens", [1, 2048], "Packed offsets"),
+        ("cu_seqlens", [0, 2049], "Packed offsets"),
+        ("cu_seqlens", [2048, 0], "Packed offsets"),
+        ("cu_seqlens", [0, 0], "Packed offsets"),
+    ],
+)
+def test_qla_cuda_offsets(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [("k", "noncontiguous", "contiguous"), ("g", "misaligned", "16-byte aligned"), ("g", "meta", "same device")],
+)
+def test_qla_cuda_layout(field, value, error):
+    check_input_contract(field, value, error)
+
+
+@pytest.mark.parametrize("field,value,error", [("scale", float("nan"), "finite number")])
+def test_qla_cuda_scale(field, value, error):
+    check_input_contract(field, value, error)
 
 
 def test_qla_cuda_grad_disabled(monkeypatch):

@@ -89,6 +89,11 @@ def device_offsets(t, n, device):
 
 
 def run(q, k, v, g, beta, scale, initial_state=None, cu_seqlens=None):
+    """Run inference with explicit scale, FP32 K-first state and packed offsets.
+
+    Initial state and offsets are required tensors. Always returns BF16 output
+    and FP32 final state; gradient-enabled differentiable inputs are rejected.
+    """
     tensors = (q, k, v, g, beta, initial_state, cu_seqlens)
     if torch.is_grad_enabled() and any(isinstance(x, torch.Tensor) and x.requires_grad for x in (*tensors, scale)):
         raise RuntimeError("The CUDA runner is inference-only; disable grad mode for inputs requiring gradients")
