@@ -136,6 +136,8 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
         tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_vv)
         tl.store(p_dw_gate, b_dw_gate.to(p_dw_gate.dtype.element_ty), mask=m_vv)
 
+    tl.debug_barrier()
+
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
