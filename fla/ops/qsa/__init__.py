@@ -6,4 +6,9 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 # Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 
-"""Packed query sparse attention with explicit optional backends."""
+"""Explicit public query sparse attention forward runners."""
+
+from fla.ops.qsa.backends.qsa_cute.api import qsa_forward as qsa_cute_forward
+from fla.ops.qsa.backends.qsa_cute.api import qsa_indexed_forward as qsa_cute_indexed_forward
+
+__all__ = ["qsa_cute_forward", "qsa_cute_indexed_forward"]

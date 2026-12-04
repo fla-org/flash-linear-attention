@@ -21,7 +21,7 @@ natural-log LSE `[Hq,T]`. Selection includes causal and sequence bounds.
 - Bitmap: `(Hq,Hkv)` is `(12,1)` or `(24,2)`; block size is four.
 - Indexed: `(Hq,Hkv)=(12,1)`; width is a positive multiple of four, at most 2052.
 - Forward only. Gradient-enabled calls with trainable inputs raise an error.
-- Finite score scale, default `1/16`; no model or existing backend dispatch changes.
+- Finite score scale with `abs(scale) <= log(2)`, default `1/16`; no model or existing backend dispatch changes.
 
 The bitmap is uint8 `[T,B]`. `lo`, `hi`, `blk_base` and `tok_base` are int32
 `[T]`; `block_first` and `block_last` are int32 `[B]`. All metadata must be
@@ -42,9 +42,9 @@ or repeated indices are outside the qualified contract.
 ## Installation and use
 
 Install a CUDA PyTorch build and `pip install -e '.[cuda,qsa-cute,test]'`.
-Use `from fla.ops.qsa.backends.qsa_cute import qsa_forward, qsa_indexed_forward`.
-`qsa_forward(q,k,v,sel_blocks,lo,hi,blk_base,tok_base,block_first,block_last)`
-and `qsa_indexed_forward(q,k,v,indices)` accept an optional `scale`.
+Use `from fla.ops.qsa import qsa_cute_forward, qsa_cute_indexed_forward`.
+`qsa_cute_forward(q,k,v,sel_blocks,lo,hi,blk_base,tok_base,block_first,block_last)`
+and `qsa_cute_indexed_forward(q,k,v,indices)` accept an optional `scale`.
 Warm up each shape before CUDA graph capture.
 
 Uses only public CuTe DSL 4.8.0 APIs. Kernel compilation is lazy.
@@ -68,3 +68,14 @@ The fixture-generation helpers derive from FlashInfer's
 `tests/attention/test_qsa.py` at `c15d50bcb39317db9d71ad658131693b67b24183`
 and retain Apache-2.0 attribution; see `tests/ops/qsa_fixtures.LICENSE`.
 The backend source is MIT licensed; retained notices ship with the package.
+
+The scale bound keeps the FP32 log2-domain multiplier at most one in magnitude,
+so applying it cannot overflow a finite FP32 dot product. Larger scales are
+rejected before compilation or conversion to the C++ launch ABI. As with the
+FP32 reference, the unscaled dot products must be finite; BF16 storage alone
+does not guarantee representable FP32 dot products for arbitrary input values.
+
+The speedup claim covers only the 26 recorded fixtures, whose bitmap generator
+selects blocks at approximately 50% density. Indexed performance is measured at
+T=17 and T=194. Indexed T>194 and other selection densities have no reported
+speedup; additional long-indexed and rescale cases are correctness tests only.

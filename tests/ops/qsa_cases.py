@@ -66,7 +66,7 @@ def allowed(data):
     )
 
 
-CASES = [
+BENCHMARK_CASES = [
     (False, lengths, heads, scale)
     for lengths in ((3, 5, 9), (65, 129), (255, 257), (255, 258))
     for scale in (1 / 16, 0.0, -0.1)

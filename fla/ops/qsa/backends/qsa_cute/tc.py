@@ -666,7 +666,7 @@ def tc_kernel(
                     m = mx
                 if c >= 1:
                     # Rare: rescale this thread's O columns that hold earlier chunks.
-                    if cute.arch.vote_ballot_sync(need and corr != Float32(0)) != 0:
+                    if cute.arch.vote_ballot_sync(need) != 0:
                         mbar_wait(bar_s + PD * 8, (c - 1) & 1)
                         cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;")
                         for piece in cutlass.range_constexpr(OCT // 32):
