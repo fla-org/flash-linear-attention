@@ -105,6 +105,53 @@ def test_fused_recurrent(
     assert_close('ht_out', ref_ht, ht_out, 0.005)
 
 
+@pytest.mark.skipif(device != 'npu', reason='Ascend asymmetric value-tile regression')
+@pytest.mark.parametrize(('dtype', 'state_v_first', 'K', 'V'), [
+    (torch.float32, False, 32, 48),
+    (torch.float16, True, 32, 48),
+    (torch.float32, True, 48, 35),
+    (torch.float16, False, 48, 35),
+])
+def test_chunk_asymmetric_tail(dtype, state_v_first, K, V):
+    """Check all gradients with a one-token tail and different key/value widths."""
+    torch.manual_seed(42)
+    B, T, H = 2, 65, 2
+    logits = torch.randn(B, T, H, K)
+    z = logits.logcumsumexp(1)
+    normalized = (logits - z).exp()
+    gates = torch.cat((z[:, :1], z[:, :-1]), dim=1) - z
+    if K == 48:
+        normalized = torch.randn_like(logits)
+        gates = F.logsigmoid(torch.randn_like(logits))
+    q = torch.randn(B, T, H, K).softmax(-1).to(device=device, dtype=dtype).requires_grad_()
+    k = normalized.to(device=device, dtype=dtype).requires_grad_()
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype).requires_grad_()
+    g = gates.to(device=device).requires_grad_()
+    h0 = torch.randn(B, H, K, V, device=device, requires_grad=True)
+    inputs = (q, k, v, g, h0)
+    cpu_inputs = tuple(value.detach().float().cpu().requires_grad_() for value in inputs)
+    ref, ref_ht = naive_recurrent_gla(
+        *cpu_inputs[:3], gk=cpu_inputs[3], initial_state=cpu_inputs[4], output_final_state=True,
+    )
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+    ref_grads = torch.autograd.grad((ref * do.float().cpu()).sum() + (ref_ht * dht.cpu()).sum(), cpu_inputs)
+    initial = h0.transpose(-1, -2).contiguous() if state_v_first else h0
+    saved = tuple(value.detach().clone() for value in (*inputs, initial))
+    tri, tri_ht = chunk_gla(
+        q, k, v, g, initial_state=initial, output_final_state=True, state_v_first=state_v_first,
+    )
+    tri_ht = tri_ht.transpose(-1, -2) if state_v_first else tri_ht
+    tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), inputs)
+    assert_close('o', ref, tri.float().cpu(), 0.005)
+    assert_close('ht', ref_ht, tri_ht.cpu(), 0.005)
+    for name, expected, actual in zip(('dq', 'dk', 'dv', 'dg', 'dh0'), ref_grads, tri_grads):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual.float().cpu(), 0.005)
+    for expected, actual in zip(saved, (*inputs, initial)):
+        torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
@@ -267,6 +314,7 @@ def test_fused_recurrent_varlen(
             (1, 128, 4, 256, 1, torch.float16),
             (1, 64, 2, 320, 1, torch.float16),
             (1, 128, 4, 512, 1, torch.bfloat16),
+            (1, 64, 2, 32, 1, torch.float32),
         ]
     ],
 )
