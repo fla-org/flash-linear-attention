@@ -81,10 +81,16 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
         self.allow_neg_eigval = allow_neg_eigval
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
-        self.attnres_block_size = attnres_block_size
+
+        # Older checkpoint readers infer the residual type from the saved block size.
         if residual_type is None:
             residual_type = 'standard' if attnres_block_size is None else 'attnres'
+        if residual_type == 'attnres' and attnres_block_size is None:
+            attnres_block_size = 1
+        elif residual_type == 'standard':
+            attnres_block_size = None
         self.residual_type = residual_type
+        self.attnres_block_size = attnres_block_size
 
         if safe_gate and lower_bound is None:
             raise ValueError("`lower_bound` must be specified when `safe_gate=True` (recommended: -5).")

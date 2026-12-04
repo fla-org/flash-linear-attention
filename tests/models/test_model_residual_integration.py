@@ -139,23 +139,24 @@ def test_loads_residual_config_overrides(config_class, saved_config, overrides, 
         tmp_path, local_files_only=True, return_unused_kwargs=True, model_option=True, **overrides,
     )
     assert unused_kwargs == {'model_option': True}
-    assert config.attnres_block_size == overrides['attnres_block_size']
+    assert config.attnres_block_size == block_size
     residual = BaseResidual.from_config(config, sublayer_idx=2, num_sublayers=2)
     assert isinstance(residual, residual_class)
     assert getattr(residual, 'block_size', None) == block_size
 
 
-@pytest.mark.parametrize(('model_class', 'block_size', 'fuse_norm', 'save_original_format'), [
-    pytest.param(GLAModel, None, True, True, id='standard-fused'),
-    pytest.param(GLAForCausalLM, None, False, False, id='standard-unfused-lm'),
-    pytest.param(GLAForCausalLM, 1, True, True, id='full-attnres-lm'),
-    pytest.param(GLAModel, 4, False, False, id='block-attnres'),
-    pytest.param(GLAModel, None, False, None, id='standard-default'),
-    pytest.param(GLAForCausalLM, 4, False, None, id='block-attnres-default-lm'),
-    pytest.param(KDAModel, None, True, True, id='kda-standard'),
-    pytest.param(KDAForCausalLM, 4, False, None, id='kda-block-attnres'),
+@pytest.mark.parametrize(('model_class', 'residual_config', 'fuse_norm', 'save_original_format', 'expected_block_size'), [
+    pytest.param(GLAModel, {'residual_type': 'standard', 'attnres_block_size': 4}, True, True, None, id='standard-fused'),
+    pytest.param(GLAForCausalLM, {}, False, False, None, id='standard-unfused-lm'),
+    pytest.param(GLAForCausalLM, {'residual_type': 'attnres'}, True, True, 1, id='full-attnres-lm'),
+    pytest.param(GLAModel, {'attnres_block_size': 4}, False, False, 4, id='block-attnres'),
+    pytest.param(GLAModel, {}, False, None, None, id='standard-default'),
+    pytest.param(GLAForCausalLM, {'attnres_block_size': 4}, False, None, 4, id='block-attnres-default-lm'),
+    pytest.param(KDAModel, {'residual_type': 'standard', 'attnres_block_size': 4}, True, True, None, id='kda-standard'),
+    pytest.param(KDAForCausalLM, {'residual_type': 'attnres'}, True, True, 1, id='kda-full-attnres-lm'),
+    pytest.param(KDAForCausalLM, {'attnres_block_size': 4}, False, None, 4, id='kda-block-attnres'),
 ])
-def test_residual_legacy_checkpoint(model_class, block_size, fuse_norm, save_original_format, tmp_path):
+def test_residual_legacy_checkpoint(model_class, residual_config, fuse_norm, save_original_format, expected_block_size, tmp_path):
     """Load legacy weights through both PyTorch and Transformers, then preserve the requested save format."""
     torch.manual_seed(42)
     config = model_class.config_class(
@@ -165,7 +166,7 @@ def test_residual_legacy_checkpoint(model_class, block_size, fuse_norm, save_ori
         intermediate_size=128,
         vocab_size=64,
         fuse_norm=fuse_norm,
-        attnres_block_size=block_size,
+        **residual_config,
     )
     model = model_class(config)
     fresh_path = tmp_path / 'fresh'
@@ -186,7 +187,7 @@ def test_residual_legacy_checkpoint(model_class, block_size, fuse_norm, save_ori
     config.save_pretrained(tmp_path)
     save_file(saved, tmp_path / 'model.safetensors', metadata={'format': 'pt'})
     restored, info = model_class.from_pretrained(tmp_path, output_loading_info=True)
-    assert restored.config.attnres_block_size == block_size
+    assert restored.config.attnres_block_size == expected_block_size
     assert not info['missing_keys'] and not info['unexpected_keys'] and not info['mismatched_keys']
     for name, value in restored.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
@@ -199,6 +200,8 @@ def test_residual_legacy_checkpoint(model_class, block_size, fuse_norm, save_ori
         restored.save_pretrained(resaved_path, save_original_format=save_original_format)
     resaved_state = load_file(resaved_path / 'model.safetensors')
     assert resaved_state.keys() == (saved.keys() if save_original_format else state.keys())
+    resaved_config = json.loads((resaved_path / 'config.json').read_text())
+    assert resaved_config.get('attnres_block_size') == expected_block_size
     reloaded, info = model_class.from_pretrained(resaved_path, output_loading_info=True)
     assert not info['missing_keys'] and not info['unexpected_keys'] and not info['mismatched_keys']
     reloaded.load_state_dict(reloaded.state_dict(), strict=True)

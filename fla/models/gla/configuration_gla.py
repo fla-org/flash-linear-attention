@@ -90,10 +90,16 @@ class GLAConfig(AttentionConfigBase, PreTrainedConfig):
         self.fuse_linear_cross_entropy = fuse_linear_cross_entropy
         self.use_l2warp = use_l2warp
         self.vocab_size = vocab_size
-        self.attnres_block_size = attnres_block_size
+
+        # Older checkpoint readers infer the residual type from the saved block size.
         if residual_type is None:
             residual_type = 'standard' if attnres_block_size is None else 'attnres'
+        if residual_type == 'attnres' and attnres_block_size is None:
+            attnres_block_size = 1
+        elif residual_type == 'standard':
+            attnres_block_size = None
         self.residual_type = residual_type
+        self.attnres_block_size = attnres_block_size
 
         validate_loss_config(fuse_cross_entropy=fuse_cross_entropy, fuse_linear_cross_entropy=fuse_linear_cross_entropy)
 
