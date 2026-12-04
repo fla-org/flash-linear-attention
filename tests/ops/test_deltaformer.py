@@ -119,6 +119,9 @@ def naive_deltaformer_u(q, k, v, beta):
             # T not a multiple of C, so the last chunk is shorter than C
             (2, 200, 2, 64, 64, torch.float16),
             (2, 200, 2, 64, 48, torch.float16),
+            # T < BLOCK_C and a one-token tail, where the last bwd_qk tile runs past T
+            (2, 17, 2, 64, 64, torch.float16),
+            (2, 65, 2, 64, 64, torch.float16),
         ]
     ],
 )
