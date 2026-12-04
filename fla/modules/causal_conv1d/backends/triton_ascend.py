@@ -24,7 +24,7 @@ from fla.modules.causal_conv1d.ops import (
     compute_dh0_triton,
 )
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import get_multiprocessor_count, hardware, input_guard
+from fla.utils import get_multiprocessor_count, input_guard, is_ascend_950
 
 # triton-ascend exposes extract_slice/insert_slice via cann.extension on some versions.
 try:
@@ -48,7 +48,7 @@ _ASCEND_950_TILE_CONFIG = _Conv1dTileConfig(fp32_fwd_bd=128, dx_tile_budget=8192
 
 
 def _get_conv1d_tile_config() -> _Conv1dTileConfig:
-    return _ASCEND_950_TILE_CONFIG if hardware.IS_ASCEND_950 else _DEFAULT_TILE_CONFIG
+    return _ASCEND_950_TILE_CONFIG if is_ascend_950 else _DEFAULT_TILE_CONFIG
 
 
 def _select_coregrid_bd(D: int, preferred: int) -> int | None:
