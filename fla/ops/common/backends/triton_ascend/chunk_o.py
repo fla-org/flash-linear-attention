@@ -2051,13 +2051,18 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
+    dv_compile_kwargs = {}
+    if torch.npu.get_device_name(q.device.index).startswith('Ascend950'):
+        # automatic sub-block binding leaves scalar-gate matrix columns unwritten on 950.
+        dv_compile_kwargs['enable_auto_bind_sub_block'] = False
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
             grid=grid,
             offset_keys=('PID_OFFSET', 'BH_OFFSET'),
             kernel_kwargs=dv_kwargs,
+            compile_kwargs=dv_compile_kwargs,
         )
     else:
-        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs)
+        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs, **dv_compile_kwargs)
     return dv
