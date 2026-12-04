@@ -113,7 +113,8 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
     p_A = A + o_A[:, None] + o_t[None, :] * (H * BT)
     b_A = tl.load(p_A, mask=m_AT, other=0.0)
 
-    b_dA = tl.zeros([BT, BT], dtype=tl.float32)
+    b_dA_v = tl.zeros([BT, BT], dtype=tl.float32)
+    b_dA_k = tl.zeros([BT, BT], dtype=tl.float32)
 
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
@@ -127,7 +128,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
         b_v = tl.load(p_v, mask=m_vv, other=0.0)
         b_dv = tl.load(p_dv, mask=m_vv, other=0.0)
         b_wg = tl.load(p_wg, mask=m_vv, other=0.0)
-        b_dA = tl.dot(b_dv, tl.trans(b_v * b_wg), b_dA)
+        b_dA_v = tl.dot(b_dv, tl.trans(b_v * b_wg), b_dA_v)
 
         b_dvb = tl.dot(b_A, b_dv)
         b_dv2 = b_dvb * b_wg
@@ -192,7 +193,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
 
         b_dw_flow = -b_dw_flow.to(b_A.dtype)
         # dA gets (b * exp(gk) * k) on the key side - the GDN-2 channel-wise twist.
-        b_dA = tl.dot(b_dw_flow, tl.trans((b_kg * b_b).to(b_A.dtype)), b_dA)
+        b_dA_k = tl.dot(b_dw_flow, tl.trans((b_kg * b_b).to(b_A.dtype)), b_dA_k)
 
         b_dkgb = tl.dot(b_A, b_dw_flow)
         p_db = db + o_t[:, None] * (H * K) + o_k[None, :]
@@ -213,6 +214,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_kk)
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_kk)
 
+    b_dA = b_dA_v + b_dA_k
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     b_dA = tl.where(m_A, b_dA, 0)
     b_dA = tl.dot(b_dA.to(b_A.dtype), b_A)
