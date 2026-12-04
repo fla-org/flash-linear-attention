@@ -14,8 +14,8 @@ import torch
 
 
 def validate(q, k, v, scale, indexed):
-    if not math.isfinite(scale):
-        raise ValueError("scale must be finite")
+    if not math.isfinite(scale) or abs(scale) > math.log(2):
+        raise ValueError("scale must be finite with abs(scale) <= log(2)")
     if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
         raise NotImplementedError("This QSA backend requires BF16 inputs")
     if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:

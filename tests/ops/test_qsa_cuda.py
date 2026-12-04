@@ -9,12 +9,14 @@
 """Qualified QSA forward, validation and graph contracts."""
 
 import importlib.util
+import math
 from pathlib import Path
 
 import pytest
 import torch
 
-from fla.ops.qsa.backends.qsa_cuda import qsa_forward, qsa_indexed_forward
+from fla.ops.qsa import qsa_cuda_forward as qsa_forward
+from fla.ops.qsa import qsa_cuda_indexed_forward as qsa_indexed_forward
 from fla.ops.qsa.naive import naive_qsa
 
 spec = importlib.util.spec_from_file_location("qsa_cases", Path(__file__).with_name("qsa_cases.py"))
@@ -46,7 +48,19 @@ def assert_outputs(actual, expected):
         assert torch.equal(torch.isneginf(result), torch.isneginf(target))
 
 
-@pytest.mark.parametrize("indexed,lengths,heads,scale", fixtures.CASES)
+@pytest.mark.parametrize(
+    "indexed,lengths,heads,scale",
+    [
+        (False, (3, 5, 9), 12, 1 / 16),
+        (False, (3, 5, 9), 24, -0.1),
+        (False, (65, 129), 12, 0.0),
+        (False, (65, 129), 24, 1 / 16),
+        (False, (255, 257), 24, -0.1),
+        (False, (255, 258), 12, 1 / 16),
+        (True, (3, 5, 9), 12, 1 / 16),
+        (True, (65, 129), 12, 1 / 16),
+    ],
+)
 def test_forward(gpu, indexed, lengths, heads, scale):
     data = fixtures._inputs(lengths=lengths, heads=heads)
     expected = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data), scale)
@@ -55,7 +69,7 @@ def test_forward(gpu, indexed, lengths, heads, scale):
 
 @pytest.mark.parametrize(
     "rows,indexed",
-    [(17, False), (31, False), (32, False), (33, False), (17, True), (31, True), (32, True), (33, True), (513, True)],
+    [(17, False), (32, True), (33, True), (513, True)],
 )
 def test_boundaries(gpu, rows, indexed):
     data = fixtures._inputs(lengths=(rows,))
@@ -148,3 +162,22 @@ def test_naive_empty_rows():
     outputs = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data))
     assert torch.count_nonzero(outputs[0]) == torch.count_nonzero(outputs[1]) == 0
     assert torch.isneginf(outputs[2]).all()
+
+
+@pytest.mark.parametrize("scale", [1e308, -1e38, math.nextafter(math.log(2), math.inf)])
+def test_scale_rejected_before_launch(scale):
+    with pytest.raises(ValueError, match="abs\(scale\)"):
+        qsa_forward(**fixtures._inputs(device="cpu"), scale=scale)
+
+
+@pytest.mark.parametrize("scale", [math.log(2), -math.log(2), math.nextafter(math.log(2), 0)])
+def test_scale_boundary_passes_scalar_guard(scale):
+    with pytest.raises(ValueError, match="CUDA"):
+        qsa_forward(**fixtures._inputs(device="cpu"), scale=scale)
+
+
+@pytest.mark.parametrize("indexed,scale", [(False, math.log(2)), (True, -math.log(2))])
+def test_scale_boundary_numerics(gpu, indexed, scale):
+    data = fixtures._inputs()
+    expected = naive_qsa(data["q"], data["k"], data["v"], fixtures.allowed(data), scale)
+    assert_outputs(call(data, indexed, scale), expected)

@@ -22,7 +22,8 @@ from pathlib import Path
 
 import torch
 
-from fla.ops.qsa.backends.qsa_cuda import qsa_forward, qsa_indexed_forward
+from fla.ops.qsa import qsa_cuda_forward as qsa_forward
+from fla.ops.qsa import qsa_cuda_indexed_forward as qsa_indexed_forward
 from fla.ops.qsa.naive import naive_qsa
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +76,7 @@ def main():
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    for index, (indexed, lengths, heads, scale) in enumerate(fixtures.CASES):
+    for index, (indexed, lengths, heads, scale) in enumerate(fixtures.BENCHMARK_CASES):
         data = fixtures._inputs(lengths=lengths, heads=heads)
         if indexed:
             indices = fixtures._indices(data)
