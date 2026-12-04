@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 import warnings
+from collections.abc import Iterable
 from copy import copy
 from functools import partial
 from inspect import signature
@@ -121,17 +122,26 @@ class FLAPreTrainedModel(PreTrainedModel):
                         checkpoint_func=module._gradient_checkpointing_func,
                     )
 
+    def _get_residual_key_renames(self, keys: Iterable[str], prefix: str = '') -> dict[str, str]:
+        """Resolve legacy residual keys to their current names under the given prefix."""
+        renames = {}
+        if not self._residual_key_mapping:
+            return renames
+
+        for key in keys:
+            if not key.startswith(prefix):
+                continue
+            converted = key[len(prefix):]
+            for source, target in self._residual_key_mapping.items():
+                converted = re.sub(source, target, converted)
+            converted = prefix + converted
+            if converted != key:
+                renames[key] = converted
+        return renames
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        if self._residual_key_mapping:
-            for name in list(state_dict):
-                if not name.startswith(prefix):
-                    continue
-                converted = name[len(prefix):]
-                for source, target in self._residual_key_mapping.items():
-                    converted = re.sub(source, target, converted)
-                converted = prefix + converted
-                if converted != name:
-                    state_dict.setdefault(converted, state_dict.pop(name))
+        for legacy_key, key in self._get_residual_key_renames(state_dict, prefix=prefix).items():
+            state_dict.setdefault(key, state_dict.pop(legacy_key))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def save_pretrained(self, *args, **kwargs):
