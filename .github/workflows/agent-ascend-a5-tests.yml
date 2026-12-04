@@ -53,7 +53,7 @@ permissions:
 jobs:
   test:
     name: Agent A5 / ${{ inputs.suite }} / ${{ inputs.dispatch }}
-    runs-on: linux-aarch64-a5-8
+    runs-on: linux-amd64-a5-8
     timeout-minutes: 180
     container:
       image: ascendai/cann:9.1.0-950-ubuntu22.04-py3.12
