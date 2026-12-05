@@ -29,6 +29,7 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'iee
         for num_stages in [2, 3, 4]
     ],
     key=['BK', 'NC', 'BT'],
+    restore_value=['db'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -66,7 +67,6 @@ def chunk_gdn2_bwd_kernel_intra(
     i_b, i_h = i_bh // H, i_bh % H
     i_k, i_i = i_kc // NC, i_kc % NC
 
-    all = B.to(tl.int64) * T
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -94,7 +94,7 @@ def chunk_gdn2_bwd_kernel_intra(
     dk2 += (bos * H + i_h) * K
     dg += (bos * H + i_h) * K
     dg2 += (bos * H + i_h) * K
-    db += (i_k * all + bos) * H * BK + i_h * BK
+    db += (bos * H + i_h) * K
 
     o_i = tl.arange(0, BC)
     o_c = i_ti + o_i
@@ -187,16 +187,15 @@ def chunk_gdn2_bwd_kernel_intra(
     b_db_tile = b_dk2 * b_k
     b_dk2 = b_dk2 * b_b
 
-    o_db = tl.arange(0, BK)
-    m_db = m_c[:, None] & (o_db[None, :] < BK)
     p_dq = dq + o_c[:, None] * (H * K) + o_k[None, :]
     p_dq2 = dq2 + o_c[:, None] * (H * K) + o_k[None, :]
-    p_db = db + o_c[:, None] * (H * BK) + o_db[None, :]
+    p_db = db + o_c[:, None] * (H * K) + o_k[None, :]
 
     b_dg2 = b_q * b_dq2
     b_dq2 = b_dq2 + tl.load(p_dq, mask=m_kc, other=0.0)
     tl.store(p_dq2, b_dq2.to(p_dq2.dtype.element_ty), mask=m_kc)
-    tl.store(p_db, b_db_tile.to(p_db.dtype.element_ty), mask=m_db)
+    b_db = tl.load(p_db, mask=m_kc, other=0.0).to(tl.float32)
+    tl.store(p_db, b_db + b_db_tile, mask=m_kc)
 
     tl.debug_barrier()
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
@@ -331,7 +330,6 @@ def chunk_gdn2_bwd_intra(
 
     dq2 = torch.empty_like(q)
     dk2 = torch.empty_like(k)
-    db2 = q.new_empty(NK, B, T, H, BK, dtype=torch.float32)
     dg2 = torch.empty_like(dg, dtype=torch.float32)
 
     grid = (NK * NC * NT, B * H)
@@ -348,7 +346,7 @@ def chunk_gdn2_bwd_intra(
         dk2=dk2,
         dg=dg,
         dg2=dg2,
-        db=db2,
+        db=db,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         B=B,
@@ -362,10 +360,10 @@ def chunk_gdn2_bwd_intra(
         SAFE_GATE=safe_gate,
         GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
         USE_GATHER=IS_GATHER_SUPPORTED,
+        # Preserve the FP32 product rounding previously provided by the db2 store.
+        enable_fp_fusion=False,
     )
     dq = dq2
     dk = dk2
-    db2_combined = db2.permute(1, 2, 3, 0, 4).contiguous().reshape(B, T, H, NK * BK)[..., :K]
-    db = db.add_(db2_combined)
     dg = dg2
     return dq, dk, db, dg

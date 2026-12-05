@@ -23,7 +23,7 @@ from fla.ops.gdn2 import (
 )
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_AMD, IS_NPU, IS_NVIDIA, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -983,6 +983,47 @@ def test_chunk_varlen(
     if use_gate_in_kernel:
         assert_close('dA', ref_dA, tri_dA, 0.02)
         assert_close('dbias', ref_dbias, tri_dbias, 0.02)
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_NPU), reason="CUDA/ROCm or Ascend NPU required")
+@pytest.mark.parametrize(
+    ('B', 'T', 'K', 'dtype', 'cu_seqlens'),
+    [
+        pytest.param(2, 65, 35, torch.float32, None, id='dense-fp32-channel-tail'),
+        pytest.param(1, 130, 48, torch.float16, [0, 17, 17, 65, 130], id='packed-fp16-empty-sequence'),
+        pytest.param(1, 33, 64, torch.bfloat16, None, id='dense-bf16-token-tail'),
+    ],
+)
+def test_chunk_bwd_intra_db_accumulation(B, T, K, dtype, cu_seqlens):
+    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
+
+    torch.manual_seed(42)
+    H, BT = 2, 64
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    dAkk = torch.zeros(B, T, H, BT, dtype=torch.float32, device=device)
+    lengths = [T] if cu_seqlens is None else [e - s for s, e in zip(cu_seqlens, cu_seqlens[1:])]
+    diagonal = torch.cat([torch.arange(length, device=device) % BT for length in lengths])
+    dAkk.scatter_(-1, diagonal.view(1, T, 1, 1).expand(B, T, H, 1), 1.)
+    contribution = k.float().square()
+    db = -contribution.clone()
+    inputs = dict(
+        q=torch.zeros_like(k),
+        k=k,
+        g=torch.zeros_like(k, dtype=torch.float32),
+        b=torch.ones_like(k),
+        dAqk=torch.zeros_like(dAkk),
+        dAkk=dAkk,
+        dq=torch.zeros_like(k),
+        dk=torch.zeros_like(k),
+        db=db,
+        dg=torch.zeros_like(k, dtype=torch.float32),
+        cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None,
+    )
+    # diagonal dAkk makes the db contribution exactly k squared, including on a cold autotune call.
+    for expected in (torch.zeros_like(db), contribution):
+        _, _, actual, _ = chunk_gdn2_bwd_intra(**inputs)
+        assert actual is db
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
