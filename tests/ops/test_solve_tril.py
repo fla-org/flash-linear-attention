@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.utils.solve_tril import solve_tril
-from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
 
 
 @pytest.mark.parametrize(
@@ -154,8 +154,11 @@ def test_solve_tril_ill_conditioned(
         A = torch.zeros((B, H, NT, chunk_size, chunk_size), dtype=torch.float32, device=device)
         A[..., idx[1:], idx[:-1]] = 1.15
 
-    eye = torch.eye(chunk_size, dtype=torch.float64, device=device)
-    ref = torch.inverse(A.double() + eye).float().reshape(B, H, -1, chunk_size)[:, :, :T, :]
+    # aclnnEye rejects FP64 output on Ascend.
+    A_ref = A.cpu() if IS_NPU else A
+    eye = torch.eye(chunk_size, dtype=torch.float64, device=A_ref.device)
+    ref = torch.inverse(A_ref.double() + eye).float().reshape(B, H, -1, chunk_size)
+    ref = ref[:, :, :T, :].to(A.device)
     tri = solve_tril(
         A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2),
         dot_precision=dot_precision,
