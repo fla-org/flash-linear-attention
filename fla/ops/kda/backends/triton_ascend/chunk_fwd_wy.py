@@ -10,12 +10,12 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
+    _pad_recurrence_features,
     _zero_padded_view,
     chunk_token_rows,
     mload,
@@ -177,6 +177,8 @@ def chunk_kda_fwd_kernel_wy_npu(
     HV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
+    K_OUT: tl.constexpr,
+    V_OUT: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
@@ -223,10 +225,10 @@ def chunk_kda_fwd_kernel_wy_npu(
 
             k_ptr = k + (bos * H + i_h) * K
             v_ptr = v + (bos * HV + i_hv) * V
-            u_ptr = u + (bos * HV + i_hv) * V
-            w_ptr = w + (bos * HV + i_hv) * K
+            u_ptr = u + (bos * HV + i_hv) * V_OUT
+            w_ptr = w + (bos * HV + i_hv) * K_OUT
             A_ptr = A + (bos * HV + i_hv) * BT
-            kg_ptr = kg + (bos * HV + i_hv) * K
+            kg_ptr = kg + (bos * HV + i_hv) * K_OUT
             if BETA_T_CONTIG:
                 beta_ptr = beta + beta_bh
             else:
@@ -237,7 +239,7 @@ def chunk_kda_fwd_kernel_wy_npu(
                 gk_ptr = gk + (bos * HV + i_hv) * K
             if STORE_QG:
                 q_ptr = q + (bos * H + i_h) * K
-                qg_ptr = qg + (bos * HV + i_hv) * K
+                qg_ptr = qg + (bos * HV + i_hv) * K_OUT
 
             row_base, rows, m_t = chunk_token_rows(i_t, T, BT)
             p_b = _beta_row_ptr(beta_ptr, row_base, rows, BETA_T_CONTIG, HV, not MASK_DMA)
@@ -254,18 +256,21 @@ def chunk_kda_fwd_kernel_wy_npu(
                 m_v = (o_v >= 0) & (o_v < V)
                 m_p_v = m_t[:, None] & m_v[None, :]
                 p_v = add_token_rows(v_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
-                p_u = add_token_rows(u_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
+                p_u = add_token_rows(u_ptr, row_base, rows[:, None], HV * V_OUT, not MASK_DMA) + o_v[None, :]
                 b_v = mload(p_v, m_p_v, MASK_DMA)
                 b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
                 # Ascend tl.dot may clobber the left operand; reload A each V tile.
                 b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_u = tl.dot(b_A, b_vb, allow_tf32=False)
-                mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
+                if V_OUT != V:
+                    b_u = tl.where(m_v[None, :], b_u, 0)
+                mstore(p_u, b_u.to(p_u.dtype.element_ty), m_t[:, None] & (o_v[None, :] < V_OUT), MASK_DMA)
 
             for i_k in range(tl.cdiv(K, BK)):
                 o_k_2 = i_k * BK + tl.arange(0, BK)
                 m_k_2 = (o_k_2 >= 0) & (o_k_2 < K)
                 m_p_k = m_t[:, None] & m_k_2[None, :]
+                m_out = m_t[:, None] & (o_k_2[None, :] < K_OUT)
                 p_k = add_token_rows(k_ptr, row_base, rows[:, None], H * K, not MASK_DMA) + o_k_2[None, :]
                 b_k = mload(p_k, m_p_k, MASK_DMA)
                 b_kb = b_k * b_b[:, None]
@@ -277,9 +282,9 @@ def chunk_kda_fwd_kernel_wy_npu(
 
                 if STORE_QG:
                     p_q = add_token_rows(q_ptr, row_base, rows[:, None], H * K, not MASK_DMA) + o_k_2[None, :]
-                    p_qg = add_token_rows(qg_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
+                    p_qg = add_token_rows(qg_ptr, row_base, rows[:, None], HV * K_OUT, not MASK_DMA) + o_k_2[None, :]
                     b_q = mload(p_q, m_p_k, MASK_DMA)
-                    mstore(p_qg, (b_q * b_gk_exp).to(p_qg.dtype.element_ty), m_p_k, MASK_DMA)
+                    mstore(p_qg, (b_q * b_gk_exp).to(p_qg.dtype.element_ty), m_out, MASK_DMA)
 
                 if STORE_KG:
                     o_k = i_k * BK + tl.arange(0, BK)
@@ -289,14 +294,16 @@ def chunk_kda_fwd_kernel_wy_npu(
                     else:
                         b_gn = mload(gk_ptr + tl.cast(last_idx, tl.int64) * HV * K + o_k, m_k, MASK_DMA).to(tl.float32)
                     b_kg = b_k * exp2(b_gn[None, :] - b_gk)
-                    p_kg = add_token_rows(kg_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
-                    mstore(p_kg, b_kg.to(p_kg.dtype.element_ty), m_p_k, MASK_DMA)
+                    p_kg = add_token_rows(kg_ptr, row_base, rows[:, None], HV * K_OUT, not MASK_DMA) + o_k_2[None, :]
+                    mstore(p_kg, b_kg.to(p_kg.dtype.element_ty), m_out, MASK_DMA)
 
                 # Ascend tl.dot may clobber the left operand; reload A each K tile.
                 b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
-                p_w = add_token_rows(w_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
-                mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
+                if K_OUT != K:
+                    b_w = tl.where(m_k_2[None, :], b_w, 0)
+                p_w = add_token_rows(w_ptr, row_base, rows[:, None], HV * K_OUT, not MASK_DMA) + o_k_2[None, :]
+                mstore(p_w, b_w.to(p_w.dtype.element_ty), m_out, MASK_DMA)
 
 
 @register(chunk_kda_fwd_wy, backend=TritonAscendBackend)
@@ -319,12 +326,11 @@ def chunk_kda_fwd_wy_npu(
     if cu_seqlens is None and not use_graph and T % BT == 0:
         k_pad, v_pad = triton.next_power_of_2(K), triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            def pad_k(x):
-                return F.pad(x, (0, k_pad - K)) if k_pad != K else x
-
+            k, v, gk, q = _pad_recurrence_features(
+                (k, None, k_pad), (v, None, v_pad), (gk, None, k_pad), (q, None, k_pad),
+            )
             w, u, qg, kg = chunk_kda_fwd_wy_npu(
-                k=pad_k(k), v=F.pad(v, (0, v_pad - V)) if v_pad != V else v,
-                beta=beta, A=A, gk=pad_k(gk), q=pad_k(q) if q is not None else None,
+                k=k, v=v, beta=beta, A=A, gk=gk, q=q,
                 chunk_indices=chunk_indices,
             )
             return (_zero_padded_view(w, K), _zero_padded_view(u, V),
@@ -343,10 +349,21 @@ def chunk_kda_fwd_wy_npu(
     beta, beta_t_contig = prepare_time_contiguous_input(beta, HV)
     gk, gk_t_contig = prepare_time_contiguous_input(gk, HV)
 
-    w = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K)
-    u = (torch.zeros_like if use_graph else torch.empty_like)(v)
-    qg = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K) if use_qg else None
-    kg = (k.new_zeros if use_graph else k.new_empty)(B, T, HV, K)
+    K_out, V_out = K, V
+    if use_graph and cu_seqlens is not None and not torch.is_inference_mode_enabled():
+        # The WY tile already covers these lanes. Store zeros there for the aligned recurrence.
+        k_tile = triton.cdiv(K, BK) * BK
+        v_tile = triton.cdiv(V, BV) * BV
+        if k_tile == triton.next_power_of_2(K):
+            K_out = k_tile
+        if v_tile == triton.next_power_of_2(V):
+            V_out = v_tile
+    allocate_key = k.new_zeros if use_graph else k.new_empty
+    allocate_value = v.new_zeros if use_graph else v.new_empty
+    w = allocate_key(B, T, HV, K_out)
+    u = allocate_value(B, T, HV, V_out)
+    qg = allocate_key(B, T, HV, K_out) if use_qg else None
+    kg = allocate_key(B, T, HV, K_out)
 
     launch_wy_core_grid(
         chunk_kda_fwd_kernel_wy_npu,
@@ -371,6 +388,8 @@ def chunk_kda_fwd_wy_npu(
             HV=HV,
             K=K,
             V=V,
+            K_OUT=K_out,
+            V_OUT=V_out,
             BT=BT,
             BK=BK,
             BV=BV,
@@ -380,4 +399,10 @@ def chunk_kda_fwd_wy_npu(
             USE_GRAPH=use_graph,
         ),
     )
+    if K_out != K:
+        w = _zero_padded_view(w, K)
+        qg = _zero_padded_view(qg, K) if qg is not None else None
+        kg = _zero_padded_view(kg, K)
+    if V_out != V:
+        u = _zero_padded_view(u, V)
     return w, u, qg, kg

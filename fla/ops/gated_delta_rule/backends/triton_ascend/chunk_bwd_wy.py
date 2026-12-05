@@ -16,6 +16,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     _pad_dense_tail_tokens,
+    _pad_recurrence_features,
     add_token_rows,
     chunk_token_rows,
     mload,
@@ -624,12 +625,9 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            if k_pad != K:
-                k = torch.nn.functional.pad(k, (0, k_pad - K))
-                dw = torch.nn.functional.pad(dw, (0, k_pad - K))
-            if v_pad != V:
-                v = torch.nn.functional.pad(v, (0, v_pad - V))
-                du = torch.nn.functional.pad(du, (0, v_pad - V))
+            k, dw, v, du = _pad_recurrence_features(
+                (k, None, k_pad), (dw, None, k_pad), (v, None, v_pad), (du, None, v_pad),
+            )
             K, V = k_pad, v_pad
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)

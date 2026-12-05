@@ -25,7 +25,8 @@ def get_err_ratio(x, y):
     return err / (base + 1e-8)
 
 
-def assert_close(prefix, ref, tri, ratio, warning=False, err_atol=1e-6):
+def assert_close(prefix, ref, tri, ratio, warning=False, err_atol=1e-6, *, strict=False):
+    """Compare tensors, with ``strict`` making every tolerance failure an assertion."""
     abs_atol = get_abs_err(ref, tri)
     error_rate = get_err_ratio(ref, tri)
     msg = f"{prefix:>16} diff: {abs_atol:.6f} ratio: {error_rate:.6f}"
@@ -34,7 +35,7 @@ def assert_close(prefix, ref, tri, ratio, warning=False, err_atol=1e-6):
         return
     assert not torch.isnan(ref).any(), f"{prefix}: NaN detected in ref"
     assert not torch.isnan(tri).any(), f"{prefix}: NaN detected in tri"
-    if warning or (FLA_CI_ENV and (error_rate < 0.01 or abs_atol <= 0.3)):
+    if not strict and (warning or (FLA_CI_ENV and (error_rate < 0.01 or abs_atol <= 0.3))):
         if error_rate > ratio:
             warnings.warn(msg)
     else:
