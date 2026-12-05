@@ -7,8 +7,8 @@
 
 """GLA state kernels for Ascend NPU.
 
-Ascend requires host-specialized `NT` with `tl.static_range(NT)`;
-a dynamic loop under-iterates when `T` is unspecialized.
+The host specializes `NT` while `T` stays unspecialized, avoiding a runtime sequence-length loop bound.
+Device loops keep long recurrences within the compiler's VF stack budget.
 The host wrappers split packed variable-length inputs into individual sequences.
 """
 
@@ -22,19 +22,18 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import input_guard
+from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
+from fla.utils import ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
-_BK = 64
-_BV = 64
+_BK = 32
+_BV = 32
 
 
 def _chunk_h_tile_size(K: int, V: int) -> tuple[int, int]:
-    """Use smaller tiles for large fp32 states and gates to avoid UB overflow and MTE faults."""
-    if K > 128 or V > 128:
-        return 32, 32
-    return _BK, _BV
+    """Bound live fp32 state and dot buffers while avoiding unnecessary padding."""
+    return min(_BK, triton.next_power_of_2(K)), min(_BV, triton.next_power_of_2(V))
 
 
 @triton.heuristics({
@@ -96,13 +95,15 @@ def chunk_h_fwd_kernel(
             p_h0 = h0 + h0_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_h = tl.load(p_h0, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for i_t in tl.static_range(NT):
+    for step in range(NT):
+        i_t = tl.cast(step, tl.int64)
         i_s = i_t // NTS
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
+        o_load_t = clamp_token_rows(o_t, T)
         kv_base = (bos * H + i_h) * K
-        p_k = k + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
-        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        p_k = k + kv_base + o_k[:, None] + o_load_t[None, :] * (H * K)
+        p_v = v + (bos * H + i_h) * V + o_load_t[:, None] * (H * V) + o_v[None, :]
 
         o_h = ((boh + i_s) * H + i_h) * K * V
         if STATE_V_FIRST:
@@ -122,7 +123,7 @@ def chunk_h_fwd_kernel(
 
         if USE_G:
             b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
-            p_g = g + bos * H + o_t * H + i_h
+            p_g = g + bos * H + o_load_t * H + i_h
             b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
             b_h *= exp2(b_g_last)
             b_v = b_v * exp2(b_g_last - b_g)[:, None]
@@ -134,7 +135,7 @@ def chunk_h_fwd_kernel(
             b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
         if USE_GK:
-            p_gk = gk + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
+            p_gk = gk + kv_base + o_k[:, None] + o_load_t[None, :] * (H * K)
             p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
             b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
             b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
@@ -142,7 +143,7 @@ def chunk_h_fwd_kernel(
             b_k = b_k * exp2(b_gk_last[:, None] - b_gk)
 
         if USE_GV:
-            p_gv = gv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+            p_gv = gv + (bos * H + i_h) * V + o_load_t[:, None] * (H * V) + o_v[None, :]
             p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
             b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
             b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
@@ -223,8 +224,8 @@ def chunk_h_bwd_kernel(
             p_dht = dht + dht_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_dh += tl.load(p_dht, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for step in tl.static_range(NT):
-        i_t = NT - 1 - step
+    for step in range(NT):
+        i_t = NT - 1 - tl.cast(step, tl.int64)
         i_s = i_t // (BS // BT)
         o_dh = ((boh + i_s) * H + i_h) * K * V
         if STATE_V_FIRST:
@@ -240,14 +241,15 @@ def chunk_h_bwd_kernel(
         last_idx = min(i_t * BT + BT, T) - 1
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
+        o_load_t = clamp_token_rows(o_t, T)
         qv_base = bos * HQ + i_hq
-        p_q = q + qv_base * K + o_k[:, None] + o_t[None, :] * (HQ * K)
-        p_do = do + qv_base * V + o_t[:, None] * (HQ * V) + o_v[None, :]
+        p_q = q + qv_base * K + o_k[:, None] + o_load_t[None, :] * (HQ * K)
+        p_do = do + qv_base * V + o_load_t[:, None] * (HQ * V) + o_v[None, :]
         b_q = tl.load(p_q, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32) * scale
         b_do = tl.load(p_do, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
 
         if USE_G:
-            p_g = g + bos * H + o_t * H + i_h
+            p_g = g + bos * H + o_load_t * H + i_h
             b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
             b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
             b_q = b_q * exp2(b_g)[None, :]
@@ -260,7 +262,7 @@ def chunk_h_bwd_kernel(
 
         if USE_GK:
             kv_base = (bos * H + i_h) * K
-            p_gk = gk + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
+            p_gk = gk + kv_base + o_k[:, None] + o_load_t[None, :] * (H * K)
             p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
             b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
             b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
@@ -268,7 +270,7 @@ def chunk_h_bwd_kernel(
             b_dh *= exp2(b_gk_last)[:, None]
 
         if USE_GV:
-            p_gv = gv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+            p_gv = gv + (bos * H + i_h) * V + o_load_t[:, None] * (H * V) + o_v[None, :]
             p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
             b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
             b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
@@ -384,6 +386,7 @@ def chunk_fwd_h_npu(
         kernel=chunk_h_fwd_kernel,
         grid=(triton.cdiv(K, BK), triton.cdiv(V, BV), N * H),
         offset_keys=('K_OFFSET', 'V_OFFSET', 'NH_OFFSET'),
+        compile_kwargs=ascend_compile_kwargs(),
         kernel_kwargs=dict(
             k=k,
             v=v,
@@ -498,6 +501,7 @@ def chunk_bwd_dh_npu(
         kernel=chunk_h_bwd_kernel,
         grid=(triton.cdiv(K, BK), triton.cdiv(V, BV), N * HQ),
         offset_keys=('K_OFFSET', 'V_OFFSET', 'NH_OFFSET'),
+        compile_kwargs=ascend_compile_kwargs(),
         kernel_kwargs=dict(
             q=q,
             g=g,

@@ -14,14 +14,16 @@ from fla.ops.gla.chunk import chunk_gla_fwd
 from fla.ops.utils import prepare_chunk_indices, softmax_fwd
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import autotune_cache_kwargs
+from fla.utils import IS_NPU, ascend_compile_kwargs, autotune_cache_kwargs
+
+GSA_ASCEND = tl.constexpr(IS_NPU)
 
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
+    configs=[triton.Config({'BK': 32, 'BV': 32})] if IS_NPU else [
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
         for BV in [32, 64]
@@ -96,10 +98,16 @@ def chunk_gsa_fwd_kernel_inter(
         b_k = tl.load(p_k, mask=m_kt, other=0.0)
         # [BK, BV]
         b_h = tl.load(p_h, mask=m_kv, other=0.0)
+        if GSA_ASCEND:
+            # preserve the query tile before Ascend dot reuses its UB storage
+            b_q_A = b_q + 0.0
         # [BT, BV]
         b_o = tl.dot(b_q, b_h, b_o)
         # [BT, BT]
-        b_A = tl.dot(b_q, b_k, b_A)
+        if GSA_ASCEND:
+            b_A = tl.dot(b_q_A, b_k, b_A)
+        else:
+            b_A = tl.dot(b_q, b_k, b_A)
     m_A = m_t[:, None] & (o_i[None, :] < BT)
     p_g = g + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
     p_o = o + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
@@ -123,6 +131,7 @@ def chunk_gsa_fwd_kernel_intra(
     v,
     g,
     o,
+    inter_o,
     A,
     cu_seqlens,
     chunk_indices,
@@ -162,24 +171,26 @@ def chunk_gsa_fwd_kernel_intra(
     b_gn = tl.load(p_gn, mask=m_v, other=0)
     # [BC, BV]
     b_o = tl.zeros([BC, BV], dtype=tl.float32)
-    for i_j in range(0, i_i):
-        o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
-        o_jA = i_j * BC + tl.arange(0, BC)
-        m_jv = (o_j[:, None] < T) & m_v[None, :]
-        m_A = m_c[:, None] & (o_jA[None, :] < BT)
-        p_A = A + (bos*H+i_h) * BT + o_c[:, None] * (H*BT) + o_jA[None, :]
-        p_v = v + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
-        p_gv = g + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
-        # [BC, BV]
-        b_v = tl.load(p_v, mask=m_jv, other=0.0)
-        b_gv = tl.load(p_gv, mask=m_jv, other=0.0)
-        b_vg = (b_v * exp2(b_gn[None, :] - b_gv)).to(b_v.dtype)
-        # [BC, BC]
-        b_A = tl.load(p_A, mask=m_A, other=0.0)
-        b_o = tl.dot(b_A, b_vg, b_o)
-    # [BC, BV]
     b_g = tl.load(p_g, mask=m_cv, other=0.0)
-    b_o *= exp2(b_g - b_gn[None, :])
+    # skip the empty inter-subchunk dot loop on Ascend.
+    if not GSA_ASCEND or i_i > 0:
+        for i_j in range(0, i_i):
+            o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
+            o_jA = i_j * BC + tl.arange(0, BC)
+            m_jv = (o_j[:, None] < T) & m_v[None, :]
+            m_A = m_c[:, None] & (o_jA[None, :] < BT)
+            p_A = A + (bos*H+i_h) * BT + o_c[:, None] * (H*BT) + o_jA[None, :]
+            p_v = v + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
+            p_gv = g + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
+            # [BC, BV]
+            b_v = tl.load(p_v, mask=m_jv, other=0.0)
+            b_gv = tl.load(p_gv, mask=m_jv, other=0.0)
+            b_vg = (b_v * exp2(b_gn[None, :] - b_gv)).to(b_v.dtype)
+            # [BC, BC]
+            b_A = tl.load(p_A, mask=m_A, other=0.0)
+            b_o = tl.dot(b_A, b_vg, b_o)
+        # [BC, BV]
+        b_o *= exp2(b_g - b_gn[None, :])
 
     o_A = (bos + i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BT + i_h * BT + i_i * BC
     m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
@@ -196,7 +207,8 @@ def chunk_gsa_fwd_kernel_intra(
         # mask noncausal products before accumulating to avoid 0 * inf = NaN
         b_o += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
     p_o = o + (bos*H + i_h) * V + o_c[:, None] * (H*V) + o_v[None, :]
-    b_o += tl.load(p_o, mask=m_cv, other=0.0)
+    p_inter_o = inter_o + (bos*H + i_h) * V + o_c[:, None] * (H*V) + o_v[None, :]
+    b_o += tl.load(p_inter_o, mask=m_cv, other=0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_cv)
 
 
@@ -216,7 +228,7 @@ def chunk_gsa_fwd_k(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
     BC = min(16, BT)
-    BV = min(64, triton.next_power_of_2(V))
+    BV = min(32 if IS_NPU else 64, triton.next_power_of_2(V))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -238,6 +250,8 @@ def chunk_gsa_fwd_k(
         chunk_indices=chunk_indices,
     )
     o = v.new_empty(B, T, H, V)
+    # preserve fp32 accumulation across launches until the final BF16 store.
+    inter_o = torch.empty_like(o, dtype=torch.float32) if IS_NPU and v.dtype == torch.bfloat16 else o
     A = q.new_empty(B, T, H, BT)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
     chunk_gsa_fwd_kernel_inter[grid](
@@ -245,7 +259,7 @@ def chunk_gsa_fwd_k(
         k=k,
         h=h,
         g=g,
-        o=o,
+        o=inter_o,
         A=A,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -256,6 +270,7 @@ def chunk_gsa_fwd_k(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        **ascend_compile_kwargs(),
     )
 
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT * NC, B * H)
@@ -263,6 +278,7 @@ def chunk_gsa_fwd_k(
         v=v,
         g=g,
         o=o,
+        inter_o=inter_o,
         A=A,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -273,8 +289,7 @@ def chunk_gsa_fwd_k(
         BC=BC,
         BV=BV,
         NC=NC,
-        num_warps=4,
-        num_stages=2,
+        **(ascend_compile_kwargs() if IS_NPU else {'num_warps': 4, 'num_stages': 2}),
     )
     return h, ht, o
 
