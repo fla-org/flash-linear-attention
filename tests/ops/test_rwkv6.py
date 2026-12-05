@@ -20,6 +20,71 @@ from fla.ops.rwkv6.fused_recurrent import fused_recurrent_rwkv6
 from fla.utils import assert_close, device, device_platform
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize(
+    ('T', 'lengths'),
+    [(3, None), (17, None), (65, None), (86, [1, 3, 17, 65])],
+)
+def test_fused_recurrent_gradients(T: int, lengths: list[int] | None, reverse: bool):
+    torch.manual_seed(42)
+    scalar = T == 3 and lengths is None
+    H, K, V = (1, 1, 1) if scalar else (2, 3, 5)
+    N = 1 if lengths is None else len(lengths)
+    q, k = [torch.randn(1, T, H, K, device=device) for _ in range(2)]
+    v = torch.randn(1, T, H, V, device=device)
+    w = F.logsigmoid(torch.randn_like(q))
+    u = torch.randn(H, K, device=device)
+    h0 = torch.randn(N, H, K, V, device=device)
+    do = torch.randn_like(v)
+    if scalar:
+        q.fill_(1)
+        k.fill_(1)
+        v.fill_(1)
+        w.fill_(-torch.log(torch.tensor(2.)).item())
+        u.zero_()
+        h0.zero_()
+        do.fill_(1)
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, w, u, h0))
+    rq, rk, rv, rw, ru, rh0 = tuple(x.detach().cpu().double().requires_grad_() for x in inputs)
+    bounds = [0, *torch.tensor([T] if lengths is None else lengths).cumsum(0).tolist()]
+    scale = 1. if scalar else K ** -0.5
+    outputs, states = [], []
+    for n, (bos, eos) in enumerate(zip(bounds[:-1], bounds[1:])):
+        state = rh0[n]
+        segment = [None] * (eos - bos)
+        for t in (range(eos - 1, bos - 1, -1) if reverse else range(bos, eos)):
+            kv = rk[0, t, :, :, None] * rv[0, t, :, None, :]
+            segment[t - bos] = ((state + ru[..., None] * kv) * rq[0, t, :, :, None] * scale).sum(-2)
+            state = state * rw[0, t].exp()[..., None] + kv
+        outputs.extend(segment)
+        states.append(state)
+    ref = torch.stack(outputs)[None]
+    ref_ht = torch.stack(states)
+    ref_grads = torch.autograd.grad(ref, (rq, rk, rv, rw, ru, rh0), do.cpu().double())
+    cu_seqlens = None if lengths is None else torch.tensor(bounds, device=device, dtype=torch.int64)
+    actual, actual_ht = fused_recurrent_rwkv6(
+        r=q,
+        k=k,
+        v=v,
+        w=w,
+        u=u,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        reverse=reverse,
+        cu_seqlens=cu_seqlens,
+    )
+    actual_grads = torch.autograd.grad(actual, inputs, do)
+    for name, expected, got in [('o', ref, actual), ('ht', ref_ht, actual_ht)]:
+        assert torch.isfinite(got).all()
+        assert_close(name, expected.to(got), got, 1e-3)
+    for name, expected, got in zip(('dq', 'dk', 'dv', 'dw', 'du', 'dh0'), ref_grads, actual_grads):
+        assert torch.isfinite(got).all()
+        assert_close(name, expected.to(got), got, 1e-3)
+    if scalar:
+        torch.testing.assert_close(actual_grads[3].flatten(), w.new_tensor([0., .5, 0.]), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     device_platform == 'intel',
     reason="Intel Triton Failure",
