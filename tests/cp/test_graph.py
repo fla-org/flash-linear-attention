@@ -176,6 +176,7 @@ def _run_graph(rank, world_size):
 
 @pytest.mark.skipif(IS_NPU, reason='Ascend graph coverage is provided by test_chunk_kda_npu_graph_reference')
 def test_chunk_kda(run_distributed):
+    """Compare two-rank CUDA graph replay with eager KDA outputs and gradients."""
     # a communicator recorded by a CUDA graph must outlive the graph; worker exit reaps it
     run_distributed(worker=_run_graph, world_size=2, destroy_process_group=False)
 
@@ -208,6 +209,7 @@ def test_chunk_cp_backward_merge_empty_graph(layout, state_v_first, native):
         from fla.ops.cp.backends.triton_ascend.chunk_delta_h import merge_fwd_bwd_kernel_npu, prepare_cp_graph_metadata
 
     def step():
+        """Apply backward state merges using the live sequence boundaries."""
         if native:
             _, last, _, _ = prepare_cp_graph_metadata(cu, layout=layout)
         else:
@@ -309,6 +311,7 @@ def _make_npu_inputs(
 
 
 def _npu_global_reference(inputs, offsets, training, options):
+    """Compute CPU recurrent outputs and optional gradients for the complete, unsharded sequences."""
     leaves = {name: inputs[name].detach().cpu().requires_grad_(training) for name in INPUT_NAMES}
     q, k, v, g, beta = (leaves[name] for name in TOKEN_NAMES)
     if options.get('use_qk_l2norm_in_kernel', False):
@@ -458,6 +461,7 @@ def _run_npu_graph(
     rank, world_size, capture, training, dtype, options, layout='contiguous', cu_dtype=torch.long,
     shape=(T, H, H, D, D), reference='global',
 ):
+    """Run one Ascend CP rank through capture, boundary changes, and replay correctness checks."""
     torch.manual_seed(42)
     torch.set_num_threads(1)
     device = torch.device('npu', rank)
@@ -473,6 +477,7 @@ def _run_npu_graph(
     post_dev = torch.zeros_like(pre_dev)
 
     def refresh(base, empty_sequence=None):
+        """Refresh padded boundaries and cross-rank dependencies without replacing graph input buffers."""
         local = base.cu_seqlens
         if empty_sequence is not None:
             index = 0 if empty_sequence == 'leading' else base.front_num_seqs if empty_sequence == 'split' else 1
@@ -491,6 +496,7 @@ def _run_npu_graph(
     active_names = INPUT_NAMES if gate else TOKEN_NAMES
 
     def call(leaves, context, use_graph):
+        """Run KDA with the selected CP context and graph settings."""
         return chunk_kda(
             **{name: leaves[name] for name in TOKEN_NAMES},
             cp_context=context,
@@ -502,6 +508,7 @@ def _run_npu_graph(
         )[0]
 
     def shard_leaves(inputs, actual_part=part):
+        """Create local input leaves with active tokens placed before unused capacity."""
         leaves = {}
         for name in TOKEN_NAMES:
             local = shard_tensor(inputs[name], rank, world_size, layout).detach().clone()
@@ -512,6 +519,7 @@ def _run_npu_graph(
         return leaves
 
     def make_inputs(seed):
+        """Generate reproducible inputs with raw or activated gates for the selected KDA path."""
         inputs = _make_npu_inputs(seed, device, dtype, shape)
         if not gate:
             inputs['g'] = F.logsigmoid(inputs['g'].float()) * 0.02
@@ -524,6 +532,7 @@ def _run_npu_graph(
     forward_calls = 0
 
     def forward(*args):
+        """Run KDA and count Python calls so replay can be checked for unwanted forward execution."""
         nonlocal forward_calls
         forward_calls += 1
         ctx = FLACPContext(
@@ -536,6 +545,7 @@ def _run_npu_graph(
         return call(dict(zip(INPUT_NAMES, args[:-3])), ctx, use_graph=True)
 
     def step():
+        """Reset input gradients and execute one forward or training step for graph capture."""
         for t in leaves.values():
             if t.grad is not None:
                 t.grad.zero_()
@@ -892,6 +902,7 @@ def test_chunk_kda_graph_cpu_snapshot(single_rank_group, monkeypatch, chunk_size
     empty_like = torch.empty_like
 
     def guarded_empty_like(x, *args, **kwargs):
+        """Guard recurrence scratch views with sentinel rows to detect writes outside the logical token range."""
         frame = inspect.currentframe().f_back
         caller = frame.f_code.co_name
         guarded = (frame.f_globals.get('__name__') == recurrence.__name__ and x.shape == q.shape
@@ -905,6 +916,7 @@ def test_chunk_kda_graph_cpu_snapshot(single_rank_group, monkeypatch, chunk_size
         return storage[:, chunk_size:chunk_size + tokens]
 
     def step():
+        """Run a CP graph step while keeping the CPU boundary snapshot unchanged."""
         for x in leaves:
             if x.grad is not None:
                 x.grad.zero_()
@@ -971,6 +983,7 @@ def test_chunk_kda_graph_metadata(
     created = []
 
     def track(cu_seqlens, layout):
+        """Record each metadata allocation while checking that its outputs share one storage."""
         metadata = prepare(cu_seqlens, layout=layout)
         tensors = (metadata[0], metadata[1], *metadata[2], *metadata[3])
         bases = {x.untyped_storage().data_ptr() for x in tensors}
@@ -992,6 +1005,7 @@ def test_chunk_kda_graph_metadata(
     options = dict(state_v_first=state_v_first, disable_recompute=disable_recompute, chunk_size=chunk_size)
 
     def inputs(seed):
+        """Create reproducible differentiable KDA inputs for metadata ownership checks."""
         torch.manual_seed(seed)
         q = torch.randn(1, 128, 1, 64, device=device, dtype=torch.float16)
         k = F.normalize(torch.randn_like(q).float(), dim=-1).to(q.dtype)
@@ -1001,9 +1015,11 @@ def test_chunk_kda_graph_metadata(
         )]
 
     def forward(*leaves):
+        """Run KDA graph mode using the shared CP input buffers."""
         return chunk_kda(*leaves, cp_context=context, use_graph=True, max_num_seqs=len(cu) - 1, **options)[0]
 
     def check(leaves, output, sequence_offsets=None):
+        """Compare saved outputs and gradients with a fresh eager CP reference."""
         reference_leaves = [x.detach().clone().requires_grad_() for x in leaves]
         boundaries = cu.clone() if sequence_offsets is None else torch.tensor(sequence_offsets, device=device)
         reference_context = build_cp_context(boundaries, group=dist.group.WORLD, layout=layout)

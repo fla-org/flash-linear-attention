@@ -562,6 +562,7 @@ def test_fused_recurrent_indexed_state(
 
 
 def test_chunk_invalid_args():
+    """Check public KDA input validation and compatibility with legacy state layout options."""
     q = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device), dim=-1)
     v = torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device)
     g = F.logsigmoid(torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device))
@@ -1402,6 +1403,7 @@ def test_chunk_varlen_graph_feature_padding(
     state_shape = (N, HV, V, K) if state_v_first else (N, HV, K, V)
 
     def make_inputs(seed):
+        """Create seeded differentiable inputs, gate parameters and initial states for replay checks."""
         gen = torch.Generator(device).manual_seed(seed)
         q = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen)
         k = torch.randn(1, T, H, K, dtype=torch.float32, device=device, generator=gen)
@@ -1422,6 +1424,7 @@ def test_chunk_varlen_graph_feature_padding(
         return tuple(x.requires_grad_() for x in (q, k, v, g, beta, h0, A_log, dt_bias))
 
     def run(tensors, cu, use_graph=False):
+        """Run KDA with the selected graph mode and return outputs and final states."""
         q, k, v, g, beta, h0, A_log, dt_bias = tensors
         return chunk_kda(
             q=q,
@@ -1480,6 +1483,7 @@ def test_chunk_varlen_graph_feature_padding(
 
 
 def _cp_graph_inputs(layout):
+    """Build minimal KDA inputs and CP metadata for graph input validation tests."""
     q = torch.zeros(1, 128, 1, 64, dtype=torch.float16, device=device)
     context = FLACPContext(
         group=object(),

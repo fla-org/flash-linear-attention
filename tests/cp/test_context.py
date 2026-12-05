@@ -168,6 +168,7 @@ def test_cp_graph_metadata(layout, cu_dtype, capacity, total, stride):
     cu = storage[::stride]
 
     def refresh(offsets):
+        """Update the fixed device boundary buffer and return the matching CPU boundaries."""
         cpu = torch.full((capacity + 1,), offsets[-1], dtype=cu_dtype)
         cpu[:len(offsets)] = torch.tensor(offsets, dtype=cu_dtype)
         cu.copy_(cpu)

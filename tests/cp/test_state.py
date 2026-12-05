@@ -178,6 +178,7 @@ SUMMARY_CASES = [
 
 
 def _check_chunk_summary(K, dtype, gate, launch, forward=False, chunk_size=32):
+    """Compare a forward or backward affine summary with an independent CPU recurrence."""
     torch.manual_seed(42)
     T, H, V, BT = 96, 2, 80, chunk_size
     is_dplr = gate.startswith('dplr')
@@ -250,15 +251,18 @@ def _check_chunk_summary(K, dtype, gate, launch, forward=False, chunk_size=32):
 
 
 def _native_summary(monkeypatch, forward=False):
+    """Return a launcher that exposes the local Ascend summary for CPU reference checks."""
     from fla.ops.cp.backends.triton_ascend import chunk_delta_h
 
     context = SimpleNamespace(group=object(), layout='contiguous', is_first_rank=forward, is_last_rank=not forward)
     monkeypatch.setattr(chunk_delta_h.dist, 'get_rank', lambda *args, **kwargs: 0)
 
     def launch(**kwargs):
+        """Run Ascend preprocessing and expose its summary before any cross-rank merge."""
         target = kwargs.pop('dhm')
 
         def capture(summary, group):
+            """Expose the local affine summary as a single-rank gather result for the CPU comparison."""
             target.copy_(summary)
             return summary.unsqueeze(0), None
 
@@ -313,6 +317,7 @@ def test_chunk_summary_row_padded(monkeypatch, forward, gate):
     launches = 0
 
     def check_kernel(kernel, *, kernel_kwargs, **kwargs):
+        """Verify that summary kernels reuse operand storage with each operand's own physical stride."""
         nonlocal launches
         for name, expected in expected_operands.items():
             actual = kernel_kwargs[name]
@@ -325,6 +330,7 @@ def test_chunk_summary_row_padded(monkeypatch, forward, gate):
     monkeypatch.setattr(chunk_delta_h, '_launch_preprocess_kernel', check_kernel)
 
     def launch_padded(**kwargs):
+        """Run summaries with distinct operand strides and NaN padding to catch invalid reads."""
         for name, padding in (('q', 60), ('k', 28), ('w', 92), ('do', 48)):
             x = kwargs[name]
             kwargs[name] = torch.nn.functional.pad(x, (0, padding), value=float('nan'))[..., :x.shape[-1]]

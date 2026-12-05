@@ -1568,6 +1568,7 @@ def test_eager_recurrence_feature_tail(op, offsets, state_v_first, monkeypatch):
     offset_tensor = torch.tensor(offsets, device=device) if len(offsets) > 2 else None
 
     def run(fn, args, **kwargs):
+        """Call the selected recurrence with consistent keyword arguments and return its output."""
         q, k, v, g, beta = args
         return fn(q=q, k=k, v=v, g=g, beta=beta, **kwargs)[0]
 
@@ -1581,6 +1582,7 @@ def test_eager_recurrence_feature_tail(op, offsets, state_v_first, monkeypatch):
     pad = F.pad
 
     def check_pad(*args, **kwargs):
+        """Enforce batched Ascend feature packing by rejecting backend calls to F.pad."""
         caller = sys._getframe(1).f_globals.get('__name__', '')
         assert not (caller.startswith('fla.ops.') and '.backends.triton_ascend.' in caller), caller
         return pad(*args, **kwargs)
