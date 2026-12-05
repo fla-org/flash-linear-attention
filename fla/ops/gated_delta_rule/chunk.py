@@ -407,6 +407,10 @@ def chunk_gated_delta_rule(
                 f"got {len(cu_seqlens) - 1} sequences with max_num_seqs={max_num_seqs}.",
             )
     use_gate_in_kernel = kwargs.get('use_gate_in_kernel', False)
+    # Raw -inf maps to a finite zero log gate under softplus.
+    invalid_gate = torch.isposinf(g) if use_gate_in_kernel else torch.isinf(g)
+    if invalid_gate.any():
+        raise ValueError("chunk_gated_delta_rule does not support infinite log gates")
     A_log = kwargs.get('A_log')
     dt_bias = kwargs.get('dt_bias')
     if use_gate_in_kernel:

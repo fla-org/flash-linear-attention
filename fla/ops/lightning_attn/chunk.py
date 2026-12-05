@@ -7,7 +7,7 @@
 
 import torch
 
-from fla.ops.simple_gla.chunk import chunk_simple_gla
+from fla.ops.simple_gla.chunk import _chunk_simple_gla, chunk_simple_gla
 
 
 @torch.compiler.disable
@@ -58,21 +58,11 @@ def chunk_lightning_attn(
         raise DeprecationWarning(
             "head_first has been removed. Inputs must be in `[B, T, H, ...]` format.",
         )
-    chunk_size = kwargs.pop('chunk_size', None)
-    if cu_seqlens is not None:
-        if q.shape[0] != 1:
-            raise ValueError(
-                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`. "
-                f"Please flatten variable-length inputs before processing.",
-            )
-        if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
-            raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
-            )
     H, L = q.shape[2], num_layers
     g_gamma = -(8 / H * (1 - layer_idx / L)) * torch.arange(H, dtype=torch.float, device=q.device)
-    return chunk_simple_gla(
+    # Slopes from a model layer lie in [-8, 0]. Keep custom layer indices on the checked entry.
+    chunk = _chunk_simple_gla if 0 <= layer_idx <= L else chunk_simple_gla
+    return chunk(
         q=q,
         k=k,
         v=v,
@@ -81,5 +71,5 @@ def chunk_lightning_attn(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
+        chunk_size=kwargs.pop('chunk_size', None),
     )
