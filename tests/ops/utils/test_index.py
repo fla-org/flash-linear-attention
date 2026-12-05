@@ -18,9 +18,7 @@ from fla.ops.utils.index import (
     get_max_num_splits,
     prepare_chunk_indices,
     prepare_chunk_offsets,
-    prepare_cu_seqlens_from_mask,
     prepare_lens,
-    prepare_lens_from_mask,
     prepare_position_ids,
     prepare_sequence_ids,
     prepare_split_cu_seqlens,
@@ -189,15 +187,12 @@ def test_metadata_after_cu_seqlens_mutation(target_device, inference, via_view, 
         torch.testing.assert_close(tokens, torch.stack([expected_sequences, expected_positions], dim=1))
 
 
-@pytest.mark.parametrize('inference', [False, True], ids=['ordinary', 'inference'])
-def test_metadata_after_mask_mutation(inference: bool):
-    with torch.inference_mode(inference):
-        mask = torch.ones(2, 64, dtype=torch.bool, device=device)
-        prepare_lens_from_mask(mask)
-        prepare_cu_seqlens_from_mask(mask)
-        mask[0, 32:] = False
-        torch.testing.assert_close(prepare_lens_from_mask(mask), mask.new_tensor([32, 64], dtype=torch.int32))
-        torch.testing.assert_close(prepare_cu_seqlens_from_mask(mask), mask.new_tensor([0, 32, 96], dtype=torch.int32))
+def test_lens_of_ordinary_tensor_in_inference_mode():
+    cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+    with torch.inference_mode():
+        prepare_lens(cu)
+        cu.copy_(cu.new_tensor([0, 32, 128]))
+        torch.testing.assert_close(prepare_lens(cu), cu.new_tensor([32, 96]))
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
