@@ -924,11 +924,10 @@ def causal_conv1d_bwd_dx_kernel(
 
     if USE_FINAL_STATE:
         if tl.cast(i_t, tl.int64) * BT + BT >= T - W:
-            start_tok = T - (W - 1)
+            start_tok = max(0, T - W)
             offset = o_t
-            tok_idx = offset - start_tok
             mask = (offset >= start_tok) & (offset < T)
-            w_idx = 1 + tok_idx
+            w_idx = offset + (W - T)
             dht_off = tl.cast(i_n, tl.int64) * D * W + o_d[None, :] * W + w_idx[:, None]
             b_dht = tl.load(dht + dht_off, mask=mask[:, None] & m_d[None, :], other=0.).to(tl.float32)
             b_dx += b_dht
