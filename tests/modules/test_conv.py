@@ -648,10 +648,9 @@ def test_conv_initial_state(
 )
 def test_conv_final_state_gradients(W: int, lengths: list[int] | None):
     torch.manual_seed(42)
-    D = 16
     T = 5 if lengths is None else sum(lengths)
-    x = torch.randn(1, T, D, device=device, dtype=torch.float32, requires_grad=True)
-    weight = torch.randn(D, W, device=device, dtype=torch.float32)
+    x = torch.randn(1, T, 2, device=device, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(2, W, device=device, dtype=torch.float32)
     cu_seqlens = None
     if lengths is not None:
         cu_seqlens = torch.tensor([0, *torch.cumsum(torch.tensor(lengths), 0).tolist()], device=device, dtype=torch.int64)

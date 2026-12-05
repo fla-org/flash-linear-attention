@@ -1293,9 +1293,10 @@ def causal_conv1d_states_fwd_kernel(
         seq_len = T
         p_x = x + i_n * stride_x_n
 
-    o_w = W - BW + tl.arange(0, BW)
-    m_w = o_w >= 0
-    o_t = tl.cast(seq_len, tl.int64) - BW + tl.arange(0, BW)
+    # Avoid a leading masked lane in Ascend stores: https://github.com/triton-lang/triton-ascend/issues/2457.
+    o_w = tl.arange(0, BW)
+    m_w = o_w < W
+    o_t = tl.cast(seq_len, tl.int64) - W + o_w
     m_t = (o_t >= 0) & (o_t < seq_len)
 
     b_x = tl.load(
@@ -1305,8 +1306,8 @@ def causal_conv1d_states_fwd_kernel(
     ).to(tl.float32)
 
     if USE_INITIAL_STATE:
-        if seq_len < BW:
-            o_c = W - (BW - seq_len) + tl.arange(0, BW)
+        if seq_len < W:
+            o_c = seq_len + o_w
             m_c = (o_c >= 0) & (o_c < W)
             b_cache = tl.load(
                 initial_state + i_n * D * W + o_d[None, :] * W + o_c[:, None],
