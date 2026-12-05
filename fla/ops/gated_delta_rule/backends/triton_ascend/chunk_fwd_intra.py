@@ -13,8 +13,8 @@ import torch
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
-from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
+from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
+from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices, solve_tril
 from fla.utils import input_guard
 
@@ -29,6 +29,7 @@ def chunk_gated_delta_rule_fwd_intra_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if chunk_size not in (16, 32, 64):
         raise ValueError(f'`chunk_size` must be 16, 32, or 64, got {chunk_size}.')
@@ -53,7 +54,7 @@ def chunk_gated_delta_rule_fwd_intra_npu(
         chunk_indices=chunk_indices,
         output_dtype=k.dtype,
     )
-    w, u = recompute_w_u_fwd(
+    w, u = chunk_gated_delta_rule_fwd_wy(
         k=k,
         v=v,
         beta=beta,

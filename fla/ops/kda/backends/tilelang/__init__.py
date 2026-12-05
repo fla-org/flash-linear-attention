@@ -12,10 +12,10 @@ from __future__ import annotations
 import torch
 
 from fla.backends import TileLangBackend, register
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_wy_dqkg_fused
+from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 
 
-def chunk_kda_bwd_wy_dqkg_fused_verifier(
+def chunk_kda_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -27,6 +27,7 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -35,6 +36,8 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
 ) -> tuple[bool, str | None]:
+    if dAqk is not None:
+        return False, "TileLang backend does not support fused dAqk output; fall back to Triton"
     if v.shape[2] != k.shape[2]:
         return False, (
             "TileLang backend does not support GQA (v has more heads than k); "
@@ -46,11 +49,11 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
 
 
 @register(
-    chunk_kda_bwd_wy_dqkg_fused,
+    chunk_kda_bwd_wy_dqkg,
     backend=TileLangBackend,
-    verifier=chunk_kda_bwd_wy_dqkg_fused_verifier,
+    verifier=chunk_kda_bwd_wy_dqkg_verifier,
 )
-def chunk_kda_bwd_wy_dqkg_fused_tilelang(
+def chunk_kda_bwd_wy_dqkg_tilelang(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -62,6 +65,7 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -70,9 +74,9 @@ def chunk_kda_bwd_wy_dqkg_fused_tilelang(
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from fla.ops.kda.backends.tilelang import chunk_bwd_dqkg
+    from fla.ops.kda.backends.tilelang import chunk_bwd_wy
 
-    return chunk_bwd_dqkg.chunk_kda_bwd_wy_dqkg_fused_tilelang(
+    return chunk_bwd_wy.chunk_kda_bwd_wy_dqkg_tilelang(
         q=q,
         k=k,
         v=v,

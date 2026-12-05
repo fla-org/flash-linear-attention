@@ -12,26 +12,17 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
-from fla.ops.kda.wy_fast import recompute_w_u_fwd
+from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
-from fla.ops.utils.graph import get_static_buffer
-from fla.ops.utils.op import exp2, gather, unflatten_program_id
+from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.ops.utils.solve_tril import (
     FLA_TRIL_PRECISION,
     forward_substitution_16x16,
     recursive_doubling_16x16,
 )
-from fla.utils import (
-    IS_BF16X3_SUPPORTED,
-    IS_GATHER_SUPPORTED,
-    IS_NPU,
-    IS_TF32_SUPPORTED,
-    autotune_cache_kwargs,
-    check_shared_mem,
-)
+from fla.utils import IS_BF16X3_SUPPORTED, IS_NPU, IS_TF32_SUPPORTED, autotune_cache_kwargs
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
     if (
@@ -49,8 +40,116 @@ else:
     SOLVE_TRIL_DIAG_PRECISION = tl.constexpr('ieee')
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr('tf32' if IS_TF32_SUPPORTED and not IS_NPU else 'ieee')
 USE_RECURSIVE_DOUBLING = tl.constexpr(SOLVE_TRIL_DIAG_PRECISION.value != 'ieee')
-# TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
-SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
+
+
+@triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@fla_cache_autotune(
+    configs=[
+        triton.Config({'BH': BH}, num_warps=num_warps)
+        for BH in [1, 2, 4, 8]
+        for num_warps in [1, 2, 4, 8]
+    ],
+    key=["K", "H", "HV"],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T', 'N'])
+def chunk_kda_fwd_kernel_intra_token_parallel(
+    q,
+    k,
+    g,
+    beta,
+    Aqk,
+    Akk,
+    scale,
+    cu_seqlens,
+    N,
+    T,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BH: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
+):
+    i_hg, i_tg = unflatten_program_id(tl.cdiv(HV, BH))
+
+    if IS_VARLEN:
+        # static T may exceed the covered tokens; i_n would converge to N and read OOB
+        if USE_GRAPH and i_tg >= tl.load(cu_seqlens + N).to(tl.int32):
+            return
+        i_n = 0
+        left, right = 0, N
+
+        # Unrolled binary search (max B=2^32)
+        # We can limit iterations based on expected max batch size if needed
+        # 20 iterations covers B=1M, usually enough
+        for _ in range(20):
+            if left < right:
+                mid = (left + right) // 2
+                if i_tg < tl.load(cu_seqlens + mid + 1).to(tl.int32):
+                    right = mid
+                else:
+                    left = mid + 1
+        i_n = left
+
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = eos - bos
+        i_t = i_tg - bos
+    else:
+        bos = (i_tg // T) * T
+        i_t = i_tg % T
+
+    if i_t >= T:
+        return
+
+    i_c = i_t // BT
+    i_s = (i_t % BT) // BC
+    i_tc = i_c * BT
+    i_ts = i_tc + i_s * BC
+
+    G: tl.constexpr = HV // H
+
+    q += bos * H*K
+    k += bos * H*K
+    g += bos * HV*K
+    Aqk += bos * HV*BT
+    Akk += bos * HV*BC
+    beta += bos * HV
+
+    o_hv = i_hg * BH + tl.arange(0, BH)
+    o_h = o_hv // G
+    o_k = tl.arange(0, BK)
+    m_hv = o_hv < HV
+    m_k = o_k < K
+    m_hk = m_hv[:, None] & m_k[None, :]
+
+    # q/k: [B, T, H, K], manual load via mapped qk head index
+    p_qk = o_h[:, None] * K + o_k[None, :]
+    b_q = tl.load(q + i_t * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+    b_k = tl.load(k + i_t * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+
+    # g: [B, T, HV, K], beta: [B, T, HV]
+    p_g = g + i_t * HV * K + o_hv[:, None] * K + o_k[None, :]
+    p_beta = beta + i_t * HV + o_hv
+    b_g = tl.load(p_g, mask=m_hk, other=0.0).to(tl.float32)
+    b_k = b_k * tl.load(p_beta, mask=m_hv, other=0.0).to(tl.float32)[:, None]
+
+    for j in range(i_ts, min(i_t + 1, min(T, i_ts + BC))):
+        b_kj = tl.load(k + j * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+        p_gj = g + j * HV * K + o_hv[:, None] * K + o_k[None, :]
+        b_gj = tl.load(p_gj, mask=m_hk, other=0.0).to(tl.float32)
+
+        b_kgj = tl.where(m_k[None, :], b_kj * exp2(b_g - b_gj), 0.0)
+        b_Aqk = tl.sum(b_q * b_kgj, axis=1) * scale
+        b_Akk = tl.sum(b_k * b_kgj, axis=1) * tl.where(j < i_t, 1.0, 0.0)
+
+        tl.store(Aqk + i_t * HV * BT + o_hv * BT + j % BT, b_Aqk.to(Aqk.dtype.element_ty), mask=m_hv)
+        tl.store(Akk + i_t * HV * BC + o_hv * BC + j - i_ts, b_Akk.to(Akk.dtype.element_ty), mask=m_hv)
 
 
 @triton.heuristics({
@@ -96,7 +195,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     With ``SAFE_GATE=True``, computes both ``BC x BC`` diagonal blocks and their off-diagonal pair in one pass;
     with ``SAFE_GATE=False``, loads precomputed diagonal blocks from ``Akkd`` and only computes the off-diagonal pair.
     For ``BT == 2*BC`` this completes the solve in one launch; for ``BT == 4*BC`` it also writes FP32 diagonal inverses
-    to ``Ai`` and zeros the upper-right quadrant of ``Akk`` for ``chunk_kda_fwd_kernel_inter_solve_fused``.
+    to ``Ai`` and zeros the upper-right quadrant of ``Akk`` for ``chunk_kda_fwd_kernel_inter_solve``.
     """
     i_bh, i_i, i_t = unflatten_program_id(B * HV, BT // (2 * BC))
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -260,7 +359,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
-def chunk_kda_fwd_kernel_inter_solve_fused(
+def chunk_kda_fwd_kernel_inter_solve(
     q,
     k,
     g,
@@ -358,252 +457,65 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     tl.store(p_Akk, b_Ai.to(Akk.dtype.element_ty), mask=m_tc23[:, None])
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
-    key=['BK', 'NC', 'BT', 'HV', 'SAFE_GATE'],
-    restore_value=['dq2', 'dk2', 'dg'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['B', 'T'])
-def chunk_kda_bwd_kernel_intra(
-    q,
-    k,
-    g,
-    beta,
-    dAqk,
-    dAkk,
-    dq,
-    dk,
-    dq2,
-    dk2,
-    dg,
-    db,
-    cu_seqlens,
-    chunk_indices,
-    B,
-    T,
-    H: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    NC: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    SAFE_GATE: tl.constexpr,
-    GATE_SHIFT: tl.constexpr,
-    USE_GATHER: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
-):
-    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_hv = i_bh // HV, i_bh % HV
-    i_h = i_hv // (HV // H)
-    i_k, i_i = i_kc // NC, i_kc % NC
+@dispatch
+def chunk_kda_fwd_intra_token_parallel(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gk: torch.Tensor,
+    beta: torch.Tensor,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    scale: float,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    sub_chunk_size: int = 16,
+    use_graph: bool = False,
+) -> None:
+    """
+    Token-parallel implementation: each token gets its own thread block.
+    Supports both fixed-length and variable-length sequences.
+    Reduces wasted computation on padding.
 
-    total_tokens = B * T
-    if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-    else:
-        bos, eos = i_b * T, i_b * T + T
-    T = eos - bos
+    Writes directly to Aqk and Akk tensors (in-place).
 
-    i_ti = i_t * BT + i_i * BC
-    if i_ti >= T:
-        return
+    Args:
+        q: [B, T, H, K]
+        k: [B, T, H, K]
+        gk: [B, T, HV, K] cumsum of gates (HV >= H for GVA)
+        beta: [B, T, HV]
+        Aqk: [B, T, HV, BT] output tensor to write to
+        Akk: [B, T, HV, BC] output tensor for diagonal blocks (fp32)
+        scale: attention scale
+        chunk_size: BT (default 64)
+        sub_chunk_size: BC (default 16)
+    """
+    B, T, H, K, HV = *q.shape, gk.shape[2]
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    BT = chunk_size
+    BC = sub_chunk_size
+    BK = triton.next_power_of_2(K)
 
-    o_k = i_k * BK + tl.arange(0, BK)
-    m_k = o_k < K
-
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * HV + i_hv) * K
-    beta += bos * HV + i_hv
-
-    dAqk += (bos * HV + i_hv) * BT
-    dAkk += (bos * HV + i_hv) * BT
-    dq += (bos * HV + i_hv) * K
-    dk += (bos * HV + i_hv) * K
-    dq2 += (bos * HV + i_hv) * K
-    dk2 += (bos * HV + i_hv) * K
-    dg += (bos * HV + i_hv) * K
-    db += (i_k * total_tokens + bos) * HV + i_hv
-
-    o_i = tl.arange(0, BC)
-    o_c = i_ti + o_i
-    m_c = o_c < T
-    m_ck = m_c[:, None] & m_k[None, :]
-    m_dAf = m_c[:, None] & (o_i[None, :] < BT)
-    p_g = g + o_c[:, None] * (HV*K) + o_k[None, :]
-    b_g = tl.load(p_g, mask=m_ck, other=0.0).to(tl.float32)
-
-    p_b = beta + o_c * HV
-    b_b = tl.load(p_b, mask=m_c, other=0.0)
-
-    b_dq = tl.zeros([BC, BK], dtype=tl.float32)
-    b_dk = tl.zeros([BC, BK], dtype=tl.float32)
-    if i_i > 0:
-        # [1, BK]
-        b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
-        for i_j in range(0, i_i):
-            o_j = i_t * BT + i_j * BC + o_i
-            m_jk = (o_j < T)[:, None] & m_k[None, :]
-            p_k = k + o_j[:, None] * (H*K) + o_k[None, :]
-            p_gk = g + o_j[:, None] * (HV*K) + o_k[None, :]
-            p_dAqk = dAqk + o_c[:, None] * (HV*BT) + (i_j * BC + o_i)[None, :]
-            p_dAkk = dAkk + o_c[:, None] * (HV*BT) + (i_j * BC + o_i)[None, :]
-            # [BC, BK]
-            b_k = tl.load(p_k, mask=m_jk, other=0.0)
-            b_gk = tl.load(p_gk, mask=m_jk, other=0.0)
-            b_kg = b_k * exp2(b_gn - b_gk)
-            # [BC, BC]
-            b_dAqk = tl.load(p_dAqk, mask=m_dAf, other=0.0)
-            b_dAkk = tl.load(p_dAkk, mask=m_dAf, other=0.0)
-            # [BC, BK]
-            b_dq = tl.dot(b_dAqk, b_kg, b_dq)
-            b_dk = tl.dot(b_dAkk, b_kg, b_dk)
-        b_gqn = exp2(b_g - b_gn)
-        b_dq *= b_gqn
-        b_dk *= b_gqn
-
-    o_i = tl.arange(0, BC)
-    m_dA = (i_ti + o_i) < T
-    o_dA = (i_ti + o_i) * HV*BT + i_i * BC
-    p_kj = k + i_ti * H*K + o_k
-    p_gkj = g + i_ti * HV*K + o_k
-
-    p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
-    p_k = k + o_c[:, None] * (H*K) + o_k[None, :]
-    b_q = tl.load(p_q, mask=m_ck, other=0.0)
-    b_k = tl.load(p_k, mask=m_ck, other=0.0)
-    # match the forward anchor so shared query/key diagonal gate factors cancel
-    if SAFE_GATE:
-        if USE_GATHER:
-            b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
-        else:
-            b_gn = tl.load(g + i_ti * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
-        b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
-
-        p_dAqk = dAqk + o_c[:, None] * (HV*BT) + (i_i * BC + o_i)[None, :]
-        p_dAkk = dAkk + o_c[:, None] * (HV*BT) + (i_i * BC + o_i)[None, :]
-        b_dAqk_diag = tl.load(p_dAqk, mask=m_dAf, other=0.0).to(tl.float32)
-        b_dAkk_diag = tl.load(p_dAkk, mask=m_dAf, other=0.0).to(tl.float32)
-
-        m_i_diag = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
-        b_dAqk_diag = tl.where(m_i_diag, b_dAqk_diag, 0.)
-        b_dAkk_diag = tl.where(m_i_diag, b_dAkk_diag, 0.)
-        b_g_diag = tl.where(m_c[:, None], b_g - b_gn, 0.)
-        b_gq_diag = tl.where(m_c[:, None], exp2(b_g_diag), 0.)
-        b_gk_diag = tl.where(m_c[:, None], exp2(-b_g_diag), 0.)
-
-        b_k_exp_diag = b_k * b_gk_diag
-        b_dq += tl.dot(b_dAqk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
-        b_dk += tl.dot(b_dAkk_diag, b_k_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION) * b_gq_diag
-
-        b_q_exp_diag = b_q * b_gq_diag
-        b_kb_exp_diag = b_k * b_b[:, None] * b_gq_diag
-        b_dkt = (
-            tl.dot(tl.trans(b_dAqk_diag), b_q_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
-            + tl.dot(tl.trans(b_dAkk_diag), b_kb_exp_diag, input_precision=SAFE_GATE_DOT_PRECISION)
-        ) * b_gk_diag
-    else:
-        b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
-        o_dAt = i_ti * HV * BT + i_i * BC + o_i
-        p_qj = q + i_ti * H * K + o_k
-        p_bj = beta + i_ti * HV
-        for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-            m_i = (o_i >= j) & m_dA
-            m_it = (o_i <= j) & m_dA
-            # [BC]
-            b_dAqk = tl.load(dAqk + o_dA + j, mask=m_i, other=0.0)
-            b_dAkk = tl.load(dAkk + o_dA + j, mask=m_i, other=0.0)
-            b_dAqkt = tl.load(dAqk + o_dAt + j * HV * BT, mask=m_it, other=0.0)
-            b_dAkkt = tl.load(dAkk + o_dAt + j * HV * BT, mask=m_it, other=0.0)
-            # [BK]
-            b_qj = tl.load(p_qj, mask=m_k, other=0.0).to(tl.float32)
-            b_kj = tl.load(p_kj, mask=m_k, other=0.0).to(tl.float32)
-            b_gkj = tl.load(p_gkj, mask=m_k, other=0.0).to(tl.float32)
-            b_bj = tl.load(p_bj).to(tl.float32)
-            # [BC, BK]
-            b_gqk = tl.where(m_i[:, None], exp2(tl.where(m_i[:, None], b_g - b_gkj[None, :], 0.0)), 0.0)
-            b_dq += b_dAqk[:, None] * b_kj[None, :] * b_gqk
-            b_dk += b_dAkk[:, None] * b_kj[None, :] * b_gqk
-            b_gkq = tl.where(m_it[:, None], exp2(tl.where(m_it[:, None], b_gkj[None, :] - b_g, 0.0)), 0.0)
-            b_dkt += (b_dAqkt[:, None] * b_qj[None, :] + b_dAkkt[:, None] * (b_kj * b_bj)[None, :]) * b_gkq
-
-            p_qj += H * K
-            p_kj += H * K
-            p_gkj += HV * K
-            p_bj += HV
-
-    b_db = tl.sum(b_dk * b_k, 1)
-    b_dk *= b_b[:, None]
-
-    p_dq = dq + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dq2 = dq2 + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_db = db + o_c * HV
-
-    b_dg = b_q * b_dq
-    b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
-    tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
-    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
-
-    NC = min(NC, tl.cdiv(T - i_t * BT, BC))
-    if i_i < NC - 1:
-        b_dkt2 = tl.zeros([BC, BK], dtype=tl.float32)
-        # [1, BK]
-        b_gn = tl.load(g + (min(i_ti + BC, T) - 1) * HV*K + o_k, mask=m_k, other=0).to(tl.float32)[None, :]
-        for i_j in range(i_i + 1, NC):
-            o_j = i_t * BT + i_j * BC + o_i
-            m_j = o_j < T
-            m_jk = m_j[:, None] & m_k[None, :]
-            m_dAj = (o_i[:, None] < BT) & m_j[None, :]
-            p_q = q + o_j[:, None] * (H*K) + o_k[None, :]
-            p_k = k + o_j[:, None] * (H*K) + o_k[None, :]
-            p_gk = g + o_j[:, None] * (HV*K) + o_k[None, :]
-            p_b = beta + o_j * HV
-            p_dAqk = dAqk + (i_i * BC + o_i)[:, None] + o_j[None, :] * (HV*BT)
-            p_dAkk = dAkk + (i_i * BC + o_i)[:, None] + o_j[None, :] * (HV*BT)
-            # [BC]
-            b_b = tl.load(p_b, mask=m_j, other=0.0)
-            # [BC, BK]
-            b_q = tl.load(p_q, mask=m_jk, other=0.0)
-            b_kb = tl.load(p_k, mask=m_jk, other=0.0) * b_b[:, None]
-            b_gk = tl.load(p_gk, mask=m_jk, other=0.0).to(tl.float32)
-            # [BC, BC]
-            b_dAqk = tl.load(p_dAqk, mask=m_dAj, other=0.0)
-            b_dAkk = tl.load(p_dAkk, mask=m_dAj, other=0.0)
-
-            # [BC, BK]
-            b_gkn = exp2(b_gk - b_gn)
-            b_qg = b_q * tl.where(m_j[:, None], b_gkn, 0)
-            b_kbg = b_kb * tl.where(m_j[:, None], b_gkn, 0)
-            # [BC, BK]
-            # (SY 09/17) important to not use bf16 here to have a good precision.
-            b_dkt2 = tl.dot(b_dAqk, b_qg, b_dkt2)
-            b_dkt2 = tl.dot(b_dAkk, b_kbg, b_dkt2)
-        b_dkt += b_dkt2 * exp2(b_gn - b_g)
-    p_dk = dk + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dk2 = dk2 + o_c[:, None] * (HV*K) + o_k[None, :]
-    p_dg = dg + o_c[:, None] * (HV*K) + o_k[None, :]
-
-    b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
-    b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
-    b_dk += b_dkt
-
-    tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_ck)
-    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_ck)
+    def grid(meta): return (B * T * triton.cdiv(HV, meta['BH']),)
+    chunk_kda_fwd_kernel_intra_token_parallel[grid](
+        q=q,
+        k=k,
+        g=gk,
+        beta=beta,
+        Aqk=Aqk,
+        Akk=Akk,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        N=N,
+        T=T,
+        H=H,
+        HV=HV,
+        K=K,
+        BK=BK,
+        BT=BT,
+        BC=BC,
+        USE_GRAPH=use_graph,
+    )
+    return Aqk, Akk
 
 
 @dispatch
@@ -622,7 +534,7 @@ def chunk_kda_fwd_intra(
     disable_recompute: bool = False,
     use_graph: bool = False,
 ):
-    """Compute intra-chunk factors and solve the triangular KDA system.
+    """Compute intra-chunk factors, solve the triangular KDA system, and evaluate WY ``(w, u, qg, kg)``.
 
     Bounded log gates in safe_gate keep diagonal-block exponentials within FP32 range, allowing Tensor Core matmuls.
     A reference C near the middle of the cumulative gates G balances the query/key scaling factors:
@@ -658,7 +570,8 @@ def chunk_kda_fwd_intra(
         max_i exp(G_i - C) <= exp(d) = exp(15 * 2 / 2) = exp(15) ~= 3.269e6
         max_i exp(C - G_i) <= exp(-(BC - 1) * L - d) = exp(-15 * (-5) - 15) = exp(60) ~= 1.142e26
     """
-    B, T, H, K, HV = *k.shape, gk.shape[2]
+    B, T, H, K = k.shape
+    HV = gk.shape[2]
     BT = chunk_size
     if BT not in (32, 64):
         raise ValueError(f"KDA intra chunk kernel only supports chunk_size 32 or 64, got {BT}.")
@@ -688,8 +601,7 @@ def chunk_kda_fwd_intra(
         )
 
     Ai = torch.empty(B, T, HV, 2 * BC, device=k.device, dtype=torch.float32) if BT > 2 * BC else None
-    grid = (B * HV * NC * NT,)
-    chunk_kda_fwd_kernel_intra_sub_chunk[grid](
+    chunk_kda_fwd_kernel_intra_sub_chunk[(B * HV * NC * NT,)](
         q=q,
         k=k,
         g=gk,
@@ -709,12 +621,11 @@ def chunk_kda_fwd_intra(
         BT=BT,
         BC=BC,
         SAFE_GATE=safe_gate,
-        GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
+        GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.0) * RCP_LN2,
         USE_GRAPH=use_graph,
     )
     if BT > 2 * BC:
-        grid = (B * HV * NT,)
-        chunk_kda_fwd_kernel_inter_solve_fused[grid](
+        chunk_kda_fwd_kernel_inter_solve[(B * HV * NT,)](
             q=q,
             k=k,
             g=gk,
@@ -734,89 +645,15 @@ def chunk_kda_fwd_intra(
             USE_GRAPH=use_graph,
         )
         del Ai
-    w, u, qg, kg = recompute_w_u_fwd(
+    w, u, qg, kg = chunk_kda_fwd_wy(
         k=k,
         v=v,
         beta=beta,
         A=Akk,
-        q=q if disable_recompute else None,
         gk=gk,
+        q=q if disable_recompute else None,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_graph=use_graph,
     )
     return w, u, qg, kg, Aqk, Akk
-
-
-@dispatch
-def chunk_kda_bwd_intra(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    dAqk: torch.Tensor,
-    dAkk: torch.Tensor,
-    dq: torch.Tensor,
-    dk: torch.Tensor,
-    db: torch.Tensor,
-    dg: torch.Tensor,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    use_graph: bool = False,
-    output_dtype: torch.dtype | None = None,
-):
-    B, T, H, K, HV = *k.shape, g.shape[2]
-    BT = chunk_size
-    BC = min(16, BT)
-    BK = min(64 if check_shared_mem() else 32, triton.next_power_of_2(K))
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    NC = triton.cdiv(BT, BC)
-    NK = triton.cdiv(K, BK)
-
-    if dg.dtype != torch.float:
-        dg = dg.float()
-    if use_graph:
-        db2 = get_static_buffer("intra_db2", (NK, *beta.shape), torch.float, beta.device, zero=IS_NPU)
-    else:
-        db2 = beta.new_empty(NK, *beta.shape, dtype=torch.float)
-    dq2 = dq if output_dtype is None or output_dtype == dq.dtype else dq.new_empty(dq.shape, dtype=output_dtype)
-    dk2 = dk if output_dtype is None or output_dtype == dk.dtype else dk.new_empty(dk.shape, dtype=output_dtype)
-    grid = (NK * NC * NT, B * HV)
-    chunk_kda_bwd_kernel_intra[grid](
-        q=q,
-        k=k,
-        g=g,
-        beta=beta,
-        dAqk=dAqk,
-        dAkk=dAkk,
-        dq=dq,
-        dk=dk,
-        dq2=dq2,
-        dk2=dk2,
-        dg=dg,
-        db=db2,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        B=B,
-        T=T,
-        H=H,
-        HV=HV,
-        K=K,
-        BT=BT,
-        BC=BC,
-        BK=BK,
-        NC=NC,
-        SAFE_GATE=safe_gate,
-        GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
-        USE_GATHER=IS_GATHER_SUPPORTED,
-        USE_GRAPH=use_graph,
-    )
-    db = db2.sum(0).add_(db)
-
-    return dq2, dk2, db, dg

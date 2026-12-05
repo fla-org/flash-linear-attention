@@ -49,7 +49,7 @@ from fla.utils import autotune_cache_kwargs
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
-def recompute_w_u_fwd_gdn2_kernel(
+def chunk_gdn2_fwd_kernel_wy(
     q,
     k,
     qg,
@@ -129,7 +129,8 @@ def recompute_w_u_fwd_gdn2_kernel(
             m_k = o_k < K
             b_gn = tl.load(
                 gk + ((bos + last_idx) * H + i_h) * K + o_k,
-                mask=m_k, other=0.,
+                mask=m_k,
+                other=0.,
             ).to(tl.float32)
             b_kg = b_k * tl.where(
                 (i_t * BT + tl.arange(0, BT) < T)[:, None],
@@ -144,7 +145,7 @@ def recompute_w_u_fwd_gdn2_kernel(
 
 
 @dispatch
-def recompute_w_u_fwd_gdn2(
+def chunk_gdn2_fwd_wy(
     k: torch.Tensor,
     v: torch.Tensor,
     b: torch.Tensor,
@@ -173,7 +174,7 @@ def recompute_w_u_fwd_gdn2(
     u = torch.empty_like(v)
     qg = torch.empty_like(q) if q is not None else None
     kg = torch.empty_like(k) if gk is not None else None
-    recompute_w_u_fwd_gdn2_kernel[(NT, B * H)](
+    chunk_gdn2_fwd_kernel_wy[(NT, B * H)](
         q=q,
         k=k,
         qg=qg,
