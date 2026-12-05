@@ -7,6 +7,7 @@
 
 import ctypes
 import warnings
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -46,6 +47,33 @@ def test_tensor_cache_uses_identity_until_disabled(monkeypatch):
     monkeypatch.setattr(utils, 'FLA_DISABLE_TENSOR_CACHE', True)
     assert cached_add_one(x) is not y
     assert calls['count'] == 3
+
+
+@pytest.mark.parametrize(
+    ('inference', 'via_view', 'keyword', 'call_in_inference'),
+    [
+        pytest.param(False, False, False, False, id='ordinary'),
+        pytest.param(False, True, False, False, id='view'),
+        pytest.param(False, False, True, False, id='keyword'),
+        pytest.param(True, False, True, False, id='inference-tensor'),
+        pytest.param(False, False, False, True, id='ordinary-in-inference-mode'),
+    ],
+)
+def test_tensor_cache_recomputes_after_mutation(inference, via_view, keyword, call_in_inference):
+    @utils.tensor_cache
+    def cached_add_one(x):
+        return x + 1
+
+    with torch.inference_mode(inference):
+        base = torch.tensor([1.0, 2.0])
+        x = base[1:] if via_view else base
+        with torch.inference_mode() if call_in_inference else nullcontext():
+            before = cached_add_one(x=x) if keyword else cached_add_one(x)
+            base.add_(3)
+            after = cached_add_one(x=x) if keyword else cached_add_one(x)
+
+        torch.testing.assert_close(after, x + 1)
+        assert not torch.equal(before, after)
 
 
 def test_input_guard_makes_tensors_contiguous_except_skipped():

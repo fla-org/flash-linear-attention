@@ -1063,6 +1063,60 @@ def test_chunk_varlen(
         assert_close('dbias', ref_dbias, tri_dbias, 0.02)
 
 
+@pytest.mark.parametrize('inference', [False, True], ids=['training', 'inference'])
+def test_chunk_varlen_mutated_cu_seqlens(inference: bool):
+    torch.manual_seed(42)
+    T, D = 128, 16
+    with torch.inference_mode(inference):
+        q = F.normalize(torch.randn(1, T, 1, D, device=device), dim=-1).requires_grad_(not inference)
+        k = F.normalize(torch.randn_like(q), dim=-1).requires_grad_(not inference)
+        v = torch.randn_like(q).requires_grad_(not inference)
+        g = (-torch.rand((1, T, 1), device=device) * 0.1).requires_grad_(not inference)
+        beta = torch.rand(1, T, 1, device=device).requires_grad_(not inference)
+        h0 = (torch.randn(2, 1, D, D, device=device) * 0.1).requires_grad_(not inference)
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32, device=device)
+        kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, initial_state=h0, output_final_state=True)
+
+        with torch.no_grad():
+            chunk_gated_delta_rule(**kwargs, cu_seqlens=cu)
+        cu.copy_(cu.new_tensor([0, 32, 128]))
+        tri_o, tri_ht = chunk_gated_delta_rule(**kwargs, cu_seqlens=cu)
+
+        ref_os, ref_hts = [], []
+        for i, (bos, eos) in enumerate(((0, 32), (32, 128))):
+            ref_o, ref_ht = naive_recurrent_gated_delta_rule(
+                q=q[:, bos:eos],
+                k=k[:, bos:eos],
+                v=v[:, bos:eos],
+                g=g[:, bos:eos],
+                beta=beta[:, bos:eos],
+                initial_state=h0[i:i + 1],
+                output_final_state=True,
+            )
+            ref_os.append(ref_o)
+            ref_hts.append(ref_ht)
+        ref_o, ref_ht = torch.cat(ref_os, dim=1), torch.cat(ref_hts, dim=0)
+        assert torch.isfinite(tri_o).all()
+        assert torch.isfinite(tri_ht).all()
+        assert_close('o', ref_o, tri_o, 0.005)
+        assert_close('ht', ref_ht, tri_ht, 0.005)
+
+        if not inference:
+            do, dht = torch.randn_like(tri_o), torch.randn_like(tri_ht)
+            inputs = (q, k, v, g, beta, h0)
+            ref_grads = torch.autograd.grad((ref_o, ref_ht), inputs, (do, dht))
+            tri_grads = torch.autograd.grad((tri_o, tri_ht), inputs, (do, dht))
+            for name, ref_grad, tri_grad, tol in zip(
+                ('dq', 'dk', 'dv', 'dg', 'db', 'dh0'),
+                ref_grads,
+                tri_grads,
+                (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
+                strict=True,
+            ):
+                assert torch.isfinite(tri_grad).all()
+                assert_close(name, ref_grad, tri_grad, tol)
+
+
 @pytest.mark.parametrize(
     ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens'),
     [
@@ -1166,7 +1220,8 @@ def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_in
     h0 = torch.randn(N, HV, D, D, device=device)
     A_log = torch.randn(HV, device=device) if use_gate_in_kernel else None
     dt_bias = torch.randn(HV, device=device) if use_gate_in_kernel else None
-    cu_seqlens = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
+    with torch.inference_mode(return_intermediate_states):
+        cu_seqlens = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
 
     def run(n: int, cu: torch.Tensor, use_graph: bool = False):
         return chunk_gated_delta_rule(
@@ -1207,7 +1262,8 @@ def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_in
         beta.uniform_(0, 1)
         for x in (q, k, v, g, beta):
             x[:, n:].fill_(float('nan'))
-        cu_seqlens.copy_(cu_ref)
+        with torch.inference_mode():
+            cu_seqlens.copy_(cu_ref)
         graph.replay()
         ref = run(n, cu_ref)
         assert torch.equal(ref[0], tri[0][:, :n])

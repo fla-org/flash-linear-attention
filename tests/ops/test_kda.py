@@ -1099,6 +1099,60 @@ def test_chunk_varlen(
         assert_close('dbias', ref_dbias, tri_dbias, 0.005)
 
 
+@pytest.mark.parametrize('inference', [False, True], ids=['training', 'inference'])
+def test_chunk_varlen_mutated_cu_seqlens(inference: bool):
+    torch.manual_seed(42)
+    T, D = 128, 16
+    with torch.inference_mode(inference):
+        q = F.normalize(torch.randn(1, T, 1, D, device=device), dim=-1).requires_grad_(not inference)
+        k = F.normalize(torch.randn_like(q), dim=-1).requires_grad_(not inference)
+        v = torch.randn_like(q).requires_grad_(not inference)
+        g = (-torch.rand((1, T, 1, D), device=device) * 0.1).requires_grad_(not inference)
+        beta = torch.rand(1, T, 1, device=device).requires_grad_(not inference)
+        h0 = (torch.randn(2, 1, D, D, device=device) * 0.1).requires_grad_(not inference)
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32, device=device)
+        kwargs = dict(q=q, k=k, v=v, g=g, beta=beta, initial_state=h0, output_final_state=True)
+
+        with torch.no_grad():
+            chunk_kda(**kwargs, cu_seqlens=cu)
+        cu.copy_(cu.new_tensor([0, 32, 128]))
+        tri_o, tri_ht = chunk_kda(**kwargs, cu_seqlens=cu)
+
+        ref_os, ref_hts = [], []
+        for i, (bos, eos) in enumerate(((0, 32), (32, 128))):
+            ref_o, ref_ht = naive_recurrent_kda(
+                q=q[:, bos:eos],
+                k=k[:, bos:eos],
+                v=v[:, bos:eos],
+                g=g[:, bos:eos],
+                beta=beta[:, bos:eos],
+                initial_state=h0[i:i + 1],
+                output_final_state=True,
+            )
+            ref_os.append(ref_o)
+            ref_hts.append(ref_ht)
+        ref_o, ref_ht = torch.cat(ref_os, dim=1), torch.cat(ref_hts, dim=0)
+        assert torch.isfinite(tri_o).all()
+        assert torch.isfinite(tri_ht).all()
+        assert_close('o', ref_o, tri_o, 0.005)
+        assert_close('ht', ref_ht, tri_ht, 0.005)
+
+        if not inference:
+            do, dht = torch.randn_like(tri_o), torch.randn_like(tri_ht)
+            inputs = (q, k, v, g, beta, h0)
+            ref_grads = torch.autograd.grad((ref_o, ref_ht), inputs, (do, dht))
+            tri_grads = torch.autograd.grad((tri_o, tri_ht), inputs, (do, dht))
+            for name, ref_grad, tri_grad, tol in zip(
+                ('dq', 'dk', 'dv', 'dg', 'db', 'dh0'),
+                ref_grads,
+                tri_grads,
+                (0.007, 0.008, 0.007, 0.015, 0.015, 0.007),
+                strict=True,
+            ):
+                assert torch.isfinite(tri_grad).all()
+                assert_close(name, ref_grad, tri_grad, tol)
+
+
 @pytest.mark.parametrize(
     ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens'),
     [
@@ -1275,7 +1329,8 @@ def test_chunk_varlen_graph(
         )
 
     sample = make_inputs(seed=0, requires_grad=not return_intermediate_states)
-    cu_static = torch.tensor([0, 64, 128, 192, 256], dtype=torch.long, device=device)
+    with torch.inference_mode(return_intermediate_states):
+        cu_static = torch.tensor([0, 64, 128, 192, 256], dtype=torch.long, device=device)
     do_buf = torch.randn(1, T, HV, V, dtype=dtype, device=device)
     dht_buf = torch.randn(*state_shape, dtype=torch.float32, device=device)
 
@@ -1323,7 +1378,8 @@ def test_chunk_varlen_graph(
         def replay(fresh, cu_ref, do, dht):
             for dst, src in zip(sample, fresh):
                 dst.data.copy_(src)
-            cu_static.copy_(cu_ref)
+            with torch.inference_mode():
+                cu_static.copy_(cu_ref)
             do_buf.copy_(do)
             dht_buf.copy_(dht)
             graph.replay()
