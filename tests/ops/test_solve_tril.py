@@ -121,7 +121,7 @@ def test_solve_tril_varlen(
 @pytest.mark.parametrize(
     ('case', 'dot_precision', 'method'),
     [
-        pytest.param(*test, id="{}-dot_precision{}-method{}".format(*test))
+        pytest.param(*test)
         for test in [
             ('rank1_beta2', 'tf32x3', 'recursive_doubling'),
             ('lowrank_beta2', 'ieee', 'recursive_doubling'),
