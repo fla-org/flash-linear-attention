@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.modules.norm.layernorm import group_norm
-from fla.utils import IS_NVIDIA_HOPPER, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, IS_NVIDIA_HOPPER, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 NUM_WARPS = [1, 2] if IS_NVIDIA_HOPPER else [1, 2, 4, 8]
 
@@ -137,7 +137,7 @@ def fused_chunk_ttt_linear_fwd_kernel(
         b_o = tl.dot(b_q, b_h.to(b_q.dtype), b_o, allow_tf32=False)
         b_e_last = tl.load(p_e_last)
         b_h = b_h - tl.dot(b_e_last * b_k, b_v2.to(b_k.dtype), allow_tf32=False)
-        b_hb = b_hb - tl.sum(b_e_last * b_v2.to(b_k.dtype), axis=0)
+        b_hb = b_hb - tl.sum(b_e_last * tl.where(m_v, b_v2, 0.0).to(b_k.dtype), axis=0)
         b_h = tl.where((v_i < V)[None, :], b_h, 0.)
         b_hb = tl.where((v_i < V), b_hb, 0.)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
@@ -270,7 +270,7 @@ def fused_chunk_ttt_linear_bwd_kernel_h(
 
         b_e_last = tl.load(p_e_last)
         b_h = b_h - tl.dot(b_e_last * b_k, b_v2.to(b_k.dtype), allow_tf32=False)
-        b_hb = b_hb - tl.sum(b_e_last * b_v2.to(b_k.dtype), axis=0)
+        b_hb = b_hb - tl.sum(b_e_last * tl.where(m_v, b_v2, 0.0).to(b_k.dtype), axis=0)
         b_h = tl.where((v_i < V)[None, :], b_h, 0.)
         b_hb = tl.where((v_i < V), b_hb, 0.)
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_q)
@@ -530,6 +530,30 @@ def fused_chunk_ttt_linear_bwd_dh(
     initial_state_bias: torch.Tensor = None,
     cu_seqlens: torch.LongTensor | None = None,
 ):
+    if IS_NPU:
+        from fla.ops.ttt.backends.triton_ascend.fused_chunk import fused_chunk_ttt_linear_bwd_dh_npu
+
+        return fused_chunk_ttt_linear_bwd_dh_npu(
+            q=q,
+            k=k,
+            v=v,
+            v2=v2,
+            x=x,
+            y=y,
+            r=r,
+            w=w,
+            b=b,
+            eta=eta,
+            scale=scale,
+            h=h,
+            do=do,
+            dht=dht,
+            dhbt=dhbt,
+            BT=BT,
+            initial_state=initial_state,
+            initial_state_bias=initial_state_bias,
+            cu_seqlens=cu_seqlens,
+        )
     assert cu_seqlens is None, "bwd of varlen is not implemented yet."
     B, T, H, K, V = *k.shape, v.shape[-1]
     # N: the actual number of sequences in the batch with either equal or variable lengths
