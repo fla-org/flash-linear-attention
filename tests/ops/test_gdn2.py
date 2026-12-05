@@ -826,6 +826,8 @@ def test_chunk_causality(
             (2, 64, 64, 0.0, True, True, True, -5.0, False, False, [0, 1], torch.bfloat16),
             (2, 48, 32, 0.0, True, False, False, None, False, False, [0, 15], torch.float16),
             (2, 64, 128, 0.0, True, True, True, -5.0, False, True, [0, 0, 1, 64, 64, 129, 129], torch.float16),
+            # the packed length is chunk-aligned, but the two sequences have only subchunk alignment.
+            (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 16, 64], torch.float16),
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
             (2, 64, 32, 0.5, False, False, True, -5.0, False, False, [0, 1, 17, 38], torch.float16),
             (2, 64, 64, 0.0, True, True, False, None, False, False, [0, 100, 300, 512], torch.float16),
@@ -986,12 +988,13 @@ def test_chunk_varlen(
 
 
 @pytest.mark.parametrize(
-    ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens'),
+    ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(128, 128, True, False, None, id='dense-D128'),
-        pytest.param(64, 128, False, True, None, id='dense-K64-V128-no_initial_state-state_v_first'),
-        pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], id='varlen-K48-V32-empty_seq'),
-        pytest.param(128, 64, True, True, [0, 1, 64, 130], id='varlen-K128-V64-state_v_first'),
+        pytest.param(128, 128, True, False, None, torch.bfloat16, id='dense-D128'),
+        pytest.param(64, 128, False, True, None, torch.bfloat16, id='dense-K64-V128-no_initial_state-state_v_first'),
+        pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], torch.bfloat16, id='varlen-K48-V32-empty_seq'),
+        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.bfloat16, id='varlen-K128-V64-state_v_first'),
+        pytest.param(48, 32, True, True, [0, 15, 80], torch.float16, id='varlen-K48-V32-state_v_first-fp16'),
     ],
 )
 @torch.inference_mode()
@@ -1001,10 +1004,10 @@ def test_chunk_return_intermediate_states(
     has_initial_state: bool,
     state_v_first: bool,
     cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
 ):
     """Verify inference-mode chunk_gdn2 outputs, final states, and per-chunk intermediate states."""
     torch.manual_seed(42)
-    dtype = torch.bfloat16
     chunk_size = 64
     B, T, H = (1, cu_seqlens[-1], 2) if cu_seqlens is not None else (2, 160, 2)
     offsets = cu_seqlens if cu_seqlens is not None else [0, T]
@@ -1039,7 +1042,8 @@ def test_chunk_return_intermediate_states(
         A_log=A_log,
         dt_bias=dt_bias,
     )
-    assert tri_h.dtype == dtype
+    assert tri_h.dtype == k.dtype
+    assert tri_ht.dtype == torch.float32
 
     g_ref = naive_kda_gate(g=g.float(), A_log=A_log, dt_bias=dt_bias)
     ref_os, ref_hts, ref_hs = [], [], []
@@ -1064,9 +1068,13 @@ def test_chunk_return_intermediate_states(
             ref_os.append(o_chunk)
         ref_hts.append(state.transpose(-1, -2) if state_v_first else state)
 
+    ref_ht = torch.cat(ref_hts, dim=0)
+    ref_h = torch.stack(ref_hs, dim=1)
+    assert tri_ht.shape == ref_ht.shape
+    assert tri_h.shape == ref_h.shape
     assert_close('o', torch.cat(ref_os, dim=1), tri_o, 0.005)
-    assert_close('ht', torch.cat(ref_hts, dim=0), tri_ht, 0.005)
-    assert_close('h', torch.stack(ref_hs, dim=1), tri_h, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('h', ref_h, tri_h, 0.005)
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')

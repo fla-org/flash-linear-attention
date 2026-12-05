@@ -255,11 +255,12 @@ def chunk_gate_cumsum_fwd_vector_kernel(
 
 
 @triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
     'USE_A': lambda args: args['A_log'] is not None,
     'USE_BIAS': lambda args: args['dt_bias'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
 })
-@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'H_OFFSET'])
+@triton.jit(do_not_specialize=['T', 'N_SEQS', 'NT_OFFSET', 'H_OFFSET'])
 def chunk_gate_cumsum_bwd_scalar_kernel(
     dyg,
     g,
@@ -268,12 +269,15 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     dg,
     dA,
     dbias,
+    cu_seqlens,
     lower_bound,
     T,
+    N_SEQS,
     NT_OFFSET,
     H_OFFSET,
     H: tl.constexpr,
     BT: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_A: tl.constexpr,
     USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
@@ -288,9 +292,13 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     p_g = g + i_h + o_t * H
     p_dg = dg + i_h + o_t * H
 
-    # [BT]
-    b_dyg = tl.load(p_dyg, mask=m_t, other=0.0).to(tl.float32)
-    b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+    # The packed cumsum only writes rows below the last sequence offset.
+    m_valid = m_t
+    if IS_VARLEN:
+        valid_T = tl.load(cu_seqlens + N_SEQS)
+        m_valid = m_valid & (o_t < valid_T)
+    b_dyg = tl.load(p_dyg, mask=m_valid, other=0.0).to(tl.float32)
+    b_g = tl.load(p_g, mask=m_valid, other=0.0).to(tl.float32)
     if USE_GRAPH:
         # zero graph-padding rows where stage-1 cumsum wrote 0 so NaN/inf in g cannot poison dA/dbias
         b_g = tl.where(b_dyg != 0.0, b_g, 0.0)
@@ -303,7 +311,7 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
         if USE_A:
-            b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)), 0)
+            b_dA = b_dyg * (-b_A * softplus(b_g))
     else:
         b_inner = b_A * b_g
         # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
@@ -312,21 +320,26 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
         if USE_A:
-            b_dA = tl.sum(b_dg * b_g, 0)
+            b_dA = b_dg * b_g
 
+    if IS_VARLEN:
+        b_dg = tl.where(m_valid, b_dg, 0.0)
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
     if USE_A:
-        tl.store(dA + i_t * H + i_h, b_dA)
+        if IS_VARLEN:
+            b_dA = tl.where(m_valid, b_dA, 0.0)
+        tl.store(dA + i_t * H + i_h, tl.sum(b_dA, 0))
     if USE_BIAS:
         tl.store(dbias + i_t * H + i_h, tl.sum(b_dg, 0))
 
 
 @triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
     'USE_A': lambda args: args['A_log'] is not None,
     'USE_BIAS': lambda args: args['dt_bias'] is not None,
     'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
 })
-@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'H_OFFSET'])
+@triton.jit(do_not_specialize=['T', 'N_SEQS', 'NT_OFFSET', 'H_OFFSET'])
 def chunk_gate_cumsum_bwd_vector_kernel(
     dyg,
     g,
@@ -335,14 +348,17 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     dg,
     dA,
     dbias,
+    cu_seqlens,
     lower_bound,
     T,
+    N_SEQS,
     NT_OFFSET,
     H_OFFSET,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
     USE_A: tl.constexpr,
     USE_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
@@ -358,9 +374,13 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     p_g = g + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
     p_dg = dg + i_h * S + o_t[:, None] * (H * S) + o_s[None, :]
 
-    # [BT, BS]
-    b_dyg = tl.load(p_dyg, mask=m_s, other=0.0).to(tl.float32)
-    b_g = tl.load(p_g, mask=m_s, other=0.0).to(tl.float32)
+    # The packed cumsum only writes rows below the last sequence offset.
+    m_valid = m_s
+    if IS_VARLEN:
+        valid_T = tl.load(cu_seqlens + N_SEQS)
+        m_valid = m_valid & (o_t[:, None] < valid_T)
+    b_dyg = tl.load(p_dyg, mask=m_valid, other=0.0).to(tl.float32)
+    b_g = tl.load(p_g, mask=m_valid, other=0.0).to(tl.float32)
     if USE_GRAPH:
         # zero graph-padding rows where stage-1 cumsum wrote 0 so NaN/inf in g cannot poison dA/dbias
         b_g = tl.where(b_dyg != 0.0, b_g, 0.0)
@@ -374,7 +394,7 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
         if USE_A:
-            b_dA = tl.sum(tl.sum(b_dyg * (-b_A * softplus(b_g)), 1), 0)
+            b_dA = b_dyg * (-b_A * softplus(b_g))
     else:
         b_inner = b_A * b_g
         # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
@@ -383,11 +403,15 @@ def chunk_gate_cumsum_bwd_vector_kernel(
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
         if USE_A:
-            b_dA = tl.sum(tl.sum(b_dg * b_g, 1), 0)
+            b_dA = b_dg * b_g
 
+    if IS_VARLEN:
+        b_dg = tl.where(m_valid, b_dg, 0.0)
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_s)
     if USE_A:
-        tl.store(dA + i_t * H + i_h, b_dA)
+        if IS_VARLEN:
+            b_dA = tl.where(m_valid, b_dA, 0.0)
+        tl.store(dA + i_t * H + i_h, tl.sum(tl.sum(b_dA, 1), 0))
     if USE_BIAS:
         tl.store(dbias + (i_t * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=o_s < S)
 
@@ -565,8 +589,10 @@ def chunk_gate_cumsum_bwd_npu(
             dg=dg_out,
             dA=dA,
             dbias=dbias,
+            cu_seqlens=cu_seqlens,
             lower_bound=lower_bound,
             T=T,
+            N_SEQS=len(cu_seqlens) - 1 if cu_seqlens is not None else 0,
             NT_OFFSET=0,
             H_OFFSET=0,
             H=H,
