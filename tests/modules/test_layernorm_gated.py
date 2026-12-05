@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fla import backends
 from fla.modules import (
     FusedLayerNormGated,
     FusedLayerNormSwishGateLinear,
@@ -17,6 +18,7 @@ from fla.modules import (
     FusedRMSNormSwishGateLinear,
 )
 from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.layernorm import layer_norm_ref
 from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
@@ -35,6 +37,19 @@ from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
             (2, 2, 50, 50, False, "sigmoid", False, torch.float32, torch.float32),
             (2, 2, 63, 128, True, "silu", False, torch.bfloat16, torch.float32),
         ]
+    ] + [
+        pytest.param(2, 2, 32, 2048, True, "silu", True, torch.float32, torch.float32,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D2048_affineTrue_silu_biasTrue'),
+        pytest.param(2, 2, 32, 4096, True, "silu", True, torch.float32, torch.float32,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D4096_affineTrue_silu_biasTrue'),
+        pytest.param(2, 2, 32, 4096, True, "silu", True, torch.bfloat16, torch.bfloat16,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D4096_affineTrue_silu_biasTrue_bf16'),
     ],
 )
 def test_layernorm_gated(
@@ -100,6 +115,15 @@ def test_layernorm_gated(
             (2, 2, 50, 50, "sigmoid", False, torch.float32, torch.float32),
             (2, 2, 63, 1024, "silu", True, torch.bfloat16, torch.float32),
         ]
+    ] + [
+        pytest.param(2, 2, 32, 4096, "silu", False, torch.float32, torch.float32,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D4096_silu'),
+        pytest.param(2, 2, 32, 4096, "silu", False, torch.bfloat16, torch.bfloat16,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D4096_silu_bf16'),
     ],
 )
 def test_rmsnorm_gated(
@@ -222,6 +246,11 @@ def test_gated_norm_bucket_compilation(monkeypatch, D: int, activation: str, is_
             (2, 500, 1024, 256, False, True),
             (2, 500, 1024, 256, True, False),
         ]
+    ] + [
+        pytest.param(2, 64, 4096, 32, False, True,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_T64_D4096_O32_rmsFalse_biasTrue'),
     ],
 )
 def test_norm_swish_gate_linear(B: int, T: int, D: int, O: int, is_rms_norm: bool, linear_bias: bool):
@@ -341,3 +370,82 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
     names = [name for name, t in zip(('dx', 'dw', 'db', 'dz'), (x, weight, bias, z)) if t is not None]
     for name, expected, actual in zip(names, ref_grads, tri_grads):
         assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='requires Ascend NPU')
+@pytest.mark.parametrize(
+    ('arch', 'BD', 'fwd', 'bwd', 'recompute'),
+    [
+        pytest.param("Ascend950DT_9582", 128, 6.0, 8.0, 11.0, id="950-small"),
+        pytest.param("Ascend950PR_9582", 2048, 6.0, 24.0, 16.5, id="950-large"),
+        pytest.param("Ascend910B", 128, 3.0, 8.0, 11.0, id="910-small"),
+        pytest.param("Ascend910_9391", 2048, 4.0, 12.0, 16.5, id="910-large"),
+        pytest.param("", 2048, 4.0, 12.0, 16.5, id="unknown"),
+    ],
+)
+def test_ascend_norm_gated_tile_budget(monkeypatch, arch, BD, fwd, bwd, recompute):
+    from fla.modules.norm.triton_ascend import fused_norm_gate
+
+    monkeypatch.setattr(fused_norm_gate, 'get_device_arch', lambda: arch)
+    assert fused_norm_gate._fwd_memory_multiplier(BD=BD) == fwd
+    for is_rms_norm in (False, True):
+        assert fused_norm_gate._bwd_memory_multiplier(is_rms_norm=is_rms_norm, BD=BD) == bwd
+        assert fused_norm_gate._bwd_memory_multiplier(
+            is_rms_norm=is_rms_norm, BD=BD, recompute_output=True,
+        ) == recompute
+
+
+@pytest.mark.skipif(not IS_NPU, reason='requires Ascend NPU')
+@pytest.mark.parametrize(
+    ('arch', 'BD', 'recompute_output', 'ub_single_buffer'),
+    [
+        pytest.param('ASCEND910_9599', 4096, False, True, id='950-alias'),
+        pytest.param('Ascend950PR_9582', 4096, False, True, id='950-pr'),
+        pytest.param('Ascend950DT_9582', 8192, False, False, id='950-bd8192-default'),
+        pytest.param('Ascend950DT_9582', 4096, True, False, id='950-recompute-default'),
+        pytest.param('Ascend910_9382', 4096, False, False, id='910-original'),
+    ],
+)
+def test_ascend_norm_gated_wide_backward_compile_kwargs(monkeypatch, arch, BD, recompute_output, ub_single_buffer):
+    from fla.modules.norm.triton_ascend import fused_norm_gate
+
+    monkeypatch.setattr(fused_norm_gate, 'get_device_arch', lambda: arch)
+    kwargs = fused_norm_gate._wide_bwd_compile_kwargs(BD=BD, recompute_output=recompute_output)
+    if ub_single_buffer:
+        assert kwargs == {'multibuffer_mode': (('gm', 2), ('l0c', 2), ('l1', 2), ('ub', 1))}
+    else:
+        assert kwargs == {}
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch')
+def test_layernorm_gated_residual_prenorm_wide():
+    torch.manual_seed(42)
+    shape = (2, 2, 32, 4096)
+    x = torch.randn(shape, device=device, dtype=torch.float32, requires_grad=True)
+    g = torch.randn_like(x, requires_grad=True)
+    residual = torch.randn_like(x, requires_grad=True)
+    norm = FusedLayerNormGated(shape[-1], bias=True, activation='silu').to(device)
+    nn.init.normal_(norm.weight)
+    nn.init.normal_(norm.bias)
+    inputs = (x, g, residual, norm.weight, norm.bias)
+    tri_y, tri_residual = norm(x, g, residual=residual, prenorm=True)
+    do, dresidual = torch.randn_like(x), torch.randn_like(x)
+    tri_grads = torch.autograd.grad((tri_y, tri_residual), inputs, (do, dresidual))
+
+    ref_inputs = [t.detach().clone().requires_grad_() for t in inputs]
+    ref_x, ref_g, ref_residual_in, ref_weight, ref_bias = ref_inputs
+    ref_norm, ref_residual = layer_norm_ref(
+        ref_x, ref_weight, ref_bias, residual=ref_residual_in, eps=norm.eps, prenorm=True,
+    )
+    ref_y = ref_norm * F.silu(ref_g)
+    ref_grads = torch.autograd.grad((ref_y, ref_residual), ref_inputs, (do, dresidual))
+
+    assert tri_grads[1].dtype == g.dtype
+    for name, expected, actual in zip(
+        ('y', 'residual_out', 'dx', 'dg', 'dresidual', 'dw', 'db'),
+        (ref_y, ref_residual, *ref_grads),
+        (tri_y, tri_residual, *tri_grads),
+    ):
+        assert torch.isfinite(expected).all()
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual, 1e-3)
