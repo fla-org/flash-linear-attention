@@ -7,7 +7,9 @@
 
 import logging
 import os
+from contextlib import contextmanager
 from datetime import timedelta
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -59,3 +61,18 @@ def _run_worker(rank, world_size, init_method, backend, worker, kwargs, destroy_
         # graph workers keep captured communicators alive until process exit
         if destroy_process_group and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@contextmanager
+def check_summary_routes(context):
+    """Check the two actual collectives surrounding one CP forward/backward."""
+    with (
+        patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor) as gather,
+        patch.object(dist, 'all_to_all_single', wraps=dist.all_to_all_single) as exchange,
+    ):
+        yield
+    if context.summary_exchange == 'all_gather':
+        assert exchange.call_count == 0 and gather.call_count == 2
+    else:
+        plan = context.summary_exchange_plan
+        assert gather.call_count == 0 and exchange.call_count == (2 if plan.active else 0)
