@@ -16,7 +16,7 @@ import torch.distributed as dist
 from fla.modules.causal_conv1d import causal_conv1d
 from fla.modules.causal_conv1d.backends.cuda import ops
 from fla.ops.cp import FLACPContext, build_cp_context
-from fla.utils import IS_NVIDIA, assert_close, device, device_torch_lib
+from fla.utils import IS_NPU, IS_NVIDIA, assert_close, device, device_torch_lib
 from tests.cp.utils import gather_global, shard_tensor
 
 
@@ -33,6 +33,7 @@ def _run_causal_conv1d(
     dtype: torch.dtype,
     layout: str,
     conv_backend: str,
+    state_method: str = 'summary',
 ) -> None:
     torch.manual_seed(42)
     T = sum(lengths)
@@ -75,6 +76,7 @@ def _run_causal_conv1d(
         conv1d_kernel_size=W,
         cu_seqlens_cpu=cu_seqlens_cpu,
         layout=layout,
+        state_method=state_method,
     )
 
     def local_input(tensor: torch.Tensor) -> torch.Tensor:
@@ -251,3 +253,13 @@ def test_causal_conv1d_cuda_invalid(monkeypatch: pytest.MonkeyPatch, case: str, 
             backend='cuda',
             cp_context=cp_context,
         )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="neighbor halo P2P currently requires Ascend")
+@pytest.mark.parametrize('lengths', [[1024], [257, 255, 257, 255]])
+def test_neighbor_halo(run_distributed, lengths):
+    run_distributed(
+        _run_causal_conv1d, 4, lengths=lengths, D=64, W=4, activation='silu',
+        has_bias=True, has_residual=True, non_contiguous=True, dtype=torch.float32,
+        layout='contiguous', conv_backend='triton', state_method='p2p',
+    )

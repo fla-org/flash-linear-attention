@@ -98,3 +98,14 @@ def test_device_requirement(is_nvidia, is_npu, device_name, capability, supporte
         with pytest.raises(RuntimeError, match='compute capability >= 8.0'):
             context._check_cp_device(device)
     assert checked_devices == ([1] if is_nvidia else [])
+
+
+def test_p2p_context_copy():
+    ctx = get_cp_cu_seqlens(torch.tensor([0, 5, 12]), world_size=3, rank=1,
+                            state_method='p2p', p2p_head_chunks=2)
+    copied = ctx.copy_for_backward()
+    assert copied.state_method == 'p2p'
+    assert copied.cu_seqlens_cpu.tolist() == [0, 1, 4]
+    with pytest.raises(NotImplementedError, match='contiguous'):
+        get_cp_cu_seqlens(torch.tensor([0, 12]), world_size=3, rank=1,
+                          state_method='p2p', layout='zigzag')

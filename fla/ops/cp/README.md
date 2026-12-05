@@ -26,6 +26,39 @@ cp_context = build_cp_context(
 )
 ```
 
+### Head-grouped state P2P on Ascend
+
+```python
+cp_context = build_cp_context(
+    cu_seqlens_global,
+    group=cp_group,
+    conv1d_kernel_size=4,
+    state_method="p2p",
+    p2p_head_chunks=2,  # 1 keeps all heads in one message; must not exceed value heads
+)
+```
+
+Use the same context with `chunk_kda`, `chunk_gated_delta_rule`, and `causal_conv1d`.
+This opt-in path supports eager contiguous partitions on the Triton Ascend/HCCL backend.
+All ranks must use the same method and head-group count. The default remains the AllGather summary scan.
+
+Prepare runs once on the original inputs. S/M (forward) and G/N (backward) are then produced
+one head group at a time without slicing/copying the prepared token tensors. Each group
+passes an actual FP32 state to its document neighbor; transition matrices remain local.
+A producer stream can overlap the next group's production with the current group's relay.
+More groups increase launch overhead, so no head-group count is selected automatically.
+This is a pipelined linear chain, not a logarithmic scan.
+
+Real document resets sever state dependencies. If a rank's first and last documents differ,
+its outgoing summary starts from zero independently of its incoming state. Convolution
+halos and their gradients travel only to actual document neighbors, with the existing
+short-tail mask; local token count must be at least `kernel_size - 1` for neighbor halos.
+
+State and halo transfers use independent asynchronous send/receive handles; HCCL reuses
+its pair communicators on later calls. Send buffers and producer events are invocation-local,
+including during backward and ordinary checkpoint replay.
+CUDA/ROCm, zigzag partitions, and graph capture are not implemented for this option.
+
 ### Causal Conv1d
 
 ```python

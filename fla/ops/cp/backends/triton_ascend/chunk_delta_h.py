@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.cp.comm import all_gather_into_tensor
+from fla.ops.cp.state_p2p import state_p2p
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
@@ -85,7 +86,7 @@ def _contig_gate(g: torch.Tensor | None, hv: int) -> torch.Tensor | None:
     return g
 
 
-def _launch_preprocess_kernel(kernel, *, nv_chunks: int, nh_total: int, kernel_kwargs: dict) -> None:
+def _launch_preprocess_kernel(kernel, *, nv_chunks: int, nh_total: int, kernel_kwargs: dict, head_start: int = 0) -> None:
     """Launch pre-process kernel with grid-axis chunking for Ascend."""
     max_nv = max_grid_axis_chunks(nv_chunks, nh_total, max_grid=ASCEND_MAX_GRID_DIM)
     for v_off in range(0, nv_chunks, max_nv):
@@ -94,7 +95,7 @@ def _launch_preprocess_kernel(kernel, *, nv_chunks: int, nh_total: int, kernel_k
         max_nh = max_grid_axis_chunks(nh_total, v_len, max_grid=ASCEND_MAX_GRID_DIM)
         for nh_off in range(0, nh_total, max_nh):
             nh_len = min(max_nh, nh_total - nh_off)
-            kernel_kwargs['NH_OFFSET'] = nh_off
+            kernel_kwargs['NH_OFFSET'] = head_start + nh_off
             kernel[(v_len, nh_len)](**ascend_compile_kwargs(), **kernel_kwargs)
 
 
@@ -497,7 +498,15 @@ def merge_fwd_bwd_kernel_npu(
         h += i_h * K * V
         ag_hm += i_h * K * (K + V)
         stride = HV * K * (K + V)
-        if STATE_V_FIRST:
+        if HAS_H0:
+            h0 += i_h * K * V
+            if STATE_V_FIRST:
+                b_h = tl.load(h0 + o_v[:, None] * K + o_k[None, :],
+                              mask=m_v[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+            else:
+                b_h = tl.load(h0 + o_k[:, None] * V + o_v[None, :],
+                              mask=m_k[:, None] & m_v[None, :], other=0.0).to(tl.float32)
+        elif STATE_V_FIRST:
             b_h = tl.zeros([BV, BK], dtype=tl.float32)
         else:
             b_h = tl.zeros([BK, BV], dtype=tl.float32)
@@ -797,6 +806,21 @@ def pre_process_bwd_kernel_merged_npu(
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), mask=(row < K)[:, None] & (col < K)[None, :])
 
 
+def _apply_state(summary, entry, output, state_v_first):
+    """One affine apply, using the same IEEE FP32 merge as the AllGather path."""
+    heads, K, width = summary.shape
+    V = width - K
+    block = _get_block_size(K, V)
+    merge_fwd_bwd_kernel_npu[(triton.cdiv(V, block), heads)](
+        h=output, ag_hm=summary, pre_or_post_num_ranks=1, rank=1,
+        seq_offsets=None, init_offsets=None, h0_seq_ids=None, h0=entry, h_seq_idx=None,
+        HV=heads, K=K, V=V, BK=triton.next_power_of_2(K), BV=block,
+        FORWARD=True, INTRACARD_MODE=False, NUM_SEQ_ENTRIES=0,
+        STATE_V_FIRST=state_v_first, AFFINE_CHAIN_PRECISION="ieee",
+        **ascend_compile_kwargs(),
+    )
+
+
 @input_guard
 def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     k: torch.Tensor,
@@ -817,6 +841,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
+    if context.state_method == 'p2p' and (use_graph or bg is not None):
+        raise NotImplementedError("State P2P supports eager KDA/GDN CP without graph capture.")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(group=context.group)
@@ -833,7 +859,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     g = _contig_gate(g, HV)
     block_size = _get_block_size(K, V)
 
-    def launch_fwd(hm_part, cu_win):
+    def launch_fwd(hm_part, cu_win, head_start=0, head_count=HV):
         h_block = _h_block_size(K, V)
         base = {
             'k': k,
@@ -863,20 +889,23 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
             _launch_preprocess_kernel(
                 pre_process_fwd_kernel_merged_npu,
                 nv_chunks=nv_chunks,
-                nh_total=HV,
+                nh_total=head_count,
+                head_start=head_start,
                 kernel_kwargs={**base, 'BLOCK_SIZE': block_size, 'M_GROUP': m_group, 'PART': 0},
             )
             return
         _launch_preprocess_kernel(
             pre_process_fwd_kernel_merged_npu,
             nv_chunks=triton.cdiv(V, h_block),
-            nh_total=HV,
+            nh_total=head_count,
+            head_start=head_start,
             kernel_kwargs={**base, 'BLOCK_SIZE': h_block, 'M_GROUP': 1, 'PART': 1},
         )
         _launch_preprocess_kernel(
             pre_process_fwd_kernel_merged_npu,
             nv_chunks=triton.cdiv(triton.cdiv(K, block_size), m_group),
-            nh_total=HV,
+            nh_total=head_count,
+            head_start=head_start,
             kernel_kwargs={**base, 'BLOCK_SIZE': block_size, 'M_GROUP': m_group, 'PART': 2},
         )
 
@@ -942,6 +971,14 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     else:
         initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
     cu_last = cu_seqlens[-2:]
+    if context.state_method == 'p2p':
+        state_p2p(
+            context, hm, initial_state[0],
+            lambda start, count: launch_fwd(hm, cu_last, start, count),
+            lambda summary, entry, out: _apply_state(summary, entry, out, state_v_first),
+            forward=True,
+        )
+        return initial_state
     if use_graph:
         assert context.pre_num_ranks_dev is not None, "use_graph with CP requires context.pre_num_ranks_dev"
         # last non-empty sequence window, on-device; zero-length tail padding would
@@ -988,6 +1025,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."
+    if context.state_method == 'p2p' and (use_graph or bg is not None):
+        raise NotImplementedError("State P2P supports eager KDA/GDN CP without graph capture.")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(context.group)
@@ -1004,12 +1043,13 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     g = _contig_gate(g, HV)
     block_size = _get_block_size(K, V)
 
-    def launch_bwd(dhm_part, cu_win):
+    def launch_bwd(dhm_part, cu_win, head_start=0, head_count=HV):
         nv_chunks = triton.cdiv(V, block_size) + triton.cdiv(K, block_size)
         _launch_preprocess_kernel(
             pre_process_bwd_kernel_merged_npu,
             nv_chunks=nv_chunks,
-            nh_total=HV,
+            nh_total=head_count,
+            head_start=head_start,
             kernel_kwargs={
                 'q': q,
                 'k': k if bg is None else bg,
@@ -1098,6 +1138,15 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
         dht = q.new_zeros(N, HV, V, K, dtype=torch.float32)
     else:
         dht = q.new_zeros(N, HV, K, V, dtype=torch.float32)
+
+    if context.state_method == 'p2p':
+        state_p2p(
+            context, dhm, dht[-1],
+            lambda start, count: launch_bwd(dhm, cu_seqlens[:2], start, count),
+            lambda summary, entry, out: _apply_state(summary, entry, out, state_v_first),
+            forward=False,
+        )
+        return dht, None
 
     # graph mode always launches: a first rank's dhm is never read, but the all-gather
     # needs every rank, and host-side flags are frozen at capture
