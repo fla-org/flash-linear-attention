@@ -427,7 +427,10 @@ def chunk_fwd_h_npu(
     use_portable_lowering = _use_portable_lowering()
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
     BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
-    state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=True) if use_portable_lowering else {}
+    state_compile_kwargs = (
+        ascend_compile_kwargs(blacklist_auto_blockify=True)
+        if use_portable_lowering and gamma_only else {}
+    )
     # manual dot implements the gamma-only decay; gk/gv gating is not applied there
     manual_dot = (
         gamma_only
@@ -556,7 +559,10 @@ def chunk_bwd_dh_npu(
     use_portable_lowering = _use_portable_lowering()
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
     BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
-    state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=True) if use_portable_lowering else {}
+    state_compile_kwargs = (
+        ascend_compile_kwargs(blacklist_auto_blockify=True)
+        if use_portable_lowering and gamma_only else {}
+    )
     # manual dot implements the gamma-only decay; gk/gv gating is not applied there
     manual_dot = (
         gamma_only
