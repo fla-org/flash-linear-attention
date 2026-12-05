@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import json
 import re
 import shutil
 import subprocess
@@ -19,19 +20,26 @@ except ModuleNotFoundError:
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-BACKEND_EXTRAS = {'cuda', 'rocm', 'xpu', 'npu', 'cpu', 'tilelang', 'conv1d'}
-CORE_DEPS = {'einops', 'packaging'}
+BACKEND_EXTRAS = {"cuda", "rocm", "xpu", "npu", "cpu", "tilelang", "conv1d", "qsa-cute", "qsa-cuda", "qla-cuda"}
+CORE_DEPS = {"einops", "packaging"}
 
 
 def extract_dependencies():
     """Read base dependencies and optional-dependency extras from pyproject.toml."""
     script_dir = Path(__file__).parent
-    pyproject = script_dir.parent / 'pyproject.toml'
+    pyproject = script_dir.parent / "pyproject.toml"
 
-    with open(pyproject, 'rb') as f:
+    with open(pyproject, "rb") as f:
         data = tomllib.load(f)
-    project = data.get('project', {})
-    return list(project.get('dependencies', [])), dict(project.get('optional-dependencies', {}))
+    project = data.get("project", {})
+    return list(project.get("dependencies", [])), dict(project.get("optional-dependencies", {}))
+
+
+def extract_package_data():
+    """Read core-owned runtime asset patterns from the source package metadata."""
+    with open(Path(__file__).parent.parent / "pyproject.toml", "rb") as source:
+        data = tomllib.load(source)
+    return data.get("tool", {}).get("setuptools", {}).get("package-data", {})
 
 
 def categorize_dependencies(deps):
@@ -48,7 +56,7 @@ def categorize_dependencies(deps):
     return core_deps, ext_deps
 
 
-def create_pyproject_toml(package_dir, name, version, dependencies, extras=None):
+def create_pyproject_toml(package_dir, name, version, dependencies, extras=None, package_data=None):
     """Create pyproject.toml for a package."""
     if extras is None:
         extras = {}
@@ -57,16 +65,16 @@ def create_pyproject_toml(package_dir, name, version, dependencies, extras=None)
     if extras:
         extras_content = "\n[project.optional-dependencies]\n"
         for key, values in extras.items():
-            values_str = ', '.join(f'"{v}"' for v in values)
+            values_str = ", ".join(f'"{v}"' for v in values)
             extras_content += f"{key} = [{values_str}]\n"
 
-    deps_content = ', '.join(f'"{dep}"' for dep in dependencies)
+    deps_content = ", ".join(f'"{dep}"' for dep in dependencies)
 
     # create description text
-    if name == 'fla-core':
-        desc_text = 'Core operations for flash-linear-attention'
+    if name == "fla-core":
+        desc_text = "Core operations for flash-linear-attention"
     else:
-        desc_text = 'Fast linear attention models and layers'
+        desc_text = "Fast linear attention models and layers"
 
     content = f"""[build-system]
 requires = ["setuptools>=77.0.3", "wheel"]
@@ -97,6 +105,10 @@ Repository = "https://github.com/fla-org/flash-linear-attention"
 """
 
     content += extras_content
+    if package_data:
+        content += "\n[tool.setuptools.package-data]\n"
+        for package, patterns in package_data.items():
+            content += f"{json.dumps(package)} = {json.dumps(patterns)}\n"
 
     # both split packages contribute subpackages under the shared `fla`
     # namespace, so both generated pyproject.toml files need namespace discovery.
@@ -107,7 +119,7 @@ include = ["fla*"]
 namespaces = true
 """
 
-    with open(package_dir / 'pyproject.toml', 'w') as f:
+    with open(package_dir / "pyproject.toml", "w") as f:
         f.write(content)
 
 
@@ -118,8 +130,8 @@ def build_split_packages(output_dir: str | Path | None = None):
     root_dir = script_dir.parent
 
     # get current version
-    init_file = root_dir / 'fla' / '__init__.py'
-    with open(init_file, encoding='utf-8') as f:
+    init_file = root_dir / "fla" / "__init__.py"
+    with open(init_file, encoding="utf-8") as f:
         content = f.read()
     version_match = re.search(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]\s*$", content, re.MULTILINE)
     if not version_match:
@@ -132,38 +144,38 @@ def build_split_packages(output_dir: str | Path | None = None):
     core_extras = {k: v for k, v in extras.items() if k in BACKEND_EXTRAS}
     # extension forwards backend extras to fla-core so flash-linear-attention[<extra>]
     # resolves the same backend dependencies as fla-core[<extra>].
-    ext_extras = {k: [f'fla-core[{k}]=={version}'] for k in extras if k in BACKEND_EXTRAS}
+    ext_extras = {k: [f"fla-core[{k}]=={version}"] for k in extras if k in BACKEND_EXTRAS}
     ext_extras.update({k: v for k, v in extras.items() if k not in BACKEND_EXTRAS})
 
     # add version constraint for fla-core in extension package
-    ext_deps.insert(0, f'fla-core=={version}')
+    ext_deps.insert(0, f"fla-core=={version}")
 
     # create output directory
     if output_dir is None:
-        output_dir = script_dir / 'dist'
+        output_dir = script_dir / "dist"
     else:
         output_dir = Path(output_dir)
     output_dir.mkdir(exist_ok=True)
 
     # create fla-core package
-    core_dir = output_dir / 'fla-core'
+    core_dir = output_dir / "fla-core"
     if core_dir.exists():
         shutil.rmtree(core_dir)
     core_dir.mkdir()
 
     # copy core files
-    fla_core = core_dir / 'fla'
-    ignore = shutil.ignore_patterns('__pycache__')
-    shutil.copytree(root_dir / 'fla' / 'ops', fla_core / 'ops', ignore=ignore)
-    shutil.copytree(root_dir / 'fla' / 'modules', fla_core / 'modules', ignore=ignore)
-    shutil.copytree(root_dir / 'fla' / 'utils', fla_core / 'utils', ignore=ignore)
-    shutil.copy(root_dir / 'fla' / 'backends.py', fla_core / 'backends.py')
+    fla_core = core_dir / "fla"
+    ignore = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(root_dir / "fla" / "ops", fla_core / "ops", ignore=ignore)
+    shutil.copytree(root_dir / "fla" / "modules", fla_core / "modules", ignore=ignore)
+    shutil.copytree(root_dir / "fla" / "utils", fla_core / "utils", ignore=ignore)
+    shutil.copy(root_dir / "fla" / "backends.py", fla_core / "backends.py")
 
     # keep the source and split-wheel top-level import contract identical.
     # the source __init__.py is split-package-safe: it always exposes core
     # metadata, extends the namespace path, and only exports layers/models
     # when the extension package is installed.
-    shutil.copy(root_dir / 'fla' / '__init__.py', fla_core / '__init__.py')
+    shutil.copy(root_dir / "fla" / "__init__.py", fla_core / "__init__.py")
 
     # copy ancillary files (README.md, LICENSE) to core package
     for fname in ("README.md", "LICENSE"):
@@ -172,18 +184,18 @@ def build_split_packages(output_dir: str | Path | None = None):
             shutil.copy(src, core_dir / fname)
 
     # create fla-core configs
-    create_pyproject_toml(core_dir, 'fla-core', version, core_deps, core_extras)
+    create_pyproject_toml(core_dir, "fla-core", version, core_deps, core_extras, extract_package_data())
 
     # create flash-linear-attention package
-    ext_dir = output_dir / 'flash-linear-attention'
+    ext_dir = output_dir / "flash-linear-attention"
     if ext_dir.exists():
         shutil.rmtree(ext_dir)
     ext_dir.mkdir()
 
     # copy extension files
-    fla_ext = ext_dir / 'fla'
-    shutil.copytree(root_dir / 'fla' / 'models', fla_ext / 'models', ignore=ignore)
-    shutil.copytree(root_dir / 'fla' / 'layers', fla_ext / 'layers', ignore=ignore)
+    fla_ext = ext_dir / "fla"
+    shutil.copytree(root_dir / "fla" / "models", fla_ext / "models", ignore=ignore)
+    shutil.copytree(root_dir / "fla" / "layers", fla_ext / "layers", ignore=ignore)
 
     # intentionally do not create fla/__init__.py in the extension package.
     # the top-level package is provided by fla-core (namespace via pkgutil).
@@ -195,11 +207,11 @@ def build_split_packages(output_dir: str | Path | None = None):
             shutil.copy(src, ext_dir / fname)
 
     # create extension configs
-    create_pyproject_toml(ext_dir, 'flash-linear-attention', version, ext_deps, ext_extras)
+    create_pyproject_toml(ext_dir, "flash-linear-attention", version, ext_deps, ext_extras)
 
     # create build script
-    build_script = output_dir / 'build.sh'
-    with open(build_script, 'w') as f:
+    build_script = output_dir / "build.sh"
+    with open(build_script, "w") as f:
         f.write("""#!/bin/bash
 # build both packages
 
@@ -278,16 +290,16 @@ def copy_packages_to_output(dist_dir):
     root_dir = script_dir.parent
 
     # create clean output directory (relative to root)
-    output_dir = root_dir / 'dist-packages'
+    output_dir = root_dir / "dist-packages"
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir()
 
     # find wheels and source distributions
-    core_wheels = list((dist_dir / 'fla-core' / 'dist').glob('*.whl'))
-    core_sdist = list((dist_dir / 'fla-core' / 'dist').glob('*.tar.gz'))
-    ext_wheels = list((dist_dir / 'flash-linear-attention' / 'dist').glob('*.whl'))
-    ext_sdist = list((dist_dir / 'flash-linear-attention' / 'dist').glob('*.tar.gz'))
+    core_wheels = list((dist_dir / "fla-core" / "dist").glob("*.whl"))
+    core_sdist = list((dist_dir / "fla-core" / "dist").glob("*.tar.gz"))
+    ext_wheels = list((dist_dir / "flash-linear-attention" / "dist").glob("*.whl"))
+    ext_sdist = list((dist_dir / "flash-linear-attention" / "dist").glob("*.tar.gz"))
 
     if not core_wheels:
         print("No fla-core wheel found")
