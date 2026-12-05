@@ -162,15 +162,15 @@ def cross_entropy_kernel(
 
 
 @triton.jit
-def elementwise_mul_kernel(x, g, N: tl.constexpr, B: tl.constexpr):
+def elementwise_mul_kernel(x, out, g, N: tl.constexpr, B: tl.constexpr, INPLACE: tl.constexpr):
     i_x = tl.program_id(0).to(tl.int64)
     o_x = i_x * B + tl.arange(0, B)
 
     b_g = tl.load(g)
-    if b_g == 1.0:
+    if INPLACE and b_g == 1.0:
         return
     b_x = tl.load(x + o_x, mask=o_x < N)
-    tl.store(x + o_x, b_x * b_g, mask=o_x < N)
+    tl.store(out + o_x, b_x * b_g, mask=o_x < N)
 
 
 def _npu_vocab_block_size(vocab_size: int, num_rows: int, is_backward: bool = True) -> int:
@@ -311,21 +311,33 @@ def fused_linear_cross_entropy_fwd_npu(
 def fused_linear_cross_entropy_bwd_npu(
     do: torch.Tensor,
     dx: torch.Tensor,
-    dw: torch.Tensor,
+    dw: torch.Tensor | None,
     db: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    inplace: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     N, H = dx.shape
     B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
 
-    elementwise_mul_kernel[(triton.cdiv(N * H, B),)](x=dx, g=do, N=N*H, B=B, num_warps=STATIC_WARPS)
+    out_dx = dx if inplace else torch.empty_like(dx)
+    elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
+        x=dx, out=out_dx, g=do, N=N * H, B=B, INPLACE=inplace, num_warps=STATIC_WARPS,
+    )
 
+    out_dw = None
     if dw is not None:
         V, H = dw.shape
         B = compute_elementwise_block_size(n_elements=V * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
-        elementwise_mul_kernel[(triton.cdiv(V * H, B),)](x=dw, g=do, N=V*H, B=B, num_warps=STATIC_WARPS)
+        out_dw = dw if inplace else torch.empty_like(dw)
+        elementwise_mul_kernel[(triton.cdiv(V * H, B),)](
+            x=dw, out=out_dw, g=do, N=V * H, B=B, INPLACE=inplace, num_warps=STATIC_WARPS,
+        )
 
+    out_db = None
     if db is not None:
         V = db.shape[0]
         B = compute_elementwise_block_size(n_elements=V, memory_multiplier=_ELEMENTWISE_MEM_MULT)
-        elementwise_mul_kernel[(triton.cdiv(V, B),)](x=db, g=do, N=V, B=B, num_warps=STATIC_WARPS)
-    return dx, dw, db
+        out_db = db if inplace else torch.empty_like(db)
+        elementwise_mul_kernel[(triton.cdiv(V, B),)](
+            x=db, out=out_db, g=do, N=V, B=B, INPLACE=inplace, num_warps=STATIC_WARPS,
+        )
+    return out_dx, out_dw, out_db
