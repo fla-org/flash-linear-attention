@@ -328,7 +328,7 @@ def causal_conv1d_bwd_kernel(
 
     if USE_FINAL_STATE:
         if i_t * BT + BT >= T-W:
-            start_tok = max(0, T - (W - 1))
+            start_tok = max(0, T - W)
             offset = i_t * BT + tl.arange(0, BT)
             mask = (offset >= start_tok) & (offset < T)
             # state slot w is token T - W + w, so token t takes dht[:, t + W - T].

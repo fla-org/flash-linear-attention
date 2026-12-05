@@ -22,7 +22,7 @@ from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import GroupNorm
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.ops.wall_attn import build_wall_kv_cache, parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import build_wall_kv_cache, parallel_wall_attn, parallel_wall_attn_decoding
 
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
@@ -267,7 +267,7 @@ class WallAttention(nn.Module):
 
         r_cache = p_all[:, ::C].contiguous()           # anchors R_c = P[chunk_start]
         p_curr = p_all[:, -q_len:].contiguous()
-        o, _ = parallel_wall_attn_decode(
+        o, _ = parallel_wall_attn_decoding(
             q, v_all, p_curr, k_tilde, r_cache,
             sink_bias=None,
             scale=scale,
@@ -300,7 +300,7 @@ class WallAttention(nn.Module):
         k_tilde, r_cache = build_wall_kv_cache(k=k, g_cumsum=p, chunk_size=WALL_DECODE_CHUNK, out_dtype=torch.bfloat16)
         p_curr = p[:, -q.shape[1]:].contiguous()
         gs_cumsum = chunk_global_cumsum(gs, scale=RCP_LN2) if gs is not None else None
-        o, _ = parallel_wall_attn_decode(
+        o, _ = parallel_wall_attn_decoding(
             q=q,
             v=v,
             p_curr=p_curr,

@@ -7,10 +7,10 @@ authors = [
     { name = "Songlin Yang", email = "yangsl66@mit.edu" },
     { name = "Yu Zhang", email = "yzhang.cs@outlook.com" },
 ]
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -20,6 +20,7 @@ requires-python = ">=3.10"
 dependencies = [
     "transformers>=5.6.2,<6",
     "einops",
+    "packaging",
 ]
 
 [project.optional-dependencies]
@@ -41,7 +42,7 @@ Homepage = "https://github.com/fla-org/flash-linear-attention"
 Repository = "https://github.com/fla-org/flash-linear-attention"
 
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 
 [tool.setuptools.dynamic]
 version = {attr = "fla.__version__"}
@@ -128,7 +129,6 @@ force_grid_wrap = 0
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
-"fla/utils.py" = ["TCH004"]
 "evals/harness.py" = ["I", "TCH"]
 "tests/conftest.py" = ["E402", "I001"]
 "tests/*/*.py" = ["UP030"]

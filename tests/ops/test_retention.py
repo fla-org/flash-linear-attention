@@ -364,6 +364,34 @@ def test_parallel(
     assert_close('dv', ref_dv, tri_dv, 0.005)
 
 
+def test_parallel_output_attentions_non_differentiable():
+    torch.manual_seed(0)
+    B, T, H, K, V = 1, 64, 2, 16, 16
+    q = torch.randn((B, T, H, K), dtype=torch.float32, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=torch.float32, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=torch.float32, device=device).requires_grad_()
+    do = torch.randn_like(v)
+    w = torch.randn((B, H, T, T), dtype=torch.float32, device=device)
+
+    ref, _ = fused_recurrent_retention(q, k, v)
+    ref.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    o, attn = parallel_retention(q, k, v, output_attentions=True)
+    assert not attn.requires_grad
+    assert attn.grad_fn is None
+    with pytest.raises(RuntimeError, match='does not require grad'):
+        (attn * w).sum().backward()
+
+    o.backward(do)
+    assert_close('o', ref, o, 0.005)
+    assert_close('dq', ref_dq, q.grad, 0.005)
+    assert_close('dk', ref_dk, k.grad, 0.005)
+    assert_close('dv', ref_dv, v.grad, 0.005)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'expand_ratio', 'dtype'),
     [
@@ -440,3 +468,37 @@ def test_no_host_sync(fn):
         fn(q, k, v)
     finally:
         torch.cuda.set_sync_debug_mode('default')
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(16, 1, 4, 64, None, torch.bfloat16, id='decode'),
+        pytest.param(1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16, id='varlen'),
+    ],
+)
+def test_fused_recurrent(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(q=q, k=k, v=v, scale=D ** -0.5, cu_seqlens=cu_seqlens)
+    ref, ref_ht = fused_recurrent_retention(initial_state=h0.clone(), output_final_state=True, **kwargs)
+    out = torch.empty_like(v)
+    tri, tri_ht = fused_recurrent_retention(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
+
+    assert tri.data_ptr() == out.data_ptr()
+    assert torch.equal(ref, tri)
+    assert torch.equal(ref_ht, tri_ht)

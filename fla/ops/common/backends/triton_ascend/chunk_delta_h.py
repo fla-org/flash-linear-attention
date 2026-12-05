@@ -425,7 +425,11 @@ def _select_fwd_h_tiles(
     exceeds the analytical peak; oneslab keeps the soft over-admit.
     """
     if state_v_first:
-        return 64, _get_bv(K=K, V=V)
+        bv = _get_bv(K=K, V=V)
+        if K > 64 and (K % 64 or V % bv):
+            # Partial multi-slab states exceed UB at BV64 even with aligned T; one slab fits.
+            bv = min(bv, 32)
+        return 64, bv
 
     soft_cap = int(get_ub_manager().ub_capacity_bytes * (_FWD_UB_MASKED if masked else _FWD_UB_SOFT))
     if masked and K <= 64 and V <= 64:
@@ -510,7 +514,11 @@ def _select_bwd_dhu_tiles(
     Ragged K/V tiles are scored against raw UB: the extra tile is not packed.
     """
     if state_v_first:
-        return 64, _get_bv(K=K, V=V)
+        bv = _get_bv(K=K, V=V)
+        if masked and (K % 64 or V % bv):
+            # partial state tiles and inline gates exceed UB at D100/BV64
+            bv = min(bv, 32)
+        return 64, bv
 
     ub = get_ub_manager().ub_capacity_bytes
     inline_cap = int(ub * _DHU_UB_GATE_INLINE)
@@ -1965,6 +1973,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
