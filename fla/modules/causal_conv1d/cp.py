@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from fla.ops.cp import FLACPContext, all_gather_into_tensor, conv_cp_send_recv_bwd, conv_cp_send_recv_fwd
+from fla.ops.cp.comm import exchange_cp_halo
 from fla.ops.utils import prepare_chunk_indices
 
 
@@ -57,6 +58,16 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
 
         D = weight.shape[0]
         initial_state = None
+        if context.state_method == 'p2p':
+            if x.shape[1] < W - 1:
+                raise ValueError("Neighbor halo exchange requires at least kernel_size - 1 local tokens.")
+            tails = x[0, -(W - 1):].contiguous()
+            heads = exchange_cp_halo(tails, context, forward=True)
+            if not context.is_first_rank:
+                initial_state = x.new_zeros(len(cu_seqlens) - 1, D, W)
+                valid_len = min(W - 1, context.pre_num_conv_tokens)
+                initial_state[0, :, -valid_len:] = heads[-valid_len:].T
+            return initial_state
         if context.layout == 'zigzag':
             world_size = dist.get_world_size(group)
             rank = dist.get_rank(group)
@@ -165,7 +176,10 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             assert cp_context.is_first_rank, "dh0 should not be None when is_first_rank=False"
             d_initial_state = torch.zeros(W-1, D, device=dx.device, dtype=dx.dtype)
         # Sync communication: send d_initial_state to previous rank, receive from next rank
-        recv_d_init = conv_cp_send_recv_bwd(d_initial_state, group)  # [W-1, D]
+        if cp_context.state_method == 'p2p':
+            recv_d_init = exchange_cp_halo(d_initial_state, cp_context, forward=False)
+        else:
+            recv_d_init = conv_cp_send_recv_bwd(d_initial_state, group)  # [W-1, D]
         # Add to current rank's last W-1 tokens (these tokens are used as initial_state by next rank)
         dx[0, -(W-1):, :].add_(recv_d_init)
 

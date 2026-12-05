@@ -167,3 +167,29 @@ def conv_cp_send_recv_bwd(d_initial_state: torch.Tensor, group: ProcessGroup) ->
         recv_grad: Same shape - gradient from next rank (zeros for last rank)
     """
     return send_recv_bwd(d_initial_state, group, recv_from_next=True)
+
+
+def check_p2p_backend(group: ProcessGroup, device: torch.device) -> None:
+    """Reject unsupported transports before posting any point-to-point operation."""
+    if device.type != 'npu' or dist.get_backend(group) != 'hccl':
+        raise NotImplementedError("State P2P currently requires the Ascend HCCL backend.")
+
+
+def exchange_cp_halo(tensor: torch.Tensor, context, forward: bool) -> torch.Tensor:
+    """Exchange with actual document neighbors, with group-relative peer mapping."""
+    group = context.group
+    check_p2p_backend(group, tensor.device)
+    rank = dist.get_rank(group)
+    source = rank - 1 if forward else rank + 1
+    target = rank + 1 if forward else rank - 1
+    receive = not (context.is_first_rank if forward else context.is_last_rank)
+    send = not (context.is_last_rank if forward else context.is_first_rank)
+    incoming = torch.zeros_like(tensor)
+    handles = []
+    if receive:
+        handles.append(dist.irecv(incoming, dist.get_global_rank(group, source), group=group))
+    if send:
+        handles.append(dist.isend(tensor, dist.get_global_rank(group, target), group=group))
+    for handle in handles:
+        handle.wait()
+    return incoming
