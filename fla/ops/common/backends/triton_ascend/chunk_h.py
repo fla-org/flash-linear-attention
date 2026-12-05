@@ -433,7 +433,7 @@ def chunk_fwd_h_npu(
         gamma_only
         and k.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
-    safe_dot = use_portable_lowering
+    safe_dot = use_portable_lowering and gamma_only
     if state_compile_kwargs and manual_dot:
         state_compile_kwargs['compile_mode'] = 'simd'
         state_compile_kwargs['disable_tightly_coupled_buffer_reuse'] = True
@@ -562,7 +562,7 @@ def chunk_bwd_dh_npu(
         gamma_only
         and q.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
-    safe_dot = use_portable_lowering
+    safe_dot = use_portable_lowering and gamma_only
     if state_compile_kwargs and manual_dot:
         state_compile_kwargs['compile_mode'] = 'simd'
         state_compile_kwargs['disable_tightly_coupled_buffer_reuse'] = True
