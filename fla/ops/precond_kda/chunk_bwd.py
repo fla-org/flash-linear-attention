@@ -161,7 +161,7 @@ def chunk_precond_kda_bwd_dAv(
 
 # ==============================================================================
 # WY + inter-chunk backward kernel: compute dq, dk, dkg, dv, db, dg, dA
-# Matches KDA's chunk_kda_bwd_kernel_wy_dqkg_fused with k/k_precond asymmetry
+# Matches KDA's chunk_kda_bwd_kernel_wy_dqkg with k/k_precond asymmetry
 # ==============================================================================
 
 @triton.heuristics({
@@ -400,7 +400,7 @@ def chunk_precond_kda_bwd_wy_dqkg(
     """
     Inter-chunk + WY backward for preconditioned KDA.
 
-    Matches KDA's chunk_kda_bwd_wy_dqkg_fused but with k/k_precond asymmetry:
+    Matches KDA's chunk_kda_bwd_wy_dqkg but with k/k_precond asymmetry:
     - WY backward uses original k (for w = A @ (k * beta * exp(gk)))
     - Inter backward uses k_precond (for kg = k_precond * exp(gn - gk))
 

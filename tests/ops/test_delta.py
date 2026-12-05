@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from fla.ops.delta_rule import chunk_delta_rule, fused_recurrent_delta_rule
+from fla.ops.delta_rule.fused_recurrent import fused_recurrent_delta_rule_fwd
 from fla.ops.delta_rule.naive import delta_rule_recurrence
 from fla.utils import assert_close, device, device_platform
 
@@ -54,6 +55,64 @@ def test_fused_recurrent_vector_beta(V, cu_seqlens):
         (ref, ref_ht, *ref_grads), (tri, tri_ht, *tri_grads),
         (0.006, 0.006, 0.008, 0.008, 0.008, 0.008, 0.008),
     ):
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.parametrize(
+    ('V', 'cu_seqlens', 'headwise_beta', 'h0_requires_grad'),
+    [
+        pytest.param(64, None, False, False, id='scalar-dense-nograd-h0'),
+        pytest.param(64, [0, 3, 10, 17], False, False, id='scalar-varlen-nograd-h0'),
+        pytest.param(45, None, True, False, id='headwise-dense-nograd-h0'),
+        pytest.param(45, [0, 3, 10, 17], True, False, id='headwise-varlen-nograd-h0'),
+        pytest.param(64, None, False, True, id='scalar-dense-grad-h0'),
+    ],
+)
+def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None, headwise_beta: bool, h0_requires_grad: bool):
+    torch.manual_seed(42)
+    B, T, H, K = 2 if cu_seqlens is None else 1, 17, 2, 16
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    q = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
+    k = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.float16, requires_grad=True)
+    beta_shape = (B, T, H, V) if headwise_beta else (B, T, H)
+    beta = torch.randn(beta_shape, device=device, dtype=torch.float16).sigmoid().requires_grad_()
+    h0 = torch.randn(N, H, K, V, device=device, dtype=torch.float32, requires_grad=h0_requires_grad)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+
+    boundaries = [0, T] if cu_seqlens is None else cu_seqlens
+    ref, ref_ht = [], []
+    for i, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
+        o, ht = delta_rule_recurrence(
+            q=q[:, start:end].transpose(1, 2),
+            k=k[:, start:end].transpose(1, 2),
+            v=v[:, start:end].transpose(1, 2),
+            beta=beta[:, start:end].transpose(1, 2),
+            initial_state=h0 if cu_seqlens is None else h0[i:i+1],
+        )
+        ref.append(o.transpose(1, 2))
+        ref_ht.append(ht)
+    ref, ref_ht = torch.cat(ref, dim=1), torch.cat(ref_ht, dim=0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_grads = tuple(x.grad for x in (q, k, v, beta, h0) if x.requires_grad)
+    q.grad = k.grad = v.grad = beta.grad = h0.grad = None
+
+    tri, tri_ht = fused_recurrent_delta_rule(
+        q=q, k=k, v=v, beta=beta, initial_state=h0, output_final_state=True,
+        cu_seqlens=None if cu_seqlens is None else torch.tensor(cu_seqlens, device=device, dtype=torch.int32),
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_grads = tuple(x.grad for x in (q, k, v, beta, h0) if x.requires_grad)
+    names = ('o', 'ht', 'dq', 'dk', 'dv', 'db', 'dh0')
+    tolerances = (0.006, 0.006, 0.008, 0.008, 0.008, 0.008, 0.008)
+    if not h0_requires_grad:
+        assert h0.grad is None
+        names = names[:-1]
+        tolerances = tolerances[:-1]
+
+    for name, expected, actual, tolerance in zip(names, (ref, ref_ht, *ref_grads), (tri, tri_ht, *tri_grads), tolerances):
+        assert actual is not None, name
         assert torch.isfinite(actual).all(), name
         assert_close(name, expected, actual, tolerance)
 
@@ -274,3 +333,41 @@ def test_chunk_varlen(
     assert_close('dv', ref_dv, tri_dv, 0.008)
     assert_close('db', ref_dbeta, tri_dbeta, 0.008)
     assert_close('dh0', ref_dh0, tri_dh0, 0.008)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(16, 1, 4, 128, None, torch.bfloat16, id='decode'),
+        pytest.param(1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16, id='varlen'),
+    ],
+)
+def test_fused_recurrent(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(q=q, k=k, v=v, beta=beta, scale=D ** -0.5, cu_seqlens=cu_seqlens)
+    ref, ref_u, ref_ht = fused_recurrent_delta_rule_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
+    state = h0.clone()
+    out = torch.empty_like(v)
+    tri, tri_u, tri_ht = fused_recurrent_delta_rule_fwd(initial_state=state, inplace_final_state=True, out=out, **kwargs)
+
+    assert tri.data_ptr() == out.data_ptr()
+    assert tri_ht.data_ptr() == state.data_ptr()
+    assert torch.equal(ref, tri)
+    assert torch.equal(ref_u, tri_u)
+    assert torch.equal(ref_ht, state)

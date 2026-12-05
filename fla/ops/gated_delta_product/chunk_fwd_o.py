@@ -33,7 +33,7 @@ NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
-def chunk_fwd_kernel_o(
+def chunk_gated_delta_product_fwd_kernel_o(
     q,
     k,
     v,
@@ -74,7 +74,7 @@ def chunk_fwd_kernel_o(
     k += (bos * num_householder * H + i_h) * K
     v += (bos * num_householder * H + i_h) * V
     o += (bos * H + i_h) * V
-    h += (i_tg * H + i_h).to(tl.int64) * K*V
+    h += (i_tg * H + i_h).to(tl.int64) * K * V
 
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -86,7 +86,7 @@ def chunk_fwd_kernel_o(
         o_k = i_k * BK + tl.arange(0, BK)
         m_q = m_t[:, None] & (o_k[None, :] < K)
         m_h = (o_k[:, None] < K) & (o_v[None, :] < V)
-        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
         p_h = h + o_k[:, None] * V + o_v[None, :]
         # [BT, BK]
         b_q = tl.load(p_q, mask=m_q, other=0.0)
@@ -111,8 +111,8 @@ def chunk_fwd_kernel_o(
             o_k = i_k * BK + tl.arange(0, BK)
             m_q = m_t[:, None] & (o_k[None, :] < K)
             m_k = (o_k[:, None] < K) & m_t[None, :]
-            p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-            p_k = k+i_dp*H*K + o_k[:, None] + o_t[None, :] * (num_householder*H*K)
+            p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
+            p_k = k + i_dp * H * K + o_k[:, None] + o_t[None, :] * (num_householder*H * K)
             # [BT, BK]
             b_q = tl.load(p_q, mask=m_q, other=0.0)
             # [BK, BT]
@@ -120,11 +120,11 @@ def chunk_fwd_kernel_o(
             # [BT, BK] @ [BK, BT] -> [BT, BT]
             b_A = tl.dot(b_q, b_k, b_A)
         b_A = b_A * b_m
-        p_v = v+i_dp*H*V + o_t[:, None] * (H*V*num_householder) + o_v[None, :]
+        p_v = v + i_dp * H * V + o_t[:, None] * (H * V * num_householder) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_o = tl.dot(b_A.to(b_v.dtype), b_v, b_o)
     b_o = b_o * scale
-    p_o = o + o_t[:, None] * (H*V) + o_v[None, :]
+    p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 
 
@@ -140,7 +140,7 @@ def chunk_gated_delta_product_fwd_o(
     num_householder: int = 1,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
-    assert q.shape[1] * num_householder == k.shape[1], "q.shape[1] * num_householder must be equal to k.shape[1]"
+    assert q.shape[1] * num_householder == k.shape[1], 'q.shape[1] * num_householder must be equal to k.shape[1]'
     B, T, H, K, V = *q.shape, v.shape[-1]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -148,16 +148,16 @@ def chunk_gated_delta_product_fwd_o(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     o = v.new_empty(B, T, H, V).fill_(-float('inf'))
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
-    chunk_fwd_kernel_o[grid](
-        q,
-        k,
-        v,
-        h,
-        g,
-        o,
-        cu_seqlens,
-        chunk_indices,
-        scale,
+    chunk_gated_delta_product_fwd_kernel_o[grid](
+        q=q,
+        k=k,
+        v=v,
+        h=h,
+        g=g,
+        o=o,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        scale=scale,
         T=T,
         num_householder=num_householder,
         H=H,
