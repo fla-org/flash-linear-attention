@@ -17,12 +17,15 @@ from fla.utils import (
     IS_INTEL,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_4_0,
     TRITON_ABOVE_3_7_1,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
+
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 BKV_LIST = [64, 128] if check_shared_mem() else ([32, 64] if check_shared_mem('ada') else [32])
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
@@ -78,6 +81,7 @@ def chunk_fwd_kernel_o(
     USE_G_GAMMA: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -85,7 +89,10 @@ def chunk_fwd_kernel_o(
 
     if IS_VARLEN:
         i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         NT = tl.cdiv(T, BT)
@@ -310,8 +317,9 @@ def chunk_bwd_kernel_dqkwg(
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         b_ds = b_ds.to(b_k.dtype)
         # [BT, BK]
-        b_dq = tl.dot(b_ds, b_k, b_dq)
-        b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk)
+        # tf32 rounding breaks diagonal QK cancellation in dg under strong fp32 decay
+        b_dq = tl.dot(b_ds, b_k, b_dq, input_precision=DOT_PRECISION)
+        b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk, input_precision=DOT_PRECISION)
 
         b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
 
@@ -553,6 +561,7 @@ def chunk_fwd_o(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
     B, T, H, K, V, HV = *q.shape, v.shape[-1], v.shape[2]
     BT = chunk_size
@@ -582,6 +591,7 @@ def chunk_fwd_o(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        USE_GRAPH=use_graph,
     )
     return o
 

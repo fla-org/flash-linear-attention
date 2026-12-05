@@ -386,7 +386,7 @@ def parallel_deltaformer_bwd_kernel_qk(
         p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
 
         u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        ut = tl.load(u_blk_ptr)
+        ut = tl.load(u_blk_ptr, mask=(o_kv < T)[None, :], other=0.0)
         dp = tl.dot(grad_v_row, ut)
         da = p * (dp - row_dot_row[:, None])
         k = tl.trans(kt, 1, 0)
@@ -397,7 +397,7 @@ def parallel_deltaformer_bwd_kernel_qk(
     qk = tl.dot(k_row, tl.trans(k_row_true, 1, 0)) * fa_scale
     p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
     u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_c[None, :] * (H * D)
-    ut = tl.load(u_blk_ptr)
+    ut = tl.load(u_blk_ptr, mask=m_c[None, :], other=0.0)
     dp = tl.dot(grad_v_row, ut)
     dpm = dp - row_dot_row[:, None]
     mask = block_i[None, :] < block_i[:, None]

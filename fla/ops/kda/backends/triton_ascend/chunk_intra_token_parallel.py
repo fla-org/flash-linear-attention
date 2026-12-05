@@ -15,7 +15,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import mload, mstore
-from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
+from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra_token_parallel
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import autotune_cache_kwargs, input_guard

@@ -13,8 +13,16 @@ from fla.models.cache_utils import Cache
 from fla.utils import assert_close, device
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_decode_rejects_multi_token_query(dtype: torch.dtype):
+@pytest.mark.parametrize(
+    ('dtype', 'use_mask'),
+    [
+        pytest.param(torch.float16, True, id='fp16-with_mask'),
+        pytest.param(torch.float16, False, id='fp16-without_mask'),
+        pytest.param(torch.bfloat16, True, id='bf16-with_mask'),
+        pytest.param(torch.bfloat16, False, id='bf16-without_mask'),
+    ],
+)
+def test_decode_rejects_multi_token_query(dtype: torch.dtype, use_mask: bool):
     B, T, H, D = 2, 8, 2, 64
     torch.manual_seed(42)
     layer = PaTHAttention(
@@ -25,7 +33,7 @@ def test_decode_rejects_multi_token_query(dtype: torch.dtype):
     hidden_states = torch.randn(B, T, H * D, device=device, dtype=dtype)
     chunk_hidden_states = torch.randn(B, 3, H * D, device=device, dtype=dtype)
     next_hidden_states = torch.randn(B, 1, H * D, device=device, dtype=dtype)
-    attention_mask = torch.ones(B, T, dtype=torch.long, device=device)
+    attention_mask = torch.ones(B, T, dtype=torch.long, device=device) if use_mask else None
     tol = 0.005 if dtype == torch.float16 else 0.02
 
     with torch.no_grad():
@@ -40,7 +48,7 @@ def test_decode_rejects_multi_token_query(dtype: torch.dtype):
         with pytest.raises(AssertionError, match="only support q_len == 1 for decoding"):
             layer(
                 hidden_states=chunk_hidden_states,
-                attention_mask=torch.ones(B, 3, dtype=torch.long, device=device),
+                attention_mask=torch.ones(B, 3, dtype=torch.long, device=device) if use_mask else None,
                 past_key_values=cache,
                 use_cache=True,
             )
@@ -50,7 +58,7 @@ def test_decode_rejects_multi_token_query(dtype: torch.dtype):
         assert torch.equal(cache[0]['conv_state'], cached_conv)
         actual_next, _, _ = layer(
             hidden_states=next_hidden_states,
-            attention_mask=torch.ones(B, T + 1, dtype=torch.long, device=device),
+            attention_mask=torch.ones(B, T + 1, dtype=torch.long, device=device) if use_mask else None,
             past_key_values=cache,
             use_cache=True,
         )

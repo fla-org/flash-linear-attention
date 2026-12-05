@@ -12,7 +12,7 @@ import torch
 
 from fla import backends
 from fla.ops.attnres import fused_attnres, naive_attnres
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, get_device_capability
 
 
 @pytest.mark.parametrize(
@@ -139,3 +139,110 @@ def test_attnres_gluon_backend():
     assert candidate.default_enable is False
     assert candidate.env_var == 'FLA_ATTNRES_GLUON'
     assert candidate.priority == 3
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    ('L', 'B', 'T', 'D', 'fuse_output_norm', 'dtype', 'checkpoint_level'),
+    [
+        pytest.param(*test, id="L{}-B{}-T{}-D{}-onorm{}-{}-ckpt{}".format(*test))
+        for test in [
+            (3, 1, 63, 128, True, torch.float16, 1),
+            (4, 2, 100, 1000, False, torch.float32, 0),
+        ]
+    ],
+)
+def test_attnres_gluon_misaligned_grad_output(
+    L: int,
+    B: int,
+    T: int,
+    D: int,
+    fuse_output_norm: bool,
+    dtype: torch.dtype,
+    checkpoint_level: int,
+    monkeypatch,
+):
+    if not backends.GluonBackend.is_available():
+        pytest.skip('Gluon is unavailable')
+    if get_device_capability(0)[0] < 8:
+        pytest.skip('Gluon attnres requires NVIDIA SM80+')
+    from fla.ops.attnres.backends.gluon import FusedAttnresGluonFunction
+
+    monkeypatch.setenv('FLA_ATTNRES_GLUON', '1')
+    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+    candidate = backends._function_registries[inspect.unwrap(fused_attnres)]._backends['gluon']
+    implementation = candidate.implementation
+    forward_calls = []
+    backward_alignments = []
+
+    def forward_spy(*args, **kwargs):
+        forward_calls.append('fused_attnres_gluon')
+        return implementation(*args, **kwargs)
+
+    backward_impl = FusedAttnresGluonFunction.backward
+
+    def backward_spy(ctx, do, *args, **kwargs):
+        backward_alignments.append(do.data_ptr() % 16)
+        return backward_impl(ctx, do, *args, **kwargs)
+
+    monkeypatch.setattr(candidate, 'implementation', forward_spy)
+    monkeypatch.setattr(FusedAttnresGluonFunction, 'backward', staticmethod(backward_spy))
+
+    torch.manual_seed(42)
+    rms_eps = 1e-6
+    scale = D ** -0.5
+    residuals = [torch.randn(B, T, D, dtype=dtype, device=device).requires_grad_(True) for _ in range(L)]
+    query = torch.randn(D, dtype=dtype, device=device).requires_grad_(True)
+    rms_weight = torch.randn(D, dtype=dtype, device=device).requires_grad_(True)
+    output_rms_weight = (torch.randn(D, dtype=dtype, device=device).requires_grad_(True) if fuse_output_norm else None)
+    inputs = (query, rms_weight, output_rms_weight, *residuals) if fuse_output_norm else (query, rms_weight, *residuals)
+
+    o, _ = fused_attnres(
+        query=query,
+        residuals=residuals,
+        rms_weight=rms_weight,
+        output_rms_weight=output_rms_weight,
+        rms_eps=rms_eps,
+        scale=scale,
+        return_weights=True,
+        checkpoint_level=checkpoint_level,
+    )
+    # pass grad_outputs directly: multiplying by do first would materialize a fresh aligned gradient
+    buf = torch.randn(o.numel() + 8, dtype=dtype, device=device)
+    do = buf[1:1 + o.numel()].view_as(o)
+    do_aligned = do.clone()
+    assert do_aligned.is_contiguous() and do_aligned.data_ptr() % 16 == 0
+    assert do.is_contiguous() and do.data_ptr() % 16 != 0
+
+    aligned_grads = torch.autograd.grad(o, inputs, do_aligned, retain_graph=True)
+    misaligned_grads = torch.autograd.grad(o, inputs, do)
+
+    residuals_ref = [r.detach().clone().requires_grad_(True) for r in residuals]
+    query_ref = query.detach().clone().requires_grad_(True)
+    rms_weight_ref = rms_weight.detach().clone().requires_grad_(True)
+    output_rms_weight_ref = (output_rms_weight.detach().clone().requires_grad_(True) if fuse_output_norm else None)
+    ref_inputs = (
+        (query_ref, rms_weight_ref, output_rms_weight_ref, *residuals_ref)
+        if fuse_output_norm else (query_ref, rms_weight_ref, *residuals_ref)
+    )
+    ref, _ = naive_attnres(
+        query=query_ref,
+        residuals=residuals_ref,
+        rms_weight=rms_weight_ref,
+        output_rms_weight=output_rms_weight_ref,
+        rms_eps=rms_eps,
+        scale=scale,
+        return_weights=True,
+    )
+    ref_grads = torch.autograd.grad(ref, ref_inputs, do)
+
+    assert forward_calls == ['fused_attnres_gluon']
+    assert backward_alignments == [0, do.data_ptr() % 16]
+    assert_close(' o', ref, o, 0.005)
+    ow_offset = 2 + int(fuse_output_norm)
+    for mode, grads in (('aligned', aligned_grads), ('misaligned', misaligned_grads)):
+        assert_close(f'{mode} dq', ref_grads[0], grads[0], 0.005)
+        assert_close(f'{mode} dw', ref_grads[1], grads[1], 0.005)
+        assert_close(f'{mode} dv', torch.stack(ref_grads[ow_offset:]), torch.stack(grads[ow_offset:]), 0.005)
+        if fuse_output_norm:
+            assert_close(f'{mode} dow', ref_grads[2], grads[2], 0.005)
