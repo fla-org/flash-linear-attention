@@ -640,6 +640,40 @@ def test_conv_initial_state(
 
 
 @pytest.mark.parametrize(
+    ('W', 'lengths'),
+    [
+        pytest.param(1, None, id='dense-width-one'),
+        pytest.param(3, [5, 66], id='packed-width-three'),
+    ],
+)
+def test_conv_final_state_gradients(W: int, lengths: list[int] | None):
+    torch.manual_seed(42)
+    T = 5 if lengths is None else sum(lengths)
+    x = torch.randn(1, T, 2, device=device, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(2, W, device=device, dtype=torch.float32)
+    cu_seqlens = None
+    if lengths is not None:
+        cu_seqlens = torch.tensor([0, *torch.cumsum(torch.tensor(lengths), 0).tolist()], device=device, dtype=torch.int64)
+
+    segments = x.split([T] if lengths is None else lengths, dim=1)
+    ref_ht = torch.cat([segment.transpose(1, 2)[..., -W:] for segment in segments])
+    _, tri_ht = causal_conv1d(
+        x=x,
+        weight=weight,
+        output_final_state=True,
+        backend='triton',
+        cu_seqlens=cu_seqlens,
+    )
+    dht = torch.randn_like(ref_ht)
+    dht[..., 0] = 1
+    ref_dx, = torch.autograd.grad(ref_ht, x, dht)
+    tri_dx, = torch.autograd.grad(tri_ht, x, dht)
+
+    assert_close('ht', ref_ht, tri_ht, 1e-3)
+    assert_close('dx', ref_dx, tri_dx, 1e-3)
+
+
+@pytest.mark.parametrize(
     ('T', 'D', 'lengths'),
     [
         pytest.param(256, 128, None, id='random_split_T256'),

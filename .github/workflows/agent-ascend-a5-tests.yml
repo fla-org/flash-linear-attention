@@ -80,11 +80,15 @@ jobs:
             echo "::error::source_ref must be main or the reviewed agent-dispatchable-ci migration branch"
             exit 1
           fi
+          if [[ "$GITHUB_REF" != "refs/heads/$EXPECTED_SOURCE_REF" ]]; then
+            echo "::error::workflow_dispatch ref ($GITHUB_REF) must match refs/heads/$EXPECTED_SOURCE_REF"
+            exit 1
+          fi
 
       - name: Check out trusted workflow sources
         uses: actions/checkout@v7.0.0
         with:
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -140,6 +144,8 @@ jobs:
           python -m pip install -U pip setuptools wheel
           python -m pip install pybind11 cmake attrs sympy pyyaml scipy decorator einops
           python -m pip install ".[npu,test]" \
+            "torch==2.10.0+cpu" "torchvision==0.25.0+cpu" \
+            --extra-index-url=https://download.pytorch.org/whl/cpu \
             --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
 
       - name: Verify NPU environment

@@ -104,6 +104,7 @@ def fused_recurrent_delta_rule_fwd_kernel(
 
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
+    'USE_DH0': lambda args: args['dh0'] is not None,
     'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -132,7 +133,8 @@ def fused_recurrent_delta_rule_bwd_kernel(
     BV: tl.constexpr,
     NK: tl.constexpr,
     IS_BETA_HEADWISE: tl.constexpr,  # whether beta is headwise vector or scalar
-    USE_INITIAL_STATE: tl.constexpr,  # whether to use dh0
+    USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state h0
+    USE_DH0: tl.constexpr,  # whether to use dh0
     USE_FINAL_STATE_GRADIENT: tl.constexpr,  # whether to use dht
     IS_VARLEN: tl.constexpr,
 ):
@@ -203,7 +205,7 @@ def fused_recurrent_delta_rule_bwd_kernel(
         p_dbeta -= H * (V if IS_BETA_HEADWISE else 1)
         p_beta -= H * (V if IS_BETA_HEADWISE else 1)
 
-    if USE_INITIAL_STATE:
+    if USE_DH0:
         p_dh0 = dh0 + i_nh * K * V + (i_k * BK + tl.arange(0, BK)[:, None]) * V + (i_v * BV + tl.arange(0, BV)[None, :])
         tl.store(p_dh0, b_dh.to(p_dh0.dtype.element_ty), mask=mask_k[:, None] & mask_v[None, :])
 
