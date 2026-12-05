@@ -42,6 +42,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
+    if context.state_method != 'summary':
+        raise NotImplementedError("Recursive doubling requires the Triton Ascend CP backend.")
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
 
@@ -160,6 +162,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."
+    if context.state_method != 'summary':
+        raise NotImplementedError("Recursive doubling requires the Triton Ascend CP backend.")
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
 
