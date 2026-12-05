@@ -10,6 +10,7 @@ from transformers.configuration_utils import PreTrainedConfig
 from fla.models.configuration_utils import (
     AttentionConfig,
     AttentionConfigBase,
+    merge_residual_config_overrides,
     validate_attnres_config,
     validate_loss_config,
 )
@@ -56,6 +57,7 @@ class GLAConfig(AttentionConfigBase, PreTrainedConfig):
         use_l2warp: bool = False,
         vocab_size: int = 32000,
         attnres_block_size: int | None = None,
+        residual_type: str | None = None,
         **kwargs,
     ):
         self.hidden_size = hidden_size
@@ -88,6 +90,15 @@ class GLAConfig(AttentionConfigBase, PreTrainedConfig):
         self.fuse_linear_cross_entropy = fuse_linear_cross_entropy
         self.use_l2warp = use_l2warp
         self.vocab_size = vocab_size
+
+        # Older checkpoint readers infer the residual type from the saved block size.
+        if residual_type is None:
+            residual_type = 'standard' if attnres_block_size is None else 'attnres'
+        if residual_type == 'attnres' and attnres_block_size is None:
+            attnres_block_size = 1
+        elif residual_type == 'standard':
+            attnres_block_size = None
+        self.residual_type = residual_type
         self.attnres_block_size = attnres_block_size
 
         validate_loss_config(fuse_cross_entropy=fuse_cross_entropy, fuse_linear_cross_entropy=fuse_linear_cross_entropy)
@@ -101,3 +112,8 @@ class GLAConfig(AttentionConfigBase, PreTrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+    @classmethod
+    def from_dict(cls, config_dict: dict, **kwargs):
+        config_dict = merge_residual_config_overrides(config_dict, kwargs)
+        return super().from_dict(config_dict, **kwargs)
