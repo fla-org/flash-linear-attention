@@ -7,6 +7,7 @@
 
 import inspect
 import os
+import sys
 
 import pytest
 import torch
@@ -1531,6 +1532,129 @@ def test_backend_verifier_and_registration():
         chunk_gated_delta_rule_bwd_wy_dqkg,
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
+
+
+@pytest.mark.skipif(not IS_NPU, reason="requires Ascend feature packing")
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason="requires Ascend backend dispatch")
+@pytest.mark.parametrize(
+    ('op', 'offsets', 'state_v_first'),
+    [
+        pytest.param('kda', (0, 129), True, id='kda-dense'),
+        pytest.param('kda', (0, 33, 81, 129), True, id='kda-packed'),
+        pytest.param('gdn', (0, 129), True, id='gdn-dense'),
+        pytest.param('gdn', (0, 33, 81, 129), True, id='gdn-packed'),
+        pytest.param('kda', (0, 128), True, id='kda-dense-aligned'),
+        pytest.param('kda', (0, 32, 96, 128), True, id='kda-packed-aligned'),
+        pytest.param('gdn', (0, 128), True, id='gdn-dense-aligned'),
+        pytest.param('gdn', (0, 32, 96, 128), True, id='gdn-packed-aligned'),
+        pytest.param('kda', (0, 128), False, id='kda-dense-aligned-k-first'),
+        pytest.param('gdn', (0, 32, 96, 128), False, id='gdn-packed-aligned-k-first'),
+    ],
+)
+def test_eager_recurrence_feature_tail(op, offsets, state_v_first, monkeypatch):
+    """Check native feature padding and gradients through both Ascend recurrence callers."""
+    from fla.ops.kda import chunk_kda
+    from fla.ops.kda.naive import naive_recurrent_kda
+
+    torch.manual_seed(42)
+    tokens = offsets[-1]
+    q, k = (F.normalize(torch.randn(1, tokens, 2, 100), dim=-1).half() for _ in range(2))
+    v = torch.randn(1, tokens, 2, 80).half()
+    g = torch.full(q.shape if op == 'kda' else q.shape[:-1], -0.01)
+    beta = torch.full(q.shape[:-1], 0.5, dtype=q.dtype)
+    dy = torch.randn_like(v)
+    cpu = [x.float().detach().requires_grad_() for x in (q, k, v, g, beta)]
+    actual = [x.to(device).detach().requires_grad_() for x in (q, k, v, g, beta)]
+    offset_tensor = torch.tensor(offsets, device=device) if len(offsets) > 2 else None
+
+    def run(fn, args, **kwargs):
+        q, k, v, g, beta = args
+        return fn(q=q, k=k, v=v, g=g, beta=beta, **kwargs)[0]
+
+    reference_fn = naive_recurrent_kda if op == 'kda' else naive_recurrent_gated_delta_rule
+    expected = torch.cat([
+        run(reference_fn, [x[:, start:end] for x in cpu])
+        for start, end in zip(offsets[:-1], offsets[1:])
+    ], dim=1)
+    (expected * dy.float()).sum().backward()
+
+    pad = F.pad
+
+    def check_pad(*args, **kwargs):
+        caller = sys._getframe(1).f_globals.get('__name__', '')
+        assert not (caller.startswith('fla.ops.') and '.backends.triton_ascend.' in caller), caller
+        return pad(*args, **kwargs)
+
+    monkeypatch.setattr(F, 'pad', check_pad)
+    fn = chunk_kda if op == 'kda' else chunk_gated_delta_rule
+    output = run(fn, actual, cu_seqlens=offset_tensor, state_v_first=state_v_first, chunk_size=32)
+    (output * dy.to(device)).sum().backward()
+
+    for name, ref, got in zip(('o', 'dq', 'dk', 'dv', 'dg', 'dbeta'),
+                              (expected, *(x.grad for x in cpu)),
+                              (output, *(x.grad for x in actual))):
+        assert torch.isfinite(got).all(), name
+        assert_close(name, ref.float(), got.cpu().float(), ratio=8e-3, strict=True)
+
+
+@pytest.mark.skipif(not IS_NPU, reason="requires Ascend V-first recurrence tiling")
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason="requires Ascend backend dispatch")
+@pytest.mark.parametrize(
+    ('op', 'K', 'V', 'state_v_first'),
+    [
+        pytest.param('kda', 129, 257, True, id='kda-partial-third-key-slab'),
+        pytest.param('gdn', 192, 257, True, id='gdn-scalar-gate-partial-values'),
+        pytest.param('gdn', 193, 257, True, id='gdn-scalar-gate-four-key-slabs'),
+        pytest.param('gdn', 192, 288, True, id='gdn-values-divisible-by-32'),
+        pytest.param('gdn', 192, 320, True, id='gdn-values-divisible-by-64'),
+        pytest.param('kda', 129, 257, False, id='kda-partial-third-key-slab-k-first'),
+    ],
+)
+def test_recurrence_wide_value_state(op, K, V, state_v_first):
+    """Check packed wide-value training with initial states and final-state gradients."""
+    from fla.ops.kda import chunk_kda
+    from fla.ops.kda.naive import naive_recurrent_kda
+
+    torch.manual_seed(42)
+    tokens, heads = 129, 2
+    q, k = (F.normalize(torch.randn(1, tokens, heads, K), dim=-1).bfloat16() for _ in range(2))
+    v = torch.randn(1, tokens, heads, V).bfloat16()
+    g = F.logsigmoid(torch.randn(q.shape if op == 'kda' else q.shape[:-1])) * 0.1
+    beta = torch.rand(1, tokens, heads).bfloat16()
+    state_shape = (V, K) if state_v_first else (K, V)
+    h0 = torch.randn(3, heads, *state_shape) * 0.01
+    cpu = [x.float().detach().requires_grad_() for x in (q, k, v, g, beta, h0)]
+    actual = [x.to(device).detach().requires_grad_() for x in (q, k, v, g, beta, h0)]
+    offsets = (0, 33, 81, tokens)
+    reference_fn = naive_recurrent_kda if op == 'kda' else naive_recurrent_gated_delta_rule
+    outputs, states = [], []
+    for seq, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        qi, ki, vi, gi, bi = (x[:, start:end] for x in cpu[:5])
+        initial_state = cpu[5][seq:seq + 1]
+        out, state = reference_fn(
+            q=qi, k=ki, v=vi, g=gi, beta=bi,
+            initial_state=initial_state.transpose(-1, -2) if state_v_first else initial_state,
+            output_final_state=True,
+        )
+        outputs.append(out)
+        states.append(state.transpose(-1, -2) if state_v_first else state)
+    expected, expected_state = torch.cat(outputs, dim=1), torch.cat(states)
+    fn = chunk_kda if op == 'kda' else chunk_gated_delta_rule
+    output, state = fn(
+        q=actual[0], k=actual[1], v=actual[2], g=actual[3], beta=actual[4], initial_state=actual[5],
+        output_final_state=True, cu_seqlens=torch.tensor(offsets, device=device), chunk_size=64,
+        state_v_first=state_v_first,
+    )
+    dy, dht = torch.randn_like(v), torch.randn_like(h0)
+    ((expected * dy.float()).sum() + (expected_state * dht).sum()).backward()
+    ((output * dy.to(device)).sum() + (state * dht.to(device)).sum()).backward()
+    for name, ref, got in zip(
+        ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'dbeta', 'dh0'),
+        (expected, expected_state, *(x.grad for x in cpu)),
+        (output, state, *(x.grad for x in actual)),
+    ):
+        assert torch.isfinite(got).all(), name
+        assert_close(name, ref.float(), got.cpu().float(), ratio=8e-3, strict=True)
 
 
 def test_fused_recurrent_public_rejects_out_kwarg():

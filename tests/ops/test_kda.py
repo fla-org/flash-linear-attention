@@ -613,7 +613,9 @@ def test_chunk_invalid_args():
         with pytest.raises(AssertionError, match=r'max_num_seqs \+ 1 entries'):
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, use_graph=True, max_num_seqs=3)
     if IS_NPU:
-        with pytest.raises(NotImplementedError, match='does not currently support context parallelism'):
+        error = NotImplementedError if backends._DISPATCH_DISABLED else ValueError
+        message = 'requires Triton Ascend backend dispatch' if backends._DISPATCH_DISABLED else 'process group'
+        with pytest.raises(error, match=message):
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, cp_context=FLACPContext(), use_graph=True)
         with pytest.raises(NotImplementedError, match='requires flattened variable-length inputs'):
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=None, use_graph=True, max_num_seqs=2)
@@ -1181,6 +1183,7 @@ def test_chunk_return_intermediate_states(
     assert_close('h', torch.stack(ref_hs, dim=1), tri_h, 0.005)
 
 
+@pytest.mark.skipif(IS_NPU and backends._DISPATCH_DISABLED, reason='requires Triton Ascend backend dispatch')
 @pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_NPU), reason='Graph capture requires CUDA/HIP or Ascend NPU')
 @pytest.mark.parametrize(
     (
@@ -1363,6 +1366,196 @@ def test_chunk_varlen_graph(
             if IS_NPU and n < T:
                 for tensor in (tri[0], *(fresh[i].grad for i in range(5))):
                     assert torch.equal(tensor[:, n:], torch.zeros_like(tensor[:, n:]))
+
+
+@pytest.mark.skipif(not IS_NPU, reason='requires Ascend non-aligned graph storage')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='requires Triton Ascend backend dispatch')
+@pytest.mark.parametrize(
+    ('T', 'H', 'HV', 'dtype', 'cu_dtype', 'use_qk_l2norm_in_kernel', 'use_gate_in_kernel',
+     'use_beta_sigmoid_in_kernel', 'state_v_first', 'chunk_size', 'offsets'),
+    [
+        pytest.param(
+            2048, 1, 2, torch.float16, torch.int32, True, True, True, False, 32,
+            ([0, 65, 2048], [0, 33, 1024], [0, 0, 2048], [0, 65, 2048]),
+            id='fp16-long-unaligned-gva-fused',
+        ),
+        pytest.param(
+            1024, 1, 1, torch.bfloat16, torch.int64, False, False, False, True, 32,
+            ([0, 31, 1024], [0, 1, 512], [0, 512, 512], [0, 31, 1024]),
+            id='bf16-long-unaligned-v-first',
+        ),
+        pytest.param(
+            1024, 1, 1, torch.float16, torch.int64, True, True, True, True, 64,
+            ([0, 63, 1024], [0, 33, 512], [0, 0, 1024], [0, 63, 1024]),
+            id='fp16-bt64-unaligned-v-first',
+        ),
+    ],
+)
+def test_chunk_varlen_graph_feature_padding(
+    monkeypatch, T, H, HV, dtype, cu_dtype, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+    use_beta_sigmoid_in_kernel, state_v_first, chunk_size, offsets,
+):
+    """Replay Ascend K100/V80 training with fixed storage, changing bounds, and initial/final state gradients."""
+    torch.manual_seed(42)
+    monkeypatch.setenv('FLA_TILELANG', '0')
+    N, K, V = len(offsets[0]) - 1, 100, 80
+    state_shape = (N, HV, V, K) if state_v_first else (N, HV, K, V)
+
+    def make_inputs(seed):
+        gen = torch.Generator(device).manual_seed(seed)
+        q = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen)
+        k = torch.randn(1, T, H, K, dtype=torch.float32, device=device, generator=gen)
+        if not use_qk_l2norm_in_kernel:
+            q = F.normalize(q.float(), p=2, dim=-1).to(dtype)
+            k = F.normalize(k, p=2, dim=-1)
+        k = k.to(dtype)
+        v = torch.randn(1, T, HV, V, dtype=dtype, device=device, generator=gen)
+        if use_gate_in_kernel:
+            g = torch.randn(1, T, HV, K, dtype=dtype, device=device, generator=gen)
+        else:
+            g = F.logsigmoid(torch.randn(1, T, HV, K, dtype=torch.float32, device=device, generator=gen))
+        beta = (torch.randn(1, T, HV, dtype=dtype, device=device, generator=gen) if use_beta_sigmoid_in_kernel
+                else torch.rand(1, T, HV, dtype=dtype, device=device, generator=gen).sigmoid())
+        h0 = torch.randn(*state_shape, dtype=torch.float32, device=device, generator=gen)
+        A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16, generator=gen))
+        dt_bias = torch.randn(HV * K, dtype=torch.float32, device=device, generator=gen)
+        return tuple(x.requires_grad_() for x in (q, k, v, g, beta, h0, A_log, dt_bias))
+
+    def run(tensors, cu, use_graph=False):
+        q, k, v, g, beta, h0, A_log, dt_bias = tensors
+        return chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            state_v_first=state_v_first,
+            cu_seqlens=cu,
+            use_graph=use_graph,
+            max_num_seqs=N if use_graph else None,
+            A_log=A_log if use_gate_in_kernel else None,
+            dt_bias=dt_bias if use_gate_in_kernel else None,
+            chunk_size=chunk_size,
+        )
+
+    cu_static = torch.tensor([i * T // N for i in range(N + 1)], dtype=cu_dtype, device=device)
+    sample = make_inputs(seed=0)
+    graphed = torch.npu.make_graphed_callables(
+        lambda *args: run(args[:-1], args[-1], use_graph=True),
+        sample + (cu_static,),
+        allow_unused_input=True,
+    )
+    active = range(8 if use_gate_in_kernel else 6)
+    names = ('dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA', 'dbias')
+    for index, boundaries in enumerate(offsets, start=1):
+        n = boundaries[-1]
+        cu = torch.tensor(boundaries, dtype=cu_dtype, device=device)
+        fresh = make_inputs(seed=index * 17)
+        gen = torch.Generator(device).manual_seed(index + 100)
+        do = torch.randn(1, T, HV, V, dtype=dtype, device=device, generator=gen)
+        dht = torch.randn(*state_shape, dtype=torch.float32, device=device, generator=gen)
+        output, final_state = graphed(*fresh, cu)
+        ((output * do).sum() + (final_state * dht).sum()).backward()
+        torch.npu.synchronize()
+
+        reference_inputs = tuple(
+            (x[:, :n] if i < 5 else x).detach().clone().requires_grad_() for i, x in enumerate(fresh)
+        )
+        reference, reference_state = run(reference_inputs, cu)
+        ((reference * do[:, :n]).sum() + (reference_state * dht).sum()).backward()
+        expected = (reference, reference_state, *(reference_inputs[i].grad for i in active))
+        actual = (output[:, :n], final_state, *(fresh[i].grad[:, :n] if i < 5 else fresh[i].grad for i in active))
+        for name, want, got in zip(('o', 'ht', *(names[i] for i in active)), expected, actual):
+            assert torch.isfinite(want).all(), name
+            assert torch.isfinite(got).all(), name
+            assert_close(name, want, got, ratio=3e-3, strict=True)
+        if n < T:
+            for x in (output, *(fresh[i].grad for i in range(5))):
+                torch.testing.assert_close(x[:, n:], torch.zeros_like(x[:, n:]), rtol=0, atol=0)
+
+
+def _cp_graph_inputs(layout):
+    q = torch.zeros(1, 128, 1, 64, dtype=torch.float16, device=device)
+    context = FLACPContext(
+        group=object(),
+        cu_seqlens=torch.tensor([0, 64, 128], device=device),
+        pre_num_ranks_dev=torch.zeros(2 if layout == 'zigzag' else 1, dtype=torch.int32, device=device),
+        post_num_ranks_dev=torch.zeros(2 if layout == 'zigzag' else 1, dtype=torch.int32, device=device),
+        layout=layout,
+    )
+    return dict(q=q, k=q, v=q, g=q, beta=q[..., 0], cp_context=context, use_graph=True)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend CP graph capacity validation')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Ascend CP graph replay requires backend dispatch')
+@pytest.mark.parametrize(
+    ('layout', 'offsets', 'min_slots'),
+    [
+        pytest.param('contiguous', [0], 1, id='contiguous-no-sequence-slots'),
+        pytest.param('zigzag', [0, 128], 2, id='zigzag-one-sequence-slot'),
+        pytest.param('contiguous', [[0, 64, 128]], 1, id='contiguous-non-vector-offsets'),
+    ],
+)
+def test_chunk_graph_cp_capacity(layout, offsets, min_slots):
+    """Reject invalid Ascend CP sequence capacity before graph capture."""
+    inputs = _cp_graph_inputs(layout)
+    inputs['cp_context'].cu_seqlens = torch.tensor(offsets, device=device)
+    with pytest.raises(ValueError, match=rf'at least {min_slots} sequence slot'):
+        chunk_kda(**inputs)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend CP graph metadata validation')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Ascend CP graph replay requires backend dispatch')
+@pytest.mark.parametrize(
+    ('layout', 'field', 'error', 'message'),
+    [
+        pytest.param('contiguous', 'group', ValueError, 'process group', id='missing-process-group'),
+        pytest.param('zigzag', 'pre_num_ranks_dev', ValueError, 'pre_num_ranks_dev', id='missing-pre-rank-count'),
+        pytest.param('invalid', None, NotImplementedError, 'does not support CP layout', id='unsupported-layout'),
+    ],
+)
+def test_chunk_graph_cp_setup(layout, field, error, message):
+    """Reject incomplete or unsupported Ascend CP graph setup before capture."""
+    inputs = _cp_graph_inputs(layout)
+    if field is not None:
+        setattr(inputs['cp_context'], field, None)
+    with pytest.raises(error, match=message):
+        chunk_kda(**inputs)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend CP graph metadata validation')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Ascend CP graph replay requires backend dispatch')
+@pytest.mark.parametrize(
+    ('field', 'invalid', 'layout'),
+    [
+        pytest.param('post_num_ranks_dev', 'device', 'contiguous', id='rank-count-device'),
+        pytest.param('pre_num_ranks_dev', 'dtype', 'zigzag', id='rank-count-dtype'),
+        pytest.param('post_num_ranks_dev', 'shape', 'zigzag', id='rank-count-shape'),
+        pytest.param('post_num_ranks_dev', 'count', 'contiguous', id='contiguous-rank-count-size'),
+        pytest.param('post_num_ranks_dev', 'count', 'zigzag', id='zigzag-rank-count-size'),
+    ],
+)
+def test_chunk_graph_cp_rank_counts(field, invalid, layout):
+    """Validate the device, dtype and layout-specific shape of Ascend CP graph rank counts."""
+    inputs = _cp_graph_inputs(layout)
+    shape = 2 if layout == 'zigzag' else 1
+    if invalid == 'shape':
+        shape = (2, 1)
+    elif invalid == 'count':
+        shape = 1 if layout == 'zigzag' else 2
+    value = torch.zeros(
+        shape,
+        dtype=torch.int64 if invalid == 'dtype' else torch.int32,
+        device='cpu' if invalid == 'device' else device,
+    )
+    setattr(inputs['cp_context'], field, value)
+    with pytest.raises(ValueError, match=field):
+        chunk_kda(**inputs)
 
 
 def _flash_kda_run(monkeypatch, positional: bool = False, **kwargs):

@@ -16,6 +16,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     _pad_dense_tail_tokens,
+    _pad_recurrence_features,
     need_dma_mask,
     time_axis_needs_mask,
 )
@@ -398,15 +399,10 @@ def chunk_fwd_o_npu(
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            if k_pad != K:
-                q = torch.nn.functional.pad(q, (0, k_pad - K))
-                k = torch.nn.functional.pad(k, (0, k_pad - K))
-            if v_pad != V:
-                v = torch.nn.functional.pad(v, (0, v_pad - V))
-            if state_v_first:
-                h = torch.nn.functional.pad(h, (0, k_pad - h.shape[-1], 0, v_pad - h.shape[-2]))
-            else:
-                h = torch.nn.functional.pad(h, (0, v_pad - h.shape[-1], 0, k_pad - h.shape[-2]))
+            state_rows, state_width = (v_pad, k_pad) if state_v_first else (k_pad, v_pad)
+            q, k, v, h = _pad_recurrence_features(
+                (q, None, k_pad), (k, None, k_pad), (v, None, v_pad), (h, state_rows, state_width),
+            )
             K, V = k_pad, v_pad
 
     o = torch.empty_like(v)
@@ -1574,11 +1570,9 @@ def chunk_bwd_dv_local_npu(
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            if k_pad != K:
-                q = torch.nn.functional.pad(q, (0, k_pad - K))
-                k = torch.nn.functional.pad(k, (0, k_pad - K))
-            if v_pad != V:
-                do = torch.nn.functional.pad(do, (0, v_pad - V))
+            q, k, do = _pad_recurrence_features(
+                (q, None, k_pad), (k, None, k_pad), (do, None, v_pad),
+            )
             K, V = k_pad, v_pad
 
     use_g = g is not None
@@ -1699,22 +1693,12 @@ def chunk_bwd_dqkwg_npu(
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            if k_pad != K:
-                q = torch.nn.functional.pad(q, (0, k_pad - K))
-                k = torch.nn.functional.pad(k, (0, k_pad - K))
-                if w is not None:
-                    w = torch.nn.functional.pad(w, (0, k_pad - K))
-            if v_pad != V:
-                v = torch.nn.functional.pad(v, (0, v_pad - V))
-                do = torch.nn.functional.pad(do, (0, v_pad - V))
-                if dv is not None:
-                    dv = torch.nn.functional.pad(dv, (0, v_pad - V))
-            if state_v_first:
-                h = torch.nn.functional.pad(h, (0, k_pad - h.shape[-1], 0, v_pad - h.shape[-2]))
-                dh = torch.nn.functional.pad(dh, (0, k_pad - dh.shape[-1], 0, v_pad - dh.shape[-2]))
-            else:
-                h = torch.nn.functional.pad(h, (0, v_pad - h.shape[-1], 0, k_pad - h.shape[-2]))
-                dh = torch.nn.functional.pad(dh, (0, v_pad - dh.shape[-1], 0, k_pad - dh.shape[-2]))
+            state_rows, state_width = (v_pad, k_pad) if state_v_first else (k_pad, v_pad)
+            q, k, w, v, do, dv, h, dh = _pad_recurrence_features(
+                (q, None, k_pad), (k, None, k_pad), (w, None, k_pad),
+                (v, None, v_pad), (do, None, v_pad), (dv, None, v_pad),
+                (h, state_rows, state_width), (dh, state_rows, state_width),
+            )
             K, V = k_pad, v_pad
 
     use_dw = w is not None
