@@ -1,0 +1,10 @@
+{
+  "device_modules_unchanged_from": "9acd58699c4081241f19d1314d77a62a8fc18f93",
+  "device_modules": [
+    "gdn_prep.py",
+    "gdn_recur.py",
+    "gdn_tc.py"
+  ],
+  "host_changes": "Metadata validation and context-parallel final-state initialization",
+  "wheel_evidence_excluded": true
+}
