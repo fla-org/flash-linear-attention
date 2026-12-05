@@ -68,6 +68,7 @@ from fla.utils.hardware import (
     get_device_capability,
     get_device_smem_optin,
     get_multiprocessor_count,
+    is_ascend_950,
     map_triton_backend_to_torch_device,
     maxnreg_kwargs,
 )

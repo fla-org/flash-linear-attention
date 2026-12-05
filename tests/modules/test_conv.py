@@ -44,7 +44,10 @@ _CONV_REF_FP32_DTYPES = (torch.float16, torch.bfloat16)
 def test_conv_ascend_tile_policy(monkeypatch, arch, has_residual, dtype, fwd_bd, bwd_bt, bwd_bd):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    monkeypatch.setattr(triton_ascend, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(
+        triton_ascend, 'is_ascend_950',
+        lambda: arch.lower().startswith(('ascend950', 'ascend910_95')),
+    )
     monkeypatch.setattr(triton_ascend, 'get_multiprocessor_count', lambda index: 64)
     fwd_kernel, bwd_kernel = MagicMock(), MagicMock()
     monkeypatch.setattr(triton_ascend, 'causal_conv1d_fwd_coregrid_kernel', fwd_kernel)
@@ -99,7 +102,10 @@ def test_conv_ascend_tile_policy(monkeypatch, arch, has_residual, dtype, fwd_bd,
 def test_conv_ascend_dx_tile_budget(monkeypatch, arch, dtype, T, grid_limit, bt, bd, launches):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    monkeypatch.setattr(triton_ascend, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(
+        triton_ascend, 'is_ascend_950',
+        lambda: arch.lower().startswith(('ascend950', 'ascend910_95')),
+    )
     monkeypatch.setattr(triton_ascend, '_NPU_MAX_TRITON_GRID', grid_limit)
     kernel = MagicMock()
     monkeypatch.setattr(triton_ascend, 'causal_conv1d_bwd_dx_kernel', kernel)
@@ -159,12 +165,13 @@ def causal_conv1d_ref(
 @pytest.mark.skipif(not IS_NPU, reason='Ascend grid splitting requires the NPU backend')
 def test_conv_ascend_dx_grid_split(monkeypatch):
     from fla.modules.causal_conv1d.backends import triton_ascend
+    from fla.utils import get_device_arch
 
-    if triton_ascend._is_ascend_950():
+    if triton_ascend.is_ascend_950():
         seq_bounds = (0, 1, 512, 1024)
         expected_tile = (256, 32)
         expected_chunks_by_launch = [[[0, 0]], [[1, 0]], [[1, 1]], [[2, 0]], [[2, 1]]]
-    elif triton_ascend.get_device_arch().lower().startswith('ascend910b'):
+    elif get_device_arch().lower().startswith('ascend910b'):
         seq_bounds = (0, 1, 32, 64)
         expected_tile = (64, 64)
         expected_chunks_by_launch = [[[0, 0], [1, 0]], [[2, 0]]]

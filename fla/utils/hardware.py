@@ -73,6 +73,15 @@ def get_device_arch() -> str:
         return ''
 
 
+@cache
+def is_ascend_950() -> bool:
+    """Whether the current device belongs to the Ascend 950 family.
+
+    The 910_95 compile targets are part of the 950 family, so both prefixes match.
+    """
+    return get_device_arch().lower().startswith(('ascend950', 'ascend910_95'))
+
+
 def map_triton_backend_to_torch_device() -> str:
     backend = get_available_device()        # 'cuda' | 'hip' | 'xpu' | 'cpu' | ...
     return {'cuda': 'cuda', 'hip': 'cuda', 'xpu': 'xpu'}.get(backend, backend)
