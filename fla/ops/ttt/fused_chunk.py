@@ -531,28 +531,11 @@ def fused_chunk_ttt_linear_bwd_dh(
     cu_seqlens: torch.LongTensor | None = None,
 ):
     if IS_NPU:
-        from fla.ops.ttt.fused_chunk_bwd import fused_chunk_ttt_linear_bwd_dh_split
+        from fla.ops.ttt.backends.triton_ascend.fused_chunk import fused_chunk_ttt_linear_bwd_dh_npu
 
-        return fused_chunk_ttt_linear_bwd_dh_split(
-            q=q,
-            k=k,
-            v=v,
-            v2=v2,
-            x=x,
-            y=y,
-            r=r,
-            w=w,
-            b=b,
-            eta=eta,
-            scale=scale,
-            h=h,
-            do=do,
-            dht=dht,
-            dhbt=dhbt,
-            BT=BT,
-            initial_state=initial_state,
-            initial_state_bias=initial_state_bias,
-            cu_seqlens=cu_seqlens,
+        return fused_chunk_ttt_linear_bwd_dh_npu(
+            q, k, v, v2, x, y, r, w, b, eta, scale, h, do, dht, dhbt,
+            BT, initial_state, initial_state_bias, cu_seqlens,
         )
     assert cu_seqlens is None, "bwd of varlen is not implemented yet."
     B, T, H, K, V = *k.shape, v.shape[-1]
