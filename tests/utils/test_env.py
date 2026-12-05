@@ -79,5 +79,35 @@ class TritonVersionWarningTest(unittest.TestCase):
         self.assertIn('below the recommended 3.3.0', messages[0])
 
 
+class TritonAscendVersionTest(unittest.TestCase):
+    def test_distribution_version_boundaries(self):
+        for installed, lower, upper in [
+            ('3.2.1', False, False),
+            ('3.2.2', True, False),
+            ('3.2.2.post1', True, False),
+            ('3.2.2.post2', True, True),
+            ('3.6.0', True, True),
+        ]:
+            with (
+                self.subTest(installed=installed),
+                mock.patch.object(env.importlib.metadata, 'version', return_value=installed),
+                mock.patch.object(env.triton, '__version__', '3.2.0'),
+            ):
+                version_env = importlib.util.module_from_spec(SPEC)
+                SPEC.loader.exec_module(version_env)
+                self.assertEqual(version_env.TRITON_ASCEND_ABOVE_3_2_2, lower)
+                self.assertEqual(version_env.TRITON_ASCEND_ABOVE_3_2_2_POST2, upper)
+
+    def test_missing_distribution_does_not_use_module_version(self):
+        with (
+            mock.patch.object(env.importlib.metadata, 'version', side_effect=env.importlib.metadata.PackageNotFoundError),
+            mock.patch.object(env.triton, '__version__', '3.2.2'),
+        ):
+            version_env = importlib.util.module_from_spec(SPEC)
+            SPEC.loader.exec_module(version_env)
+        self.assertFalse(version_env.TRITON_ASCEND_ABOVE_3_2_2)
+        self.assertFalse(version_env.TRITON_ASCEND_ABOVE_3_2_2_POST2)
+
+
 if __name__ == '__main__':
     unittest.main()

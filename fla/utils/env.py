@@ -118,6 +118,15 @@ def check_transformers_version(version_s: str) -> bool:
 
 
 @cache
+def check_triton_ascend_version(version_s: str) -> bool:
+    try:
+        installed_version = importlib.metadata.version('triton-ascend')
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return package_version.parse(installed_version) >= package_version.parse(version_s)
+
+
+@cache
 def supports_transformers_next_sequence_length() -> bool:
     if find_spec_cached('transformers') is None:
         return False
@@ -132,6 +141,8 @@ TRITON_ABOVE_3_5_1 = package_version.parse(triton.__version__) >= package_versio
 TRITON_ABOVE_3_6_0 = package_version.parse(triton.__version__) >= package_version.parse("3.6.0")
 TRITON_ABOVE_3_7_1 = package_version.parse(triton.__version__) >= package_version.parse("3.7.1")
 TRITON_ABOVE_3_8_0 = package_version.parse(triton.__version__) >= package_version.parse("3.8.0")
+TRITON_ASCEND_ABOVE_3_2_2 = check_triton_ascend_version('3.2.2')
+TRITON_ASCEND_ABOVE_3_2_2_POST2 = check_triton_ascend_version('3.2.2.post2')
 
 SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).parameters
 autotune_cache_kwargs = {"cache_results": FLA_CACHE_RESULTS} if SUPPORTS_AUTOTUNE_CACHE else {}
