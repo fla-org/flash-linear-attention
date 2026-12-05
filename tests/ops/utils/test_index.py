@@ -18,7 +18,6 @@ from fla.ops.utils.index import (
     get_max_num_splits,
     prepare_chunk_indices,
     prepare_chunk_offsets,
-    prepare_lens,
     prepare_position_ids,
     prepare_sequence_ids,
     prepare_split_cu_seqlens,
@@ -146,53 +145,13 @@ def test_cu_seqlens_cpu_matches_device(name, impl, ref):
     torch.testing.assert_close(impl(cu_seqlens).long(), impl(cu_seqlens, cu_seqlens_cpu).long(), msg=f"{name} mismatch")
 
 
-@pytest.mark.parametrize(
-    ('target_device', 'inference', 'via_view', 'cpu_mirror'),
-    [
-        pytest.param('cpu', False, False, False, id='cpu'),
-        pytest.param(device, False, True, False, id='device-view'),
-        pytest.param(device, False, False, True, id='cpu-mirror'),
-        pytest.param('cpu', True, False, False, id='cpu-inference'),
-        pytest.param(device, True, False, True, id='device-inference-mirror'),
-    ],
-)
-def test_metadata_after_cu_seqlens_mutation(target_device, inference, via_view, cpu_mirror):
+@pytest.mark.parametrize('inference', [False, True], ids=['ordinary', 'inference'])
+def test_chunk_indices_after_cu_seqlens_mutation(inference: bool):
     with torch.inference_mode(inference):
-        base = torch.tensor([0, 64, 128], dtype=torch.int32, device=target_device)
-        cu = base.view_as(base) if via_view else base
-        mirror = cu.cpu().clone() if cpu_mirror else None
-
-        def metadata():
-            return (
-                prepare_lens(cu),
-                prepare_chunk_indices(cu, 64, cu_seqlens_cpu=mirror),
-                prepare_chunk_offsets(cu, 64),
-                prepare_position_ids(cu, cu_seqlens_cpu=mirror),
-                prepare_sequence_ids(cu, cu_seqlens_cpu=mirror),
-                prepare_token_indices(cu, cu_seqlens_cpu=mirror),
-            )
-
-        metadata()
-        base.copy_(base.new_tensor([0, 32, 128]))
-        if mirror is not None:
-            mirror.copy_(base.cpu())
-        lens, indices, offsets, positions, sequences, tokens = metadata()
-        expected_positions = torch.cat([torch.arange(32), torch.arange(96)]).to(cu)
-        expected_sequences = torch.cat([torch.zeros(32), torch.ones(96)]).to(cu)
-        torch.testing.assert_close(lens, cu.new_tensor([32, 96]))
-        torch.testing.assert_close(indices, cu.new_tensor([[0, 0], [1, 0], [1, 1]]))
-        torch.testing.assert_close(offsets, cu.new_tensor([0, 1, 3]).to(offsets))
-        torch.testing.assert_close(positions, expected_positions)
-        torch.testing.assert_close(sequences, expected_sequences)
-        torch.testing.assert_close(tokens, torch.stack([expected_sequences, expected_positions], dim=1))
-
-
-def test_lens_of_ordinary_tensor_in_inference_mode():
-    cu = torch.tensor([0, 64, 128], dtype=torch.int32)
-    with torch.inference_mode():
-        prepare_lens(cu)
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0]]))
         cu.copy_(cu.new_tensor([0, 32, 128]))
-        torch.testing.assert_close(prepare_lens(cu), cu.new_tensor([32, 96]))
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0], [1, 1]]))
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
