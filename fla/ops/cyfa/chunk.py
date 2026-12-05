@@ -30,6 +30,7 @@ from fla.utils import (
     autocast_custom_bwd,
     autocast_custom_fwd,
     autotune_cache_kwargs,
+    check_shared_mem,
     get_multiprocessor_count,
     input_guard,
 )
@@ -91,6 +92,9 @@ _FUSED_READOUT_FWD_AUTOTUNE_CONFIGS = [
     for num_warps in NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
+# On pre-Hopper NVIDIA, ptxas 12 (bundled with Triton 3.8 and 3.9) miscompiles the 2-warp build of the separate
+# dq/dk kernel at BK=128, BV=64 on 16-bit inputs, and 2 warps was not the fastest for any shape tested there.
+_RECURRENCE_BWD_NUM_WARPS = NUM_WARPS if USE_FUSED_DQK_DV else [num_warps for num_warps in NUM_WARPS if num_warps > 2]
 _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     triton.Config(
         {'BK': bk, 'BV': bv},
@@ -99,7 +103,7 @@ _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     )
     for bk in BKV_LIST
     for bv in BKV_LIST
-    for num_warps in NUM_WARPS
+    for num_warps in _RECURRENCE_BWD_NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
 
@@ -573,9 +577,13 @@ def _scalar_decay_bwd_dqk_dv_single_k(
     dv = torch.empty_like(do)
     dg_force = torch.empty(bsz, seq_len, n_heads, device=q.device, dtype=torch.float32)
     block_k = max(triton.next_power_of_2(d_k), 16)
-    limit_fp32_shared_memory = q.dtype == torch.float32 and (IS_NVIDIA_HOPPER or (IS_NVIDIA_SM100 and block_k == 128))
-    # bound FP32 shared memory on SM90 and for 128-wide fused states on SM100.
-    block_v = min(max(triton.next_power_of_2(d_v), 16), 32 if limit_fp32_shared_memory else 64)
+    # fused FP32 tiles can exceed shared memory on SM90, SM100 with BK=128, and GPUs below A100's capacity.
+    limit_shared_mem = q.dtype == torch.float32 and (
+        IS_NVIDIA_HOPPER
+        or (IS_NVIDIA_SM100 and block_k == 128)
+        or not check_shared_mem(arch='ampere', tensor_idx=q.device.index)
+    )
+    block_v = min(max(triton.next_power_of_2(d_v), 16), 32 if limit_shared_mem else 64)
 
     _chunk_cyfa_bwd_dqk_dv_kernel[(nt, bsz * n_heads)](
         q,
@@ -600,7 +608,7 @@ def _scalar_decay_bwd_dqk_dv_single_k(
         BK=block_k,
         BV=block_v,
         num_warps=4,
-        num_stages=1 if limit_fp32_shared_memory else 2,
+        num_stages=1 if limit_shared_mem else 2,
     )
     return dq, dk, dv, dg_force
 
@@ -627,6 +635,7 @@ def _scalar_decay_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     out = chunk_fwd_o(
         q=q,
@@ -668,6 +677,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -681,6 +691,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     if fuse_dv_single_k and q.shape[-1] <= 128:
         dq, dk, dv, dg_force = _scalar_decay_bwd_dqk_dv_single_k(
@@ -1029,6 +1040,7 @@ def _scalar_decay_fused_readout_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     weights = torch.empty_like(write)
     raw_output = torch.empty_like(weights) if save_o_prime else None

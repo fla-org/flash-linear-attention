@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from einops import repeat
 
 from fla.ops.comba import chunk_comba, fused_recurrent_comba
+from fla.ops.comba.fused_recurrent import fused_recurrent_comba_fwd
 from fla.ops.comba.naive import naive_chunk_comba, naive_recurrent_comba
 from fla.ops.comba.utils import chunk_comba_cumsum_scalar_fwd
 from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
@@ -158,6 +159,18 @@ def test_fused_recurrent(
     )
     assert_close('o', ref, tri, 0.002)
     assert_close('ht', ref_ht, tri_ht, 0.002)
+
+    state = h0.detach().clone()
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_comba_fwd(
+            q=q, k=k, v=v, p=p, beta=beta, g=g,
+            scale=scale, initial_state=state, inplace_final_state=True, out=out,
+        )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert ht_out.data_ptr() == state.data_ptr()
+    assert_close('o_out', ref, o_out, 0.002)
+    assert_close('ht_out', ref_ht, ht_out, 0.002)
 
 
 @pytest.mark.parametrize(
