@@ -689,6 +689,10 @@ def test_chunk_invalid_args():
              True, True, True, False, False, False, False, 64, torch.bfloat16),
             (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
              True, False, False, False, False, False, True, 32, torch.bfloat16),
+            (1, 17, 1, 2, 60, 60, 0.1, 1.0, 1.0, True, True, False, False,
+             False, False, False, False, False, False, False, 32, torch.bfloat16),
+            (1, 17, 1, 2, 60, 60, 0.1, 1.0, 0.5, True, True, False, False,
+             False, False, False, False, False, False, False, 32, torch.bfloat16),
         ]
     ],
 )
@@ -943,6 +947,7 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (2, 4, 60, 100, 0.1, False, True, False, False, False, True, [0, 31, 96, 160], 32, torch.float16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
             (8, 8, 128, 128, 0.0, True, True, True, False, True, True, [0, 1, 14, 78, 256], 64, torch.float16),
+            (2, 2, 60, 60, 0.0, False, False, False, False, False, False, [0, 1, 16, 33, 98], 64, torch.bfloat16),
         ]
     ],
 )
