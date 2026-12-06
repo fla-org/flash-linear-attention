@@ -148,7 +148,7 @@ def _make_cpu_mla(
     return layer.eval()
 
 
-@pytest.mark.parametrize("left_padding", [0, 2], ids=["all-valid", "left-padded"])
+@pytest.mark.parametrize("left_padding", [0, 2, 4], ids=["all-valid", "left-padded", "window-internal-left-padded"])
 def test_sliding_window_cached_decode_isolates_batches(
     monkeypatch: pytest.MonkeyPatch,
     left_padding: int,
