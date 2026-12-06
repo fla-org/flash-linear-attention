@@ -25,11 +25,12 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
+    compute_ub_block_size,
     get_npu_properties,
     iter_axis_launch_chunks,
     launch_grid_chunked,
@@ -144,31 +145,14 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
     return None
 
 
-_HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)
-_HDH_BV_CANDIDATES = (256, 128, 64, 32, 16)
-
-
-def _get_hdh_tiles(K: int, V: int) -> tuple[int, int]:
-    """Tiles for the Vector-only Frobenius <h, dh> kernel.
-
-    A 64-wide tile compiles for head dims <= 64. Wider heads lower the
-    fp32 reduction through a cube workspace and overflow UB unless both
-    tiles stay at 32.
-    """
-    ub_budget = int(_UB_BYTES * _SAFETY_MARGIN)
-    dim_cap = 32 if max(K, V) > 64 else 64
-    k_cap = min(dim_cap, triton.next_power_of_2(K))
-    v_cap = min(dim_cap, triton.next_power_of_2(V))
-    for BK in _HDH_BK_CANDIDATES:
-        if k_cap < BK:
-            continue
-        for BV in _HDH_BV_CANDIDATES:
-            if v_cap < BV:
-                continue
-            peak = 2 * BK * BV * 2 + BK * BV * 4 + BK * 4
-            if peak <= ub_budget:
-                return BK, BV
-    return 16, 16
+def _get_hdh_block_size(K: int, V: int) -> int:
+    return compute_ub_block_size(
+        dim_size=K * V,
+        memory_multiplier=4.0,
+        safety_margin=_SAFETY_MARGIN,
+        fallback=2048,
+        max_block=8192,
+    )
 
 
 def _varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
@@ -187,8 +171,8 @@ def _chunk_o_mask_dma_heuristic(args) -> bool:
 
 
 def _g_npu_arg(g: torch.Tensor | None, HV: int) -> tuple[torch.Tensor | None, bool]:
-    """Transpose g to [B, HV, T] when HV>1 for contiguous token-axis loads."""
-    if g is None or HV == 1:
+    """Use contiguous token loads when the sequence amortizes a gate transpose."""
+    if g is None or HV == 1 or (is_ascend_950 and g.shape[0] == 1 and g.shape[1] <= 1024):
         return g, False
     return g.transpose(1, 2).contiguous(), True
 
@@ -351,6 +335,48 @@ def chunk_o_fwd_kernel(
         mstore(p_o, b_o.to(p_o.dtype.element_ty), m_p_v, MASK_DMA)
 
 
+@triton.jit(do_not_specialize=['T', 'scale', 'task_num', 'num_core'])
+def chunk_o_fwd_kernel_grouped(
+    q, k, v, h, g, o, T, scale, task_num, num_core,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+    G_T_CONTIG: tl.constexpr = True,
+):
+    tl.static_assert(BK == K and BV == V and HV % H == 0)
+    GROUP: tl.constexpr = HV // H
+    NT = T // BT
+    rows = tl.arange(0, BT)
+    cols = tl.arange(0, BK)
+    values = tl.arange(0, BV)
+    for task in tl.range(tl.program_id(0), task_num, num_core):
+        i_b = (task // (H * NT)).to(tl.int64)
+        i_h = (task // NT % H).to(tl.int64)
+        i_t = (task % NT).to(tl.int64)
+        token = i_t * BT + rows
+        q_base = q + ((i_b * T + token[:, None]) * H + i_h) * K
+        k_base = k + ((i_b * T + token[None, :]) * H + i_h) * K
+        b_q = tl.load(q_base + cols[None, :])
+        b_k = tl.load(k_base + cols[:, None])
+        b_raw = tl.dot(b_q, b_k, tl.zeros([BT, BT], dtype=tl.float32))
+        for group_head in tl.range(0, GROUP, loop_unroll_factor=1):
+            head = i_h * GROUP + group_head
+            if G_T_CONTIG:
+                b_g = tl.load(g + (i_b * HV + head) * T + token)
+            else:
+                b_g = tl.load(g + (i_b * T + token) * HV + head)
+            b_a = b_raw * exp2(b_g[:, None] - b_g[None, :])
+            b_a = tl.where(rows[:, None] >= rows[None, :], b_a, 0).to(v.dtype.element_ty)
+            b_q = tl.load(q_base + cols[None, :])
+            p_h = h + ((i_b * NT + i_t) * HV + head) * K * V + cols[:, None] * V + values[None, :]
+            b_h = tl.load(p_h)
+            b_o = tl.dot(b_q, b_h, tl.zeros([BT, BV], dtype=tl.float32)) * exp2(b_g)[:, None]
+            p_v = v + ((i_b * T + token[:, None]) * HV + head) * V + values[None, :]
+            b_v = tl.load(p_v)
+            b_o = b_o * scale + tl.dot(b_a, b_v) * scale
+            p_o = o + ((i_b * T + token[:, None]) * HV + head) * V + values[None, :]
+            tl.store(p_o, b_o.to(o.dtype.element_ty))
+
+
 @register(chunk_fwd_o, backend=TritonAscendBackend)
 @input_guard
 def chunk_fwd_o_npu(
@@ -391,7 +417,7 @@ def chunk_fwd_o_npu(
     # Partial K/V makes every autotuned BK=128 load masked. That image overflows
     # the 192KiB UB (D=100 asks for 280960 B). Pad onto the power-of-two tile the
     # aligned kernel already compiles, then slice the output back.
-    V_orig = V
+    K_orig, V_orig = K, V
     if cu_seqlens is None and T % BT == 0:
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
@@ -427,12 +453,53 @@ def chunk_fwd_o_npu(
     BV = 128 if V % 128 == 0 else min(128, triton.next_power_of_2(V))
     while BV > 16 and V % BV != 0:
         BV //= 2
-    NV = triton.cdiv(V, BV)
     num_core = get_npu_properties()["num_aicore"]
     # Autotuning BK=128 on masked varlen tiles overflows UB (~280 KiB). Pick tiles like bwd.
     BK = _get_bk(K=K, BC=BT)
-    if g is not None:
+    full_state_tile = (
+        is_ascend_950
+        and q.dtype == torch.bfloat16
+        and BT == 64
+        and (K == V == 256 or (K_orig == V_orig == K == V == 128 and HV // H in (1, 2, 3, 4)))
+        and cu_seqlens is None
+        and T % BT == 0
+        and HV * total_chunks >= num_core
+        and not state_v_first
+        and g_gamma is None
+    )
+    if full_state_tile:
+        # native 950 lowering fits the full state tile, avoiding repeated QK and narrow DMA transfers.
+        BK, BV = K, V
+    NV = triton.cdiv(V, BV)
+    grouped = full_state_tile and K == 128 and g is not None and H * total_chunks >= num_core
+    g_t_contig = not (grouped and B == 1 and T <= 1024)
+    if g is not None and g_t_contig:
         g = g.transpose(1, 2).contiguous()
+    if grouped:
+        chunk_o_fwd_kernel_grouped[(num_core,)](
+            q=q,
+            k=k,
+            v=v,
+            h=h,
+            g=g,
+            o=o,
+            T=T,
+            scale=scale,
+            task_num=H * total_chunks,
+            num_core=num_core,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BK=BK,
+            BV=BV,
+            G_T_CONTIG=g_t_contig,
+            enable_ubuf_saving=True,
+            unit_flag=True,
+            **ascend_compile_kwargs(),
+        )
+        return o[..., :V_orig].contiguous() if V_orig != V else o
     for pass_indices, time_tail in passes:
         pass_total_chunks = len(pass_indices) if cu_seqlens is not None else total_chunks
         pass_task_num = NV * HV * pass_total_chunks
@@ -907,7 +974,7 @@ def chunk_dqkwg_bwd_kernel(
             p_dv = dv + row_base * (HV * V) + rows_bt[:, None] * (HV * V) + o_v[None, :]
             b_h = tl.load(p_h, mask=m_p_h, other=0)
             b_dv = tl.load(p_dv, mask=m_p_dv, other=0)
-            b_dw = tl.dot(b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False)
+            b_dw = tl.dot(b_dv.to(v.dtype.element_ty), b_h.to(v.dtype.element_ty), b_dw, allow_tf32=False)
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = (o_k >= 0) & (o_k < K)
         m_p_dw = m_t_bt[:, None] & m_k[None, :]
@@ -1050,7 +1117,7 @@ def chunk_dqkwg_bwd_kernel(
                 p_dh = dh + o_v[:, None] + o_k[None, :] * V
             b_v = tl.load(p_v, mask=m_p_v, other=0)
             b_dh = tl.load(p_dh, mask=m_p_dh, other=0)
-            b_dk_c = tl.dot(b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_c, allow_tf32=False)
+            b_dk_c = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk_c, allow_tf32=False)
 
         if USE_G:
             o_t = i_tc_c + tl.arange(0, BC)
@@ -1187,7 +1254,7 @@ def chunk_dqkwg_bwd_kernel_full(
             b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         else:
             b_ds = b_ds * m_A.to(tl.float32) * scale
-        b_ds_keep = b_ds.to(q.dtype.element_ty)
+        b_ds_keep = b_ds.to(k.dtype.element_ty)
 
         for i_k in range(tl.cdiv(K, BK)):
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
@@ -1222,7 +1289,7 @@ def chunk_dqkwg_bwd_kernel_full(
                 if USE_DW:
                     p_dv = dv_ptr + row_base * stride_v + rows[:, None] * stride_v + o_v[None, :]
                     b_dv = mload(p_dv, m_p_v, MASK_DMA)
-                    b_dw = tl.dot(b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False)
+                    b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw, allow_tf32=False)
 
             if USE_DW:
                 o_k = i_k * BK + tl.arange(0, BK)
@@ -1285,12 +1352,9 @@ def chunk_dg_bwd_kernel_hdh(
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
+    BLOCK: tl.constexpr,
     G_T_CONTIG: tl.constexpr,
-    STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    MASK_DMA: tl.constexpr,
 ):
     """Compute the final-token gate contribution from h and dh on vector cores.
 
@@ -1325,32 +1389,27 @@ def chunk_dg_bwd_kernel_hdh(
             g_base = g + bos * HV + i_h
             b_g_last = tl.load(g_base + tl.cast(last_idx, tl.int64) * HV).to(tl.float32)
 
-        acc = 0.0
-        for i_k in range(tl.cdiv(K, BK)):
-            for i_v in range(tl.cdiv(V, BV)):
-                if STATE_V_FIRST:
-                    o_v = i_v * BV + tl.arange(0, BV)
-                    m_v = (o_v >= 0) & (o_v < V)
-                    o_k = i_k * BK + tl.arange(0, BK)
-                    m_k = (o_k >= 0) & (o_k < K)
-                    m_p_h = m_v[:, None] & m_k[None, :]
-                    p_h = h_ptr + o_v[:, None] * K + o_k[None, :]
-                    p_dh = dh_ptr + o_v[:, None] * K + o_k[None, :]
-                else:
-                    o_v = i_v * BV + tl.arange(0, BV)
-                    m_v = (o_v >= 0) & (o_v < V)
-                    o_k = i_k * BK + tl.arange(0, BK)
-                    m_k = (o_k >= 0) & (o_k < K)
-                    # Sum is layout-invariant; load the V-contiguous [BK, BV] tile.
-                    m_p_h = m_k[:, None] & m_v[None, :]
-                    p_h = h_ptr + o_k[:, None] * V + o_v[None, :]
-                    p_dh = dh_ptr + o_k[:, None] * V + o_v[None, :]
-                b_h = mload(p_h, m_p_h, MASK_DMA).to(tl.float32)
-                b_dh = mload(p_dh, m_p_h, MASK_DMA).to(tl.float32)
-                if MASK_DMA:
-                    b_h = tl.where(m_p_h, b_h, 0)
-                    b_dh = tl.where(m_p_h, b_dh, 0)
-                acc += tl.sum(b_h * b_dh)
+        # both state layouts are contiguous; the Frobenius product needs no row boundaries.
+        # Full tiles reuse one arange. The partial tile overwrites h with the product,
+        # then with the tail select, so the clamp does not allocate a second fp32 vector.
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        cols = tl.arange(0, BLOCK)
+        n_full: tl.constexpr = (K * V) // BLOCK
+        for block in tl.range(0, n_full, loop_unroll_factor=1):
+            b_h = tl.load((h_ptr + block * BLOCK) + cols).to(tl.float32)
+            b_dh = tl.load((dh_ptr + block * BLOCK) + cols).to(tl.float32)
+            acc += b_h * b_dh
+        if (K * V) % BLOCK != 0:
+            remain: tl.constexpr = (K * V) % BLOCK
+            valid = cols < remain
+            # Fold past-the-end lanes onto the last valid column; the address stays in this head.
+            cols = tl.minimum(cols, remain - 1)
+            b_h = tl.load((h_ptr + n_full * BLOCK) + cols).to(tl.float32)
+            b_dh = tl.load((dh_ptr + n_full * BLOCK) + cols).to(tl.float32)
+            b_h = tl.where(valid, b_h * b_dh, 0)
+            acc += b_h
+        # reduce once per state to avoid a vector-to-scalar synchronization per block.
+        acc = tl.sum(acc, 0)
 
         dg_ptr = dg + bos * HV + i_h
         p_last = dg_ptr + tl.cast(last_idx, tl.int64) * HV
@@ -1480,7 +1539,7 @@ def chunk_dg_bwd_kernel(
             b_v = tl.load(p_v, mask=m_p_v, other=0)
             b_dh = tl.load(p_dh, mask=m_p_dh, other=0)
             b_dh = tl.where(m_p_dh, b_dh, 0)
-            b_dk_pre = tl.dot(b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_pre, allow_tf32=False)
+            b_dk_pre = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk_pre, allow_tf32=False)
 
         o_t = i_tc_c + tl.arange(0, BC)
         m_t = (o_t >= 0) & (o_t < T)
@@ -1685,6 +1744,45 @@ def chunk_bwd_dqkwg_npu(
     if scale is None:
         scale = K ** -0.5
     scale = float(scale)
+    if (
+        is_ascend_950
+        and B == 1
+        and BT == 64
+        and K == V == 128
+        and cu_seqlens is None
+        and T >= 4096
+        and T * HV >= 131072
+        and T % BT
+        and g is not None
+        and g_gamma is None
+        and not state_v_first
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.dtype == k.dtype == v.dtype == do.dtype == h.dtype == dh.dtype
+        and (w is None or dv.dtype == q.dtype)
+    ):
+        T_pad = triton.cdiv(T, BT) * BT
+        dq, dk, dw, dg = chunk_bwd_dqkwg_npu(
+            q=_pad_dense_tail_tokens(q, T_pad),
+            k=_pad_dense_tail_tokens(k, T_pad),
+            v=_pad_dense_tail_tokens(v, T_pad),
+            do=_pad_dense_tail_tokens(do, T_pad),
+            h=h,
+            dh=dh,
+            w=_pad_dense_tail_tokens(w, T_pad),
+            g=_pad_dense_tail_tokens(g, T_pad, repeat_last=True),
+            dv=_pad_dense_tail_tokens(dv, T_pad),
+            scale=scale,
+            chunk_size=BT,
+            chunk_indices=chunk_indices,
+        )
+        # repeated cumulative gates share the real final token's state-update gradient.
+        dg[:, T - 1] += dg[:, T:].sum(dim=1)
+        return (
+            dq[:, :T].contiguous(),
+            dk[:, :T].contiguous(),
+            dw[:, :T].contiguous() if dw is not None else None,
+            dg[:, :T].contiguous(),
+        )
     # Same pad as dv_local: a ragged head would mask the BK/BV already chosen
     # for the aligned power-of-two case. Slice dq/dk/dw back after the launch.
     K_orig = K
@@ -1717,6 +1815,7 @@ def chunk_bwd_dqkwg_npu(
     if masked_launch and max(K, V) > 64 and full_tiles is not None:
         full_tiles = min(full_tiles[0], 32), min(full_tiles[1], 32)
     use_full = full_tiles is not None and (g is not None or g_gamma is not None)
+    full_compile_opts = {}
     if use_full:
         BK, BV = full_tiles
         # gamma and masked loads keep extra buffers beyond the unmasked scalar-gate estimate.
@@ -1724,6 +1823,28 @@ def chunk_bwd_dqkwg_npu(
             BK, BV = min(BK, 32), min(BV, 32)
         elif need_dma_mask(T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens):
             BV = min(BV, 32)
+        elif (
+            is_ascend_950
+            and BT == 64
+            and K in (128, 256)
+            and V == K
+            and cu_seqlens is None
+            and g is not None
+            and not state_v_first
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and q.dtype == k.dtype == v.dtype == do.dtype == h.dtype == dh.dtype
+            and (not use_dw or dv.dtype == q.dtype)
+        ):
+            # Native 950 lowering keeps dot accumulators outside UB; wider tiles reduce repeated DMA and Fixpipe work.
+            BK, BV = 128, 128
+            # fp16 epilogue lowering can exceed UB with a 256-wide tile.
+            if K == 256 and use_dw and q.dtype == torch.bfloat16:
+                from triton.backends.ascend.compiler import NPUOptions
+
+                if 'multibuffer_mode' in NPUOptions.__dataclass_fields__:
+                    # single-buffer L1/UB operands and L0C accumulators for the full 256x256 state tile.
+                    BK, BV = 256, 256
+                    full_compile_opts['multibuffer_mode'] = {'gm': 2, 'l1': 1, 'l0c': 1, 'ub': 1}
         dqkwg_kernel = chunk_dqkwg_bwd_kernel_full
     else:
         BC = _get_bc(BT=BT, K=K, V=V)
@@ -1778,6 +1899,7 @@ def chunk_bwd_dqkwg_npu(
         dqkwg_kwargs['dg'] = dg if dg is not None else dq
         dqkwg_kwargs['B'] = B
         num_core = get_npu_properties()["num_aicore"]
+        compile_opts = {**ascend_compile_kwargs(), **full_compile_opts}
         if cu_seqlens is not None:
             dqkwg_kwargs['chunk_offsets'] = prepare_chunk_offsets(cu_seqlens, BT)
             if not torch.npu.is_current_stream_capturing():
@@ -1800,7 +1922,7 @@ def chunk_bwd_dqkwg_npu(
                 'task_num': pass_task_num,
                 'num_core': pass_num_core,
             }
-            dqkwg_kernel[(pass_num_core,)](**pass_kwargs)
+            dqkwg_kernel[(pass_num_core,)](**pass_kwargs, **compile_opts)
     else:
         dqkwg_kwargs['dq_f32'] = dq_f32
         dqkwg_kwargs['dk_f32'] = dk_f32
@@ -1851,9 +1973,9 @@ def chunk_bwd_dqkwg_npu(
         dq = dq.view(B, T, H, HV // H, K).sum(3)
         dk = dk.view(B, T, H, HV // H, K).sum(3)
     if dg is not None:
-        dg = dg.sum(0)
+        dg = dg[0] if NK == 1 else dg.sum(0)
         if use_full:
-            hdh_bk, hdh_bv = _get_hdh_tiles(K=K, V=V)
+            hdh_block = _get_hdh_block_size(K=K, V=V)
             num_vec = get_npu_properties()["num_vectorcore"]
             chunk_dg_bwd_kernel_hdh[(num_vec,)](
                 h=h,
@@ -1870,12 +1992,10 @@ def chunk_bwd_dqkwg_npu(
                 K=K,
                 V=V,
                 BT=BT,
-                BK=hdh_bk,
-                BV=hdh_bv,
+                BLOCK=hdh_block,
                 G_T_CONTIG=g_t_contig,
-                STATE_V_FIRST=state_v_first,
                 IS_VARLEN=cu_seqlens is not None,
-                MASK_DMA=need_dma_mask(T, BT, K, hdh_bk, V, hdh_bv, cu_seqlens is not None, cu_seqlens),
+                enable_ubuf_saving=True,
             )
     if K_orig != K:
         dq = dq[..., :K_orig].contiguous()
