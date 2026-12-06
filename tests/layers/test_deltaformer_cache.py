@@ -97,9 +97,9 @@ def test_gqa_matches_repeated_kv(num_kv_heads: int):
             assert_close(f'{name}.bias', module_ref.bias.grad, module_tri.bias.grad, 0.01)
     for name in ('k_proj', 'v_proj'):
         ref_grad = getattr(full, name).weight.grad.view(num_kv_heads, num_kv_groups, head_dim, hidden_size).sum(dim=1)
-        assert_close(f'{name}.weight', ref_grad, getattr(grouped, name).weight.grad, 0.01)
+        assert_close(f'{name}.weight', ref_grad.reshape(-1, hidden_size), getattr(grouped, name).weight.grad, 0.01)
         ref_bias_grad = getattr(full, name).bias.grad.view(num_kv_heads, num_kv_groups, head_dim).sum(dim=1)
-        assert_close(f'{name}.bias', ref_bias_grad, getattr(grouped, name).bias.grad, 0.01)
+        assert_close(f'{name}.bias', ref_bias_grad.reshape(-1), getattr(grouped, name).bias.grad, 0.01)
 
 
 @pytest.mark.parametrize(('num_heads', 'num_kv_heads'), [(4, 3), (6, 4)], ids=['4-3', '6-4'])
