@@ -710,7 +710,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dq = dq.sum(0)
+    dq = dq[0]
 
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BS)
@@ -757,7 +757,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dk = dk.sum(0)
+    dk = dk[0]
     return dq, dk, dv
 
 
