@@ -160,7 +160,7 @@ class Parallax(nn.Module):
                 offset=q_len,
                 cache_kwargs=dict(window_size=self.window_size),
             )['attn_state']
-            if self.window_size is not None and q_len > 1 and attention_mask is None and cached_attn_state is not None:
+            if self.window_size is not None and q_len > 1 and cached_attn_state is not None:
                 k_cached, v_cached = cached_attn_state
                 k = torch.cat([rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim), k], dim=1)
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
@@ -173,6 +173,11 @@ class Parallax(nn.Module):
                 # left-padding: the first `kv_len - valid_len` cached keys are padding.
                 cache_start = None
                 if cu_seqlens is None and attention_mask is not None:
+                    if attention_mask.shape[-1] < k.shape[1]:
+                        raise ValueError(
+                            f"attention_mask length ({attention_mask.shape[-1]}) must cover "
+                            f"cached KV length ({k.shape[1]})."
+                        )
                     attention_mask = attention_mask[:, -k.shape[1]:]
                     cache_start = (k.shape[1] - attention_mask.sum(-1)).to(torch.int32)
                 # single-token step -> optimized vector decode; chunked prefill -> tile kernel

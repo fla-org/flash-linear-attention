@@ -390,3 +390,41 @@ def test_decode_one_step(B: int, T: int, H: int, HQ: int, D: int, W, dtype: torc
     o_one_p = parallax_decode_one_step(q[:, -1:], r[:, -1:], k, v, window_size=W, cache_start=cs)
     o_ref_p = parallel_parallax(q[:, p:], r[:, p:], k[:, p:], v[:, p:], window_size=W)[:, -1:]
     assert_close("one_step cache_start", o_ref_p, o_one_p, tol)
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('W', [None, 16, 64])
+@pytest.mark.parametrize('Sq', [1, 4, 20])
+def test_decode_negative_cache_start(Sq: int, W: int | None, dtype: torch.dtype):
+    """Negative cache_start entries must clamp to 0 instead of reading negative KV offsets."""
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    tol = TOL[dtype]
+    B, Skv, H, HQ, D = 4, 64, 2, 4, 64
+
+    q = torch.randn((B, Sq, HQ, D), dtype=dtype, device=device)
+    r = torch.randn((B, Sq, HQ, D), dtype=dtype, device=device)
+    k = torch.randn((B, Skv, H, D), dtype=dtype, device=device)
+    v = torch.randn((B, Skv, H, D), dtype=dtype, device=device)
+
+    # Batch 0 & 1: -128 (<= -BS on both BS=64 and Hopper BS=128 so KV_START_BLOCK <= -1;
+    #   batch 0 precedes base ptr, batch 1 aliases batch 0's tail -> col=-1 corruption),
+    # Batch 2: small negative (-1), Batch 3: positive left-padding offset (7).
+    cs = torch.tensor([-128, -128, -1, 7], device=device, dtype=torch.int32)
+    cs_clamped = cs.clamp_min(0)
+
+    o_neg = parallax_decode(q, r, k, v, window_size=W, cache_start=cs)
+    o_clamped = parallax_decode(q, r, k, v, window_size=W, cache_start=cs_clamped)
+    assert torch.isfinite(o_neg).all()
+    assert_close("decode neg vs clamped", o_clamped, o_neg, tol)
+
+    # Batches 0..2 (clamped to 0) match the unpadded reference; batch 3 matches suffix [7:].
+    ref_full = _decode_ref(q[:3], r[:3], k[:3], v[:3], scale=D ** -0.5, window_size=W)
+    ref_padded = _decode_ref(q[3:4], r[3:4], k[3:4, 7:], v[3:4, 7:], scale=D ** -0.5, window_size=W)
+    assert_close("decode neg vs ref(0:3)", ref_full, o_neg[:3], tol)
+    assert_close("decode pos vs ref(3)", ref_padded, o_neg[3:4], tol)
+
+    if Sq == 1:
+        o_one_neg = parallax_decode_one_step(q, r, k, v, window_size=W, cache_start=cs)
+        assert torch.isfinite(o_one_neg).all()
+        assert_close("one_step neg vs clamped", o_clamped, o_one_neg, tol)
