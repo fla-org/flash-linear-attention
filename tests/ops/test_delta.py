@@ -60,6 +60,64 @@ def test_fused_recurrent_vector_beta(V, cu_seqlens):
 
 
 @pytest.mark.parametrize(
+    ('V', 'cu_seqlens', 'headwise_beta', 'h0_requires_grad'),
+    [
+        pytest.param(64, None, False, False, id='scalar-dense-nograd-h0'),
+        pytest.param(64, [0, 3, 10, 17], False, False, id='scalar-varlen-nograd-h0'),
+        pytest.param(45, None, True, False, id='headwise-dense-nograd-h0'),
+        pytest.param(45, [0, 3, 10, 17], True, False, id='headwise-varlen-nograd-h0'),
+        pytest.param(64, None, False, True, id='scalar-dense-grad-h0'),
+    ],
+)
+def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None, headwise_beta: bool, h0_requires_grad: bool):
+    torch.manual_seed(42)
+    B, T, H, K = 2 if cu_seqlens is None else 1, 17, 2, 16
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    q = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
+    k = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.float16, requires_grad=True)
+    beta_shape = (B, T, H, V) if headwise_beta else (B, T, H)
+    beta = torch.randn(beta_shape, device=device, dtype=torch.float16).sigmoid().requires_grad_()
+    h0 = torch.randn(N, H, K, V, device=device, dtype=torch.float32, requires_grad=h0_requires_grad)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+
+    boundaries = [0, T] if cu_seqlens is None else cu_seqlens
+    ref, ref_ht = [], []
+    for i, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
+        o, ht = delta_rule_recurrence(
+            q=q[:, start:end].transpose(1, 2),
+            k=k[:, start:end].transpose(1, 2),
+            v=v[:, start:end].transpose(1, 2),
+            beta=beta[:, start:end].transpose(1, 2),
+            initial_state=h0 if cu_seqlens is None else h0[i:i+1],
+        )
+        ref.append(o.transpose(1, 2))
+        ref_ht.append(ht)
+    ref, ref_ht = torch.cat(ref, dim=1), torch.cat(ref_ht, dim=0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_grads = tuple(x.grad for x in (q, k, v, beta, h0) if x.requires_grad)
+    q.grad = k.grad = v.grad = beta.grad = h0.grad = None
+
+    tri, tri_ht = fused_recurrent_delta_rule(
+        q=q, k=k, v=v, beta=beta, initial_state=h0, output_final_state=True,
+        cu_seqlens=None if cu_seqlens is None else torch.tensor(cu_seqlens, device=device, dtype=torch.int32),
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_grads = tuple(x.grad for x in (q, k, v, beta, h0) if x.requires_grad)
+    names = ('o', 'ht', 'dq', 'dk', 'dv', 'db', 'dh0')
+    tolerances = (0.006, 0.006, 0.008, 0.008, 0.008, 0.008, 0.008)
+    if not h0_requires_grad:
+        assert h0.grad is None
+        names = names[:-1]
+        tolerances = tolerances[:-1]
+
+    for name, expected, actual, tolerance in zip(names, (ref, ref_ht, *ref_grads), (tri, tri_ht, *tri_grads), tolerances):
+        assert actual is not None, name
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))

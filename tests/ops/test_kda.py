@@ -8,6 +8,7 @@
 import inspect
 import math
 import os
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -1280,11 +1281,12 @@ def test_chunk_varlen_graph(
 
     # capture graph once on static buffers (CUDA) or via make_graphed_callables (NPU)
     if IS_NPU:
-        graphed = torch.npu.make_graphed_callables(
-            lambda *args: run(args[:-1], args[-1], use_graph=True),
-            sample + (cu_static,),
-            allow_unused_input=True,
-        )
+        with torch.no_grad() if return_intermediate_states else nullcontext():
+            graphed = torch.npu.make_graphed_callables(
+                lambda *args: run(args[:-1], args[-1], use_graph=True),
+                sample + (cu_static,),
+                allow_unused_input=True,
+            )
 
         def replay(fresh, cu_ref, do, dht):
             if return_intermediate_states:

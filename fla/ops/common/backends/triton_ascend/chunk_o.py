@@ -30,6 +30,7 @@ from fla.utils import (
     TRITON_ASCEND_ABOVE_3_2_2,
     TRITON_ASCEND_ABOVE_3_2_2_POST2,
     ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
     autotune_cache_kwargs,
     input_guard,
 )
@@ -482,6 +483,7 @@ def chunk_fwd_o_npu(
 
 
 def _launch_bwd_3d_kernel(kernel, *, nk: int, nt: int, bh_total: int, kernel_kwargs: dict) -> None:
+    kernel_kwargs.update(ascend_disable_dynamiccv())
     # keep chunk_indices unsliced so NT_OFFSET addresses both chunk_indices and packed h/dh rows
     for k_idx in range(nk):
         kernel_kwargs['K_OFFSET'] = k_idx

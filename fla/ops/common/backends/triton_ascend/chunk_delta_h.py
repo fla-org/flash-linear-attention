@@ -26,7 +26,7 @@ from fla.ops.utils.triton_ascend.addressing import (
     mload,
     mstore,
 )
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -425,7 +425,11 @@ def _select_fwd_h_tiles(
     exceeds the analytical peak; oneslab keeps the soft over-admit.
     """
     if state_v_first:
-        return 64, _get_bv(K=K, V=V)
+        bv = _get_bv(K=K, V=V)
+        if K > 64 and (K % 64 or V % bv):
+            # Partial multi-slab states exceed UB at BV64 even with aligned T; one slab fits.
+            bv = min(bv, 32)
+        return 64, bv
 
     soft_cap = int(get_ub_manager().ub_capacity_bytes * (_FWD_UB_MASKED if masked else _FWD_UB_SOFT))
     if masked and K <= 64 and V <= 64:
@@ -510,7 +514,11 @@ def _select_bwd_dhu_tiles(
     Ragged K/V tiles are scored against raw UB: the extra tile is not packed.
     """
     if state_v_first:
-        return 64, _get_bv(K=K, V=V)
+        bv = _get_bv(K=K, V=V)
+        if masked and (K % 64 or V % bv):
+            # partial state tiles and inline gates exceed UB at D100/BV64
+            bv = min(bv, 32)
+        return 64, bv
 
     ub = get_ub_manager().ub_capacity_bytes
     inline_cap = int(ub * _DHU_UB_GATE_INLINE)
@@ -560,7 +568,9 @@ def _select_bwd_dhu_tiles(
 
 def _launch_core_grid(kernel, *, task_num: int, kernel_kwargs: dict, **compile_opts) -> None:
     num_core = min(get_npu_properties()["num_aicore"], max(1, task_num))
-    kernel[(num_core,)](task_num=task_num, num_core=num_core, **compile_opts, **kernel_kwargs)
+    compile_kwargs = ascend_disable_dynamiccv()
+    launch_kwargs = {**kernel_kwargs, **compile_kwargs, **compile_opts}
+    kernel[(num_core,)](task_num=task_num, num_core=num_core, **launch_kwargs)
 
 
 # enable_ubuf_saving packs BK=256/BV=128 into 192 KiB; unit_flag overlaps Cube/Fixpipe waits.
