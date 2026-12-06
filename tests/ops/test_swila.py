@@ -100,7 +100,8 @@ def test_fused_temporal_checkpoint_auxiliary_vjp(family, name):
     data = make_inputs(family, device=device)
     ref_inputs, normal_inputs, checkpoint_inputs = (clone_inputs(data) for _ in range(3))
     ref = run_oracle(ref_inputs, family)[name]
-    normal = run_fused(normal_inputs, family, output_final_state=False)[name]
+    normal_outputs = run_fused(normal_inputs, family, output_final_state=False)
+    normal = normal_outputs[name]
     outputs = checkpoint(
         run_fused,
         checkpoint_inputs,
@@ -116,11 +117,17 @@ def test_fused_temporal_checkpoint_auxiliary_vjp(family, name):
 
     weight = cotangents({name: ref})[name]
     expected_grad = gradients((ref * weight).sum(), ref_inputs)
-    normal_grad = gradients((normal * weight).sum(), normal_inputs)
-    actual_grad = gradients((actual * weight).sum(), checkpoint_inputs)
+    normal_grad = gradients((normal * weight).sum(), normal_inputs, retain_graph=True)
+    actual_grad = gradients((actual * weight).sum(), checkpoint_inputs, retain_graph=True)
     connected = connected_inputs(data, name)
     compare_gradients(expected_grad, actual_grad, connected=connected, prefix=f"checkpoint/{name}/")
     compare_gradients(normal_grad, actual_grad, connected=connected, prefix=f"normal-versus-checkpoint/{name}/")
+
+    other = "pi_bar" if name == "u" else "u"
+    other_weight = cotangents({other: normal_outputs[other]}, seed=43)[other]
+    normal_grad = gradients((normal_outputs[other] * other_weight).sum(), normal_inputs)
+    actual_grad = gradients((outputs[other] * other_weight).sum(), checkpoint_inputs)
+    compare_gradients(normal_grad, actual_grad, connected=connected_inputs(data, other), prefix=f"retained/{other}/")
 
 
 @pytest.mark.smoke

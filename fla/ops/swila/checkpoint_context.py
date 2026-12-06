@@ -12,31 +12,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal
 
 CheckpointPhase = Literal["normal", "prepass", "recompute"]
 
-_SWILA_CHECKPOINT_PHASE: ContextVar[CheckpointPhase] = ContextVar(
-    "swila_checkpoint_phase",
-    default="normal",
+_SWILA_CHECKPOINT_PHASES: ContextVar[tuple[CheckpointPhase, ...]] = ContextVar(
+    "swila_checkpoint_phases",
+    default=("normal",),
 )
 
 
-@contextmanager
-def _checkpoint_phase(phase: CheckpointPhase) -> Iterator[None]:
-    token = _SWILA_CHECKPOINT_PHASE.set(phase)
-    try:
-        yield
-    finally:
-        _SWILA_CHECKPOINT_PHASE.reset(token)
+class _CheckpointPhaseContext:
+    """PyTorch reuses the recomputation context for each backward on a retained graph."""
+
+    def __init__(self, phase: CheckpointPhase):
+        self.phase = phase
+
+    def __enter__(self):
+        _SWILA_CHECKPOINT_PHASES.set((*_SWILA_CHECKPOINT_PHASES.get(), self.phase))
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _SWILA_CHECKPOINT_PHASES.set(_SWILA_CHECKPOINT_PHASES.get()[:-1])
 
 
 def get_swila_checkpoint_phase() -> CheckpointPhase:
-    return _SWILA_CHECKPOINT_PHASE.get()
+    return _SWILA_CHECKPOINT_PHASES.get()[-1]
 
 
 def swila_checkpoint_context_fn():
-    return _checkpoint_phase("prepass"), _checkpoint_phase("recompute")
+    return _CheckpointPhaseContext("prepass"), _CheckpointPhaseContext("recompute")

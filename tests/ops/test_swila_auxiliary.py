@@ -299,10 +299,17 @@ def test_swila_checkpoint_context_nonreentrant():
 
     torch.manual_seed(42)
     x = torch.randn(8, dtype=torch.float64, requires_grad=True)
-    checkpoint(probe, x, use_reentrant=False, context_fn=swila_checkpoint_context_fn).sum().backward()
+    y = checkpoint(probe, x, use_reentrant=False, context_fn=swila_checkpoint_context_fn)
+    weights = torch.randn_like(y)
+    first, = torch.autograd.grad(y, x, grad_outputs=weights, retain_graph=True)
     assert phases == ["prepass", "recompute"]
     assert get_swila_checkpoint_phase() == "normal"
-    torch.testing.assert_close(x.grad, x.detach().cos() * x.detach() + x.detach().sin(), rtol=1e-12, atol=1e-12)
+    y.sum().backward()
+    assert phases == ["prepass", "recompute", "recompute"]
+    assert get_swila_checkpoint_phase() == "normal"
+    derivative = x.detach().cos() * x.detach() + x.detach().sin()
+    torch.testing.assert_close(first, weights * derivative, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(x.grad, derivative, rtol=1e-12, atol=1e-12)
 
 
 @requires_cuda
