@@ -11,13 +11,16 @@
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
+from fla.ops.swila.checkpoint_context import swila_checkpoint_context_fn
 from fla.utils import IS_NVIDIA, device
 from tests.ops.swila_helpers import (
     FAMILIES,
     FINAL_KEYS,
     STATE_KEYS,
     SavedTensorIntegrity,
+    assert_swila_close,
     clone_inputs,
     compare_gradients,
     compare_outputs,
@@ -27,6 +30,7 @@ from tests.ops.swila_helpers import (
     make_inputs,
     objective,
     run_fused,
+    run_oracle,
     run_packed_reference,
     run_reference,
 )
@@ -84,6 +88,39 @@ def test_fused_isolated_vjps(family):
     fresh_inputs = clone_inputs(data)
     fresh_grad = gradients(objective(run_fused(fresh_inputs, family), weights), fresh_inputs)
     compare_gradients(shared_grad, fresh_grad, prefix="retained-versus-fresh/")
+
+
+@pytest.mark.parametrize(("family", "name"), [
+    ("temporal", "u"),
+    ("temporal", "pi_bar"),
+    ("temporal_gated", "u"),
+    ("temporal_gated", "pi_bar"),
+])
+def test_fused_temporal_checkpoint_auxiliary_vjp(family, name):
+    data = make_inputs(family, device=device)
+    ref_inputs, normal_inputs, checkpoint_inputs = (clone_inputs(data) for _ in range(3))
+    ref = run_oracle(ref_inputs, family)[name]
+    normal = run_fused(normal_inputs, family, output_final_state=False)[name]
+    outputs = checkpoint(
+        run_fused,
+        checkpoint_inputs,
+        family,
+        output_final_state=False,
+        use_reentrant=False,
+        context_fn=swila_checkpoint_context_fn,
+    )
+    actual = outputs[name]
+    assert isinstance(actual, torch.Tensor) and actual.requires_grad, name
+    assert_swila_close(f"checkpoint/{name}", ref, actual)
+    assert_swila_close(f"normal-versus-checkpoint/{name}", normal, actual)
+
+    weight = cotangents({name: ref})[name]
+    expected_grad = gradients((ref * weight).sum(), ref_inputs)
+    normal_grad = gradients((normal * weight).sum(), normal_inputs)
+    actual_grad = gradients((actual * weight).sum(), checkpoint_inputs)
+    connected = connected_inputs(data, name)
+    compare_gradients(expected_grad, actual_grad, connected=connected, prefix=f"checkpoint/{name}/")
+    compare_gradients(normal_grad, actual_grad, connected=connected, prefix=f"normal-versus-checkpoint/{name}/")
 
 
 @pytest.mark.smoke

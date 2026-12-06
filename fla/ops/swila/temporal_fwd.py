@@ -418,25 +418,16 @@ def fused_recurrent_swila_temporal_fwd(
         r_prev_final = None
         rho_prev_final = None
 
-    # A checkpoint prepass needs r/rho to form the MI output, but its backward
-    # graph is discarded and recomputed. Avoid writing the three E-wide
-    # backward-only sequences until recomputation.
-    store_responsibilities = output_intermediates
-    store_backward_intermediates = output_intermediates and not checkpoint_prepass
-    if store_responsibilities:
+    # checkpoint returns the prepass outputs directly; only qS is private to backward
+    store_qs = output_intermediates and not checkpoint_prepass
+    if output_intermediates:
         r_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32)
         rho_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32)
-    else:
-        r_out = None
-        rho_out = None
-    if store_backward_intermediates:
         u_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32)
         pi_bar_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32)
-        qS_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32)
     else:
-        u_out = None
-        pi_bar_out = None
-        qS_out = None
+        r_out = rho_out = u_out = pi_bar_out = None
+    qS_out = q.new_empty(B, T, H, D_v_dim, E_dim, dtype=torch.float32) if store_qs else None
 
     is_varlen = cu_seqlens is not None
     use_log_decay = log_decay is not None
@@ -474,14 +465,12 @@ def fused_recurrent_swila_temporal_fwd(
         BE=BE,
         USE_INITIAL_STATE=initial_state is not None,
         STORE_FINAL_STATE=output_final_state,
-        STORE_INTERMEDIATES=(
-            store_responsibilities or store_backward_intermediates
-        ),
-        STORE_R=store_responsibilities,
-        STORE_U=store_backward_intermediates,
-        STORE_PI_BAR=store_backward_intermediates,
-        STORE_RHO=store_responsibilities,
-        STORE_QS=store_backward_intermediates,
+        STORE_INTERMEDIATES=output_intermediates,
+        STORE_R=output_intermediates,
+        STORE_U=output_intermediates,
+        STORE_PI_BAR=output_intermediates,
+        STORE_RHO=output_intermediates,
+        STORE_QS=store_qs,
         USE_INITIAL_TEMPORAL_STATE=r_prev_init is not None,
         USE_GATE=True,
         IDENTITY_TRANSITIONS=True,

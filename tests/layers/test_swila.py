@@ -463,6 +463,11 @@ def test_swila_mi_capture_checkpoint_invariance_cuda(family):
     expected_loss = expected_output.square().sum() + expected_mi
     expected_gradients = layer_gradients(expected_loss, layer, reference_input)
     hidden = data.clone().requires_grad_()
+    expected_auxiliaries = {}
+    if layer.temporal:
+        with eager_recurrence(), capture_swila_diagnostics(layer, retain_tensors=True) as reference:
+            layer(reference_input)
+        expected_auxiliaries = {name: getattr(reference.records[layer], name) for name in ("u", "pi_bar")}
 
     def execute(values):
         output, _, _, loss = layer(values)
@@ -471,8 +476,17 @@ def test_swila_mi_capture_checkpoint_invariance_cuda(family):
     with capture_swila_diagnostics(layer, grad_norms=True, retain_tensors=True) as capture:
         output, loss = checkpoint(execute, hidden, use_reentrant=False, context_fn=swila_checkpoint_context_fn)
         record = capture.records[layer]
+        prepass_values = {}
+        for name, expected in expected_auxiliaries.items():
+            actual = getattr(record, name)
+            assert expected is not None and actual is not None, name
+            assert not actual.requires_grad and actual.grad_fn is None, name
+            assert_swila_close(name, expected, actual)
+            prepass_values[name] = actual.clone()
         actual_gradients = layer_gradients(output.square().sum() + loss, layer, hidden)
         assert capture.records[layer] is record
+        for name, prepass in prepass_values.items():
+            torch.testing.assert_close(getattr(record, name), prepass, rtol=0, atol=0)
         assert capture.grad_norms[layer].output is not None
         for field in fields(record):
             value = getattr(record, field.name)

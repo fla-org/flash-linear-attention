@@ -104,21 +104,12 @@ class FusedRecurrentSwiLATemporalFunction(torch.autograd.Function):
         # Unpack intermediates
         r, u, pi_bar, rho, qS = intermediates
 
-        # Preserve every saved-tensor slot during a non-reentrant checkpoint
-        # prepass even though the expensive backward-only intermediates were
-        # deliberately not materialized.  The checkpoint hook replaces these
-        # same-metadata placeholders with the tensors saved by recomputation;
-        # saving ``None`` would drop the slots and make backward observe the
-        # prepass values.  These substitutions affect only ctx storage—the
-        # public diagnostic outputs below retain their original ``None``
-        # values during the prepass.
-        saved_u = r if u is None else u
-        saved_pi_bar = r if pi_bar is None else pi_bar
+        # preserve the qS saved-tensor slot so checkpoint recomputation fills it for backward
         saved_qS = rho if qS is None else qS
 
         # Save tensors for backward
         ctx.save_for_backward(q, q_rstd, k, k_rstd, v, beta, pi_q, pi_k,
-                              r, saved_u, saved_pi_bar, rho, saved_qS,
+                              r, u, pi_bar, rho, saved_qS,
                               initial_state, r_prev_init, rho_prev_init,
                               gate_kv, gate_q, final_state, log_decay)
         ctx.scale = scale
