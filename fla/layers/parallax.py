@@ -192,7 +192,4 @@ class Parallax(nn.Module):
         o = rearrange(o, '... h d -> ... (h d)')
         o = self.o_proj(o)
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

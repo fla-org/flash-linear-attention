@@ -389,7 +389,4 @@ class SlidingWindowSharedKeyAttention(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o.to(dtype=self.o_proj.weight.dtype))
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

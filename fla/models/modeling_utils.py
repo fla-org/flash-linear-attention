@@ -166,10 +166,10 @@ class FLAModel(FLAPreTrainedModel):
         return_dict: bool | None = None,
         **kwargs: Unpack[dict],
     ) -> tuple | BaseModelOutputWithPast:
+        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         if output_attentions:
             warnings.warn(f"`{self.__class__.__name__}` does not `output_attentions` now, setting it to `False`.")
             output_attentions = False
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         use_cache = use_cache if use_cache is not None else (self.config.use_cache if not self.training else False)
         return_dict = return_dict if return_dict is not None else self.config.return_dict
