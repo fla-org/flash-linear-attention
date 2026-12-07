@@ -22,9 +22,9 @@ from fla.ops.rwkv7.channel_mixing import (
     rwkv_mix_fwd,
     rwkv_relu_and_square_fwd,
 )
-from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7, torch_addcmul_rwkv7
+from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7, naive_addcmul_rwkv7
 from fla.ops.rwkv7.fused_k_update import fused_k_rwkv7, k_update_ref
-from fla.ops.rwkv7.fused_recurrent import fused_mul_recurrent_rwkv7
+from fla.ops.rwkv7.fused_recurrent import fused_mul_recurrent_rwkv7, fused_recurrent_rwkv7_fwd
 from fla.ops.rwkv7.gate_output_correction import gate_output_correction
 from fla.ops.rwkv7.naive import naive_gate_output_correction
 from fla.utils import IS_NVIDIA_HOPPER, assert_close, device
@@ -259,6 +259,7 @@ def test_fused_rwkv7_addcmul(
         pytest.skip("Skipping test for T=131072 on non-Hopper GPUs")
     hidden_size = H*D
     hidden_states = torch.randn(B, T, hidden_size).to(device).to(dtype).requires_grad_()
+    hidden_states_ref = hidden_states.detach().clone()
     xx = torch.randn(B, T, hidden_size).to(device).to(dtype).requires_grad_()
     x_r = torch.randn(1, 1, hidden_size).to(device).to(dtype).requires_grad_()
     x_w = torch.randn(1, 1, hidden_size).to(device).to(dtype).requires_grad_()
@@ -270,7 +271,7 @@ def test_fused_rwkv7_addcmul(
     else:
         x_g = None
     xr0, xw0, xk0, xv0, xa0, xg0 = fused_addcmul_rwkv7(hidden_states, xx, x_r, x_w, x_k, x_v, x_a, x_g)
-    xr1, xw1, xk1, xv1, xa1, xg1 = torch_addcmul_rwkv7(hidden_states.float(),
+    xr1, xw1, xk1, xv1, xa1, xg1 = naive_addcmul_rwkv7(hidden_states.float(),
                                                        xx.float(), x_r.float(),
                                                        x_w.float(), x_k.float(),
                                                        x_v.float(), x_a.float(),
@@ -286,6 +287,7 @@ def test_fused_rwkv7_addcmul(
         (xr0 + xw0 + xk0 + xv0 + xa0 + xg0).sum().backward()
     else:
         (xr0 + xw0 + xk0 + xv0 + xa0).sum().backward()
+    assert torch.equal(hidden_states.detach(), hidden_states_ref)
     d_ixr = x_r.grad.clone()
     d_ixw = x_w.grad.clone()
     d_ixk = x_k.grad.clone()
@@ -406,3 +408,62 @@ def test_gate_output_correction(
     assert_close("drk", r_k.grad, tri_dr_k, 0.002)
     assert_close("dv", v.grad, tri_dv, 0.002)
     assert_close("dg", g.grad, tri_dg, 0.002)
+
+
+def test_channel_mixing_default_preserves_inputs_and_repeated_backward():
+    """Default channel_mixing_rwkv7 must not mutate x/x_prev in-place or corrupt repeated backward."""
+    torch.manual_seed(42)
+    B, T, D = 2, 16, 64
+    x = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_prev = torch.randn(B, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_orig, xp_orig = x.detach().clone(), x_prev.detach().clone()
+    x_k = torch.randn(1, 1, D, device=device, dtype=torch.float16, requires_grad=True)
+    K = torch.randn(D, D * 2, device=device, dtype=torch.float16, requires_grad=True)
+    V = torch.randn(D * 2, D, device=device, dtype=torch.float16, requires_grad=True)
+
+    o, _ = channel_mixing_rwkv7(x, x_prev, x_k, K, V)
+    do = torch.randn_like(o)
+    g1 = torch.autograd.grad(o, (x, x_prev, x_k, K, V), do, retain_graph=True)
+    assert torch.equal(x.detach(), x_orig)
+    assert torch.equal(x_prev.detach(), xp_orig)
+    g2 = torch.autograd.grad(o, (x, x_prev, x_k, K, V), do)
+    for a, b in zip(g1, g2):
+        assert torch.isfinite(b).all()
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(16, 1, 4, 64, None, torch.bfloat16, id='decode'),
+        pytest.param(1, 400, 4, 64, [0, 15, 250, 400], torch.bfloat16, id='varlen'),
+    ],
+)
+def test_fused_recurrent_fwd(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    r = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    w = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device)).to(dtype)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    kk = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    a = torch.rand(B, T, H, D, dtype=dtype, device=device).sigmoid()
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(r=r, w=w, k=k, v=v, kk=kk, a=a, scale=D ** -0.5, cu_seqlens=cu_seqlens)
+    ref, ref_ht = fused_recurrent_rwkv7_fwd(initial_state=h0.clone(), output_final_state=True, **kwargs)
+    out = torch.empty_like(v)
+    tri, tri_ht = fused_recurrent_rwkv7_fwd(initial_state=h0.clone(), output_final_state=True, out=out, **kwargs)
+
+    assert tri.data_ptr() == out.data_ptr()
+    assert torch.equal(ref, tri)
+    assert torch.equal(ref_ht, tri_ht)
