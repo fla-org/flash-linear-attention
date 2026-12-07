@@ -69,6 +69,7 @@ def matmul_kernel(
     stride_ab, stride_am, stride_ak,  # a: batch, M, K
     stride_bk, stride_bn,             # b: K, N
     stride_cb, stride_cm, stride_cn,  # c: batch, M, N
+    stride_xb, stride_xm, stride_xn,  # input: batch, M, N (0 for broadcast/absent dims)
     # Meta-parameters
     BM: tl.constexpr,
     BK: tl.constexpr,
@@ -79,7 +80,6 @@ def matmul_kernel(
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
-    X_DIM: tl.constexpr = 1,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -140,9 +140,8 @@ def matmul_kernel(
         b_c *= tl.load(alpha)
 
     if HAS_INPUT:
-        p_i = input + (stride_cm * o_cm[:, None] if X_DIM == 2 else 0) + stride_cn * o_cn[None, :]
-        mask_p = (o_cn[None, :] < N) if X_DIM == 1 else mask
-        b_i = tl.load(p_i, mask=mask_p, other=0.0).to(tl.float32)
+        p_i = input + i_b * stride_xb + stride_xm * o_cm[:, None] + stride_xn * o_cn[None, :]
+        b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
         if HAS_BETA:
             b_i *= tl.load(beta)
         b_c += b_i
@@ -197,6 +196,7 @@ def matmul(a, b, activation=''):
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
+        0, 0, 0,                                # stride_xb, stride_xm, stride_xn
         ACTIVATION=activation,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=False,
@@ -226,6 +226,11 @@ def addmm(
     B, M, K = a.shape[0], a.shape[1], a.shape[2]
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
+    assert x.dim() <= a_dim, f"x dim ({x.dim()}) cannot exceed a dim ({a_dim})"
+    x_expanded = x.expand(B, M, N)
+    stride_xb = x_expanded.stride(0) if B > 1 else 0
+    stride_xm = x_expanded.stride(1) if M > 1 else 0
+    stride_xn = x_expanded.stride(2) if N > 1 else 0
     c = a.new_empty(B, M, N)
 
     def grid(meta): return (B, triton.cdiv(M, meta['BM']), triton.cdiv(N, meta['BN']))
@@ -235,9 +240,9 @@ def addmm(
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
+        stride_xb, stride_xm, stride_xn,        # stride_xb, stride_xm, stride_xn
         ACTIVATION=None,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=True,
-        X_DIM=x.dim(),
     )
     return c.squeeze(0) if a_dim == 2 else c
