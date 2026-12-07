@@ -343,11 +343,14 @@ def test_layer_reset():
 @pytest.mark.parametrize('seen_tokens', [0, 17], ids=['zero-tokens', 'seen-tokens'])
 def test_legacy_conversion(cache, container, seen_tokens):
     cache.update(attn_state=make_attention_state(length=4, offset=10), offset=4)
-    legacy_state = container(cache.to_legacy_cache())
+    legacy_state = container([None, *cache.to_legacy_cache()])
     restored = type(cache).from_legacy_cache(past_key_values=legacy_state, seen_tokens=seen_tokens)
 
     torch.testing.assert_close(restored.to_legacy_cache(), tuple(legacy_state))
     assert restored.get_seq_length() == seen_tokens
+
+    restored.update(attn_state=make_attention_state(length=2, offset=4), layer_idx=0, offset=2)
+    torch.testing.assert_close(restored[0]['attn_state'], make_attention_state(length=2, offset=4))
 
 
 @pytest.mark.parametrize('seen_tokens', [0, 5], ids=['zero-tokens', 'seen-tokens'])
