@@ -123,12 +123,10 @@ def _merge_state_strip(hm, b_h1, b_h2, b_h3, b_h4, o_v, K: tl.constexpr, V: tl.c
     o_k = K0 + tl.arange(0, 64)
     m_k = o_k < K
     stride = V + K
-    b_acc = _load_h_local_strip(hm, o_v, K, V, K0)
-
     p_m = hm + V + o_k[:, None] * stride
     o_c = tl.arange(0, 64)
     b_m = tl.load(p_m + o_c[None, :], mask=m_k[:, None] & (o_c < K)[None, :], other=0.0).to(tl.float32)
-    b_acc = tl.dot(b_m, b_h1, b_acc, input_precision=CP_DOT_PRECISION)
+    b_acc = tl.dot(b_m, b_h1, input_precision=CP_DOT_PRECISION)
     if K > 64:
         o_c2 = 64 + o_c
         b_m = tl.load(p_m + o_c2[None, :], mask=m_k[:, None] & (o_c2 < K)[None, :], other=0.0).to(tl.float32)
@@ -141,7 +139,8 @@ def _merge_state_strip(hm, b_h1, b_h2, b_h3, b_h4, o_v, K: tl.constexpr, V: tl.c
         o_c4 = 192 + o_c
         b_m = tl.load(p_m + o_c4[None, :], mask=m_k[:, None] & (o_c4 < K)[None, :], other=0.0).to(tl.float32)
         b_acc = tl.dot(b_m, b_h4, b_acc, input_precision=CP_DOT_PRECISION)
-    return b_acc
+    # add h_local after the dots so the yielded state stays in UB on Ascend NPU
+    return b_acc + _load_h_local_strip(hm, o_v, K, V, K0)
 
 
 @triton.jit
