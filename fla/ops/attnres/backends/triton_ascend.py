@@ -43,7 +43,13 @@ _BWD_DV_MEM_MULT = 6.0
 _FWD_BN_MEM_MULT = 3.0
 # bwd_dv holds more live tiles under Ascend multi-buffering than the host UB model.
 _BWD_BN_MEM_MULT = 8.0
-# allow extra UB headroom on Ascend 950 under default multibuffering.
+# on Ascend 950DT (248 KiB UB, CANN 9.1.0), representative original
+# p1/p2/dv tiles require about 336/256/288 KiB under default multibuffering
+# (p2/dv from isolated compiler reproductions).
+# tighter budgets select smaller tiles allocating about 240/128/224 KiB,
+# leaving ~3%/~48%/~10% UB headroom, respectively.
+# the 6/4/10 values are absolute multiplier floors, not factors of
+# the base multipliers; default multibuffering remains enabled.
 _ASCEND_950_FWD_P1_MEM_MULT = 6.0
 _ASCEND_950_FWD_P2_BN_MEM_MULT = 4.0
 _ASCEND_950_BWD_DV_MEM_MULT = 10.0
