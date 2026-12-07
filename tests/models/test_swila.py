@@ -153,7 +153,7 @@ def test_swila_downstream_metadata_roundtrip_cpu(tmp_path):
     {"layers": [1], "num_heads": 2, "annotation": "preserve"},
     [{"layers": [1], "num_heads": 2, "num_kv_heads": 1, "window_size": 5}],
 ])
-def test_swila_hybrid_normalization_cpu(attn, tmp_path):
+def test_swila_hybrid_normalization_cpu(attn, tmp_path, monkeypatch):
     original = copy.deepcopy(attn)
     expected = [{"layers": [1], "num_heads": 2, "num_kv_heads": 2, "qkv_bias": False,
                  "window_size": None, "rope_theta": 10000., "annotation": "preserve"}]
@@ -169,6 +169,8 @@ def test_swila_hybrid_normalization_cpu(attn, tmp_path):
     changed = model_config(num_hidden_layers=2)
     changed.update({"attn": attn})
     assert changed.attn == config.attn and attn == original
+    # This CPU test constructs hybrid layers without executing FlashAttention.
+    monkeypatch.setattr("fla.layers.attn.flash_attn_func", object())
     model = SwiLAForCausalLM(restored)
     assert isinstance(model.model.layers[0].attn, SwitchingLinearAttention)
     assert model.model.layers[1].is_transformer_attention
