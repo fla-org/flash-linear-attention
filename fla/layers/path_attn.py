@@ -111,6 +111,11 @@ class PaTHAttention(nn.Module):
         beta = self.bt_proj(hidden_states).float().sigmoid() * 2  # allowing negative eigenvalues
         g = F.logsigmoid(self.g_proj(hidden_states).float()) if self.use_forget_gate else None
         cu_seqlens = kwargs.get('cu_seqlens')
+        if use_cache and not self.training and cu_seqlens is None and attention_mask is None:
+            # `generate()` passes no mask when nothing is padded, so every cached and new token is real
+            attention_mask = hidden_states.new_ones(
+                batch_size, past_key_values.get_seq_length(self.layer_idx) + q_len, dtype=torch.long,
+            )
         # Training
         if cu_seqlens is not None or attention_mask is None:
             assert use_cache is False, "use_cache should be False in training"
