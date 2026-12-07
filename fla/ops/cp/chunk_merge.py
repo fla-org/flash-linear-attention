@@ -241,17 +241,16 @@ def chunk_cp_intracard_merge_kernel(
     if USE_INITIAL_STATE:
         i_n0 = tl.load(h0_seq_ids + i_n).to(tl.int64)
         b_h1, b_h2, b_h3, b_h4 = _load_state(h0 + (i_n0 * HV + i_h) * (K * V), o_v, K, V, STATE_V_FIRST)
-        start = 0
+        b_h1, b_h2, b_h3, b_h4 = _merge_state(hm + bos * stride_hm_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V)
     else:
         # skip M @ 0 on the first subsequence when no initial state is supplied
         b_h1, b_h2, b_h3, b_h4 = _load_h_local(hm + bos * stride_hm_n, o_v, K, V)
-        _store_state(h + bos * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
-        start = 1
 
-    for i_s in range(start, NS):
-        i_ns = bos + i_s
-        b_h1, b_h2, b_h3, b_h4 = _merge_state(hm + i_ns * stride_hm_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V)
-        _store_state(h + i_ns * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
+    # store the incoming loop state before the next merge so the iter_arg stays 2D on Ascend NPU
+    for i_s in range(1, NS):
+        _store_state(h + (bos + i_s - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
+        b_h1, b_h2, b_h3, b_h4 = _merge_state(hm + (bos + i_s) * stride_hm_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V)
+    _store_state(h + (bos + NS - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
 
 
 def chunk_cp_merge(
