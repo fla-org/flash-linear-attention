@@ -16,7 +16,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
+from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows
@@ -30,7 +30,7 @@ from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_ub_mana
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.jit(do_not_specialize=['T'])
-def recompute_w_u_fwd_gdn2_fp32_kernel_npu(
+def chunk_gdn2_fwd_kernel_wy_fp32_npu(
     q,
     k,
     qg,
@@ -110,7 +110,8 @@ def recompute_w_u_fwd_gdn2_fp32_kernel_npu(
             m_k = o_k < K
             b_gn = tl.load(
                 gk + ((bos + last_idx) * H + i_h) * K + o_k,
-                mask=m_k, other=0.,
+                mask=m_k,
+                other=0.,
             ).to(tl.float32)
             b_kg = b_k * tl.where(
                 m_rows[:, None],
@@ -125,7 +126,7 @@ def recompute_w_u_fwd_gdn2_fp32_kernel_npu(
         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_kk)
 
 
-def _recompute_w_u_fwd_gdn2_fp32_npu(
+def chunk_gdn2_fwd_wy_fp32_npu(
     k: torch.Tensor,
     v: torch.Tensor,
     b: torch.Tensor,
@@ -149,7 +150,7 @@ def _recompute_w_u_fwd_gdn2_fp32_npu(
         cu_seqlens is None and BT == 64 and T % BT == 0
         and K in (32, 64, 128) and V in (32, 64, 128)
     ):
-        BK, BV = _get_fwd_tiles(BT, K, V, store_qg=q is not None, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
+        BK, BV = get_fwd_tiles(BT, K, V, output_qg=q is not None, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -159,7 +160,7 @@ def _recompute_w_u_fwd_gdn2_fp32_npu(
     u = torch.empty(B, T, H, V, device=v.device, dtype=torch.float32)
     qg = torch.empty(B, T, H, K, device=q.device, dtype=torch.float32) if q is not None else None
     kg = torch.empty(B, T, H, K, device=k.device, dtype=torch.float32) if gk is not None else None
-    recompute_w_u_fwd_gdn2_fp32_kernel_npu[(NT, B * H)](
+    chunk_gdn2_fwd_kernel_wy_fp32_npu[(NT, B * H)](
         q=q,
         k=k,
         qg=qg,
@@ -185,17 +186,17 @@ def _recompute_w_u_fwd_gdn2_fp32_npu(
 
 
 # separate K/V budgets account for channel-wise gates and the optional query tile.
-_RECOMPUTE_FWD_U_MEM_MULT = 4.5
-_RECOMPUTE_FWD_W_MEM_MULT = 4.5
-_RECOMPUTE_FWD_W_MEM_MULT_QG = 6.5
-_SAFETY_MARGIN = 0.75
-_FALLBACK_TILE = 16
-_MAX_TILE_FWD = 128
-_PREFERRED_TILE = 64
-_MAX_K = 256
+RECOMPUTE_FWD_U_MEM_MULT = 4.5
+RECOMPUTE_FWD_W_MEM_MULT = 4.5
+RECOMPUTE_FWD_W_MEM_MULT_QG = 6.5
+SAFETY_MARGIN = 0.75
+FALLBACK_TILE = 16
+MAX_TILE_FWD = 128
+PREFERRED_TILE = 64
+MAX_K = 256
 
 
-def _launch_wy_core_grid(kernel, *, task_num: int, device_index: int, kernel_kwargs: dict) -> None:
+def launch_wy_core_grid(kernel, *, task_num: int, device_index: int, kernel_kwargs: dict) -> None:
     num_core = get_multiprocessor_count(device_index, use_aicore=True)
     kernel[(num_core,)](
         task_num=task_num,
@@ -205,39 +206,39 @@ def _launch_wy_core_grid(kernel, *, task_num: int, device_index: int, kernel_kwa
     )
 
 
-def _candidate_tiles(dim: int) -> list[int]:
-    cap = min(_MAX_TILE_FWD, max(16, triton.next_power_of_2(dim)))
-    tiles = [tile for tile in (_PREFERRED_TILE, _MAX_TILE_FWD, 32, 16) if tile <= cap]
-    return tiles or [_FALLBACK_TILE]
+def get_fwd_block_sizes(dim: int) -> list[int]:
+    cap = min(MAX_TILE_FWD, max(16, triton.next_power_of_2(dim)))
+    tiles = [tile for tile in (PREFERRED_TILE, MAX_TILE_FWD, 32, 16) if tile <= cap]
+    return tiles or [FALLBACK_TILE]
 
 
 @lru_cache(maxsize=128)
-def _get_fwd_tiles(BT: int, K: int, V: int, *, store_qg: bool, ub_capacity_bits: int) -> tuple[int, int]:
+def get_fwd_tiles(BT: int, K: int, V: int, *, output_qg: bool, ub_capacity_bits: int) -> tuple[int, int]:
     """Choose K/V slabs, caching plans separately for each detected UB capacity."""
-    w_mult = _RECOMPUTE_FWD_W_MEM_MULT_QG if store_qg else _RECOMPUTE_FWD_W_MEM_MULT
+    w_mult = RECOMPUTE_FWD_W_MEM_MULT_QG if output_qg else RECOMPUTE_FWD_W_MEM_MULT
 
-    def _max_tile(dim: int, mem_mult: float) -> int:
+    def max_tile(dim: int, mem_mult: float) -> int:
         return compute_row_tile_block_size(
             BT,
             dim,
             mem_mult,
             tiling_row=False,
-            safety_margin=_SAFETY_MARGIN,
-            fallback=_FALLBACK_TILE,
-            min_block=_FALLBACK_TILE,
-            max_block=min(_MAX_TILE_FWD, max(16, triton.next_power_of_2(dim))),
+            safety_margin=SAFETY_MARGIN,
+            fallback=FALLBACK_TILE,
+            min_block=FALLBACK_TILE,
+            max_block=min(MAX_TILE_FWD, max(16, triton.next_power_of_2(dim))),
         )
 
-    max_bk = _max_tile(K, w_mult)
-    max_bv = _max_tile(V, _RECOMPUTE_FWD_U_MEM_MULT)
+    max_bk = max_tile(K, w_mult)
+    max_bv = max_tile(V, RECOMPUTE_FWD_U_MEM_MULT)
     best_cost = None
-    best_bk = max(_FALLBACK_TILE, min(max_bk, triton.next_power_of_2(K)))
-    best_bv = max(_FALLBACK_TILE, min(max_bv, triton.next_power_of_2(V)))
+    best_bk = max(FALLBACK_TILE, min(max_bk, triton.next_power_of_2(K)))
+    best_bv = max(FALLBACK_TILE, min(max_bv, triton.next_power_of_2(V)))
 
-    for bk in _candidate_tiles(K):
+    for bk in get_fwd_block_sizes(K):
         if bk > max_bk:
             continue
-        for bv in _candidate_tiles(V):
+        for bv in get_fwd_block_sizes(V):
             if bv > max_bv:
                 continue
             cost = triton.cdiv(K, bk) + triton.cdiv(V, bv)
@@ -255,7 +256,7 @@ def _get_fwd_tiles(BT: int, K: int, V: int, *, store_qg: bool, ub_capacity_bits:
     'IS_ALIGNED': lambda args: args['cu_seqlens'] is None and args['T'] % args['BT'] == 0,
 })
 @triton.jit(do_not_specialize=['T', 'B', 'task_num', 'num_core'])
-def recompute_w_u_fwd_gdn2_kernel_npu(
+def chunk_gdn2_fwd_kernel_wy_npu(
     q,
     k,
     qg,
@@ -364,11 +365,7 @@ def recompute_w_u_fwd_gdn2_kernel_npu(
             tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
 
 
-def _requires_fp32_wy(A: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q: torch.Tensor | None) -> bool:
-    return A.dtype != k.dtype or A.dtype != v.dtype or (q is not None and q.dtype != A.dtype)
-
-
-def recompute_w_u_fwd_gdn2_verifier(
+def chunk_gdn2_fwd_wy_verifier(
     k: torch.Tensor,
     v: torch.Tensor,
     b: torch.Tensor,
@@ -380,47 +377,47 @@ def recompute_w_u_fwd_gdn2_verifier(
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[bool, str | None]:
     if gk is None:
-        return False, "GDN-2 Ascend WY requires gk"
+        return False, 'GDN-2 Ascend WY requires gk'
     float_tensors = (k, v, b, w_gate, A, gk, *(t for t in (q,) if t is not None))
     if any(t.ndim != 4 for t in float_tensors):
-        return False, "GDN-2 Ascend WY requires rank-4 tensors"
+        return False, 'GDN-2 Ascend WY requires rank-4 tensors'
     k_shape, k_device = k.shape, k.device
-    requires_fp32 = _requires_fp32_wy(A, k, v, q)
+    requires_fp32 = A.dtype != k.dtype or A.dtype != v.dtype or (q is not None and q.dtype != A.dtype)
     if not requires_fp32 and A.shape[-1] != 64:
         return False, f"GDN-2 Ascend WY requires chunk_size=64, got {A.shape[-1]}"
     if A.shape[:3] != k_shape[:3]:
-        return False, "GDN-2 Ascend WY requires A to match k on [B, T, H]"
+        return False, 'GDN-2 Ascend WY requires A to match k on [B, T, H]'
     if any(t.shape != k_shape for t in (b, gk, *(t for t in (q,) if t is not None))):
-        return False, "GDN-2 Ascend WY requires b/gk/q shapes to match k"
+        return False, 'GDN-2 Ascend WY requires b/gk/q shapes to match k'
     if v.shape[:3] != k_shape[:3] or w_gate.shape != v.shape:
-        return False, "GDN-2 Ascend WY requires v/w_gate to match k on [B, T, H]"
+        return False, 'GDN-2 Ascend WY requires v/w_gate to match k on [B, T, H]'
     if cu_seqlens is not None and k_shape[0] != 1:
-        return False, "GDN-2 Ascend WY requires batch size 1 for packed sequences"
+        return False, 'GDN-2 Ascend WY requires batch size 1 for packed sequences'
     if cu_seqlens is not None and cu_seqlens.ndim != 1:
-        return False, "GDN-2 Ascend WY requires cu_seqlens to be rank 1"
+        return False, 'GDN-2 Ascend WY requires cu_seqlens to be rank 1'
     if chunk_indices is not None and (chunk_indices.ndim != 2 or chunk_indices.shape[1] != 2):
-        return False, "GDN-2 Ascend WY requires chunk_indices shape [NT, 2]"
+        return False, 'GDN-2 Ascend WY requires chunk_indices shape [NT, 2]'
     K = int(k_shape[-1])
-    if K < 1 or (not requires_fp32 and K > _MAX_K):
+    if K < 1 or (not requires_fp32 and K > MAX_K):
         return False, f"GDN-2 Ascend WY requires 1 <= K <= 256, got K={K}"
     V = int(v.shape[-1])
     if V < 1:
         return False, f"GDN-2 Ascend WY requires V >= 1, got V={V}"
     tensors = (*float_tensors, *(t for t in (cu_seqlens, chunk_indices) if t is not None))
-    if any(d.type != "npu" or d != k_device for d in (t.device for t in tensors)):
-        return False, "GDN-2 Ascend WY requires tensors on the same NPU device"
+    if any(d.type != 'npu' or d != k_device for d in (t.device for t in tensors)):
+        return False, 'GDN-2 Ascend WY requires tensors on the same NPU device'
     supported = (torch.float16, torch.bfloat16, torch.float32)
     if any(t.dtype not in supported for t in float_tensors):
-        return False, "GDN-2 Ascend WY received an unsupported dtype"
+        return False, 'GDN-2 Ascend WY received an unsupported dtype'
     index_tensors = tuple(t for t in (cu_seqlens, chunk_indices) if t is not None)
     if any(t.dtype not in (torch.int32, torch.int64) for t in index_tensors):
-        return False, "GDN-2 Ascend WY requires int32 or int64 sequence indices"
+        return False, 'GDN-2 Ascend WY requires int32 or int64 sequence indices'
     return True, None
 
 
-@register(recompute_w_u_fwd_gdn2, backend=TritonAscendBackend, verifier=recompute_w_u_fwd_gdn2_verifier)
+@register(chunk_gdn2_fwd_wy, backend=TritonAscendBackend, verifier=chunk_gdn2_fwd_wy_verifier)
 @input_guard
-def recompute_w_u_fwd_gdn2_npu(
+def chunk_gdn2_fwd_wy_npu(
     k: torch.Tensor,
     v: torch.Tensor,
     b: torch.Tensor,
@@ -433,8 +430,8 @@ def recompute_w_u_fwd_gdn2_npu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     if gk is None:
         raise ValueError('GDN-2 Ascend WY requires gk')
-    if _requires_fp32_wy(A, k, v, q):
-        return _recompute_w_u_fwd_gdn2_fp32_npu(
+    if A.dtype != k.dtype or A.dtype != v.dtype or (q is not None and q.dtype != A.dtype):
+        return chunk_gdn2_fwd_wy_fp32_npu(
             k=k,
             v=v,
             b=b,
@@ -450,13 +447,13 @@ def recompute_w_u_fwd_gdn2_npu(
     BT = A.shape[-1]
     if BT != 64:
         raise ValueError(f'GDN-2 Ascend WY requires chunk_size=64, got {BT}')
-    if not 1 <= K <= _MAX_K:
-        raise ValueError(f'GDN-2 Ascend WY requires 1 <= K <= {_MAX_K}, got K={K}')
+    if not 1 <= K <= MAX_K:
+        raise ValueError(f'GDN-2 Ascend WY requires 1 <= K <= {MAX_K}, got K={K}')
     if V < 1:
         raise ValueError(f'GDN-2 Ascend WY requires V >= 1, got V={V}')
     if cu_seqlens is not None and B != 1:
         raise ValueError('GDN-2 Ascend WY requires batch size 1 for packed sequences')
-    BK, BV = _get_fwd_tiles(BT, K, V, store_qg=q is not None, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
+    BK, BV = get_fwd_tiles(BT, K, V, output_qg=q is not None, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -466,8 +463,8 @@ def recompute_w_u_fwd_gdn2_npu(
     u = torch.empty_like(v)
     qg = torch.empty_like(q) if q is not None else None
     kg = torch.empty_like(k)
-    _launch_wy_core_grid(
-        recompute_w_u_fwd_gdn2_kernel_npu,
+    launch_wy_core_grid(
+        chunk_gdn2_fwd_kernel_wy_npu,
         task_num=NT * B * H,
         device_index=k.device.index,
         kernel_kwargs=dict(

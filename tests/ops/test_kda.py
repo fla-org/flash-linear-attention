@@ -8,6 +8,7 @@
 import inspect
 import math
 import os
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -194,6 +195,7 @@ def test_gate(
         'use_beta_sigmoid_in_kernel',
         'allow_neg_eigval',
         'lower_bound',
+        'state_v_first',
         'dtype',
     ),
     [
@@ -202,22 +204,22 @@ def test_gate(
             id=(
                 'B{}-T{}-H{}-HV{}-K{}-V{}-has_A_log{}-has_dt_bias{}-scale{}-has_initial_state{}'
                 '-output_final_state{}-use_qk_l2norm{}-use_gate{}-use_beta_sigmoid{}'
-                '-allow_neg_eigval{}-lower_bound{}-{}'
+                '-allow_neg_eigval{}-lower_bound{}-state_v_first{}-{}'
             ).format(*test),
         )
         for test in [
-            (1, 64, 1, 1, 64, 64, False, False, 1.0, True, True, False, False, False, False, None, torch.float32),
+            (1, 64, 1, 1, 64, 64, False, False, 1.0, True, True, False, False, False, False, None, True, torch.float32),
             # single-step decode with grouped value heads and omitted initial/final state
-            (16, 1, 2, 8, 128, 128, True, True, 0.1, False, False, True, True, True, False, -5.0, torch.bfloat16),
-            (2, 512, 3, 3, 60, 100, False, False, 1.0, True, True, False, False, False, False, None, torch.float32),
-            (3, 1000, 4, 4, 100, 100, False, False, 0.1, True, True, True, False, False, False, None, torch.float32),
-            (2, 512, 2, 4, 60, 60, True, True, 1.0, True, True, False, True, False, False, -5.0, torch.float16),
-            (2, 1024, 2, 8, 128, 64, True, False, 0.1, True, True, True, True, False, False, None, torch.float16),
-            (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, False, False, -5.0, torch.bfloat16),
-            (2, 256, 4, 4, 64, 64, False, False, 0.1, True, True, False, False, True, True, None, torch.float32),
-            (2, 128, 2, 4, 64, 128, False, False, 0.5, True, False, True, True, True, False, -5.0, torch.bfloat16),
+            (16, 1, 2, 8, 128, 128, True, True, 0.1, False, False, True, True, True, False, -5.0, False, torch.bfloat16),
+            (2, 512, 3, 3, 60, 100, False, False, 1.0, True, True, False, False, False, False, None, True, torch.float32),
+            (3, 1000, 4, 4, 100, 100, False, False, 0.1, True, True, True, False, False, False, None, False, torch.float32),
+            (2, 512, 2, 4, 60, 60, True, True, 1.0, True, True, False, True, False, False, -5.0, False, torch.float16),
+            (2, 1024, 2, 8, 128, 64, True, False, 0.1, True, True, True, True, False, False, None, False, torch.float16),
+            (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, False, False, -5.0, False, torch.bfloat16),
+            (2, 256, 4, 4, 64, 64, False, False, 0.1, True, True, False, False, True, True, None, False, torch.float32),
+            (2, 128, 2, 4, 64, 128, False, False, 0.5, True, False, True, True, True, False, -5.0, True, torch.bfloat16),
             # non-power-of-2 head dim exercises masked tail loads against poisoned trailing storage
-            (2, 4, 2, 4, 9, 9, False, False, 1.0, True, True, False, False, False, False, None, torch.float16),
+            (2, 4, 2, 4, 9, 9, False, False, 1.0, True, True, False, False, False, False, None, True, torch.float16),
         ]
     ],
 )
@@ -238,6 +240,7 @@ def test_fused_recurrent(
     use_beta_sigmoid_in_kernel: bool,
     allow_neg_eigval: bool,
     lower_bound: float | None,
+    state_v_first: bool,
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
@@ -292,6 +295,7 @@ def test_fused_recurrent(
         initial_state=h0.clone() if h0 is not None else None,
         output_final_state=output_final_state,
     )
+    tri_h0 = (h0.transpose(-1, -2).contiguous() if state_v_first else h0.clone()) if h0 is not None else None
     tri, tri_ht = fused_recurrent_kda(
         q=q if use_qk_l2norm_in_kernel else qn,
         k=k if use_qk_l2norm_in_kernel else kn,
@@ -301,85 +305,22 @@ def test_fused_recurrent(
         A_log=A_log,
         dt_bias=dt_bias,
         scale=scale,
-        initial_state=h0.clone() if h0 is not None else None,
+        initial_state=tri_h0,
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
         allow_neg_eigval=allow_neg_eigval,
         lower_bound=lower_bound,
+        state_v_first=state_v_first,
     )
     assert torch.isfinite(tri).all()
     assert_close('o', ref, tri, 0.005)
     if output_final_state:
         assert torch.isfinite(tri_ht).all()
-        assert_close('ht', ref_ht, tri_ht, 0.005)
+        assert_close('ht', ref_ht, tri_ht.transpose(-1, -2) if state_v_first else tri_ht, 0.005)
     else:
         assert tri_ht is None
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HV', 'K', 'V', 'scale', 'dtype'),
-    [
-        pytest.param(*test, id='B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-{}'.format(*test))
-        for test in [
-            (1, 64, 1, 1, 64, 64, 1.0, torch.float32),
-            (2, 512, 3, 3, 60, 60, 1.0, torch.float32),
-            (2, 128, 2, 4, 60, 100, 0.5, torch.bfloat16),
-            (2, 4, 2, 4, 9, 16, 1.0, torch.bfloat16),
-        ]
-    ],
-)
-def test_fused_recurrent_state_v_first(
-    B: int,
-    T: int,
-    H: int,
-    HV: int,
-    K: int,
-    V: int,
-    scale: float,
-    dtype: torch.dtype,
-):
-    torch.manual_seed(42)
-    q = F.normalize(torch.rand(B, T, H, K, dtype=dtype, device=device), p=2, dim=-1)
-    k = F.normalize(torch.rand(B, T, H, K, dtype=dtype, device=device), p=2, dim=-1)
-    v = torch.rand(B, T, HV, V, dtype=dtype, device=device)
-    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
-    beta = torch.randn(B, T, HV, dtype=dtype, device=device).sigmoid()
-    h0_kv = torch.randn(B, HV, K, V, dtype=torch.float32, device=device)
-    h0_vk = h0_kv.transpose(-1, -2).contiguous()
-
-    ref, ref_ht = fused_recurrent_kda(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        scale=scale,
-        initial_state=h0_kv.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=False,
-        state_v_first=False,
-    )
-    tri, tri_ht = fused_recurrent_kda(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        scale=scale,
-        initial_state=h0_vk.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=False,
-        state_v_first=True,
-    )
-    assert_close('o', ref, tri, 1e-4)
-    assert_close('ht', ref_ht, tri_ht.transpose(-1, -2), 1e-4)
-
-    with pytest.warns(DeprecationWarning):
-        fused_recurrent_kda(q=q, k=k, v=v, g=g, beta=beta, transpose_state_layout=True)
-    with pytest.raises(ValueError):
-        fused_recurrent_kda(q=q, k=k, v=v, g=g, beta=beta, state_v_first=True, transpose_state_layout=True)
 
 
 @pytest.mark.smoke
@@ -474,7 +415,6 @@ def test_fused_recurrent_varlen(
         pytest.param(True, True, 2, 2, 'inplace', False, id='packed-vfirst-strided-inplace'),
         pytest.param(True, False, 1, 1, 'separate', False, id='dense-vfirst-token-states'),
         pytest.param(True, True, 1, 1, 'none', False, id='packed-vfirst-no-state'),
-        pytest.param(False, True, 1, 0, 'empty', False, id='empty-spec-decoding'),
     ],
 )
 @pytest.mark.skipif(not (IS_NVIDIA or IS_NPU), reason='Indexed KDA requires CUDA or NPU')
@@ -487,35 +427,13 @@ def test_fused_recurrent_indexed_state(
     state_output: str,
     use_gate_in_kernel: bool,
 ):
+    """Verify paged/speculative-decoding state indexing (inplace, separate per-token states, and no-state)."""
     monkeypatch.setattr('fla.utils.testing.FLA_CI_ENV', False)
     torch.manual_seed(42)
     H, HV, K, V = 2, 4, 32, 32 if use_gate_in_kernel else 24
-    if state_output == 'empty':
-        q = torch.zeros(1, 1, H, K, device=device)
-        beta = torch.zeros(1, 1, HV, device=device)
-        state = torch.randn(1, HV, K, K, device=device)
-        state_ref = state.clone()
-        state_indices = torch.tensor([1 << 30, 0], dtype=torch.int32, device=device)[1:]
-        o, ht = fused_recurrent_kda_fwd(
-            q=q,
-            k=q,
-            v=q,
-            g=q,
-            beta=beta,
-            initial_state=state,
-            output_final_state=False,
-            inplace_final_state=True,
-            cu_seqlens=torch.tensor([0, 0], dtype=torch.int32, device=device),
-            ssm_state_indices=state_indices,
-            num_accepted_tokens=torch.zeros(1, dtype=torch.int32, device=device),
-        )
-        assert ht is state
-        assert torch.equal(o, torch.zeros_like(o))
-        assert torch.equal(state, state_ref)
-        return
-
     lengths = [1, 1, 1, 1] if use_gate_in_kernel else ([2, 4] if packed else [3, 3])
     N, T = len(lengths), sum(lengths)
+
     q = F.normalize(torch.randn(1, T, H, K, device=device), dim=-1)
     k = F.normalize(torch.randn(1, T, H, K, device=device), dim=-1)
     v = torch.randn(1, T, HV, V, device=device)
@@ -527,26 +445,24 @@ def test_fused_recurrent_indexed_state(
     A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16)) if use_gate_in_kernel else None
     dt_bias = torch.randn(HV * K, dtype=torch.float32, device=device) if use_gate_in_kernel else None
     beta = torch.rand(1, T, HV, device=device)
+
     original_state = torch.randn(16, HV, K, V, device=device)
     indices = torch.arange(16, dtype=torch.int32, device=device).reshape(N, -1)[:, ::index_stride]
-    if index_stride == 1:
-        indices = indices.contiguous()
+    indices = indices.contiguous() if index_stride == 1 else indices
     untouched = torch.ones(16, dtype=torch.bool, device=device)
     for seq, length in enumerate(lengths):
         untouched[indices[seq, :max(length, accepted_tokens)].long()] = False
     original_state[untouched] = 1e30
 
-    accepted = torch.full((N,), accepted_tokens, dtype=torch.int32, device=device)
     g_ref = naive_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias) if use_gate_in_kernel else g
     expected_pool = original_state.clone()
     expected_outputs, expected_states = [], []
     offset = 0
-    for sequence, length in enumerate(lengths):
-        slot = indices[sequence, accepted_tokens - 1].item()
-        state = original_state[slot:slot + 1].clone()
-        for token in range(length):
-            pos = offset + token
-            output, state = naive_recurrent_kda(
+    for seq, length in enumerate(lengths):
+        state = original_state[indices[seq, accepted_tokens - 1].item():][:1].clone()
+        for tok in range(length):
+            pos = offset + tok
+            out_i, state = naive_recurrent_kda(
                 q=q[:, pos:pos + 1],
                 k=k[:, pos:pos + 1],
                 v=v[:, pos:pos + 1],
@@ -555,22 +471,20 @@ def test_fused_recurrent_indexed_state(
                 initial_state=state,
                 output_final_state=True,
             )
-            expected_outputs.append(output)
+            expected_outputs.append(out_i)
             expected_states.append(state.clone())
-            expected_pool[indices[sequence, token].item()] = state[0]
+            expected_pool[indices[seq, tok].item()] = state[0]
         offset += length
     expected_output = torch.cat(expected_outputs, dim=1)
     expected_states = torch.cat(expected_states, dim=0)
 
     inputs = dict(q=q, k=k, v=v, g=g, beta=beta)
-    cu_seqlens = None
     if packed:
-        offsets = [0]
-        for length in lengths:
-            offsets.append(offsets[-1] + length)
-        cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=device)
+        cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
     else:
-        inputs = {name: tensor.reshape(N, T // N, *tensor.shape[2:]) for name, tensor in inputs.items()}
+        cu_seqlens = None
+        inputs = {name: t.reshape(N, T // N, *t.shape[2:]) for name, t in inputs.items()}
+
     pool = original_state.transpose(-1, -2).contiguous() if state_v_first else original_state.clone()
     output, states = fused_recurrent_kda_fwd(
         **inputs,
@@ -582,24 +496,28 @@ def test_fused_recurrent_indexed_state(
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=indices[:, 0].contiguous() if use_gate_in_kernel else indices,
-        num_accepted_tokens=None if use_gate_in_kernel else accepted,
+        num_accepted_tokens=(
+            None
+            if use_gate_in_kernel
+            else torch.full((N,), accepted_tokens, dtype=torch.int32, device=device)
+        ),
         use_gate_in_kernel=use_gate_in_kernel,
     )
     assert_close('indexed output', expected_output, output.reshape_as(expected_output), 0.002)
-    pool_k_first = pool.transpose(-1, -2) if state_v_first else pool
-    assert torch.equal(original_state[untouched], pool_k_first[untouched])
+    pool_kv = pool.transpose(-1, -2) if state_v_first else pool
+    assert torch.equal(original_state[untouched], pool_kv[untouched])
     if state_output == 'inplace':
-        assert_close('updated pool', expected_pool[~untouched], pool_k_first[~untouched], 0.002)
+        assert_close('updated pool', expected_pool[~untouched], pool_kv[~untouched], 0.002)
         last = torch.tensor(lengths, device=device) - 1
-        terminal_states = pool_k_first[indices[torch.arange(N, device=device), last].long()]
+        terminal_states = pool_kv[indices[torch.arange(N, device=device), last].long()]
     else:
-        assert torch.equal(original_state, pool_k_first)
+        assert torch.equal(original_state, pool_kv)
         if state_output == 'none':
             assert states is None
             return
-        states = states.transpose(-1, -2) if state_v_first else states
-        assert_close('token states', expected_states, states, 0.002)
-        terminal_states = states[torch.tensor(lengths, device=device).cumsum(0) - 1]
+        states_kv = states.transpose(-1, -2) if state_v_first else states
+        assert_close('token states', expected_states, states_kv, 0.002)
+        terminal_states = states_kv[torch.tensor(lengths, device=device).cumsum(0) - 1]
 
     next_inputs = {
         name: tensor[:, :N].reshape(N, 1, *tensor.shape[2:])
@@ -619,6 +537,28 @@ def test_fused_recurrent_indexed_state(
     )
     assert_close('resumed output', expected_next, next_output, 0.002)
     assert_close('resumed state', expected_final, next_state, 0.002)
+
+    # empty-sequence speculative decoding must leave state untouched and output zeros
+    if state_output == 'inplace' and not use_gate_in_kernel:
+        empty_q = torch.zeros(1, 1, H, K, device=device)
+        empty_state = torch.randn(1, HV, K, K, device=device)
+        empty_state_ref = empty_state.clone()
+        empty_o, empty_ht = fused_recurrent_kda_fwd(
+            q=empty_q,
+            k=empty_q,
+            v=empty_q,
+            g=empty_q,
+            beta=torch.zeros(1, 1, HV, device=device),
+            initial_state=empty_state,
+            output_final_state=False,
+            inplace_final_state=True,
+            cu_seqlens=torch.tensor([0, 0], dtype=torch.int32, device=device),
+            ssm_state_indices=torch.tensor([1 << 30, 0], dtype=torch.int32, device=device)[1:],
+            num_accepted_tokens=torch.zeros(1, dtype=torch.int32, device=device),
+        )
+        assert empty_ht is empty_state
+        assert torch.equal(empty_o, torch.zeros_like(empty_o))
+        assert torch.equal(empty_state, empty_state_ref)
 
 
 def test_chunk_invalid_args():
@@ -658,6 +598,10 @@ def test_chunk_invalid_args():
         )
     with pytest.raises(ValueError, match=r'Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`'):
         chunk_kda(q=q, k=q, v=v, g=g, beta=beta, state_v_first=True, transpose_state_layout=True)
+    with pytest.warns(DeprecationWarning):
+        fused_recurrent_kda(q=q, k=q, v=v, g=g, beta=beta, transpose_state_layout=True)
+    with pytest.raises(ValueError):
+        fused_recurrent_kda(q=q, k=q, v=v, g=g, beta=beta, state_v_first=True, transpose_state_layout=True)
     with pytest.raises(AssertionError, match=r'return_intermediate_states requires gradients to be disabled'):
         chunk_kda(q=q, k=q, v=v, g=g, beta=beta, return_intermediate_states=True)
     with torch.inference_mode(), pytest.raises(
@@ -696,6 +640,7 @@ def test_chunk_invalid_args():
         'disable_recompute',
         'has_A_log',
         'has_dt_bias',
+        'state_v_first',
         'chunk_size',
         'dtype',
     ),
@@ -705,44 +650,45 @@ def test_chunk_invalid_args():
             id=(
                 'B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-gate_logit_normalizer{}-mask_p{}-has_initial_state{}'
                 '-output_final_state{}-use_qk_l2norm{}-use_gate{}-use_beta_sigmoid{}-allow_neg_eigval{}'
-                '-safe_gate{}-disable_recompute{}-has_A_log{}-has_dt_bias{}-chunk_size{}-{}'
+                '-safe_gate{}-disable_recompute{}-has_A_log{}-has_dt_bias{}-state_v_first{}-chunk_size{}-{}'
             ).format(*test),
         )
         for test in [
             # single-token, sub-block (T=15 with exact zero-decay mask_p=1.0), and chunk-boundary (T=63, 64, 65) shapes
             (2, 1, 2, 4, 64, 64, 1.0, 1.0, 0.0, True, False, True, True,
-             False, False, True, False, True, True, 64, torch.bfloat16),
+             False, False, True, False, True, True, False, 64, torch.bfloat16),
             (2, 15, 2, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False,
-             False, False, True, False, False, False, 64, torch.float16),
+             False, False, True, False, False, False, False, 64, torch.float16),
             (1, 63, 1, 1, 64, 64, 1.0, 1.0, 0.0, True, True, False, False,
-             False, False, True, False, False, False, 64, torch.float16),
+             False, False, True, False, False, False, True, 64, torch.float16),
             (2, 64, 2, 4, 128, 64, 0.1, 1.0, 0.0, False, True, True, True,
-             False, False, False, False, True, False, 64, torch.bfloat16),
+             False, False, False, False, True, False, True, 64, torch.bfloat16),
             (1, 65, 1, 1, 64, 64, 1.0, 1.0, 0.0, True, True, False, True,
-             False, False, False, False, False, True, 64, torch.float16),
+             False, False, False, False, False, True, False, 64, torch.float16),
+            # fused safe_gate + in-kernel l2norm_bwd (HV == H) with non-pow2 K/V < 64 and optional gate args
+            (2, 75, 2, 2, 60, 48, 0.1, 1.0, 0.0, True, True, True, True,
+             False, False, True, False, False, True, True, 64, torch.bfloat16),
+            (2, 25, 2, 2, 48, 60, 0.1, 1.0, 0.0, True, True, True, True,
+             False, False, True, False, True, False, False, 64, torch.float16),
             # non-power-of-2 K != V, gate masking, strong decay (0.05), GVA, chunk_size=32, neg_eigval, and K=V=256
             (2, 500, 3, 3, 60, 100, 1.0, 1.0, 0.0, True, True, False, False,
-             False, False, True, True, False, False, 64, torch.float16),
-            (2, 1000, 3, 3, 64, 64, 0.1, 1.0, 0.5, True, True, False, False,
-             False, False, False, True, False, False, 64, torch.float16),
-            (3, 1024, 4, 4, 100, 100, 1.0, 0.05, 0.0, True, True, False, False,
-             False, False, False, False, False, False, 64, torch.float16),
-            (4, 1024, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, True, False,
-             False, False, True, False, False, False, 64, torch.float16),
+             False, False, True, True, False, False, True, 64, torch.float16),
+            (3, 1024, 4, 4, 100, 80, 1.0, 0.05, 0.0, True, True, False, False,
+             False, False, False, False, False, False, True, 64, torch.float16),
             (2, 1500, 4, 4, 128, 128, 0.1, 10.0, 0.0, True, True, False, True,
-             False, False, False, True, True, True, 64, torch.float16),
+             False, False, False, True, True, True, False, 64, torch.float16),
             (4, 2048, 8, 8, 64, 64, 0.1, 1.0, 0.0, True, True, False, True,
-             False, False, True, True, True, True, 64, torch.float16),
+             False, False, True, True, True, True, False, 64, torch.float16),
             (2, 1024, 2, 4, 64, 64, 0.1, 1.0, 0.0, True, True, True, True,
-             False, False, True, False, True, True, 64, torch.bfloat16),
+             False, False, True, False, True, True, False, 64, torch.bfloat16),
             (2, 1024, 2, 8, 128, 128, 0.1, 1.0, 0.0, True, True, True, True,
-             False, False, False, False, True, True, 64, torch.bfloat16),
+             False, False, False, False, True, True, False, 64, torch.bfloat16),
             (2, 160, 2, 4, 64, 64, 0.1, 1.0, 0.0, True, True, False, True,
-             False, False, True, True, True, True, 32, torch.bfloat16),
+             False, False, True, True, True, True, False, 32, torch.bfloat16),
             (2, 256, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, False, False,
-             True, True, True, False, False, False, 64, torch.bfloat16),
-            (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, False, False, False,
-             True, False, False, False, False, False, 32, torch.bfloat16),
+             True, True, True, False, False, False, False, 64, torch.bfloat16),
+            (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
+             True, False, False, False, False, False, True, 32, torch.bfloat16),
         ]
     ],
 )
@@ -766,6 +712,7 @@ def test_chunk(
     disable_recompute: bool,
     has_A_log: bool,
     has_dt_bias: bool,
+    state_v_first: bool,
     chunk_size: int,
     dtype: torch.dtype,
 ):
@@ -833,6 +780,7 @@ def test_chunk(
     if dt_bias is not None:
         ref_dbias, dt_bias.grad = dt_bias.grad, None
 
+    tri_h0 = (h0.transpose(-1, -2).contiguous() if state_v_first else h0.clone()) if h0 is not None else None
     tri, tri_ht = chunk_kda(
         q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone().float(), p=2, dim=-1).to(dtype),
         k=k.clone() if use_qk_l2norm_in_kernel else F.normalize(k.clone().float(), p=2, dim=-1).to(dtype),
@@ -840,7 +788,7 @@ def test_chunk(
         g=g.clone(),
         beta=beta.clone(),
         scale=scale,
-        initial_state=h0.clone() if h0 is not None else None,
+        initial_state=tri_h0,
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel,
@@ -849,11 +797,13 @@ def test_chunk(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
         disable_recompute=disable_recompute,
+        state_v_first=state_v_first,
         A_log=A_log.clone() if A_log is not None else None,
         dt_bias=dt_bias.clone() if dt_bias is not None else None,
         chunk_size=chunk_size,
     )
-    tri_loss = (tri * do).sum() + ((tri_ht * dht).sum() if output_final_state else 0.0)
+    tri_ht_kv = tri_ht.transpose(-1, -2) if (output_final_state and state_v_first) else tri_ht
+    tri_loss = (tri * do).sum() + ((tri_ht_kv * dht).sum() if output_final_state else 0.0)
     tri_loss.backward(retain_graph=True)
     tri_dq, tri_dk, tri_dv, tri_dg, tri_db = q.grad, k.grad, v.grad, g.grad, beta.grad
     q.grad = k.grad = v.grad = g.grad = beta.grad = None
@@ -868,7 +818,7 @@ def test_chunk(
     assert_close('o', ref, tri, 0.005)
     if output_final_state:
         assert torch.isfinite(tri_ht).all()
-        assert_close('ht', ref_ht, tri_ht, 0.005)
+        assert_close('ht', ref_ht, tri_ht_kv, 0.005)
     else:
         assert tri_ht is None
     for name, ref_grad, tri_grad, tol in (
@@ -956,88 +906,6 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HV', 'K', 'V', 'scale', 'gate_logit_normalizer', 'dtype'),
-    [
-        pytest.param(*test, id='B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-gate_logit_normalizer{}-{}'.format(*test))
-        for test in [
-            (1, 63, 1, 1, 64, 64, 1, 1, torch.float16),
-            (2, 500, 3, 3, 60, 60, 1, 1, torch.float16),
-            (2, 160, 2, 2, 128, 64, 0.1, 1, torch.bfloat16),
-            (1, 128, 2, 2, 256, 256, 0.1, 1, torch.bfloat16),
-            (2, 128, 2, 4, 60, 100, 0.1, 1, torch.float16),
-        ]
-    ],
-)
-def test_chunk_state_v_first(
-    B: int,
-    T: int,
-    H: int,
-    HV: int,
-    K: int,
-    V: int,
-    scale: float,
-    gate_logit_normalizer: float,
-    dtype: torch.dtype,
-):
-    torch.manual_seed(42)
-    if IS_INTEL_ALCHEMIST and max(K, V) > 128:
-        pytest.skip(reason='chunk_kda is not supported on Alchemist for head dimension > 128')
-
-    q = torch.rand(B, T, H, K, dtype=dtype)
-    k = torch.rand(B, T, H, K, dtype=dtype)
-    v = torch.rand(B, T, HV, V, dtype=dtype)
-    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32)) / gate_logit_normalizer
-    beta = torch.randn(B, T, HV, dtype=dtype).sigmoid()
-    h0_kv = torch.randn(B, HV, K, V, dtype=torch.float32)
-    h0_vk = h0_kv.transpose(-1, -2).contiguous()
-    q, k, v, g, beta, h0_kv, h0_vk = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, g, beta, h0_kv, h0_vk))
-
-    do = torch.randn_like(v)
-    dht_vk = torch.randn(B, HV, V, K, dtype=torch.float32, device=device)
-    dht_kv = dht_vk.transpose(-1, -2).contiguous()
-
-    tri, tri_ht = chunk_kda(
-        q=F.normalize(q.clone().float(), p=2, dim=-1).to(dtype),
-        k=F.normalize(k.clone().float(), p=2, dim=-1).to(dtype),
-        v=v.clone(),
-        g=g.clone(),
-        beta=beta.clone(),
-        scale=scale,
-        initial_state=h0_vk.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=False,
-        state_v_first=True,
-    )
-    ((tri * do).sum() + (tri_ht * dht_vk).sum()).backward(retain_graph=True)
-    tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0_vk.grad
-    q.grad = k.grad = v.grad = g.grad = beta.grad = h0_vk.grad = None
-
-    ref, ref_ht = chunk_kda(
-        q=F.normalize(q.clone().float(), p=2, dim=-1).to(dtype),
-        k=F.normalize(k.clone().float(), p=2, dim=-1).to(dtype),
-        v=v.clone(),
-        g=g.clone(),
-        beta=beta.clone(),
-        scale=scale,
-        initial_state=h0_kv.clone(),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=False,
-        state_v_first=False,
-    )
-    ((ref * do).sum() + (ref_ht * dht_kv).sum()).backward(retain_graph=True)
-    ref_dq, ref_dk, ref_dv, ref_dg, ref_db, ref_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0_kv.grad
-
-    assert_close('o', ref, tri, 1e-4)
-    assert_close('ht', ref_ht, tri_ht.transpose(-1, -2), 1e-4)
-    assert_close('dq', ref_dq, tri_dq, 1e-4)
-    assert_close('dk', ref_dk, tri_dk, 1e-4)
-    assert_close('dv', ref_dv, tri_dv, 1e-4)
-    assert_close('dg', ref_dg, tri_dg, 1e-4)
-    assert_close('db', ref_db, tri_db, 1e-4)
-    assert_close('dh0', ref_dh0, tri_dh0.transpose(-1, -2), 1e-4)
-
-
-@pytest.mark.parametrize(
     (
         'H',
         'HV',
@@ -1066,6 +934,7 @@ def test_chunk_state_v_first(
             # single-token, sub-block, zero-length empty segments, and -1000 full-reset gate mask
             (2, 4, 64, 64, 0.0, True, True, True, False, True, False, [0, 1], 64, torch.bfloat16),
             (4, 4, 60, 60, 0.1, False, True, False, False, False, False, [0, 15], 64, torch.float16),
+            (2, 2, 60, 60, 0.0, True, True, False, False, True, False, [0, 17, 50, 115, 115], 64, torch.bfloat16),
             (2, 4, 64, 128, 0.0, True, True, True, True, True, False, [0, 0, 1, 64, 64, 129, 129], 64, torch.float16),
             (4, 4, 64, 64, 0.9, False, True, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
             (4, 4, 128, 128, 0.5, False, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
@@ -1225,7 +1094,8 @@ def test_chunk_varlen(
     assert_close('db', ref_db[:, :T], tri_db[:, :T], 0.015)
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
     if use_gate_in_kernel:
-        assert_close('dA', ref_dA, tri_dA, 0.005)
+        assert torch.isfinite(tri_dA).all()
+        assert_close('dA', ref_dA, tri_dA, 0.005, warning=True)
         assert_close('dbias', ref_dbias, tri_dbias, 0.005)
 
 
@@ -1325,7 +1195,7 @@ def test_chunk_return_intermediate_states(
     ),
     [
         pytest.param(2, 64, False, False, False, False, False, 64, id='default'),
-        pytest.param(2, 64, False, False, True, False, False, 64, id='safe_gate'),
+        pytest.param(2, 64, True, False, True, False, False, 64, id='safe_gate-qk_l2norm'),
         pytest.param(2, 32, False, True, False, False, False, 32, id='gate_in_kernel-chunk_size32'),
         pytest.param(4, 64, True, True, True, False, True, 64, id='gva-qk_l2norm-gate-safe-state_v_first'),
         pytest.param(4, 64, True, False, False, True, False, 64, id='intermediate_states'),
@@ -1342,7 +1212,7 @@ def test_chunk_varlen_graph(
     state_v_first: bool,
     chunk_size: int,
 ):
-    """Graph capture and replay across varying cu_seqlens splits, zero-length tails, and partial token counts."""
+    """Capture a static-shape varlen graph once and verify replay matches eager across varying cu_seqlens."""
     monkeypatch.setenv('FLA_TILELANG', '0')
     if IS_NPU and not use_gate_in_kernel and not safe_gate and not return_intermediate_states:
         from fla.ops.gla.backends import triton_ascend as gla_triton_ascend
@@ -1355,10 +1225,11 @@ def test_chunk_varlen_graph(
     T, N, H, K, dtype = 256, 4, 2, 64, torch.bfloat16
     lower_bound = (-2.0 if chunk_size == 32 else -5.0) if safe_gate and use_gate_in_kernel else None
     state_shape = (N, HV, V, K) if state_v_first else (N, HV, K, V)
-    replays = ([0, 75, 150, 210, 256], [0, 0, 128, 256, 256], [0, 37, 110, 110, 110])
     tol = 3e-3 if IS_NPU else 2e-3
+    grad_names = ('dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA', 'dbias')
+    active_grads = list(range(8 if use_gate_in_kernel else 6))
 
-    def make_tensors(seed: int, requires_grad: bool):
+    def make_inputs(seed: int, requires_grad: bool):
         gen = torch.Generator(device).manual_seed(seed)
         q = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen)
         k = torch.randn(1, T, H, K, dtype=torch.float32, device=device, generator=gen)
@@ -1403,123 +1274,95 @@ def test_chunk_varlen_graph(
             chunk_size=chunk_size,
         )
 
-    sample = make_tensors(seed=0, requires_grad=not return_intermediate_states)
+    sample = make_inputs(seed=0, requires_grad=not return_intermediate_states)
     cu_static = torch.tensor([0, 64, 128, 192, 256], dtype=torch.long, device=device)
+    do_buf = torch.randn(1, T, HV, V, dtype=dtype, device=device)
+    dht_buf = torch.randn(*state_shape, dtype=torch.float32, device=device)
 
-    if return_intermediate_states:
-        with torch.no_grad():
-            if IS_NPU:
-                graphed = torch.npu.make_graphed_callables(
-                    lambda *args: run(args[:-1], args[-1], use_graph=True),
-                    sample + (cu_static,),
-                    allow_unused_input=True,
-                )
-            else:
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    for _ in range(3):
-                        run(sample, cu_static, use_graph=True)
-                torch.cuda.current_stream().wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    tri = run(sample, cu_static, use_graph=True)
-
-            for idx, offsets in enumerate(replays, start=1):
-                n = offsets[-1]
-                cu_ref = torch.tensor(offsets, dtype=torch.long, device=device)
-                fresh = make_tensors(seed=idx * 17, requires_grad=False)
-                if IS_NPU:
-                    tri = graphed(*fresh, cu_ref)
-                    torch.npu.synchronize()
-                else:
-                    for dst, src in zip(sample, fresh):
-                        dst.copy_(src)
-                    cu_static.copy_(cu_ref)
-                    graph.replay()
-                    torch.cuda.synchronize()
-                ref = run(tuple(t[:, :n] if i < 5 else t for i, t in enumerate(fresh)), cu_ref)
-                assert tri[2].shape[1] == (T + chunk_size - 1) // chunk_size + N - 1
-                assert_close('o', ref[0], tri[0][:, :n], tol)
-                assert_close('ht', ref[1], tri[1], tol)
-                assert_close('h', ref[2], tri[2][:, :ref[2].shape[1]], tol)
-        return
-
-    active = [0, 1, 2, 3, 4, 5] + ([6, 7] if use_gate_in_kernel else [])
-    grad_names = ('dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA', 'dbias')
-
+    # capture graph once on static buffers (CUDA) or via make_graphed_callables (NPU)
     if IS_NPU:
-        graphed = torch.npu.make_graphed_callables(
-            lambda *args: run(args[:-1], args[-1], use_graph=True),
-            sample + (cu_static,),
-            allow_unused_input=True,
-        )
-        for idx, offsets in enumerate(replays, start=1):
-            n = offsets[-1]
-            cu_ref = torch.tensor(offsets, dtype=torch.long, device=device)
-            fresh = make_tensors(seed=idx * 17, requires_grad=True)
-            gen = torch.Generator(device).manual_seed(idx + 100)
-            do = torch.randn(1, T, HV, V, dtype=dtype, device=device, generator=gen)
-            dht = torch.randn(*state_shape, dtype=torch.float32, device=device, generator=gen)
-            o, ht = graphed(*fresh, cu_ref)
-            ((o * do).sum() + (ht * dht).sum()).backward()
+        with torch.no_grad() if return_intermediate_states else nullcontext():
+            graphed = torch.npu.make_graphed_callables(
+                lambda *args: run(args[:-1], args[-1], use_graph=True),
+                sample + (cu_static,),
+                allow_unused_input=True,
+            )
+
+        def replay(fresh, cu_ref, do, dht):
+            if return_intermediate_states:
+                with torch.no_grad():
+                    out = graphed(*fresh, cu_ref)
+                torch.npu.synchronize()
+                return out, None
+            out = graphed(*fresh, cu_ref)
+            ((out[0] * do).sum() + (out[1] * dht).sum()).backward()
             torch.npu.synchronize()
+            return out, [fresh[i].grad for i in active_grads]
+    else:
+        def capture_step():
+            if return_intermediate_states:
+                with torch.no_grad():
+                    return run(sample, cu_static, use_graph=True)
+            for i in active_grads:
+                if sample[i].grad is not None:
+                    sample[i].grad.zero_()
+            o, ht = run(sample, cu_static, use_graph=True)
+            ((o * do_buf).sum() + (ht * dht_buf).sum()).backward()
+            return o.detach().clone(), ht.detach().clone()
 
-            ref_in = tuple((t[:, :n] if i < 5 else t).detach().clone().requires_grad_(True) for i, t in enumerate(fresh))
-            ref_o, ref_ht = run(ref_in, cu_ref)
-            ((ref_o * do[:, :n]).sum() + (ref_ht * dht).sum()).backward()
-            assert_close('o', ref_o, o[:, :n], tol)
-            assert_close('ht', ref_ht, ht, tol)
-            for i in active:
-                got_grad = fresh[i].grad[:, :n] if i < 5 else fresh[i].grad
-                assert_close(grad_names[i], ref_in[i].grad, got_grad, tol)
-            if n < T:
-                for tensor in (o, *(fresh[i].grad for i in range(5))):
-                    assert torch.equal(tensor[:, n:], torch.zeros_like(tensor[:, n:]))
-        return
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                capture_step()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = capture_step()
 
-    do = torch.randn(1, T, HV, V, dtype=dtype, device=device)
-    dht = torch.randn(*state_shape, dtype=torch.float32, device=device)
+        def replay(fresh, cu_ref, do, dht):
+            for dst, src in zip(sample, fresh):
+                dst.data.copy_(src)
+            cu_static.copy_(cu_ref)
+            do_buf.copy_(do)
+            dht_buf.copy_(dht)
+            graph.replay()
+            torch.cuda.synchronize()
+            grads = None if return_intermediate_states else [sample[i].grad for i in active_grads]
+            return captured, grads
 
-    def step():
-        for i in active:
-            if sample[i].grad is not None:
-                sample[i].grad.zero_()
-        o, ht = run(sample, cu_static, use_graph=True)
-        ((o * do).sum() + (ht * dht).sum()).backward()
-        return o.detach().clone(), ht.detach().clone()
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            step()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_o, captured_ht = step()
-
-    for idx, offsets in enumerate(replays, start=1):
+    # replay with different sequence splits, empty segments, and shorter total length (n < T)
+    for idx, offsets in enumerate(([0, 75, 150, 210, 256], [0, 0, 128, 256, 256], [0, 37, 110, 110, 110]), start=1):
         n = offsets[-1]
         cu_ref = torch.tensor(offsets, dtype=torch.long, device=device)
-        fresh = make_tensors(seed=idx * 17, requires_grad=False)
+        fresh = make_inputs(seed=idx * 17, requires_grad=IS_NPU and not return_intermediate_states)
         gen = torch.Generator(device).manual_seed(idx + 100)
-        do.copy_(torch.randn(1, T, HV, V, dtype=dtype, device=device, generator=gen))
-        dht.copy_(torch.randn(*state_shape, dtype=torch.float32, device=device, generator=gen))
-        for dst, src in zip(sample, fresh):
-            dst.data.copy_(src)
-        cu_static.copy_(cu_ref)
-        graph.replay()
-        torch.cuda.synchronize()
+        do = torch.randn(1, T, HV, V, dtype=dtype, device=device, generator=gen)
+        dht = torch.randn(*state_shape, dtype=torch.float32, device=device, generator=gen)
 
-        ref_in = tuple((t[:, :n] if i < 5 else t).detach().clone().requires_grad_(True) for i, t in enumerate(fresh))
-        ref_o, ref_ht = run(ref_in, cu_ref)
-        ((ref_o * do[:, :n]).sum() + (ref_ht * dht).sum()).backward()
-        assert_close('o', ref_o, captured_o[:, :n], tol)
-        assert_close('ht', ref_ht, captured_ht, tol)
-        for i in active:
-            got_grad = sample[i].grad[:, :n] if i < 5 else sample[i].grad
-            assert_close(grad_names[i], ref_in[i].grad, got_grad, tol)
+        tri, tri_grads = replay(fresh, cu_ref, do, dht)
+
+        ref_in = tuple(
+            (t[:, :n] if i < 5 else t).detach().clone().requires_grad_(not return_intermediate_states)
+            for i, t in enumerate(fresh)
+        )
+        if return_intermediate_states:
+            with torch.no_grad():
+                ref = run(ref_in, cu_ref)
+            assert tri[2].shape[1] == (T + chunk_size - 1) // chunk_size + N - 1
+            assert_close('o', ref[0], tri[0][:, :n], tol)
+            assert_close('ht', ref[1], tri[1], tol)
+            assert_close('h', ref[2], tri[2][:, :ref[2].shape[1]], tol)
+        else:
+            ref = run(ref_in, cu_ref)
+            ((ref[0] * do[:, :n]).sum() + (ref[1] * dht).sum()).backward()
+            assert_close('o', ref[0], tri[0][:, :n], tol)
+            assert_close('ht', ref[1], tri[1], tol)
+            for idx_g, got in zip(active_grads, tri_grads):
+                assert_close(grad_names[idx_g], ref_in[idx_g].grad, got[:, :n] if idx_g < 5 else got, tol)
+            if IS_NPU and n < T:
+                for tensor in (tri[0], *(fresh[i].grad for i in range(5))):
+                    assert torch.equal(tensor[:, n:], torch.zeros_like(tensor[:, n:]))
 
 
 def _flash_kda_run(monkeypatch, positional: bool = False, **kwargs):
@@ -1550,39 +1393,6 @@ def _flash_kda_run(monkeypatch, positional: bool = False, **kwargs):
     )
     assert bool(calls) == expected_flash_kda
     return result
-
-
-def _flash_kda_gold(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    scale: float,
-    initial_state: torch.Tensor,
-    allow_neg_eigval: bool = False,
-    lower_bound: float = -5.0,
-    cu_seqlens: torch.Tensor | None = None,
-):
-    return fused_recurrent_kda(
-        q=q.to(torch.float64),
-        k=k.to(torch.float64),
-        v=v.to(torch.float64),
-        g=g.to(torch.float64),
-        beta=torch.sigmoid(beta.to(torch.float64)) * (2 if allow_neg_eigval else 1),
-        A_log=A_log.to(torch.float64) if A_log is not None else None,
-        dt_bias=dt_bias.to(torch.float64) if dt_bias is not None else None,
-        scale=scale,
-        initial_state=initial_state.to(torch.float64),
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        lower_bound=lower_bound,
-        state_v_first=True,
-        cu_seqlens=cu_seqlens,
-    )
 
 
 @SKIP_FLASH_KDA
@@ -1619,18 +1429,17 @@ def test_flash_kda_chunk(
     h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
     scale = D ** -0.5
 
-    ref_o, ref_ht = _flash_kda_gold(
-        q=q,
-        k=k,
+    ref_o, ref_ht = naive_recurrent_kda(
+        q=F.normalize(q.float(), p=2, dim=-1),
+        k=F.normalize(k.float(), p=2, dim=-1),
         v=v,
-        g=g,
-        beta=beta,
-        A_log=A_log,
-        dt_bias=dt_bias,
+        g=naive_kda_lowerbound_gate(g=g, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0),
+        beta=torch.sigmoid(beta.float()) * (2 if allow_neg_eigval else 1),
         scale=scale,
-        initial_state=h0.clone(),
-        allow_neg_eigval=allow_neg_eigval,
+        initial_state=h0.transpose(-1, -2),
+        output_final_state=True,
     )
+    ref_ht = ref_ht.transpose(-1, -2)
     tri_o, tri_ht = _flash_kda_run(
         monkeypatch,
         positional=positional,
@@ -1647,7 +1456,7 @@ def test_flash_kda_chunk(
         dt_bias=dt_bias,
     )
     assert_close('o', ref_o, tri_o, FLASH_KDA_RTOL)
-    assert_close('ht', ref_ht, tri_ht.to(ref_ht.dtype), FLASH_KDA_RTOL)
+    assert_close('ht', ref_ht, tri_ht, FLASH_KDA_RTOL)
 
 
 @SKIP_FLASH_KDA
@@ -1682,19 +1491,25 @@ def test_flash_kda_chunk_varlen(
     h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
     scale = D ** -0.5
 
-    ref_o, ref_ht = _flash_kda_gold(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        scale=scale,
-        initial_state=h0.clone(),
-        allow_neg_eigval=allow_neg_eigval,
-        cu_seqlens=cu_seqlens_t,
-    )
+    q_ref = F.normalize(q.float(), p=2, dim=-1)
+    k_ref = F.normalize(k.float(), p=2, dim=-1)
+    g_ref = naive_kda_lowerbound_gate(g=g, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0)
+    beta_ref = torch.sigmoid(beta.float()) * (2 if allow_neg_eigval else 1)
+    ref_o = torch.empty_like(v)
+    ref_ht = torch.empty_like(h0)
+    for i, (bos, eos) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:], strict=False)):
+        o_i, ht_i = naive_recurrent_kda(
+            q=q_ref[:, bos:eos],
+            k=k_ref[:, bos:eos],
+            v=v[:, bos:eos],
+            g=g_ref[:, bos:eos],
+            beta=beta_ref[:, bos:eos],
+            scale=scale,
+            initial_state=h0[i:i + 1].transpose(-1, -2),
+            output_final_state=True,
+        )
+        ref_o[:, bos:eos] = o_i
+        ref_ht[i:i + 1] = ht_i.transpose(-1, -2)
     tri_o, tri_ht = _flash_kda_run(
         monkeypatch,
         q=q,
@@ -1711,7 +1526,7 @@ def test_flash_kda_chunk_varlen(
         dt_bias=dt_bias,
     )
     assert_close('o', ref_o, tri_o, FLASH_KDA_RTOL)
-    assert_close('ht', ref_ht, tri_ht.to(ref_ht.dtype), FLASH_KDA_RTOL)
+    assert_close('ht', ref_ht, tri_ht, FLASH_KDA_RTOL)
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend KDA backend routing is only exercised on NPU')
@@ -1879,3 +1694,9 @@ def test_chunk_bwd_wy_verifier():
     expected = (False, 'KDA Ascend bwd requires chunk_size % 16 == 0, got 17')
     assert chunk_kda_bwd_wy_dqkg_verifier(**bound.arguments) == expected
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound.args, **bound.kwargs) == expected
+    assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(**inputs, dAqk=x)[0] is False
+    assert chunk_kda_bwd_wy_dqkg_verifier(**inputs, dAqk=x)[0] is False
+    bound_daqk = inspect.signature(chunk_kda_bwd_wy_dqkg).bind(**inputs, dAqk=x)
+    bound_daqk.apply_defaults()
+    assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
+    assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False

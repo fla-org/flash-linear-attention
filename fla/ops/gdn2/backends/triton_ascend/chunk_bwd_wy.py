@@ -15,7 +15,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import _pad_dense_tail_tokens, need_dma_mask
-from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_wy_dqkg_fused
+from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.kda.backends.triton_ascend.chunk_bwd import chunk_kda_bwd_kernel_wy_k_part_npu
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2
@@ -756,7 +756,7 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
             tl.store(p_dA, b_fin.to(p_dA.dtype.element_ty), mask=m_p_dA_acc)
 
 
-def chunk_gdn2_bwd_wy_dqkg_fused_verifier(
+def chunk_gdn2_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -780,17 +780,17 @@ def chunk_gdn2_bwd_wy_dqkg_fused_verifier(
         return False, f"GDN-2 Ascend backward requires chunk_size=64, got {chunk_size}"
     float_tensors = (q, k, v, v_new, g, b, w_gate, A, h, do, dh, dv)
     tensors = (*float_tensors, *(t for t in (cu_seqlens, chunk_indices) if t is not None))
-    if any(t.device.type != "npu" for t in tensors):
-        return False, "GDN-2 Ascend backward requires NPU tensors"
+    if any(t.device.type != 'npu' for t in tensors):
+        return False, 'GDN-2 Ascend backward requires NPU tensors'
     supported = (torch.float16, torch.bfloat16, torch.float32)
     if any(t.dtype not in supported for t in float_tensors):
-        return False, "GDN-2 Ascend backward received an unsupported dtype"
+        return False, 'GDN-2 Ascend backward received an unsupported dtype'
     return True, None
 
 
-@register(chunk_gdn2_bwd_wy_dqkg_fused, backend=TritonAscendBackend, verifier=chunk_gdn2_bwd_wy_dqkg_fused_verifier)
+@register(chunk_gdn2_bwd_wy_dqkg, backend=TritonAscendBackend, verifier=chunk_gdn2_bwd_wy_dqkg_verifier)
 @input_guard
-def chunk_gdn2_bwd_wy_dqkg_fused_npu(
+def chunk_gdn2_bwd_wy_dqkg_npu(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -824,7 +824,7 @@ def chunk_gdn2_bwd_wy_dqkg_fused_npu(
         and triton.next_power_of_2(V) == V
     ):
         T_pad = triton.cdiv(T, BT) * BT
-        dq, dk, dv2, db, dw, dg, dA = chunk_gdn2_bwd_wy_dqkg_fused_npu(
+        dq, dk, dv2, db, dw, dg, dA = chunk_gdn2_bwd_wy_dqkg_npu(
             q=_pad_dense_tail_tokens(q, T_pad),
             k=_pad_dense_tail_tokens(k, T_pad),
             v=_pad_dense_tail_tokens(v, T_pad),
@@ -838,8 +838,8 @@ def chunk_gdn2_bwd_wy_dqkg_fused_npu(
             dh=dh,
             dv=_pad_dense_tail_tokens(dv, T_pad),
             scale=scale,
-            state_v_first=state_v_first,
             chunk_size=BT,
+            state_v_first=state_v_first,
         )
         dq, dk, dv2, db, dw, dA = (
             x[:, :T].contiguous() for x in (dq, dk, dv2, db, dw, dA)
