@@ -456,6 +456,28 @@ def test_swila_model_generation_cache_cuda(family, hybrid):
 
 
 @requires_cuda
+@torch.no_grad()
+def test_swila_hybrid_mask_precedence_cuda():
+    torch.manual_seed(109)
+    config = model_config("temporal_gated", num_hidden_layers=2, attn={"layers": [1], "num_heads": 2})
+    model = SwiLAForCausalLM(config).to(device=device, dtype=torch.bfloat16).eval()
+    tokens = torch.tensor([[0, 7, 11, 19, 3]], device=device)
+    mask = tokens.ne(0)
+    boundaries = torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
+
+    def logits(**kwargs):
+        return model(tokens, use_cache=False, **kwargs).logits
+
+    masked = logits(attention_mask=mask)
+    packed = logits(cu_seqlens=boundaries)
+    assert not torch.equal(masked[:, 2:], packed[:, 2:])
+    torch.testing.assert_close(logits(attention_mask=mask, cu_seqlens=boundaries), masked, rtol=0, atol=0)
+    torch.testing.assert_close(logits(attention_mask=mask, cu_seqlens=boundaries, ignore_attention_mask=True),
+                               packed, rtol=0, atol=0)
+    torch.testing.assert_close(logits(attention_mask=mask, ignore_attention_mask=True), logits(), rtol=0, atol=0)
+
+
+@requires_cuda
 def test_swila_model_left_padding_cuda():
     torch.manual_seed(42)
     model = SwiLAForCausalLM(model_config("temporal_gated", mi_loss_weight=0.)).to(

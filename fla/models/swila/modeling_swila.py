@@ -394,6 +394,14 @@ class SwiLAModel(SwiLAPreTrainedModel):
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You have to specify either input_ids or inputs_embeds")
 
+        # Resolve the sequence layout once because standard attention gives packed boundaries precedence.
+        if kwargs.pop("ignore_attention_mask", False):
+            attention_mask = None
+        elif attention_mask is not None:
+            cu_seqlens = kwargs.pop("cu_seqlens", None)
+            if cu_seqlens is not None and not isinstance(cu_seqlens, torch.Tensor):
+                raise TypeError("cu_seqlens must be a torch.Tensor")
+
         if inputs_embeds is None:
             inputs_embeds = self.embeddings(input_ids)
         hidden_states = inputs_embeds
