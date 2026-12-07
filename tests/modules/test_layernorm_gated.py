@@ -374,19 +374,18 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
 
 @pytest.mark.skipif(not IS_NPU, reason='requires Ascend NPU')
 @pytest.mark.parametrize(
-    ('arch', 'BD', 'fwd', 'bwd', 'recompute'),
+    ('is_950', 'BD', 'fwd', 'bwd', 'recompute'),
     [
-        pytest.param("Ascend950DT_9582", 128, 6.0, 8.0, 11.0, id="950-small"),
-        pytest.param("Ascend950PR_9582", 2048, 6.0, 24.0, 16.5, id="950-large"),
-        pytest.param("Ascend910B", 128, 3.0, 8.0, 11.0, id="910-small"),
-        pytest.param("Ascend910_9391", 2048, 4.0, 12.0, 16.5, id="910-large"),
-        pytest.param("", 2048, 4.0, 12.0, 16.5, id="unknown"),
+        pytest.param(True, 128, 6.0, 8.0, 11.0, id="950-small"),
+        pytest.param(True, 2048, 6.0, 24.0, 16.5, id="950-large"),
+        pytest.param(False, 128, 3.0, 8.0, 11.0, id="non950-small"),
+        pytest.param(False, 2048, 4.0, 12.0, 16.5, id="non950-large"),
     ],
 )
-def test_ascend_norm_gated_tile_budget(monkeypatch, arch, BD, fwd, bwd, recompute):
+def test_ascend_norm_gated_tile_budget(monkeypatch, is_950, BD, fwd, bwd, recompute):
     from fla.modules.norm.triton_ascend import fused_norm_gate
 
-    monkeypatch.setattr(fused_norm_gate, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(fused_norm_gate, 'is_ascend_950', is_950)
     assert fused_norm_gate._fwd_memory_multiplier(BD=BD) == fwd
     for is_rms_norm in (False, True):
         assert fused_norm_gate._bwd_memory_multiplier(is_rms_norm=is_rms_norm, BD=BD) == bwd
@@ -397,19 +396,19 @@ def test_ascend_norm_gated_tile_budget(monkeypatch, arch, BD, fwd, bwd, recomput
 
 @pytest.mark.skipif(not IS_NPU, reason='requires Ascend NPU')
 @pytest.mark.parametrize(
-    ('arch', 'BD', 'recompute_output', 'ub_single_buffer'),
+    ('is_950', 'BD', 'recompute_output', 'ub_single_buffer'),
     [
-        pytest.param('ASCEND910_9599', 4096, False, True, id='950-alias'),
-        pytest.param('Ascend950PR_9582', 4096, False, True, id='950-pr'),
-        pytest.param('Ascend950DT_9582', 8192, False, False, id='950-bd8192-default'),
-        pytest.param('Ascend950DT_9582', 4096, True, False, id='950-recompute-default'),
-        pytest.param('Ascend910_9382', 4096, False, False, id='910-original'),
+        pytest.param(True, 4096, False, True, id='950-bd4096-ub1'),
+        pytest.param(True, 2048, False, False, id='950-bd2048-default'),
+        pytest.param(True, 8192, False, False, id='950-bd8192-default'),
+        pytest.param(True, 4096, True, False, id='950-recompute-default'),
+        pytest.param(False, 4096, False, False, id='non950-original'),
     ],
 )
-def test_ascend_norm_gated_wide_backward_compile_kwargs(monkeypatch, arch, BD, recompute_output, ub_single_buffer):
+def test_ascend_norm_gated_wide_backward_compile_kwargs(monkeypatch, is_950, BD, recompute_output, ub_single_buffer):
     from fla.modules.norm.triton_ascend import fused_norm_gate
 
-    monkeypatch.setattr(fused_norm_gate, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(fused_norm_gate, 'is_ascend_950', is_950)
     kwargs = fused_norm_gate._wide_bwd_compile_kwargs(BD=BD, recompute_output=recompute_output)
     if ub_single_buffer:
         assert kwargs == {'multibuffer_mode': (('gm', 2), ('l0c', 2), ('l1', 2), ('ub', 1))}

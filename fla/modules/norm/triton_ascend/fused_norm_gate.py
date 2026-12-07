@@ -17,7 +17,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.norm.fused_norm_gate import layer_norm_gated_bwd, layer_norm_gated_fwd
-from fla.utils import get_device_arch, get_multiprocessor_count
+from fla.utils import get_multiprocessor_count, is_ascend_950
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_row_tile_block_size, compute_ub_block_size
 
 # peak live fp32 tiles relative to [BT, BD].
@@ -65,14 +65,10 @@ def _tile_memory_multiplier(base: float, large_bd_mult: float, BD: int) -> float
     return base
 
 
-def _is_ascend_950() -> bool:
-    return get_device_arch().lower().startswith(('ascend950', 'ascend910_95'))
-
-
 def _fwd_memory_multiplier(BD: int) -> float:
     """Return fwd tile multiplier; grid-stride + large BD needs more headroom."""
     memory_multiplier = _tile_memory_multiplier(base=_FWD_MEM_MULT, large_bd_mult=_LARGE_BD_FWD_MEM_MULT, BD=BD)
-    if _is_ascend_950():
+    if is_ascend_950:
         return max(memory_multiplier, _ASCEND_950_FWD_MEM_MULT)
     return memory_multiplier
 
@@ -87,7 +83,7 @@ def _bwd_memory_multiplier(is_rms_norm: bool, BD: int, *, recompute_output: bool
     if recompute_output:
         return _tile_memory_multiplier(base=_BWD_RECOMPUTE_MEM_MULT, large_bd_mult=_LARGE_BD_BWD_RECOMPUTE_MEM_MULT, BD=BD)
     memory_multiplier = _tile_memory_multiplier(base=_BWD_MEM_MULT, large_bd_mult=_LARGE_BD_BWD_MEM_MULT, BD=BD)
-    if BD >= _LARGE_BD and _is_ascend_950():
+    if BD >= _LARGE_BD and is_ascend_950:
         return max(memory_multiplier, _ASCEND_950_LARGE_BD_BWD_MEM_MULT)
     return memory_multiplier
 
@@ -133,7 +129,7 @@ def _get_layer_norm_gated_tiles(
 
 def _wide_bwd_compile_kwargs(BD: int, *, recompute_output: bool = False) -> dict:
     # use UB single-buffering to compile wide ordinary backward at BT=1 on Ascend 950
-    if not recompute_output and BD == 4096 and _is_ascend_950():
+    if not recompute_output and BD == 4096 and is_ascend_950:
         return {'multibuffer_mode': (('gm', 2), ('l0c', 2), ('l1', 2), ('ub', 1))}
     return {}
 
