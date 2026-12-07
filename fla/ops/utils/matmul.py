@@ -26,6 +26,7 @@ from fla.utils import autotune_cache_kwargs, input_guard
 @triton.heuristics({
     'HAS_ALPHA': lambda args: args['alpha'] is not None,
     'HAS_BETA': lambda args: args['beta'] is not None,
+    'BROADCAST_X_M': lambda args: args['stride_xm'] == 0,
 })
 @triton.autotune(
     configs=[
@@ -79,6 +80,7 @@ def matmul_kernel(
     HAS_INPUT: tl.constexpr,
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
+    BROADCAST_X_M: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
@@ -140,8 +142,12 @@ def matmul_kernel(
         b_c *= tl.load(alpha)
 
     if HAS_INPUT:
-        p_i = input + i_b * stride_xb + stride_xm * o_cm[:, None] + stride_xn * o_cn[None, :]
-        b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
+        if BROADCAST_X_M:
+            p_i = input + i_b * stride_xb + stride_xn * o_cn[None, :]
+            b_i = tl.load(p_i, mask=o_cn[None, :] < N, other=0.0).to(tl.float32)
+        else:
+            p_i = input + i_b * stride_xb + stride_xm * o_cm[:, None] + stride_xn * o_cn[None, :]
+            b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
         if HAS_BETA:
             b_i *= tl.load(beta)
         b_c += b_i
