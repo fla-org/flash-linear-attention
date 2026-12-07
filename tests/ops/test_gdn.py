@@ -1218,7 +1218,23 @@ def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_in
 
 
 @pytest.mark.skipif(not IS_NPU, reason="Ascend WY backward regression")
-def test_chunk_varlen_wy_gate_gradient():
+@pytest.mark.parametrize('replay_wy', [False, True], ids=['normal', 'replayed-wy'])
+def test_chunk_varlen_wy_gate_gradient(replay_wy, monkeypatch):
+    replayed = False
+    if replay_wy:
+        from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_bwd_wy as wy
+
+        launch = wy.launch_wy_kernel_full_tail
+
+        def replay_finalize(kernel, **kwargs):
+            nonlocal replayed
+            launch(kernel, **kwargs)
+            if kernel is wy.chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu:
+                launch(kernel, **kwargs)
+                replayed = True
+
+        monkeypatch.setattr(wy, 'launch_wy_kernel_full_tail', replay_finalize)
+
     torch.manual_seed(42)
     offsets = [0, 256, 500, 1000]
     shape = (1, offsets[-1], 4, 64)
@@ -1238,6 +1254,8 @@ def test_chunk_varlen_wy_gate_gradient():
         use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
     )
     actual_grads = torch.autograd.grad((actual, actual_ht), inputs, (do, dht))
+    if replay_wy:
+        assert replayed, "the Ascend WY finalizer did not run"
 
     q_ref, k_ref = (F.normalize(x.float(), dim=-1).to(x.dtype) for x in (q, k))
     g_ref = naive_gdn_gate(g, A_log)
