@@ -1,0 +1,32 @@
+{
+  "revision": "c8a64340124830fe67f0ca7c4e9371a23cabcbe9",
+  "fla_file": "/home/rhli15/dev/fla-worktree/gdn2-wy-dv2-dwgate/fla/__init__.py",
+  "torch": "2.10.0+cu130",
+  "cuda": "13.0",
+  "triton": "3.6.0",
+  "device": "NVIDIA A800-SXM4-80GB",
+  "flags": "CUDA_VISIBLE_DEVICES=2 FLA_CI_ENV=0 FLA_DISABLE_BACKEND_DISPATCH=1",
+  "gate": "python -m pytest -q tests/ops/test_gdn2.py -k 'test_chunk or test_chunk_state_v_first'",
+  "result": {
+    "passed": 35,
+    "skipped": 0,
+    "failed": 0,
+    "deselected": 23,
+    "warnings": 14,
+    "elapsed_s": 3565.1
+  },
+  "fixed_configs": [
+    [
+      32,
+      32,
+      2,
+      2
+    ],
+    [
+      32,
+      64,
+      4,
+      3
+    ]
+  ]
+}

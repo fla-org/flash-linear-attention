@@ -1,0 +1,38 @@
+{
+  "baseline_revision": "c8a64340124830fe67f0ca7c4e9371a23cabcbe9",
+  "candidate_worktree": "/home/rhli15/dev/fla-worktree/gdn2-wy-dv2-dwgate",
+  "baseline_worktree": "/home/rhli15/dev/fla-worktree/gdn2-wy-dv2-dwgate-baseline",
+  "command": "PYTHONPATH=$CANDIDATE CUDA_VISIBLE_DEVICES=2 FLA_CI_ENV=0 FLA_DISABLE_BACKEND_DISPATCH=1 python evidence/preflight.py",
+  "cases": [
+    "aligned-bf16",
+    "tail-fp16",
+    "state-v-first-bf16",
+    "varlen-fp16"
+  ],
+  "configs": [
+    [
+      32,
+      32,
+      2,
+      2
+    ],
+    [
+      32,
+      64,
+      4,
+      3
+    ]
+  ],
+  "comparisons": [
+    "output",
+    "final_state",
+    "dq",
+    "dk",
+    "dv",
+    "db",
+    "dw",
+    "dg",
+    "dh0"
+  ],
+  "result": "8/8 cases passed, all compared max_abs values were 0.0, all values finite"
+}

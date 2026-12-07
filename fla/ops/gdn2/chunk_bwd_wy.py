@@ -115,6 +115,25 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
 
     b_dA = tl.zeros([BT, BT], dtype=tl.float32)
 
+    for i_v in range(tl.cdiv(V, BV)):
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_vv = m_t[:, None] & (o_v[None, :] < V)
+        p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
+        p_dv = dv + o_t[:, None] * (H * V) + o_v[None, :]
+        p_dv2 = dv2 + o_t[:, None] * (H * V) + o_v[None, :]
+        p_wg = w_gate + o_t[:, None] * (H * V) + o_v[None, :]
+        p_dw_gate = dw + o_t[:, None] * (H * V) + o_v[None, :]
+
+        b_v = tl.load(p_v, mask=m_vv, other=0.0)
+        b_dv = tl.load(p_dv, mask=m_vv, other=0.0)
+        b_wg = tl.load(p_wg, mask=m_vv, other=0.0)
+        b_dvb = tl.dot(b_A, b_dv)
+        b_dv2 = b_dvb * b_wg
+        b_dw_gate = b_dvb * b_v
+
+        tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_vv)
+        tl.store(p_dw_gate, b_dw_gate.to(p_dw_gate.dtype.element_ty), mask=m_vv)
+
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -162,21 +181,12 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
 
             if i_k == 0:
                 p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
-                p_dv2 = dv2 + o_t[:, None] * (H * V) + o_v[None, :]
                 p_wg = w_gate + o_t[:, None] * (H * V) + o_v[None, :]
-                p_dw_gate = dw + o_t[:, None] * (H * V) + o_v[None, :]
 
                 b_v = tl.load(p_v, mask=m_vv, other=0.0)
                 b_wg = tl.load(p_wg, mask=m_vv, other=0.0)
                 # dA gets (w_gate * v) on the value side - the GDN-2 channel-wise twist.
                 b_dA = tl.dot(b_dv, tl.trans(b_v * b_wg), b_dA)
-
-                b_dvb = tl.dot(b_A, b_dv)
-                b_dv2 = b_dvb * b_wg
-                b_dw_gate = b_dvb * b_v
-
-                tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_vv)
-                tl.store(p_dw_gate, b_dw_gate.to(p_dw_gate.dtype.element_ty), mask=m_vv)
 
         b_gk_exp = exp2(b_g)
         b_gb = b_gk_exp * b_b
