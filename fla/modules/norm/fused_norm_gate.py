@@ -717,6 +717,22 @@ class LayerNormGatedFunction(torch.autograd.Function):
         )
 
 
+def _resolve_gated_norm_linear_out_shape(
+    x_shape: torch.Size,
+    in_features: int,
+    out_features: int,
+) -> tuple[int, ...]:
+    norm_dim = x_shape[-1]
+    if norm_dim == in_features:
+        return (*x_shape[:-1], out_features)
+    if len(x_shape) >= 2 and x_shape[-2] * norm_dim == in_features:
+        return (*x_shape[:-2], out_features)
+    raise ValueError(
+        f"Incompatible shapes for gated norm + linear: x.shape={tuple(x_shape)} with norm dim {norm_dim} "
+        f"cannot be flattened to linear in_features={in_features}."
+    )
+
+
 class LayerNormGatedLinearFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
@@ -724,21 +740,26 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
         ctx,
         x: torch.Tensor,
         g: torch.Tensor,
-        norm_weight: torch.Tensor,
-        norm_bias: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        norm_bias: torch.Tensor | None,
         linear_weight: torch.Tensor,
-        linear_bias: torch.Tensor,
+        linear_bias: torch.Tensor | None,
         residual: torch.Tensor | None = None,
         eps: float = 1e-6,
         prenorm: bool = False,
         residual_in_fp32: bool = False,
         is_rms_norm: bool = False,
+        activation: str = "swish",
     ):
         x_shape_og = x.shape
         g_shape_og = g.shape
+        if g_shape_og != x_shape_og:
+            raise ValueError(f"Expected g.shape to match x.shape={tuple(x_shape_og)}, got {tuple(g_shape_og)}.")
+        out_features, in_features = linear_weight.shape
+        out_shape = _resolve_gated_norm_linear_out_shape(x_shape_og, in_features=in_features, out_features=out_features)
 
-        x = x.reshape(-1, x.shape[-1])
-        g = g.reshape(-1, g.shape[-1])
+        x = x.reshape(-1, x_shape_og[-1])
+        g = g.reshape(-1, g_shape_og[-1])
         if residual is not None:
             assert residual.shape == x_shape_og
             residual = residual.reshape(-1, residual.shape[-1])
@@ -748,66 +769,106 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
             g=g,
             weight=norm_weight,
             bias=norm_bias,
+            activation=activation,
             eps=eps,
             residual=residual,
             residual_dtype=residual_dtype,
             is_rms_norm=is_rms_norm,
         )
-        y = y.reshape(x_shape_og)
-        dtype = torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled() else y.dtype
-        linear_weight = linear_weight.to(dtype)
-        linear_bias = linear_bias.to(dtype) if linear_bias is not None else None
-        out = F.linear(y.to(linear_weight.dtype), linear_weight, linear_bias)
-        # recompute y in backward to save memory.
-        ctx.save_for_backward(residual_out, g, norm_weight, norm_bias, linear_weight, mean, rstd)
+        y_linear = y.reshape(-1, in_features)
+        device_type = y.device.type
+        compute_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else y.dtype
+        w_cast = linear_weight.to(compute_dtype) if linear_weight.dtype != compute_dtype else linear_weight
+        b_cast = (
+            linear_bias.to(compute_dtype)
+            if (linear_bias is not None and linear_bias.dtype != compute_dtype)
+            else linear_bias
+        )
+        y_cast = y_linear.to(compute_dtype) if y_linear.dtype != compute_dtype else y_linear
+        out = F.linear(y_cast, w_cast, b_cast).reshape(out_shape)
+        # save raw parameter references so FSDP2 does not pin cast copies across forward/backward
+        ctx.save_for_backward(residual_out, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.g_shape_og = g_shape_og
+        ctx.activation = activation
         ctx.eps = eps
         ctx.is_rms_norm = is_rms_norm
         ctx.has_residual = residual is not None
         ctx.prenorm = prenorm
         ctx.x_dtype = x.dtype
-        ctx.linear_bias_is_none = linear_bias is None
         return out if not prenorm else (out, residual_out.reshape(x_shape_og))
 
     @staticmethod
     @input_guard
     def backward(ctx, dout, *args):
-        x, g, norm_weight, norm_bias, linear_weight, mean, rstd = ctx.saved_tensors
+        x, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd = ctx.saved_tensors
         dout = dout.reshape(-1, dout.shape[-1])
-        dy = F.linear(dout, linear_weight.t())
-        dlinear_bias = None if ctx.linear_bias_is_none else dout.sum(0)
-        assert dy.shape == x.shape
-        if ctx.prenorm:
-            dresidual = args[0]
-            dresidual = dresidual.reshape(-1, dresidual.shape[-1])
-            assert dresidual.shape == x.shape
-        else:
-            dresidual = None
-        dx, dg, dnorm_weight, dnorm_bias, dres_in, y = layer_norm_gated_bwd(
-            dy=dy,
-            x=x,
-            g=g,
-            weight=norm_weight,
-            bias=norm_bias,
-            eps=ctx.eps,
-            mean=mean,
-            rstd=rstd,
-            dresidual=dresidual,
-            has_residual=ctx.has_residual,
-            is_rms_norm=ctx.is_rms_norm,
-            x_dtype=ctx.x_dtype,
-            recompute_output=True,
+        in_features = linear_weight.shape[1]
+
+        need_dnorm = any(ctx.needs_input_grad[:4]) or (ctx.has_residual and ctx.needs_input_grad[6])
+        need_dlinear_weight = ctx.needs_input_grad[4]
+        dlinear_bias = (
+            dout.sum(0).to(linear_bias.dtype)
+            if (linear_bias is not None and ctx.needs_input_grad[5])
+            else None
         )
-        dlinear_weight = torch.einsum("bo,bi->oi", dout, y)
+
+        dx = dg = dnorm_weight = dnorm_bias = dres_in = y = dlinear_weight = None
+        if need_dnorm:
+            w_cast = linear_weight.to(dout.dtype) if linear_weight.dtype != dout.dtype else linear_weight
+            dy = F.linear(dout, w_cast.t()).reshape_as(x)
+            if ctx.prenorm:
+                dresidual = args[0].reshape_as(x)
+            else:
+                dresidual = None
+            bwd_out = layer_norm_gated_bwd(
+                dy=dy,
+                x=x,
+                g=g,
+                weight=norm_weight,
+                bias=norm_bias,
+                activation=ctx.activation,
+                eps=ctx.eps,
+                mean=mean,
+                rstd=rstd,
+                dresidual=dresidual,
+                has_residual=ctx.has_residual,
+                is_rms_norm=ctx.is_rms_norm,
+                x_dtype=ctx.x_dtype,
+                recompute_output=need_dlinear_weight,
+            )
+            if need_dlinear_weight:
+                dx, dg, dnorm_weight, dnorm_bias, dres_in, y = bwd_out
+            else:
+                dx, dg, dnorm_weight, dnorm_bias, dres_in = bwd_out
+        elif need_dlinear_weight:
+            y, _, _, _ = layer_norm_gated_fwd(
+                x=x,
+                g=g,
+                weight=norm_weight,
+                bias=norm_bias,
+                activation=ctx.activation,
+                eps=ctx.eps,
+                out_dtype=dout.dtype,
+                is_rms_norm=ctx.is_rms_norm,
+            )
+
+        if need_dlinear_weight:
+            y_2d = y.reshape(-1, in_features)
+            y_cast = y_2d.to(dout.dtype) if y_2d.dtype != dout.dtype else y_2d
+            dlinear_weight = torch.matmul(dout.t(), y_cast).to(linear_weight.dtype)
+
         return (
-            dx.reshape(ctx.x_shape_og),
-            dg.reshape(ctx.g_shape_og),
-            dnorm_weight,
-            dnorm_bias,
+            dx.reshape(ctx.x_shape_og) if (dx is not None and ctx.needs_input_grad[0]) else None,
+            dg.reshape(ctx.g_shape_og) if (dg is not None and ctx.needs_input_grad[1]) else None,
+            dnorm_weight if (dnorm_weight is not None and ctx.needs_input_grad[2]) else None,
+            dnorm_bias if (dnorm_bias is not None and ctx.needs_input_grad[3]) else None,
             dlinear_weight,
             dlinear_bias,
-            dres_in.reshape(ctx.x_shape_og) if ctx.has_residual else None,
+            dres_in.reshape(ctx.x_shape_og)
+            if (ctx.has_residual and dres_in is not None and ctx.needs_input_grad[6])
+            else None,
+            None,
             None,
             None,
             None,
@@ -843,13 +904,14 @@ def rms_norm_gated(
     return LayerNormGatedFunction.apply(x, g, weight, bias, activation, residual, eps, prenorm, residual_in_fp32, True)
 
 
-def layer_norm_swish_gate_linear(
+def layer_norm_gated_linear(
     x: torch.Tensor,
     g: torch.Tensor,
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
     linear_weight: torch.Tensor,
-    linear_bias: torch.Tensor,
+    linear_bias: torch.Tensor | None = None,
+    activation: str = "swish",
     residual: torch.Tensor | None = None,
     prenorm: bool = False,
     residual_in_fp32: bool = False,
@@ -867,16 +929,18 @@ def layer_norm_swish_gate_linear(
         prenorm,
         residual_in_fp32,
         False,
+        activation,
     )
 
 
-def rms_norm_swish_gate_linear(
-    x,
+def rms_norm_gated_linear(
+    x: torch.Tensor,
     g: torch.Tensor,
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
     linear_weight: torch.Tensor,
-    linear_bias: torch.Tensor,
+    linear_bias: torch.Tensor | None = None,
+    activation: str = "swish",
     residual: torch.Tensor | None = None,
     prenorm: bool = False,
     residual_in_fp32: bool = False,
@@ -894,6 +958,61 @@ def rms_norm_swish_gate_linear(
         prenorm,
         residual_in_fp32,
         True,
+        activation,
+    )
+
+
+def layer_norm_swish_gate_linear(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    linear_weight: torch.Tensor,
+    linear_bias: torch.Tensor,
+    residual: torch.Tensor | None = None,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+    eps: float = 1e-6,
+):
+    return layer_norm_gated_linear(
+        x=x,
+        g=g,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        linear_weight=linear_weight,
+        linear_bias=linear_bias,
+        activation="swish",
+        residual=residual,
+        prenorm=prenorm,
+        residual_in_fp32=residual_in_fp32,
+        eps=eps,
+    )
+
+
+def rms_norm_swish_gate_linear(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    linear_weight: torch.Tensor,
+    linear_bias: torch.Tensor,
+    residual: torch.Tensor | None = None,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+    eps: float = 1e-6,
+):
+    return rms_norm_gated_linear(
+        x=x,
+        g=g,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        linear_weight=linear_weight,
+        linear_bias=linear_bias,
+        activation="swish",
+        residual=residual,
+        prenorm=prenorm,
+        residual_in_fp32=residual_in_fp32,
+        eps=eps,
     )
 
 
@@ -1064,6 +1183,8 @@ class FusedLayerNormGatedLinear(nn.Module):
         self,
         hidden_size: int,
         elementwise_affine: bool = True,
+        bias: bool = False,
+        activation: str = "swish",
         eps: float = 1e-5,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
@@ -1074,24 +1195,32 @@ class FusedLayerNormGatedLinear(nn.Module):
         self.hidden_size = hidden_size
         self.elementwise_affine = elementwise_affine
         self.eps = eps
+        self.activation = activation
 
+        if self.activation not in ["swish", "silu", "sigmoid"]:
+            raise ValueError(f"Unsupported activation: {self.activation}")
+
+        self.register_parameter("weight", None)
+        self.register_parameter("bias", None)
         if elementwise_affine:
             self.weight = nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
-        else:
-            self.register_parameter("weight", None)
-        self.register_parameter("bias", None)
+            if bias:
+                self.bias = nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
 
         self.reset_parameters()
 
     def reset_parameters(self):
         if self.elementwise_affine:
             nn.init.ones_(self.weight)
+            if self.bias is not None:
+                nn.init.zeros_(self.bias)
 
     def __repr__(self) -> str:
         s = f"{self.__class__.__name__}({self.hidden_size}"
         if not self.elementwise_affine:
             s += f", elementwise_affine={self.elementwise_affine}"
         s += f", eps={self.eps}"
+        s += f", activation={self.activation}"
         s += ")"
         return s
 
@@ -1105,13 +1234,14 @@ class FusedLayerNormGatedLinear(nn.Module):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return layer_norm_swish_gate_linear(
+        return layer_norm_gated_linear(
             x=x,
             g=g,
             norm_weight=self.weight,
             norm_bias=self.bias,
             linear_weight=weight,
             linear_bias=bias,
+            activation=self.activation,
             residual=residual,
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
@@ -1124,11 +1254,19 @@ class FusedLayerNormSwishGateLinear(FusedLayerNormGatedLinear):
         self,
         hidden_size: int,
         elementwise_affine: bool = True,
+        bias: bool = False,
         eps: float = 1e-5,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
-        super().__init__(hidden_size=hidden_size, elementwise_affine=elementwise_affine, eps=eps, device=device, dtype=dtype)
+        super().__init__(
+            hidden_size=hidden_size,
+            elementwise_affine=elementwise_affine,
+            bias=bias,
+            eps=eps,
+            device=device,
+            dtype=dtype,
+        )
 
 
 class FusedRMSNormGatedLinear(nn.Module):
@@ -1137,6 +1275,7 @@ class FusedRMSNormGatedLinear(nn.Module):
         hidden_size: int,
         elementwise_affine: bool = True,
         eps: float = 1e-5,
+        activation: str = "swish",
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
@@ -1146,6 +1285,10 @@ class FusedRMSNormGatedLinear(nn.Module):
         self.hidden_size = hidden_size
         self.elementwise_affine = elementwise_affine
         self.eps = eps
+        self.activation = activation
+
+        if self.activation not in ["swish", "silu", "sigmoid"]:
+            raise ValueError(f"Unsupported activation: {self.activation}")
 
         self.register_parameter("weight", None)
         self.register_parameter("bias", None)
@@ -1163,6 +1306,7 @@ class FusedRMSNormGatedLinear(nn.Module):
         if not self.elementwise_affine:
             s += f", elementwise_affine={self.elementwise_affine}"
         s += f", eps={self.eps}"
+        s += f", activation={self.activation}"
         s += ")"
         return s
 
@@ -1176,13 +1320,14 @@ class FusedRMSNormGatedLinear(nn.Module):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return rms_norm_swish_gate_linear(
+        return rms_norm_gated_linear(
             x=x,
             g=g,
             norm_weight=self.weight,
             norm_bias=self.bias,
             linear_weight=weight,
             linear_bias=bias,
+            activation=self.activation,
             residual=residual,
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
@@ -1214,7 +1359,9 @@ __all__ = [
     'layer_norm_gated',
     'layer_norm_gated_bwd',
     'layer_norm_gated_fwd',
+    'layer_norm_gated_linear',
     'layer_norm_swish_gate_linear',
     'rms_norm_gated',
+    'rms_norm_gated_linear',
     'rms_norm_swish_gate_linear',
 ]

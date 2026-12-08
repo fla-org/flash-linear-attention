@@ -179,8 +179,9 @@ def test_normalization_imports_preserve_public_exports(run_python, disabled):
                 'FusedLayerNormGated', 'FusedLayerNormGatedLinear', 'FusedLayerNormSwishGate',
                 'FusedLayerNormSwishGateLinear', 'FusedRMSNormGated', 'FusedRMSNormGatedLinear',
                 'FusedRMSNormSwishGate', 'FusedRMSNormSwishGateLinear', 'layer_norm_gated',
-                'layer_norm_gated_bwd', 'layer_norm_gated_fwd', 'layer_norm_swish_gate_linear',
-                'rms_norm_gated', 'rms_norm_swish_gate_linear',
+                'layer_norm_gated_bwd', 'layer_norm_gated_fwd', 'layer_norm_gated_linear',
+                'layer_norm_swish_gate_linear', 'rms_norm_gated', 'rms_norm_gated_linear',
+                'rms_norm_swish_gate_linear',
             ),
             'layernorm_gated': (
                 'LayerNormGated', 'RMSNormGated', 'layernorm_fn', 'rmsnorm_fn', 'rms_norm_ref',
