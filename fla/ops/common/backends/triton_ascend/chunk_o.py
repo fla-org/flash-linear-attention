@@ -26,7 +26,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
@@ -471,6 +471,7 @@ def chunk_fwd_o_npu(
 
 
 def _launch_bwd_3d_kernel(kernel, *, nk: int, nt: int, bh_total: int, kernel_kwargs: dict) -> None:
+    kernel_kwargs.update(ascend_disable_dynamiccv())
     # keep chunk_indices unsliced so NT_OFFSET addresses both chunk_indices and packed h/dh rows
     for k_idx in range(nk):
         kernel_kwargs['K_OFFSET'] = k_idx

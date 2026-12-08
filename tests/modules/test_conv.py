@@ -16,7 +16,7 @@ from einops import rearrange
 
 from fla import backends
 from fla.modules.causal_conv1d import ShortConvolution, causal_conv1d, causal_conv1d_update
-from fla.utils import IS_NPU, IS_NVIDIA, IS_NVIDIA_BLACKWELL, assert_close, device
+from fla.utils import IS_NPU, IS_NVIDIA, IS_NVIDIA_BLACKWELL, assert_close, device, get_device_arch
 
 try:
     from causal_conv1d import causal_conv1d_fn
@@ -44,7 +44,7 @@ _CONV_REF_FP32_DTYPES = (torch.float16, torch.bfloat16)
 def test_conv_ascend_tile_policy(monkeypatch, arch, has_residual, dtype, fwd_bd, bwd_bt, bwd_bd):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    monkeypatch.setattr(triton_ascend, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(triton_ascend, 'is_ascend_950', arch in ('Ascend950DT', 'Ascend910_9599'))
     monkeypatch.setattr(triton_ascend, 'get_multiprocessor_count', lambda index: 64)
     fwd_kernel, bwd_kernel = MagicMock(), MagicMock()
     monkeypatch.setattr(triton_ascend, 'causal_conv1d_fwd_coregrid_kernel', fwd_kernel)
@@ -99,7 +99,7 @@ def test_conv_ascend_tile_policy(monkeypatch, arch, has_residual, dtype, fwd_bd,
 def test_conv_ascend_dx_tile_budget(monkeypatch, arch, dtype, T, grid_limit, bt, bd, launches):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    monkeypatch.setattr(triton_ascend, 'get_device_arch', lambda: arch)
+    monkeypatch.setattr(triton_ascend, 'is_ascend_950', arch in ('Ascend950DT', 'Ascend910_9599'))
     monkeypatch.setattr(triton_ascend, '_NPU_MAX_TRITON_GRID', grid_limit)
     kernel = MagicMock()
     monkeypatch.setattr(triton_ascend, 'causal_conv1d_bwd_dx_kernel', kernel)
@@ -160,11 +160,11 @@ def causal_conv1d_ref(
 def test_conv_ascend_dx_grid_split(monkeypatch):
     from fla.modules.causal_conv1d.backends import triton_ascend
 
-    if triton_ascend._is_ascend_950():
+    if triton_ascend.is_ascend_950:
         seq_bounds = (0, 1, 512, 1024)
         expected_tile = (256, 32)
         expected_chunks_by_launch = [[[0, 0]], [[1, 0]], [[1, 1]], [[2, 0]], [[2, 1]]]
-    elif triton_ascend.get_device_arch().lower().startswith('ascend910b'):
+    elif get_device_arch().lower().startswith('ascend910b'):
         seq_bounds = (0, 1, 32, 64)
         expected_tile = (64, 64)
         expected_chunks_by_launch = [[[0, 0], [1, 0]], [[2, 0]]]
@@ -637,6 +637,40 @@ def test_conv_initial_state(
         assert_close('dr', ref_dr, tri_dr, 1e-3)
     if output_final_state:
         assert_close('ht', ref_ht, tri_ht[..., 1:], 1e-3)
+
+
+@pytest.mark.parametrize(
+    ('W', 'lengths'),
+    [
+        pytest.param(1, None, id='dense-width-one'),
+        pytest.param(3, [5, 66], id='packed-width-three'),
+    ],
+)
+def test_conv_final_state_gradients(W: int, lengths: list[int] | None):
+    torch.manual_seed(42)
+    T = 5 if lengths is None else sum(lengths)
+    x = torch.randn(1, T, 2, device=device, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(2, W, device=device, dtype=torch.float32)
+    cu_seqlens = None
+    if lengths is not None:
+        cu_seqlens = torch.tensor([0, *torch.cumsum(torch.tensor(lengths), 0).tolist()], device=device, dtype=torch.int64)
+
+    segments = x.split([T] if lengths is None else lengths, dim=1)
+    ref_ht = torch.cat([segment.transpose(1, 2)[..., -W:] for segment in segments])
+    _, tri_ht = causal_conv1d(
+        x=x,
+        weight=weight,
+        output_final_state=True,
+        backend='triton',
+        cu_seqlens=cu_seqlens,
+    )
+    dht = torch.randn_like(ref_ht)
+    dht[..., 0] = 1
+    ref_dx, = torch.autograd.grad(ref_ht, x, dht)
+    tri_dx, = torch.autograd.grad(tri_ht, x, dht)
+
+    assert_close('ht', ref_ht, tri_ht, 1e-3)
+    assert_close('dx', ref_dx, tri_dx, 1e-3)
 
 
 @pytest.mark.parametrize(

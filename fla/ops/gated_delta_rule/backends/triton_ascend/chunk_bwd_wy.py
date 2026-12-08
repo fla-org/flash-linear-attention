@@ -43,7 +43,7 @@ from fla.ops.gated_delta_rule.chunk_bwd_wy import (
 )
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv
 
 # finalize_k / a2 keep a conservative 4.5x slab (BK=256 overflows 192KB UB);
 # kv reuses K/V slabs in-place so 2.25x allows BK=BV=256 to compile.
@@ -678,6 +678,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         chunk_gated_delta_rule_bwd_kernel_wy_kv_npu,
         task_num=task_num,
         kernel_kwargs=dict(
+            **ascend_disable_dynamiccv(),
             k=k,
             v=v,
             beta=beta_arg,
@@ -750,6 +751,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu,
         task_num=task_num,
         kernel_kwargs=dict(
+            **ascend_disable_dynamiccv(),
             k=k,
             beta=beta_arg,
             dA_out=dA_out,
