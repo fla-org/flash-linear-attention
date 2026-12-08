@@ -610,7 +610,8 @@ def chunk_gla_bwd_dqkg_intra_safe(
     chunk_indices: torch.LongTensor | None = None,
     output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    B, T, H, K, V = *k.shape, v.shape[-1]
+    B, T, H, K = k.shape
+    V = v.shape[-1]
     BT = chunk_size
     assert BT == 64, f"chunk_gla_bwd_dqkg_intra_safe requires chunk_size == 64, got {BT}"
     assert K <= 64 and V <= 64, f"chunk_gla_bwd_dqkg_intra_safe requires K <= 64 and V <= 64, got K={K}, V={V}"

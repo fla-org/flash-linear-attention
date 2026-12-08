@@ -16,12 +16,12 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.gla.chunk import (
     chunk_gla_bwd_dA,
-    chunk_gla_bwd_dqk_intra,
     chunk_gla_bwd_dqkg,
     chunk_gla_bwd_dv,
-    chunk_gla_fwd_intra_gk,
     chunk_gla_fwd_o_gk,
 )
+from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra
+from fla.ops.gla.chunk_fwd_intra import chunk_gla_fwd_intra_gk
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard

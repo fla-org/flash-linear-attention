@@ -12,12 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.gla.chunk_bwd_h import chunk_gla_bwd_dh_dv
-from fla.ops.gla.chunk_bwd_intra import (
-    chunk_gla_bwd_dqk_intra,
-    chunk_gla_bwd_dqkg_intra_safe,
-    chunk_gla_bwd_kernel_intra,
-    chunk_gla_bwd_kernel_intra_safe_gate,
-)
+from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra, chunk_gla_bwd_dqkg_intra_safe
 from fla.ops.gla.chunk_fwd_h import chunk_gla_fwd_h_o
 from fla.ops.gla.chunk_fwd_intra import chunk_gla_fwd_intra_gk
 from fla.ops.utils import prepare_chunk_indices
@@ -42,25 +37,6 @@ BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_sh
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 DV_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
 BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
-
-__all__ = [
-    'ChunkGLAFunction',
-    'chunk_gla',
-    'chunk_gla_bwd',
-    'chunk_gla_bwd_dA',
-    'chunk_gla_bwd_dqk_intra',
-    'chunk_gla_bwd_dqkg',
-    'chunk_gla_bwd_dv',
-    'chunk_gla_bwd_kernel_dA',
-    'chunk_gla_bwd_kernel_dv',
-    'chunk_gla_bwd_kernel_inter',
-    'chunk_gla_bwd_kernel_intra',
-    'chunk_gla_bwd_kernel_intra_safe_gate',
-    'chunk_gla_fwd',
-    'chunk_gla_fwd_intra_gk',
-    'chunk_gla_fwd_kernel_o',
-    'chunk_gla_fwd_o_gk',
-]
 
 
 def _prune_gla_fwd_o_configs(configs, nargs, **kwargs):
