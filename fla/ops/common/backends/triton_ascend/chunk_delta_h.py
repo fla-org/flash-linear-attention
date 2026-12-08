@@ -2064,6 +2064,11 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         masked=masked,
         use_gate=g is not None,
     )
+    mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
+    if is_ascend_950 and BT == _DHU_BT and mask_dma and (gk is not None or k.dtype == torch.float32):
+        # masked DMA can overflow 950 UB at BV=128 or at BV=64 with more than two K slabs.
+        BV = min(BV, 32 if K > 2 * BK else 64)
+        mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
@@ -2107,9 +2112,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "USE_FINAL_STATE_GRADIENT": dht is not None,
             "STATE_V_FIRST": state_v_first,
             "IS_VARLEN": cu_seqlens is not None,
-            "MASK_DMA": need_dma_mask(
-                T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens, cu_seqlens_cpu,
-            ),
+            "MASK_DMA": mask_dma,
         },
     )
     if K_orig != K or V_orig != V:
