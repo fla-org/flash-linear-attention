@@ -262,29 +262,32 @@ def test_fused_recurrent(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'mask_p', 'gate_logit_normalizer', 'safe_gate',
+    ('B', 'T', 'H', 'K', 'V', 'mask_p', 'gate_logit_normalizer', 'safe_gate',
      'lowerbound', 'scale', 'dtype', 'chunk_size', 'disable_recompute',),
     [
         pytest.param(
             *test,
-            id="B{}-T{}-H{}-D{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-lowerbound{}-scale{}-dtype{}-chunk_size{}-disable_recompute{}".format(
+            id="B{}-T{}-H{}-K{}-V{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-lowerbound{}-scale{}-dtype{}-chunk_size{}-disable_recompute{}".format(
                 *test
             ),
         )
         for test in (
             [
-                (1, 63, 1, 64, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1000, 3, 60, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 0.5, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 4, 100, 0, 0.1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 0, 1, True, -5, 1, torch.float16, 32, False),
-                (2, 1024, 4, 100, 0, 0.1, True, -0.61, 1, torch.float16, 64, False),
-                (2, 1024, 4, 128, 0.5, 1, False, -5, 0.1, torch.float16, 16, False),
-                (2, 1024, 4, 128, 0, 10, False, -5, 0.1, torch.float16, 16, False),
-                (2, 100, 3, 60, 0, 1, False, -5, 1, torch.float16, 32, False),
-                (2, 200, 3, 64, 0, 1, False, -5, 1, torch.float16, 64, False),
-                (1, 63, 1, 64, 0, 1, True, -5, 1, torch.float16, 16, True),
-                (2, 1024, 3, 64, 0.5, 1, True, -5, 1, torch.float16, 16, True),
+                (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.float16, 16, False),
+                (2, 1000, 3, 60, 60, 0, 1, True, -5, 1, torch.float16, 16, False),
+                (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.float16, 16, False),
+                (2, 1024, 4, 100, 100, 0, 0.1, True, -5, 1, torch.float16, 16, False),
+                (2, 1024, 3, 64, 64, 0, 1, True, -5, 1, torch.float16, 32, False),
+                (2, 1024, 4, 100, 100, 0, 0.1, True, -0.61, 1, torch.float16, 64, False),
+                (2, 1024, 4, 128, 128, 0.5, 1, False, -5, 0.1, torch.float16, 16, False),
+                (2, 1024, 4, 128, 128, 0, 10, False, -5, 0.1, torch.float16, 16, False),
+                (2, 100, 3, 60, 60, 0, 1, False, -5, 1, torch.float16, 32, False),
+                (2, 200, 3, 64, 64, 0, 1, False, -5, 1, torch.float16, 64, False),
+                (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.float16, 16, True),
+                (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.float16, 16, True),
+                (2, 63, 3, 7, 7, 0, 1, False, -5, 1, torch.float16, 16, False),
+                (2, 128, 3, 8, 64, 0, 1, True, -0.61, 1, torch.float16, 64, False),
+                (2, 63, 3, 64, 7, 0, 1, True, -5, 1, torch.float16, 16, False),
             ]
         )
     ],
@@ -297,7 +300,8 @@ def test_chunk(
     B: int,
     T: int,
     H: int,
-    D: int,
+    K: int,
+    V: int,
     mask_p: float,
     gate_logit_normalizer: float,
     safe_gate: bool,
@@ -308,26 +312,26 @@ def test_chunk(
     disable_recompute: bool,
 ):
     torch.manual_seed(42)
-    q = torch.randn(B, T, H, D, dtype=dtype)
-    k = torch.randn(B, T, H, D, dtype=dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype)
+    q = torch.randn(B, T, H, K, dtype=dtype)
+    k = torch.randn(B, T, H, K, dtype=dtype)
+    v = torch.randn(B, T, H, V, dtype=dtype)
     if safe_gate:
-        u = F.normalize(torch.randn(B, T, H, D, dtype=dtype), dim=-1)
+        u = F.normalize(torch.randn(B, T, H, K, dtype=dtype), dim=-1)
         a = -u
-        b = u * torch.sigmoid(0.5 * torch.randn(B, T, H, D, dtype=dtype) - 0.19)
+        b = u * torch.sigmoid(0.5 * torch.randn(B, T, H, K, dtype=dtype) - 0.19)
         gk = (-0.6065306597126334 if chunk_size == 64 else -5.0) \
-            * torch.sigmoid(2 * torch.randn(B, T, H, D, dtype=torch.float) - 1.5)
+            * torch.sigmoid(2 * torch.randn(B, T, H, K, dtype=torch.float) - 1.5)
         gk = gk * (torch.rand_like(gk) > mask_p)
     else:
-        a = torch.rand(B, T, H, D, dtype=dtype)
-        gk = torch.randn(B, T, H, D, dtype=torch.float)
+        a = torch.rand(B, T, H, K, dtype=dtype)
+        gk = torch.randn(B, T, H, K, dtype=torch.float)
         a = F.normalize(a, p=2, dim=-1)
         b = -a
         gk = F.logsigmoid(gk)
         gk = gk / gate_logit_normalizer
         gk = gk * (torch.rand_like(gk) > mask_p)
 
-    h0 = torch.randn(B, H, D, D, dtype=torch.float)
+    h0 = torch.randn(B, H, K, V, dtype=torch.float)
     q, k, v, a, b, gk, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, a, b, gk, h0))
     ref, ref_ht = chunk_dplr_delta_rule_ref(
         q=q.clone(),
@@ -514,6 +518,7 @@ def test_chunk_default_chunk_size(lower_bound, chunk_size):
             (4, 64, 0, 1, False, [0, 64, 128, 192], 64, torch.float16),
             (4, 100, 0, 0.1, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
             (4, 100, 0, 10, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
+            (3, 7, 0, 1, False, [0, 1, 18, 37], 16, torch.float16),
         ]
     ],
 )
