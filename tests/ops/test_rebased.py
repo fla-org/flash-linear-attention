@@ -21,7 +21,7 @@ from fla.utils import assert_close, device
             (1, 65, 2, 64, torch.float16),   # NV == 1
             (1, 65, 2, 256, torch.float16),  # NV > 1
             (1, 65, 2, 257, torch.float16),  # NV > 1, unaligned V
-            (2, 200, 2, 256, torch.float16), # multi-chunk, NV > 1
+            (2, 200, 2, 256, torch.float16),  # multi-chunk, NV > 1
         ]
     ],
 )
