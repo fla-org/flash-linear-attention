@@ -20,12 +20,14 @@ from fla.modules.norm.fused_norm_gate import layer_norm_gated_bwd, layer_norm_ga
 from fla.utils import get_multiprocessor_count, is_ascend_950
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_row_tile_block_size, compute_ub_block_size
 
-# peak live fp32 tiles relative to [BT, BD].
+# empirical fp32 tile budgets relative to [BT, BD], not exact UB allocations.
 # BD uses a single-row budget so large D is not rejected when BT can still be 1.
 # fwd grid-stride keeps w/b resident (needs higher mult than one-tile launch).
-# bwd stores dg before the dx path. Calibration uses Ascend910 with 192 KiB UB and a 0.85 margin:
+# bwd stores dg before the dx path.
+# The original Ascend910 budgets were calibrated with 192 KiB UB and a 0.85 margin:
 # fwd BT=8 @ D=1024 (mult=3); bwd BT=4 @ D=1024 (mult=8).
-# do not lower bwd mult below ~6 without re-validating (BT=8 bwd overflows).
+# For Ascend910, do not lower bwd mult below ~6 without re-validating
+# (BT=8 bwd overflows).
 # recompute-output (norm+linear bwd) keeps b_y live for tl.store(y);
 # bwd BT=2 @ D=1024 (mult=11). Do not lower without re-validating.
 _BD_MEM_MULT = 6.0
@@ -41,9 +43,18 @@ _LARGE_BD = 2048
 _LARGE_BD_FWD_MEM_MULT = 4.0
 _LARGE_BD_BWD_MEM_MULT = 12.0
 _LARGE_BD_BWD_RECOMPUTE_MEM_MULT = 16.5
-# calibrated UB budgets for Ascend 950 under default multibuffering
+# Ascend 950 needs a tighter fwd budget: the 192 KiB-era multiplier
+# picks tiles requiring 258.00-264.13 KiB under default multibuffering.
+# FP32 calibration on 950DT (CANN 9.1, 248 KiB UB):
+# 225.50-232.16 KiB allocated after calibration (6.39-9.07% headroom).
+# Absolute multiplier, not a factor of _FWD_MEM_MULT.
 _ASCEND_950_FWD_MEM_MULT = 6.0
-_ASCEND_950_LARGE_BD_BWD_MEM_MULT = 24.0
+
+# Large-BD ordinary bwd: the original multiplier of 12 selects BT=2
+# at BD=2048, requiring 256.13-264.09 KiB under default multibuffering.
+# A multiplier of 16 reduces BT to 1, with 160.09-200.19 KiB allocated
+# for the calibrated tiles (19.28-35.45% headroom).
+_ASCEND_950_LARGE_BD_BWD_MEM_MULT = 16.0
 
 # ACTIVATION constexpr: 0 = swish/silu, 1 = sigmoid
 _ACTIVATION_SWISH = 0
@@ -66,7 +77,7 @@ def _tile_memory_multiplier(base: float, large_bd_mult: float, BD: int) -> float
 
 
 def _fwd_memory_multiplier(BD: int) -> float:
-    """Return fwd tile multiplier; grid-stride + large BD needs more headroom."""
+    """Return the forward tile-budget multiplier."""
     memory_multiplier = _tile_memory_multiplier(base=_FWD_MEM_MULT, large_bd_mult=_LARGE_BD_FWD_MEM_MULT, BD=BD)
     if is_ascend_950:
         return max(memory_multiplier, _ASCEND_950_FWD_MEM_MULT)
@@ -74,10 +85,11 @@ def _fwd_memory_multiplier(BD: int) -> float:
 
 
 def _bwd_memory_multiplier(is_rms_norm: bool, BD: int, *, recompute_output: bool = False) -> float:
-    """Return bwd tile multiplier; larger BD needs a higher mult (smaller BT).
+    """Return the backward tile-budget multiplier.
 
-    LayerNorm and RMSNorm share the ordinary backward UB budget.
-    ``recompute_output`` needs extra headroom because the kernel keeps pre-gate ``b_y`` live for the ``y`` store.
+    LayerNorm and RMSNorm share the same budget policy.
+    ``recompute_output`` uses a larger multiplier to account for
+    the pre-gate ``b_y`` kept live for the ``y`` store.
     """
     del is_rms_norm
     if recompute_output:
@@ -125,13 +137,6 @@ def _get_layer_norm_gated_tiles(
         max_block=_MAX_BT,
     )
     return BD, BT
-
-
-def _wide_bwd_compile_kwargs(BD: int, *, recompute_output: bool = False) -> dict:
-    # use UB single-buffering to compile wide ordinary backward at BT=1 on Ascend 950
-    if not recompute_output and BD == 4096 and is_ascend_950:
-        return {'multibuffer_mode': (('gm', 2), ('l0c', 2), ('l1', 2), ('ub', 1))}
-    return {}
 
 
 def _launch_config(
@@ -463,7 +468,6 @@ def layer_norm_gated_bwd_npu(
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=bias is not None,
         RECOMPUTE_OUTPUT=y is not None,
-        **_wide_bwd_compile_kwargs(BD, recompute_output=recompute_output),
     )
     dw = dw.sum(0).to(weight.dtype) if weight is not None else None
     db = db.sum(0).to(bias.dtype) if bias is not None else None
