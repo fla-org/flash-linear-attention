@@ -70,7 +70,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             )
         elif cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-        g, beta, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
+        g, beta, o, A, _, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,

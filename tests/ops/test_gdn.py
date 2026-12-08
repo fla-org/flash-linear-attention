@@ -1148,17 +1148,18 @@ def test_chunk_return_intermediate_states(
 
 @pytest.mark.skipif(not (IS_NVIDIA or IS_AMD), reason='CUDA graph capture requires a CUDA/HIP device')
 @pytest.mark.parametrize(
-    ('chunk_size', 'use_gate_in_kernel', 'return_intermediate_states'),
+    ('chunk_size', 'D', 'use_gate_in_kernel', 'return_intermediate_states'),
     [
-        pytest.param(64, False, False, id='chunk_size64'),
-        pytest.param(32, True, False, id='chunk_size32-gate_in_kernel'),
-        pytest.param(16, False, True, id='chunk_size16-intermediate_states'),
+        pytest.param(64, 64, False, False, id='chunk_size64'),
+        pytest.param(64, 128, True, False, id='chunk_size64-D128-gate_in_kernel'),
+        pytest.param(32, 64, True, False, id='chunk_size32-gate_in_kernel'),
+        pytest.param(16, 64, False, True, id='chunk_size16-intermediate_states'),
     ],
 )
 @torch.no_grad()
-def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_intermediate_states: bool):
+def test_chunk_varlen_graph(chunk_size: int, D: int, use_gate_in_kernel: bool, return_intermediate_states: bool):
     torch.manual_seed(42)
-    T, N, H, HV, D, dtype = 256, 4, 2, 4, 64, torch.bfloat16
+    T, N, H, HV, dtype = 256, 4, 2, 4, torch.bfloat16
     q = torch.randn(1, T, H, D, dtype=dtype, device=device)
     k = torch.randn(1, T, H, D, dtype=dtype, device=device)
     v = torch.randn(1, T, HV, D, dtype=dtype, device=device)
