@@ -598,6 +598,7 @@ def chunk_gla_bwd_dv(
     dv = torch.empty_like(do)
     if NT == 0:
         return dv
+
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
     chunk_gla_bwd_kernel_dv[grid](
         k=k,
@@ -648,6 +649,7 @@ def chunk_gla_bwd_dqkg(
     dk2 = torch.empty_like(dk, dtype=output_dtype if output_dtype is not None else dk.dtype)
     if NT == 0:
         return dq2, dk2, dg
+
     def grid(meta): return (triton.cdiv(K, meta['BK']) * NT, B * H)
     chunk_gla_bwd_kernel_inter[grid](
         q=q,

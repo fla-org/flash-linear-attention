@@ -411,7 +411,8 @@ def chunk_gla_fwd_kernel_intra_diag(
                     b_Ab += tl.sum(b_qb * b_kj * exp2(b_gb - b_gj), axis=1)
             tl.store(A + i_ta * (H * BT) + o_h * BT + (j - i_t_chunk * BT), (b_Aa * scale).to(A.dtype.element_ty), mask=m_h)
             if i_tb < T:
-                tl.store(A + i_tb * (H * BT) + o_h * BT + (j - i_t_chunk * BT), (b_Ab * scale).to(A.dtype.element_ty), mask=m_h)
+                tl.store(A + i_tb * (H * BT) + o_h * BT + (j - i_t_chunk * BT),
+                         (b_Ab * scale).to(A.dtype.element_ty), mask=m_h)
 
         if i_tb < T:
             for j in range(i_ta + 1, i_tb + 1):
@@ -426,7 +427,8 @@ def chunk_gla_fwd_kernel_intra_diag(
                     b_qb = tl.load(q + i_tb * (H * K) + p_hk, mask=m_hk, other=0.0).to(tl.float32)
                     b_gb = tl.load(g + i_tb * (H * K) + p_hk, mask=m_hk, other=0.0).to(tl.float32)
                     b_Ab += tl.sum(b_qb * b_kj * exp2(b_gb - b_gj), axis=1)
-                tl.store(A + i_tb * (H * BT) + o_h * BT + (j - i_t_chunk * BT), (b_Ab * scale).to(A.dtype.element_ty), mask=m_h)
+                tl.store(A + i_tb * (H * BT) + o_h * BT + (j - i_t_chunk * BT),
+                         (b_Ab * scale).to(A.dtype.element_ty), mask=m_h)
 
 
 @dispatch
