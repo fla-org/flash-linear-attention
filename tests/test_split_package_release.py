@@ -133,6 +133,9 @@ def test_split_wheels(split_wheels):
     ext_meta = read_wheel_metadata(ext_wheel)
     assert core_meta["Version"] == version
     assert ext_meta["Version"] == version
+    assert core_meta["License-Expression"] == "MIT AND Apache-2.0"
+    assert "fla/ops/mamba2/third_party/mamba_ssm/LICENSE" in core_meta.get_all("License-File")
+    assert ext_meta["License-Expression"] == "MIT"
 
     core_reqs = [Requirement(value) for value in core_meta.get_all("Requires-Dist") or []]
     core_base = {req.name: str(req.specifier) for req in core_reqs if req.marker is None}
@@ -199,6 +202,7 @@ def test_source_wheel(tmp_path):
         "fla/models/__init__.py",
     } <= wheel_files
     assert not any(name.startswith("tests/") for name in wheel_files)
+    assert read_wheel_metadata(wheel)["License-Expression"] == "MIT AND Apache-2.0"
 
 
 def test_install_sequence(split_wheels):
