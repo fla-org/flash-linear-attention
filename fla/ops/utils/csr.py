@@ -50,7 +50,6 @@ def prepare_block_csr_kernel(
         b_m = m_t[:, None] & (o_s[None, :] < tl.load(block_counts + i_qh, mask=m_t, other=0)[:, None])
     else:
         b_m = m_t[:, None] & (o_s[None, :] < block_counts)
-    b_m = b_m & (b_i >= 0) & (b_i < TC) & (b_i * BS <= o_t[:, None])
 
     if IS_VARLEN:
         # vectorized binary search for the sequence holding each query (32 steps cover any num_seq)
@@ -59,9 +58,20 @@ def prepare_block_csr_kernel(
             mid = (lo + hi) // 2
             go = tl.load(cu_seqlens + mid + 1, mask=m_t, other=0) <= o_t
             lo, hi = tl.where(go, mid + 1, lo), tl.where(go, hi, mid)
+        bos = tl.load(cu_seqlens + lo, mask=m_t, other=0)
+        o_t_local = o_t - bos
         block_base = tl.load(chunk_offsets + lo, mask=m_t, other=0).to(tl.int64)
+        block_end = tl.load(chunk_offsets + lo + 1, mask=m_t, other=0).to(tl.int64)
+        b_m = (
+            b_m
+            & (b_i >= 0)
+            & (b_i < TC)
+            & (b_i < (block_end - block_base)[:, None])
+            & (b_i * BS <= o_t_local[:, None])
+        )
         block_id = (block_base[:, None] + b_i) * H + i_h
     else:
+        b_m = b_m & (b_i >= 0) & (b_i < TC) & (b_i * BS <= o_t[:, None])
         block_id = (i_b * H + i_h) * TC + b_i
 
     if COUNT_ONLY:
