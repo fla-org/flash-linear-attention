@@ -12,7 +12,7 @@ import triton
 
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
+from fla.ops.common.gate import fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
@@ -57,8 +57,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             k, k_rstd = l2norm_fwd(k)
 
         beta_raw = beta
-        if use_beta_sigmoid_in_kernel:
-            beta = fused_beta_sigmoid(x=beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
         chunk_offsets = None
         if cu_seqlens is not None and use_graph:
@@ -70,12 +68,12 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             )
         elif cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-        g, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
+        g, beta, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
             g=g,
-            beta=beta,
+            beta=beta_raw,
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
@@ -87,6 +85,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             use_gate_in_kernel=use_gate_in_kernel,
             A_log=A_log,
             dt_bias=dt_bias,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=allow_neg_eigval,
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
