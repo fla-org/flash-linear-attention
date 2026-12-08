@@ -7,6 +7,7 @@
 
 import torch
 import triton
+import triton.language as tl
 
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_fwd_o
@@ -18,8 +19,86 @@ from fla.ops.gated_delta_rule.chunk_fwd_intra import (
     chunk_gated_delta_rule_fwd_intra,
     chunk_gated_delta_rule_fwd_intra_wy,
 )
+from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import IS_INTEL, IS_NVIDIA, IS_TF32_SUPPORTED
+from fla.utils import IS_INTEL, IS_NVIDIA, IS_TF32_SUPPORTED, autotune_cache_kwargs
+
+
+@fla_cache_autotune(
+    configs=[
+        triton.Config({'BT': BT}, num_warps=num_warps)
+        for num_warps in [2, 4, 8]
+        for BT in [16, 32, 64, 128]
+    ],
+    key=['D'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T'])
+def qk_l2norm_fwd_kernel(
+    q,
+    k,
+    q_out,
+    k_out,
+    q_rstd,
+    k_rstd,
+    eps,
+    T,
+    D: tl.constexpr,
+    BD: tl.constexpr,
+    BT: tl.constexpr,
+):
+    i_t = tl.program_id(0).to(tl.int64)
+    is_k = tl.program_id(1) == 1
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, BD)
+    m_t = o_t < T
+    m_x = m_t[:, None] & (o_d[None, :] < D)
+    if is_k:
+        p_x = k + o_t[:, None] * D + o_d[None, :]
+        p_y = k_out + o_t[:, None] * D + o_d[None, :]
+        p_rstd = k_rstd + o_t
+    else:
+        p_x = q + o_t[:, None] * D + o_d[None, :]
+        p_y = q_out + o_t[:, None] * D + o_d[None, :]
+        p_rstd = q_rstd + o_t
+    b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+    b_rstd = 1.0 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
+    b_y = b_x * b_rstd[:, None]
+    tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+    tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
+
+
+def qk_l2norm_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    shape_og = q.shape
+    q_2d = q.view(-1, shape_og[-1])
+    k_2d = k.view(-1, shape_og[-1])
+    T, D = q_2d.shape
+    BD = triton.next_power_of_2(D)
+    q_out = torch.empty_like(q_2d)
+    k_out = torch.empty_like(k_2d)
+    q_rstd = torch.empty((T,), dtype=torch.float32, device=q.device)
+    k_rstd = torch.empty((T,), dtype=torch.float32, device=k.device)
+
+    def grid(meta):
+        return (triton.cdiv(T, meta['BT']), 2)
+
+    qk_l2norm_fwd_kernel[grid](
+        q=q_2d,
+        k=k_2d,
+        q_out=q_out,
+        k_out=k_out,
+        q_rstd=q_rstd,
+        k_rstd=k_rstd,
+        eps=eps,
+        T=T,
+        D=D,
+        BD=BD,
+    )
+    return q_out.view(shape_og), q_rstd.view(shape_og[:-1]), k_out.view(shape_og), k_rstd.view(shape_og[:-1])
 
 
 def chunk_gated_delta_rule_fwd(
