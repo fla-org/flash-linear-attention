@@ -1183,11 +1183,11 @@ class FusedLayerNormGatedLinear(nn.Module):
         self,
         hidden_size: int,
         elementwise_affine: bool = True,
-        bias: bool = False,
-        activation: str = "swish",
         eps: float = 1e-5,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        bias: bool = False,
+        activation: str = "swish",
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
@@ -1254,18 +1254,18 @@ class FusedLayerNormSwishGateLinear(FusedLayerNormGatedLinear):
         self,
         hidden_size: int,
         elementwise_affine: bool = True,
-        bias: bool = False,
         eps: float = 1e-5,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        bias: bool = False,
     ) -> None:
         super().__init__(
             hidden_size=hidden_size,
             elementwise_affine=elementwise_affine,
-            bias=bias,
             eps=eps,
             device=device,
             dtype=dtype,
+            bias=bias,
         )
 
 
@@ -1275,9 +1275,9 @@ class FusedRMSNormGatedLinear(nn.Module):
         hidden_size: int,
         elementwise_affine: bool = True,
         eps: float = 1e-5,
-        activation: str = "swish",
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        activation: str = "swish",
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()

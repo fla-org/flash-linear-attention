@@ -215,3 +215,26 @@ def test_normalization_imports_preserve_public_exports(run_python, disabled):
         """,
         FLA_DISABLE_BACKEND_DISPATCH=disabled,
     )
+
+
+def test_gated_norm_linear_positional_constructors():
+    ln_swish = modules.FusedLayerNormSwishGateLinear(8, True, 1e-6, 'cpu', torch.float64)
+    assert ln_swish.eps == 1e-6 and ln_swish.bias is None and ln_swish.weight.dtype == torch.float64
+    assert set(ln_swish.state_dict()) == {'weight'}
+
+    ln_gated = modules.FusedLayerNormGatedLinear(8, True, 1e-6, 'cpu', torch.float64)
+    assert ln_gated.eps == 1e-6 and ln_gated.bias is None and ln_gated.activation == 'swish'
+    assert set(ln_gated.state_dict()) == {'weight'}
+    ln_gated_ext = modules.FusedLayerNormGatedLinear(8, True, 1e-6, 'cpu', torch.float64, True, 'sigmoid')
+    assert ln_gated_ext.bias is not None and ln_gated_ext.activation == 'sigmoid'
+    assert set(ln_gated_ext.state_dict()) == {'weight', 'bias'}
+
+    rms_gated = modules.FusedRMSNormGatedLinear(8, True, 1e-6, 'cpu', torch.float64)
+    assert rms_gated.eps == 1e-6 and rms_gated.weight.dtype == torch.float64 and rms_gated.activation == 'swish'
+    assert set(rms_gated.state_dict()) == {'weight'}
+    rms_gated_ext = modules.FusedRMSNormGatedLinear(8, True, 1e-6, 'cpu', torch.float64, 'sigmoid')
+    assert rms_gated_ext.eps == 1e-6 and rms_gated_ext.activation == 'sigmoid'
+
+    rms_swish = modules.FusedRMSNormSwishGateLinear(8, True, 1e-6, 'cpu', torch.float64)
+    assert rms_swish.eps == 1e-6 and rms_swish.weight.dtype == torch.float64
+    assert set(rms_swish.state_dict()) == {'weight'}
