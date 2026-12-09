@@ -197,6 +197,8 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
     layer = layer.to(device=device, dtype=torch.float16).eval()
     hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
     input_ids = torch.randint(0, 32, (B, q_len), device=device)
+    next_hidden_states = torch.randn(B, 1, H * D, device=device, dtype=torch.float16)
+    next_input_ids = torch.randint(0, 32, (B, 1), device=device)
     recurrent_state = torch.zeros(1, device=device) if with_states else None
     conv_state = torch.zeros(1, device=device) if with_states else None
     legacy_state = None if not with_states else dict(
@@ -208,6 +210,9 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
         attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device)
         if mask == 'left-padded':
             attention_mask[1, :2] = 0
+    next_attention_mask = None
+    if attention_mask is not None:
+        next_attention_mask = torch.cat([attention_mask, attention_mask.new_ones(B, 1)], dim=1)
 
     with torch.no_grad():
         expected_cache = Cache()
@@ -227,10 +232,28 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
     assert cached_v.shape == expected_v.shape
     assert cached_k.shape[:2] == cached_v.shape[:2] == (B, min(q_len, W))
     torch.testing.assert_close(cached_v, expected_v)
-    assert_close('cached-k', expected_k, cached_k, 0.005)
     assert cache[0]['recurrent_state'] is recurrent_state
     assert cache[0]['conv_state'] is conv_state
     assert cache.get_seq_length(0) == P + q_len
+
+    # cached_k is rotated at the legacy seen_tokens offset, so validate it through a 1-token decode
+    with torch.no_grad():
+        expected_next = layer(
+            hidden_states=next_hidden_states,
+            input_ids=next_input_ids,
+            past_key_values=expected_cache,
+            use_cache=True,
+        )[0]
+        actual_next = layer(
+            hidden_states=next_hidden_states,
+            input_ids=next_input_ids,
+            attention_mask=next_attention_mask,
+            past_key_values=cache,
+            use_cache=True,
+        )[0]
+
+    assert_close('decode', expected_next, actual_next, 0.005)
+    assert cache.get_seq_length(0) == P + q_len + 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
