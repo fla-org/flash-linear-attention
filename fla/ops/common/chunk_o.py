@@ -158,7 +158,7 @@ def chunk_fwd_kernel_o(
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
@@ -342,11 +342,11 @@ def chunk_bwd_kernel_dqkwg(
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
 
     else:
-        b_ds = tl.where(m_A, b_ds, 0)
+        b_dq = b_dq * scale
+        b_ds = tl.where(m_A, b_ds, 0) * scale
         b_ds = b_ds.to(b_k.dtype)
         b_dq = tl.dot(b_ds, b_k, b_dq)
-        b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
-        b_dq *= scale
+        b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk)
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
 

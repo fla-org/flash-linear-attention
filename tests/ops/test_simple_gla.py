@@ -1032,3 +1032,48 @@ def test_retention_ascend_registration_import_order(run_python):
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )
+
+
+def test_chunk_simple_gla_fp16_prescale_no_overflow():
+    """Regression test: avoid premature FP16 downcast of b_A and b_ds before applying scale."""
+    torch.manual_seed(42)
+    B, T, H, K, V = 1, 128, 2, 64, 64
+    dtype = torch.float16
+    scale = K ** -0.5
+    g_zero = torch.zeros((B, T, H), dtype=dtype, device=device)
+
+    # unscaled q @ k^T = 64 * 32 * 32 = 65536 > FP16 max (65504), while b_A * scale = 8192 fits in FP16
+    q = torch.full((B, T, H, K), 32.0, dtype=dtype, device=device)
+    k = torch.full((B, T, H, K), 32.0, dtype=dtype, device=device)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device) * 1e-3
+    # trigger (+inf) * 0.0 = NaN if b_A overflows before scaling
+    v[:, 0, :, :] = 0.0
+
+    tri, _ = chunk_simple_gla(q, k, v, scale=scale)
+    ref, _ = naive_recurrent_simple_gla(q, k, v, g_zero, scale=scale)
+    assert torch.isfinite(tri).all(), f"chunk_simple_gla produced non-finite values: {(~torch.isfinite(tri)).sum().item()}"
+    assert_close("o", ref, tri, 0.005)
+
+    # backward else-branch: unscaled do @ v^T = 65536 > 65504, while b_ds * scale = 8192 fits in FP16
+    q_bwd = torch.randn((B, T, H, K), dtype=dtype, device=device) * 1e-3
+    k_bwd = torch.randn((B, T, H, K), dtype=dtype, device=device) * 1e-3
+    q_bwd[:, 0, :, :] = 0.0
+    k_bwd[:, 0, :, :] = 0.0
+    q_bwd = q_bwd.detach().requires_grad_()
+    k_bwd = k_bwd.detach().requires_grad_()
+    v_bwd = torch.full((B, T, H, V), 32.0, dtype=dtype, device=device, requires_grad=True)
+    do = torch.full((B, T, H, V), 32.0, dtype=dtype, device=device)
+
+    tri_o, _ = chunk_simple_gla(q_bwd, k_bwd, v_bwd, scale=scale)
+    (tri_o * do).sum().backward()
+    tri_dq, q_bwd.grad = q_bwd.grad.clone(), None
+    tri_dk, k_bwd.grad = k_bwd.grad.clone(), None
+    v_bwd.grad = None
+
+    ref_o, _ = naive_recurrent_simple_gla(q_bwd, k_bwd, v_bwd, g_zero, scale=scale)
+    (ref_o * do).sum().backward()
+    ref_dq, ref_dk = q_bwd.grad.clone(), k_bwd.grad.clone()
+
+    assert torch.isfinite(tri_dq).all() and torch.isfinite(tri_dk).all()
+    assert_close("dq", ref_dq, tri_dq, 0.005)
+    assert_close("dk", ref_dk, tri_dk, 0.005)
