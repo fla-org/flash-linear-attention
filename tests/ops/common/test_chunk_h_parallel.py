@@ -60,20 +60,36 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
     cu_seqlens = torch.tensor([0, 128, T], dtype=torch.long, device=device) if varlen else None
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
 
+    monkeypatch.setattr('fla.utils.testing.FLA_CI_ENV', False)
+
     # Narrow producer/reference configs to 1 for fast CI execution while keeping
     # multiple configs on the in-place reduction kernels to exercise autotuning.
-    for kernel, n_configs in (
-        (chunk_fwd_kernel_h, 1),
-        (chunk_bwd_kernel_dh, 1),
-        (chunk_fwd_kernel_h_parallel, 1),
-        (chunk_bwd_kernel_dh_parallel, 1),
-        (chunk_fwd_kernel_h_reduction, 4),
-        (chunk_bwd_kernel_dh_reduction, 4),
+    bench_calls = {'fwd': 0, 'bwd': 0}
+
+    def _track_bench(tuner, key: str):
+        orig_bench = tuner._bench
+
+        def _counted_bench(*args, **kwargs):
+            bench_calls[key] += 1
+            return orig_bench(*args, **kwargs)
+
+        monkeypatch.setattr(tuner, '_bench', _counted_bench)
+
+    for kernel, n_configs, track_key in (
+        (chunk_fwd_kernel_h, 1, None),
+        (chunk_bwd_kernel_dh, 1, None),
+        (chunk_fwd_kernel_h_parallel, 1, None),
+        (chunk_bwd_kernel_dh_parallel, 1, None),
+        (chunk_fwd_kernel_h_reduction, 4, 'fwd'),
+        (chunk_bwd_kernel_dh_reduction, 4, 'bwd'),
     ):
         tuner = _find_autotuner(kernel)
         if tuner is not None:
             monkeypatch.setattr(tuner, 'configs', tuner.configs[:n_configs])
             monkeypatch.setattr(tuner, 'cache', {})
+            monkeypatch.setattr(tuner, 'cache_results', False, raising=False)
+            if track_key is not None:
+                _track_bench(tuner, track_key)
 
     q = torch.randn(B, T, H, K, device=device, dtype=dtype) * 0.1
     k = torch.randn(B, T, H, K, device=device, dtype=dtype) * 0.1
@@ -144,6 +160,8 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
         cu_seqlens=cu_seqlens,
         chunk_size=64,
     )
+    assert bench_calls == {'fwd': 4, 'bwd': 4}
+
     warm_h, warm_ht = chunk_fwd_h_parallel(
         k=k,
         v=v,
@@ -171,6 +189,7 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
         cu_seqlens=cu_seqlens,
         chunk_size=64,
     )
+    assert bench_calls == {'fwd': 4, 'bwd': 4}
 
     # Cold autotune must be bit-consistent with the warm cached path and match sequential chunk_h.
     assert_close('cold-vs-warm h', warm_h, cold_h, ratio=1e-5)
