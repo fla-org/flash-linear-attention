@@ -224,6 +224,7 @@ jobs:
             tests/ops/utils/test_pack.py \
             tests/ops/utils/test_pooling.py \
             tests/ops/utils/test_rounding.py \
+            tests/ops/test_gka.py \
             tests/test_dependency_finder.py \
             tests/test_dispatch.py \
             tests/test_public_api.py
