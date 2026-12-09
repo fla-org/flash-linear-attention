@@ -23,7 +23,7 @@ from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_
 from fla.modules import FusedRMSNormGated, RMSNorm, RotaryEmbedding
 from fla.modules.activations import ACT2FN
 from fla.modules.feature_map import ReLUFeatureMap, SwishFeatureMap, T2RFeatureMap
-from fla.modules.layernorm import rms_norm_linear
+from fla.modules.norm.layernorm import rms_norm_linear
 from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
 from fla.ops.utils.index import prepare_lens_from_mask
 
@@ -307,9 +307,10 @@ class Raven(nn.Module):
                 v=v,
                 s=s,
                 g=f,
+                scale=self.scale,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                scale=self.scale,
+                state_v_first=True,
                 cu_seqlens=cu_seqlens,
             )
         elif mode == 'chunk':
@@ -319,9 +320,10 @@ class Raven(nn.Module):
                 v=v,
                 s=s,
                 g=f,
+                scale=self.scale,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                scale=self.scale,
+                state_v_first=True,
                 cu_seqlens=cu_seqlens,
             )
         else:

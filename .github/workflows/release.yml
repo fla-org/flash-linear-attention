@@ -1,34 +1,253 @@
-# This workflows will upload a Python Package using Twine when a release is created
-# For more information see: https://help.github.com/en/actions/language-and-framework-guides/using-python-with-github-actions#publishing-to-package-registries
+# Publishes split packages to PyPI and creates a GitHub Release when a `[FLA] Release \`v<version>\`` PR merges to main.
 
 name: release
 
 on:
-  release:
-    types: [created]
+  push:
+    branches:
+      - main
+    paths:
+      - 'fla/__init__.py'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag on main to retry publishing (e.g. v0.6.1)'
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7.0.0
-    - name: Set up Python
-      uses: actions/setup-python@v6.2.0
-      with:
-        python-version: '3.12'
-    - name: Install dependencies
-      run: |
-        python -m pip install -U pip
-        pip install setuptools wheel twine build
-    - name: Build packages
-      run: |
-        python scripts/build_packages.py
-    - name: Check packages
-      run: |
-        twine check dist-packages/*
-    - name: Publish packages
-      env:
-        TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
-        TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-      run: |
-        twine upload dist-packages/*
+      - uses: actions/checkout@v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Resolve and verify release target
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          git fetch --tags --force origin +refs/heads/main:refs/remotes/origin/main
+          python -m pip install -q packaging
+          python - <<'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+          from packaging.version import InvalidVersion, Version
+
+          def git(*args: str) -> str:
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+          def read_ver(rev: str) -> str:
+              if subprocess.run(["git", "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True).returncode != 0:
+                  git("fetch", "--no-tags", "origin", rev)
+              m = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]\s*$', git("show", f"{rev}:fla/__init__.py"), re.M)
+              if not m:
+                  raise SystemExit(f"Could not find __version__ in {rev}:fla/__init__.py")
+              return m.group(1)
+
+          def parse_ver(ver: str) -> Version:
+              try:
+                  parsed = Version(ver)
+              except InvalidVersion as e:
+                  raise SystemExit(f"Invalid PEP 440 version {ver!r}: {e}")
+              if parsed.local is not None or str(parsed) != ver:
+                  raise SystemExit(f"Version {ver!r} must be canonical non-local PEP 440 ({str(parsed)!r})")
+              return parsed
+
+          def pypi_exists(pkg: str, ver: str) -> bool:
+              req = urllib.request.Request(f"https://pypi.org/pypi/{pkg}/{ver}/json", headers={"User-Agent": "fla-ci"})
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          json.loads(r.read().decode())
+                          return True
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return False
+                      if e.code not in {429, 500, 502, 503, 504} or i == 2:
+                          raise SystemExit(f"PyPI check failed for {pkg}=={ver}: HTTP {e.code}")
+                  except (urllib.error.URLError, TimeoutError) as e:
+                      if i == 2:
+                          raise SystemExit(f"PyPI check failed for {pkg}=={ver}: {e}")
+                  time.sleep(i + 1)
+              return False
+
+          out_file = os.environ["GITHUB_OUTPUT"]
+          event = os.environ["EVENT_NAME"]
+          tags = {}
+          for t in git("tag", "-l", "v[0-9]*").splitlines():
+              try:
+                  tags[t.strip()] = Version(t.strip()[1:])
+              except InvalidVersion:
+                  pass
+
+          if event == "push":
+              sha, before = os.environ["SHA"], os.environ.get("BEFORE_SHA", "")
+              if not before or set(before) == {"0"} or read_ver(sha) == read_ver(before):
+                  with open(out_file, "a", encoding="utf-8") as fh:
+                      fh.write("should_release=false\n")
+                  raise SystemExit(0)
+              ver, before_ver = read_ver(sha), read_ver(before)
+              parsed = parse_ver(ver)
+              if parsed <= Version(before_ver):
+                  raise SystemExit(f"Non-increasing __version__ ({before_ver!r} -> {ver!r})")
+              tag, target_sha = f"v{ver}", sha
+          else:
+              tag = os.environ["INPUT_TAG"].strip()
+              if not tag.startswith("v"):
+                  raise SystemExit(f"Release tag must start with 'v', got {tag!r}")
+              target_sha = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
+              ver = read_ver(target_sha)
+              if tag != f"v{ver}":
+                  raise SystemExit(f"Tag {tag!r} does not match fla/__init__.py ({ver!r})")
+              parsed = parse_ver(ver)
+              git("checkout", "--detach", target_sha)
+
+          if subprocess.run(["git", "merge-base", "--is-ancestor", target_sha, "refs/remotes/origin/main"]).returncode != 0:
+              raise SystemExit(f"Commit {target_sha} is not merged into main")
+
+          tag_existed = tag in tags
+          if tag_existed:
+              existing_sha = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
+              if existing_sha != target_sha:
+                  raise SystemExit(f"Tag {tag!r} points to {existing_sha}, expected {target_sha}")
+          other = [v for k, v in tags.items() if k != tag]
+          if other and parsed <= max(other):
+              raise SystemExit(f"Version {ver!r} must exceed existing release tags")
+
+          if not tag_existed and not parsed.is_prerelease:
+              for pkg in ("fla-core", "flash-linear-attention"):
+                  if pypi_exists(pkg, ver):
+                      raise SystemExit(f"{pkg}=={ver} is already published on PyPI")
+
+          with open(out_file, "a", encoding="utf-8") as fh:
+              fh.write("should_release=true\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={ver}\n")
+              fh.write(f"target_sha={target_sha}\n")
+              fh.write(f"prerelease={'true' if parsed.is_prerelease else 'false'}\n")
+              fh.write(f"tag_existed={'true' if tag_existed else 'false'}\n")
+          EOF
+      - name: Build and check packages
+        if: steps.target.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+        run: |
+          python -m pip install -U pip
+          pip install 'setuptools>=77.0.3' wheel twine build packaging
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$TARGET_SHA")
+          python scripts/build_packages.py
+          python - <<'EOF'
+          import os
+          from pathlib import Path
+
+          v = os.environ["VERSION"]
+          expected = {
+              f"fla_core-{v}-py3-none-any.whl",
+              f"fla_core-{v}.tar.gz",
+              f"flash_linear_attention-{v}-py3-none-any.whl",
+              f"flash_linear_attention-{v}.tar.gz",
+          }
+          actual = {p.name for p in Path("dist-packages").iterdir() if not p.name.startswith(".")}
+          assert actual == expected, f"Expected {sorted(expected)}, got {sorted(actual)}"
+          EOF
+          twine check dist-packages/*
+          python scripts/smoke_test_split_packages.py dist-packages --version "$VERSION"
+      - name: Lock tag and publish to PyPI
+        if: steps.target.outputs.should_release == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+          PRERELEASE: ${{ steps.target.outputs.prerelease }}
+          TAG_EXISTED: ${{ steps.target.outputs.tag_existed }}
+          TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
+          TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          if [ "$TAG_EXISTED" != "true" ]; then
+            if [ "$PRERELEASE" != "true" ]; then
+              if [ -z "$TWINE_USERNAME" ] || [ -z "$TWINE_PASSWORD" ]; then
+                echo "::error::Missing PYPI_USERNAME or PYPI_PASSWORD secret" >&2
+                exit 1
+              fi
+            fi
+            git tag -f "$RELEASE_TAG" "$TARGET_SHA"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/fla-ci/remote-tag"
+          if [ "$(git rev-parse "refs/fla-ci/remote-tag^{commit}")" != "$TARGET_SHA" ]; then
+            echo "::error::Remote tag ${RELEASE_TAG} does not point to ${TARGET_SHA}" >&2
+            exit 1
+          fi
+          if [ "$PRERELEASE" != "true" ]; then
+            retry_args=()
+            if [ "$TAG_EXISTED" = "true" ]; then
+              retry_args=(--skip-existing)
+            fi
+            twine upload --non-interactive "${retry_args[@]}" dist-packages/fla_core-*
+            twine upload --non-interactive "${retry_args[@]}" dist-packages/flash_linear_attention-*
+          fi
+      - name: Create or update GitHub release
+        if: steps.target.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          PRERELEASE: ${{ steps.target.outputs.prerelease }}
+        run: |
+          rel_info=$(gh api "repos/${REPO}/releases?per_page=100" \
+            --jq "map(select(.tag_name == \"${RELEASE_TAG}\")) | .[0] | select(. != null) | [.id, .draft, ((.body // \"\") | length)] | @tsv")
+          if [ -z "$rel_info" ]; then
+            err_file=$(mktemp)
+            if rel_info=$(gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" \
+              --jq '[.id, .draft, ((.body // "") | length)] | @tsv' 2>"$err_file"); then
+              :
+            elif grep -qi "http 404" "$err_file"; then
+              rel_info=""
+            else
+              cat "$err_file" >&2
+              rm -f "$err_file"
+              exit 1
+            fi
+            rm -f "$err_file"
+          fi
+
+          if [ -n "$rel_info" ]; then
+            IFS=$'\t' read -r rel_id is_draft body_len <<<"$rel_info"
+            patch_args=(-f tag_name="$RELEASE_TAG" -f name="$RELEASE_TAG" -F draft=false -F prerelease="$PRERELEASE")
+            if [ "$is_draft" = "true" ] && [ "$body_len" = "0" ]; then
+              notes=$(gh api -X POST "repos/${REPO}/releases/generate-notes" -f tag_name="$RELEASE_TAG" -f target_commitish=main --jq .body)
+              patch_args+=(-f body="$notes")
+            fi
+            gh api -X PATCH "repos/${REPO}/releases/${rel_id}" "${patch_args[@]}" >/dev/null
+            gh release upload "$RELEASE_TAG" dist-packages/* --clobber
+            exit 0
+          fi
+
+          prerelease_args=()
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_args=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" dist-packages/* \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            "${prerelease_args[@]}"

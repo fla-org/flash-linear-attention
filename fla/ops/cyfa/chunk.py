@@ -92,6 +92,9 @@ _FUSED_READOUT_FWD_AUTOTUNE_CONFIGS = [
     for num_warps in NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
+# On pre-Hopper NVIDIA, ptxas 12 (bundled with Triton 3.8 and 3.9) miscompiles the 2-warp build of the separate
+# dq/dk kernel at BK=128, BV=64 on 16-bit inputs, and 2 warps was not the fastest for any shape tested there.
+_RECURRENCE_BWD_NUM_WARPS = NUM_WARPS if USE_FUSED_DQK_DV else [num_warps for num_warps in NUM_WARPS if num_warps > 2]
 _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     triton.Config(
         {'BK': bk, 'BV': bv},
@@ -100,7 +103,7 @@ _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     )
     for bk in BKV_LIST
     for bv in BKV_LIST
-    for num_warps in NUM_WARPS
+    for num_warps in _RECURRENCE_BWD_NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
 
@@ -632,6 +635,7 @@ def _scalar_decay_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     out = chunk_fwd_o(
         q=q,
@@ -673,6 +677,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -686,6 +691,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     if fuse_dv_single_k and q.shape[-1] <= 128:
         dq, dk, dv, dg_force = _scalar_decay_bwd_dqk_dv_single_k(
@@ -1034,6 +1040,7 @@ def _scalar_decay_fused_readout_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     weights = torch.empty_like(write)
     raw_output = torch.empty_like(weights) if save_o_prime else None

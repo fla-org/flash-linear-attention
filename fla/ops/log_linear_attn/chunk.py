@@ -17,7 +17,7 @@ from einops import reduce
 
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.op import exp, unflatten_program_id
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
 
 BLOCK_K = 64
 
@@ -632,7 +632,7 @@ def copy_last_chunk_kernel(
     restore_value=["dh", "dg_last"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_dhg(
     do,
     q,
@@ -651,7 +651,7 @@ def chunkwise_bwd_kernel_dhg(
     L: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
 ):
@@ -719,7 +719,7 @@ def chunkwise_bwd_kernel_dhg(
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
@@ -727,7 +727,7 @@ def chunkwise_bwd_kernel_dhg(
     restore_value=["dq", "dg"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_hdqgl(
     do,
     q,
@@ -748,7 +748,7 @@ def chunkwise_bwd_kernel_hdqgl(
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NUM_INTERVALS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     SCALE: tl.constexpr,
@@ -874,6 +874,8 @@ def chunkwise_bwd_kernel_dkg(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
@@ -954,6 +956,8 @@ def chunkwise_bwd_kernel_dv(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
@@ -1042,6 +1046,8 @@ def chunkwise_bwd_kernel_diag(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 

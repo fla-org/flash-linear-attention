@@ -58,16 +58,17 @@ def chunk_local_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    # reverse load/store indices so reverse cumsum reuses the faster forward tl.cumsum path
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     p_s = s + bos*H + i_h + o_t * H
     p_o = o + bos*H + i_h + o_t * H
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
-    if REVERSE:
-        b_o = tl.cumsum(b_s, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_s, axis=0)
+    b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
@@ -117,17 +118,17 @@ def chunk_local_cumsum_vector_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     o_s = i_s * BS + tl.arange(0, BS)
     m_s = (o_t[:, None] < T) & (o_s[None, :] < S)
     p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     # [BT, BS]
     b_s = tl.load(p_s, mask=m_s, other=0.0).to(tl.float32)
-    if REVERSE:
-        b_o = tl.cumsum(b_s, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_s, axis=0)
+    b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_s)

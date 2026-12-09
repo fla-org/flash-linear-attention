@@ -9,9 +9,11 @@ import warnings
 
 import torch
 
-from fla.ops.common.fused_recurrent import fused_recurrent
+from fla.ops.common.fused_recurrent import fused_recurrent, fused_recurrent_fwd
+from fla.utils import input_guard
 
 
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_gla(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -24,6 +26,7 @@ def fused_recurrent_gla(
     reverse: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
@@ -55,6 +58,9 @@ def fused_recurrent_gla(
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
             `initial_state`, `final_state`, and `dh0`/`dht` all follow the chosen layout.
+        out (torch.Tensor, Optional):
+            Contiguous caller buffer of shape `[B, T, H, V]` overwritten in place; returned output takes
+            `out`'s dtype on the common path. Inference-only: raises if inputs require grad under grad mode. Default: `None`.
             Default: `False`.
 
     Returns:
@@ -101,6 +107,8 @@ def fused_recurrent_gla(
             stacklevel=2,
         )
         state_v_first = kwargs.pop('transpose_state_layout')
+    if kwargs:
+        raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:
@@ -115,6 +123,21 @@ def fused_recurrent_gla(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if out is not None:
+        return fused_recurrent_fwd(
+            q=q,
+            k=k,
+            v=v,
+            gk=gk,
+            gv=gv,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            reverse=reverse,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            out=out,
+        )
     o, final_state = fused_recurrent(
         q=q,
         k=k,
