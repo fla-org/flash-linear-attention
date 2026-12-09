@@ -6,14 +6,21 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import torch
+import triton
 
+from fla.modules.norm.l2norm import l2norm_bwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dv_local
-from fla.ops.common.gate import chunk_gate_cumsum_bwd
+from fla.ops.common.gate import chunk_gate_cumsum_bwd, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
-from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_dqkg
+from fla.ops.gated_delta_rule.chunk_bwd_wy import (
+    BK_LIST,
+    chunk_gated_delta_rule_bwd_wy_dqkg,
+    chunk_gated_delta_rule_bwd_wy_dqkg_fused,
+)
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
+from fla.utils import IS_NVIDIA, IS_TF32_SUPPORTED
 
 
 def chunk_gated_delta_rule_bwd(
@@ -39,7 +46,38 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    q_rstd: torch.Tensor | None = None,
+    k_rstd: torch.Tensor | None = None,
+    beta_raw: torch.Tensor | None = None,
+    use_beta_sigmoid_in_kernel: bool = False,
+    allow_neg_eigval: bool = False,
 ):
+    B, T, H, K = q.shape
+    HV = v.shape[2]
+    N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
+    NT = (
+        triton.cdiv(T, chunk_size)
+        if cu_seqlens is None
+        else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
+    )
+    num_chunks = B * NT * HV
+    use_qk_l2norm = q_rstd is not None and k_rstd is not None
+
+    # fusing gate/beta epilogue wins across all chunk counts for K <= 64 and up to 4096 chunks for wider K
+    fuse_bwd_epilogue = (
+        IS_NVIDIA
+        and IS_TF32_SUPPORTED
+        and (K <= 64 or num_chunks <= 4096)
+    )
+    # fusing l2norm_bwd into bwd_wy_dqkg forces BK >= K; K <= 64 has no occupancy penalty, while K=128 wins <= 2048
+    fuse_l2norm_bwd = (
+        fuse_bwd_epilogue
+        and use_qk_l2norm
+        and H == HV
+        and max(BK_LIST) >= K
+        and (K <= 64 or num_chunks <= 2048)
+    )
+
     # w, v_new, and h are the forward intermediates saved when `disable_recompute=True`
     if h is None:
         w, u = chunk_gated_delta_rule_fwd_wy(
@@ -111,6 +149,39 @@ def chunk_gated_delta_rule_bwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+
+    if fuse_bwd_epilogue:
+        dq, dk, dv, db, dg, dA_log, ddt_bias = chunk_gated_delta_rule_bwd_wy_dqkg_fused(
+            q=q,
+            k=k,
+            v=v,
+            v_new=v_new,
+            g=g,
+            beta=beta,
+            A=A,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            use_gate_in_kernel=use_gate_in_kernel,
+            g_input=g_input,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            beta_raw=beta_raw if use_beta_sigmoid_in_kernel else None,
+            beta_scale=2.0 if allow_neg_eigval else 1.0,
+            q_rstd=q_rstd if fuse_l2norm_bwd else None,
+            k_rstd=k_rstd if fuse_l2norm_bwd else None,
+        )
+        if use_qk_l2norm and not fuse_l2norm_bwd:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias
+
     dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
         q=q,
         k=k,
@@ -139,4 +210,9 @@ def chunk_gated_delta_rule_bwd(
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
     )
+    if use_qk_l2norm:
+        dq = l2norm_bwd(q, q_rstd, dq)
+        dk = l2norm_bwd(k, k_rstd, dk)
+    if use_beta_sigmoid_in_kernel:
+        db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if allow_neg_eigval else 1.0)
     return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias

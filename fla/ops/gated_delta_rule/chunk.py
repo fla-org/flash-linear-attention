@@ -11,13 +11,12 @@ import torch
 import triton
 
 from fla.backends import dispatch
-from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.common.gate import fused_beta_sigmoid_bwd
+from fla.modules.norm.l2norm import l2norm_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
-from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
+from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd, qk_l2norm_fwd
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
-from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import IS_NPU, IS_NVIDIA, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -53,8 +52,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
-            q, q_rstd = l2norm_fwd(q)
-            k, k_rstd = l2norm_fwd(k)
+            if IS_NVIDIA and q.shape[-1] <= 512 and q.dtype == k.dtype and q.shape == k.shape:
+                q, q_rstd, k, k_rstd = qk_l2norm_fwd(q, k)
+            else:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
 
         beta_raw = beta
 
@@ -180,12 +182,12 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w=w,
             v_new=v_new,
             h=h,
+            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            beta_raw=beta_raw,
+            use_beta_sigmoid_in_kernel=ctx.use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=ctx.allow_neg_eigval,
         )
-        if ctx.use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, q_rstd, dq)
-            dk = l2norm_bwd(k, k_rstd, dk)
-        if ctx.use_beta_sigmoid_in_kernel:
-            db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
         return (
             dq.to(q), dk.to(k), dv.to(v), dg.to(g), db.to(beta_raw),
             None, dh0, None, None, None, None, None, None, None, dA_log, ddt_bias,
