@@ -26,7 +26,7 @@ from fla.ops.utils.triton_ascend.addressing import (
     mload,
     mstore,
 )
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -471,6 +471,7 @@ def _dhu_peak_bytes(
     partial_kv: bool = False,
     row_select: bool = False,
     use_gate: bool = False,
+    gate_inline: bool = False,
 ) -> int:
     # dh slabs stay live. Non-v-first keeps dv, do, and the dot acc as [BT, BV] fp32.
     # The extra do/dv copies are v-first only (lhs clobber), so they are not charged here.
@@ -486,7 +487,8 @@ def _dhu_peak_bytes(
         peak += BK * BV * 4
     if row_select:
         peak += BT * BV * 4
-    if use_gate and partial_kv and n_slabs >= 2:
+    # four K slabs keep additional gate temporaries live in the Ascend 950 inline path.
+    if (use_gate and partial_kv and n_slabs >= 2) or (is_ascend_950 and gate_inline and n_slabs >= 4):
         peak += 7 * BT * BV * 4
     return peak
 
@@ -553,7 +555,7 @@ def _select_bwd_dhu_tiles(
             # chunk, or a partial K/V tile.
             if _dhu_peak_bytes(
                 bk, bv, n_slabs, partial_kv=partial, row_select=masked or partial,
-                use_gate=use_gate,
+                use_gate=use_gate, gate_inline=gate_inline,
             ) <= cap:
                 cost = _dhu_tile_cost(K, V, bk, bv)
                 if best is None or cost < best[0] or (cost == best[0] and bk > best[1]):
