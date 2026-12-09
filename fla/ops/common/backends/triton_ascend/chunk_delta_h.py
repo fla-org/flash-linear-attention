@@ -1080,6 +1080,7 @@ def _select_dense_single_slab_tail_tiles(
     V: int,
     BT: int,
     *,
+    low_precision_inputs: bool,
     state_v_first: bool,
     g: torch.Tensor | None,
     gk: torch.Tensor | None,
@@ -1094,6 +1095,10 @@ def _select_dense_single_slab_tail_tiles(
         return None
 
     if gk is None or not is_ascend_950 or BT != _FWD_H_BT:
+        return BK, BV
+
+    # Small single-slab tails with 16-bit WY inputs fit the 950 UB at BV <= 64.
+    if low_precision_inputs and BK <= 128 and V == BV <= 64:
         return BK, BV
 
     # The analytical footprint misses temporaries introduced by masked DMA and gate
@@ -1324,7 +1329,9 @@ def chunk_gated_delta_rule_fwd_h_npu(
     tail_tiles = None
     if T % BT != 0:
         tail_tiles = _select_dense_single_slab_tail_tiles(
-            K, V, BT, state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
+            K, V, BT,
+            low_precision_inputs=k.dtype == w.dtype == u.dtype in (torch.float16, torch.bfloat16),
+            state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
         )
     dense_tail = tail_tiles is not None
     BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
@@ -2067,7 +2074,15 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     if is_ascend_950 and BT == _DHU_BT and mask_dma and (gk is not None or k.dtype == torch.float32):
         # masked DMA can overflow 950 UB at BV=128 or at BV=64 with more than two K slabs.
-        BV = min(BV, 32 if K > 2 * BK else 64)
+        bv_cap = 32 if K > 2 * BK else 64
+        low_precision = q.dtype == w.dtype == do.dtype == dv.dtype in (torch.float16, torch.bfloat16)
+        # Keep the original tile for validated single-value-tile layouts.
+        if low_precision and g is None and V == BV and K % BK == 0 and K <= 3 * BK:
+            if state_v_first and cu_seqlens is None and k.dtype == q.dtype:
+                bv_cap = 64
+            elif not state_v_first and gk is None and (BV <= 64 or (K == BK and BV <= 128)):
+                bv_cap = BV
+        BV = min(BV, bv_cap)
         mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device
