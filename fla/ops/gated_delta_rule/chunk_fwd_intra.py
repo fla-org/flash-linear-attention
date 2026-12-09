@@ -16,7 +16,9 @@ from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices, solve_tril
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.ops.utils.op import exp2, unflatten_program_id
+from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.op import exp, exp2, unflatten_program_id
+from fla.ops.utils.softplus import softplus
 from fla.ops.utils.solve_tril import (
     FLA_TRIL_PRECISION,
     forward_substitution_16x16,
@@ -25,11 +27,14 @@ from fla.ops.utils.solve_tril import (
 from fla.utils import (
     IS_INTEL,
     IS_NPU,
+    IS_NVIDIA_HOPPER,
     IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
+
+_RCP_LN2 = tl.constexpr(RCP_LN2)
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
     if (
@@ -567,3 +572,395 @@ def chunk_gated_delta_rule_fwd_intra(
         use_graph=use_graph,
     )
     return w, u, A
+
+
+INTRA_WY_BKV_LIST = [64, 128] if check_shared_mem('ampere') else [64]
+
+
+def _prune_fwd_intra_wy_configs(configs, named_args, **kwargs):
+    args = {**(named_args or {}), **kwargs}
+    max_bk = max(64, triton.next_power_of_2(args['K']))
+    max_bv = max(64, triton.next_power_of_2(args['V']))
+    return [
+        c for c in configs
+        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+    ]
+
+
+@triton.heuristics({
+    'USE_G': lambda args: args['g'] is not None,
+    'USE_A': lambda args: args['A_log'] is not None,
+    'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@fla_cache_autotune(
+    configs=[
+        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in INTRA_WY_BKV_LIST
+        for BV in INTRA_WY_BKV_LIST
+        for num_warps in ([4, 8] if IS_NVIDIA_HOPPER else [2, 4, 8])
+        for num_stages in [2, 3]
+        if num_warps >= 4 or (BK == 64 and BV == 64)
+        if not (num_warps == 8 and (BK < 128 or BV < 128))
+        if not (BK == 128 and BV == 128 and num_stages > 2)
+    ],
+    key=['K', 'V', 'BT'],
+    prune_configs_by={'early_config_prune': _prune_fwd_intra_wy_configs},
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['B', 'T'])
+def chunk_gated_delta_rule_fwd_kernel_intra_wy(
+    k,
+    v,
+    g,
+    beta,
+    A_log,
+    dt_bias,
+    A,
+    w,
+    u,
+    g_out,
+    beta_out,
+    beta_scale,
+    cu_seqlens,
+    chunk_indices,
+    B,
+    T,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_G: tl.constexpr,
+    USE_GATE: tl.constexpr,
+    USE_A: tl.constexpr,
+    USE_BIAS: tl.constexpr,
+    USE_BETA_SIGMOID: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
+):
+    """Fuse beta sigmoid, gate cumsum, hierarchical 64x64 ``(I + A)^{-1}`` solve, and WY ``w, u`` into one CTA."""
+    i_bh, i_t = unflatten_program_id(B * HV)
+    i_b, i_hv = i_bh // HV, i_bh % HV
+    i_h = i_hv // (HV // H)
+
+    if IS_VARLEN:
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = eos - bos
+    else:
+        T = T.to(tl.int64)
+        bos, eos = i_b * T, i_b * T + T
+
+    BC: tl.constexpr = 16
+    i_tc0 = i_t * BT
+    if i_tc0 >= T:
+        return
+    i_tc1 = i_tc0 + BC
+    i_tc2 = i_tc0 + 2 * BC
+    i_tc3 = i_tc0 + 3 * BC
+
+    k += (bos * H + i_h) * K
+    v += (bos * HV + i_hv) * V
+    beta += bos * HV + i_hv
+    A += (bos * HV + i_hv) * BT
+    w += (bos * HV + i_hv) * K
+    u += (bos * HV + i_hv) * V
+    if USE_G:
+        g += bos * HV + i_hv
+        g_out += bos * HV + i_hv
+    if USE_BETA_SIGMOID:
+        beta_out += bos * HV + i_hv
+
+    o_j = tl.arange(0, 2 * BC)
+    o_c01 = i_tc0 + o_j
+    o_c23 = i_tc2 + o_j
+    m_tc01 = o_c01 < T
+    m_tc23 = o_c23 < T
+
+    m_lo = o_j < BC
+    m_hi = o_j >= BC
+    m_diag = (m_lo[:, None] == m_lo[None, :]) & (o_j[:, None] >= o_j[None, :])
+    m_sub = m_hi[:, None] & m_lo[None, :]
+    m_blk = tl.arange(0, 2)[:, None, None, None] == tl.arange(0, 2)[None, None, :, None]
+    o_i = tl.arange(0, BC)
+    m_Akk = o_i[None, :, None] > o_i[None, None, :]
+
+    b_b01 = tl.load(beta + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+    if USE_BETA_SIGMOID:
+        b_b01 = beta_scale * tl.sigmoid(b_b01)
+        tl.store(beta_out + o_c01 * HV, b_b01.to(beta_out.dtype.element_ty), mask=m_tc01)
+
+    if USE_G:
+        b_g01 = tl.load(g + o_c01 * HV, mask=m_tc01, other=0.0).to(tl.float32)
+        if USE_GATE:
+            b_A_gate = exp(tl.load(A_log + i_hv).to(tl.float32)) if USE_A else 1.0
+            if USE_BIAS:
+                b_bias = tl.load(dt_bias + i_hv).to(tl.float32)
+                b_g01 = b_g01 + b_bias
+            b_g01 = -b_A_gate * softplus(b_g01)
+        b_g01 = tl.cumsum(tl.where(m_tc01, b_g01, 0.0), axis=0) * _RCP_LN2
+        tl.store(g_out + o_c01 * HV, b_g01.to(g_out.dtype.element_ty), mask=m_tc01)
+
+    if K <= BK:
+        o_k = tl.arange(0, BK)
+        m_k = o_k < K
+        m_ck01 = m_tc01[:, None] & m_k[None, :]
+        b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+        b_Akk01 = tl.dot(b_k01, tl.trans(b_k01))
+    else:
+        b_Akk01 = tl.zeros([2 * BC, 2 * BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_ck01 = m_tc01[:, None] & (o_k[None, :] < K)
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+            b_Akk01 = tl.dot(b_k01, tl.trans(b_k01), b_Akk01)
+
+    m_d01 = (o_j[:, None] > o_j[None, :]) & (m_tc01[:, None] & m_tc01[None, :])
+    if USE_G:
+        b_Akk01 = tl.where(m_d01, b_Akk01 * exp2(tl.where(m_d01, b_g01[:, None] - b_g01[None, :], 0.0)), 0.0)
+    else:
+        b_Akk01 = tl.where(m_d01, b_Akk01, 0.0)
+    b_Akk01 = b_Akk01 * b_b01[:, None]
+
+    b_Akk01_diag = tl.sum(tl.where(m_blk, b_Akk01.reshape(2, BC, 2, BC), 0.0), axis=2)
+    b_Ai01_diag = recursive_doubling_16x16(-tl.where(m_Akk, b_Akk01_diag, 0.0), SOLVE_TRIL_DIAG_PRECISION)
+    b_Ai01 = tl.where(
+        m_diag,
+        tl.broadcast_to(b_Ai01_diag.reshape(2 * BC, 1, BC), (2 * BC, 2, BC)).reshape(2 * BC, 2 * BC),
+        0.0,
+    )
+    if i_tc1 < T:
+        b_Akk10 = -tl.where(m_sub, b_Akk01, 0.0)
+        b_Ai01 = tl.dot(
+            tl.dot(b_Ai01, b_Akk10, input_precision=SOLVE_TRIL_DOT_PRECISION),
+            b_Ai01,
+            b_Ai01,
+            input_precision=SOLVE_TRIL_DOT_PRECISION,
+        )
+
+    b_zero = tl.zeros([2 * BC, 2 * BC], dtype=A.dtype.element_ty)
+    tl.store(A + o_c01[:, None] * (HV * BT) + o_j[None, :], b_Ai01.to(A.dtype.element_ty), mask=m_tc01[:, None])
+    tl.store(A + o_c01[:, None] * (HV * BT) + (2 * BC + o_j)[None, :], b_zero, mask=m_tc01[:, None])
+    b_A01 = b_Ai01.to(k.dtype.element_ty)
+
+    if i_tc2 >= T:
+        if USE_G:
+            b_g01_exp = tl.where(m_tc01, exp2(b_g01), 0.0)
+        if K <= BK:
+            b_kb01 = b_k01 * b_b01[:, None]
+            if USE_G:
+                b_kb01 *= b_g01_exp[:, None]
+            b_w01 = tl.dot(b_A01, b_kb01.to(b_k01.dtype))
+            tl.store(w + o_c01[:, None] * (HV * K) + o_k[None, :], b_w01.to(w.dtype.element_ty), mask=m_ck01)
+        else:
+            for i_k in range(tl.cdiv(K, BK)):
+                o_k = i_k * BK + tl.arange(0, BK)
+                m_ck01 = m_tc01[:, None] & (o_k[None, :] < K)
+                b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+                b_kb01 = b_k01 * b_b01[:, None]
+                if USE_G:
+                    b_kb01 *= b_g01_exp[:, None]
+                b_w01 = tl.dot(b_A01, b_kb01.to(b_k01.dtype))
+                tl.store(w + o_c01[:, None] * (HV * K) + o_k[None, :], b_w01.to(w.dtype.element_ty), mask=m_ck01)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_cv01 = m_tc01[:, None] & (o_v[None, :] < V)
+            b_v01 = tl.load(v + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
+            b_u01 = tl.dot(b_A01, (b_v01 * b_b01[:, None]).to(b_v01.dtype), allow_tf32=False)
+            tl.store(u + o_c01[:, None] * (HV * V) + o_v[None, :], b_u01.to(u.dtype.element_ty), mask=m_cv01)
+        return
+
+    b_b23 = tl.load(beta + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
+    if USE_BETA_SIGMOID:
+        b_b23 = beta_scale * tl.sigmoid(b_b23)
+        tl.store(beta_out + o_c23 * HV, b_b23.to(beta_out.dtype.element_ty), mask=m_tc23)
+
+    if USE_G:
+        b_g01_last = tl.sum(tl.where(o_j == 2 * BC - 1, b_g01, 0.0), axis=0)
+        b_g23 = tl.load(g + o_c23 * HV, mask=m_tc23, other=0.0).to(tl.float32)
+        if USE_GATE:
+            if USE_BIAS:
+                b_g23 = b_g23 + b_bias
+            b_g23 = -b_A_gate * softplus(b_g23)
+        b_g23 = b_g01_last + tl.cumsum(tl.where(m_tc23, b_g23, 0.0), axis=0) * _RCP_LN2
+        tl.store(g_out + o_c23 * HV, b_g23.to(g_out.dtype.element_ty), mask=m_tc23)
+
+    if K <= BK:
+        m_ck23 = m_tc23[:, None] & m_k[None, :]
+        b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+        b_Akk23 = tl.dot(b_k23, tl.trans(b_k23))
+        b_Akk20 = tl.dot(b_k23, tl.trans(b_k01))
+    else:
+        b_Akk23 = tl.zeros([2 * BC, 2 * BC], dtype=tl.float32)
+        b_Akk20 = tl.zeros([2 * BC, 2 * BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            m_ck01 = m_tc01[:, None] & m_k[None, :]
+            m_ck23 = m_tc23[:, None] & m_k[None, :]
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+            b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+            b_Akk23 = tl.dot(b_k23, tl.trans(b_k23), b_Akk23)
+            b_Akk20 = tl.dot(b_k23, tl.trans(b_k01), b_Akk20)
+
+    m_d23 = (o_j[:, None] > o_j[None, :]) & (m_tc23[:, None] & m_tc23[None, :])
+    m_20 = m_tc23[:, None] & m_tc01[None, :]
+    if USE_G:
+        b_Akk23 = tl.where(m_d23, b_Akk23 * exp2(tl.where(m_d23, b_g23[:, None] - b_g23[None, :], 0.0)), 0.0)
+        b_Akk20 = tl.where(m_20, b_Akk20 * exp2(tl.where(m_20, b_g23[:, None] - b_g01[None, :], 0.0)), 0.0)
+    else:
+        b_Akk23 = tl.where(m_d23, b_Akk23, 0.0)
+        b_Akk20 = tl.where(m_20, b_Akk20, 0.0)
+    b_Akk23 = b_Akk23 * b_b23[:, None]
+    b_Akk20 = b_Akk20 * b_b23[:, None]
+
+    b_Akk23_diag = tl.sum(tl.where(m_blk, b_Akk23.reshape(2, BC, 2, BC), 0.0), axis=2)
+    b_Ai23_diag = recursive_doubling_16x16(-tl.where(m_Akk, b_Akk23_diag, 0.0), SOLVE_TRIL_DIAG_PRECISION)
+    b_Ai23 = tl.where(
+        m_diag,
+        tl.broadcast_to(b_Ai23_diag.reshape(2 * BC, 1, BC), (2 * BC, 2, BC)).reshape(2 * BC, 2 * BC),
+        0.0,
+    )
+    if i_tc3 < T:
+        b_Akk32 = -tl.where(m_sub, b_Akk23, 0.0)
+        b_Ai23 = tl.dot(
+            tl.dot(b_Ai23, b_Akk32, input_precision=SOLVE_TRIL_DOT_PRECISION),
+            b_Ai23,
+            b_Ai23,
+            input_precision=SOLVE_TRIL_DOT_PRECISION,
+        )
+
+    b_Ai20 = -tl.dot(
+        tl.dot(b_Ai23, b_Akk20, input_precision=SOLVE_TRIL_DOT_PRECISION),
+        b_Ai01,
+        input_precision=SOLVE_TRIL_DOT_PRECISION,
+    )
+
+    tl.store(A + o_c23[:, None] * (HV * BT) + o_j[None, :], b_Ai20.to(A.dtype.element_ty), mask=m_tc23[:, None])
+    tl.store(A + o_c23[:, None] * (HV * BT) + (2 * BC + o_j)[None, :], b_Ai23.to(A.dtype.element_ty), mask=m_tc23[:, None])
+    b_A23 = b_Ai23.to(k.dtype.element_ty)
+    b_A20 = b_Ai20.to(k.dtype.element_ty)
+
+    if USE_G:
+        b_g01_exp = exp2(b_g01)
+        b_g23_exp = tl.where(m_tc23, exp2(b_g23), 0.0)
+
+    if K <= BK:
+        b_kb01 = b_k01 * b_b01[:, None]
+        b_kb23 = b_k23 * b_b23[:, None]
+        if USE_G:
+            b_kb01 *= b_g01_exp[:, None]
+            b_kb23 *= b_g23_exp[:, None]
+        b_kb01 = b_kb01.to(b_k01.dtype)
+        b_kb23 = b_kb23.to(b_k23.dtype)
+        b_w01 = tl.dot(b_A01, b_kb01)
+        b_w23 = tl.dot(b_A23, b_kb23, tl.dot(b_A20, b_kb01))
+        tl.store(w + o_c01[:, None] * (HV * K) + o_k[None, :], b_w01.to(w.dtype.element_ty), mask=m_ck01)
+        tl.store(w + o_c23[:, None] * (HV * K) + o_k[None, :], b_w23.to(w.dtype.element_ty), mask=m_ck23)
+    else:
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            m_ck01 = m_tc01[:, None] & m_k[None, :]
+            m_ck23 = m_tc23[:, None] & m_k[None, :]
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
+            b_k23 = tl.load(k + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+            b_kb01 = b_k01 * b_b01[:, None]
+            b_kb23 = b_k23 * b_b23[:, None]
+            if USE_G:
+                b_kb01 *= b_g01_exp[:, None]
+                b_kb23 *= b_g23_exp[:, None]
+            b_kb01 = b_kb01.to(b_k01.dtype)
+            b_kb23 = b_kb23.to(b_k23.dtype)
+            b_w01 = tl.dot(b_A01, b_kb01)
+            b_w23 = tl.dot(b_A23, b_kb23, tl.dot(b_A20, b_kb01))
+            tl.store(w + o_c01[:, None] * (HV * K) + o_k[None, :], b_w01.to(w.dtype.element_ty), mask=m_ck01)
+            tl.store(w + o_c23[:, None] * (HV * K) + o_k[None, :], b_w23.to(w.dtype.element_ty), mask=m_ck23)
+
+    for i_v in range(tl.cdiv(V, BV)):
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_v = o_v < V
+        m_cv01 = m_tc01[:, None] & m_v[None, :]
+        m_cv23 = m_tc23[:, None] & m_v[None, :]
+        b_v01 = tl.load(v + o_c01[:, None] * (HV * V) + o_v[None, :], mask=m_cv01, other=0.0)
+        b_v23 = tl.load(v + o_c23[:, None] * (HV * V) + o_v[None, :], mask=m_cv23, other=0.0)
+        b_vb01 = (b_v01 * b_b01[:, None]).to(b_v01.dtype)
+        b_vb23 = (b_v23 * b_b23[:, None]).to(b_v23.dtype)
+        b_u01 = tl.dot(b_A01, b_vb01, allow_tf32=False)
+        b_u23 = tl.dot(b_A23, b_vb23, tl.dot(b_A20, b_vb01, allow_tf32=False), allow_tf32=False)
+        tl.store(u + o_c01[:, None] * (HV * V) + o_v[None, :], b_u01.to(u.dtype.element_ty), mask=m_cv01)
+        tl.store(u + o_c23[:, None] * (HV * V) + o_v[None, :], b_u23.to(u.dtype.element_ty), mask=m_cv23)
+
+
+def chunk_gated_delta_rule_fwd_intra_wy(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    use_gate_in_kernel: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
+    beta_scale: float = 1.0,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    assert chunk_size == 64, f"chunk_gated_delta_rule_fwd_intra_wy only supports chunk_size=64, got {chunk_size}"
+    B, T, H, K = k.shape
+    HV, V = v.shape[2], v.shape[-1]
+    BT = chunk_size
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+
+    A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    w = k.new_empty(B, T, HV, K)
+    u = torch.empty_like(v)
+    g_out = (
+        (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=torch.float32)
+        if g is not None
+        else None
+    )
+    beta_out = (
+        (torch.zeros_like if use_graph else torch.empty_like)(beta, dtype=torch.float32)
+        if use_beta_sigmoid_in_kernel
+        else beta
+    )
+    if NT == 0:
+        return w, u, A, g_out, beta_out
+
+    chunk_gated_delta_rule_fwd_kernel_intra_wy[(B * HV * NT,)](
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log if use_gate_in_kernel else None,
+        dt_bias=dt_bias if use_gate_in_kernel else None,
+        A=A,
+        w=w,
+        u=u,
+        g_out=g_out,
+        beta_out=beta_out,
+        beta_scale=beta_scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        B=B,
+        T=T,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BT=BT,
+        USE_GATE=use_gate_in_kernel,
+        USE_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
+        USE_GRAPH=use_graph,
+    )
+    return w, u, A, g_out, beta_out
