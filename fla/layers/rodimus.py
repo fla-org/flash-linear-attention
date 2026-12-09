@@ -342,7 +342,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
@@ -356,7 +356,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(
                 q=q,
                 states=(k, v),
-                attention_mask=attention_mask[:, -max(self.window_size, q_len):],
+                attention_mask=attention_mask[:, -k.shape[1]:],
                 q_len=q_len,
             )
             cu_seqlens_q, cu_seqlens_k = cu_seqlens

@@ -130,7 +130,7 @@ class BitAttention(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 

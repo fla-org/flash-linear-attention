@@ -176,42 +176,61 @@ def test_sliding_window_cached_continuation(layer_class, continuation_length):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ('make_layer', 'cache_class', 'with_states'),
+    ('make_layer', 'cache_class', 'with_states', 'q_len', 'mask'),
     [
-        pytest.param(Attention, Cache, False, id='attention-none'),
-        pytest.param(Attention, LegacyFLACache, True, id='attention-states'),
-        pytest.param(BitAttention, Cache, True, id='bitattention-states'),
-        pytest.param(BitAttention, LegacyFLACache, False, id='bitattention-none'),
-        pytest.param(Parallax, Cache, False, id='parallax-none'),
-        pytest.param(Parallax, LegacyFLACache, True, id='parallax-states'),
-        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), Cache, True, id='memory-attention-states'),
-        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), LegacyFLACache, False, id='memory-attention-none'),
-        pytest.param(SlidingWindowSharedKeyAttention, Cache, True, id='rodimus-shared-key-states'),
-        pytest.param(SlidingWindowSharedKeyAttention, LegacyFLACache, False, id='rodimus-shared-key-none'),
+        pytest.param(Attention, Cache, False, 1, 'ones', id='attention-none-masked'),
+        pytest.param(Attention, LegacyFLACache, True, 6, None, id='attention-states-oversized'),
+        pytest.param(BitAttention, Cache, True, 6, None, id='bitattention-states-oversized'),
+        pytest.param(BitAttention, LegacyFLACache, False, 3, 'left-padded', id='bitattention-none-masked'),
+        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), Cache, True, 3, 'ones', id='memory-states-masked'),
+        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), LegacyFLACache, False, 6, None, id='memory-oversized'),
+        pytest.param(Parallax, Cache, False, 3, 'left-padded', id='parallax-none-masked'),
+        pytest.param(Parallax, LegacyFLACache, True, 6, None, id='parallax-states-oversized'),
+        pytest.param(SlidingWindowSharedKeyAttention, Cache, True, 6, None, id='rodimus-states-oversized'),
+        pytest.param(SlidingWindowSharedKeyAttention, LegacyFLACache, False, 1, 'left-padded', id='rodimus-none-masked'),
     ],
 )
-def test_cached_continuation_without_attention_state(make_layer, cache_class, with_states):
-    B, P, T, H, D, W = 1, 5, 3, 2, 64, 4
+def test_cached_continuation_without_attention_state(make_layer, cache_class, with_states, q_len, mask):
+    B, P, H, D, W = 2, 5, 2, 64, 4
     torch.manual_seed(42)
     layer = make_layer(hidden_size=H * D, num_heads=H, window_size=W, layer_idx=0)
     layer = layer.to(device=device, dtype=torch.float16).eval()
-    hidden_states = torch.randn(B, T, H * D, device=device, dtype=torch.float16)
-    input_ids = torch.randint(0, 32, (B, T), device=device)
+    hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
+    input_ids = torch.randint(0, 32, (B, q_len), device=device)
     recurrent_state = torch.zeros(1, device=device) if with_states else None
     conv_state = torch.zeros(1, device=device) if with_states else None
     legacy_state = None if not with_states else dict(
         recurrent_state=recurrent_state, attn_state=None, conv_state=conv_state, ffn_state=None,
     )
     cache = cache_class.from_legacy_cache(past_key_values=[legacy_state], seen_tokens=P)
+    attention_mask = None
+    if mask is not None:
+        attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device)
+        if mask == 'left-padded':
+            attention_mask[1, :2] = 0
 
     with torch.no_grad():
-        output = layer(hidden_states=hidden_states, input_ids=input_ids, past_key_values=cache, use_cache=True)[0]
+        expected_cache = Cache()
+        expected = layer(hidden_states=hidden_states, input_ids=input_ids, past_key_values=expected_cache, use_cache=True)[0]
+        output = layer(
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            past_key_values=cache,
+            use_cache=True,
+        )[0]
 
-    assert torch.isfinite(output).all()
-    assert cache[0]['attn_state'] is not None
+    assert_close('continuation', expected, output, 0.005)
+    cached_k, cached_v = cache[0]['attn_state']
+    expected_k, expected_v = expected_cache[0]['attn_state']
+    assert cached_k.shape == expected_k.shape
+    assert cached_v.shape == expected_v.shape
+    assert cached_k.shape[:2] == cached_v.shape[:2] == (B, min(q_len, W))
+    torch.testing.assert_close(cached_v, expected_v)
+    assert_close('cached-k', expected_k, cached_k, 0.005)
     assert cache[0]['recurrent_state'] is recurrent_state
     assert cache[0]['conv_state'] is conv_state
-    assert cache.get_seq_length(0) == P + T
+    assert cache.get_seq_length(0) == P + q_len
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

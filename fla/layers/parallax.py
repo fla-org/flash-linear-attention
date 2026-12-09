@@ -166,13 +166,14 @@ class Parallax(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
             if cache_has_content or cu_seqlens is None:
                 # left-padding: the first `kv_len - valid_len` cached keys are padding.
                 cache_start = None
                 if cu_seqlens is None and attention_mask is not None:
+                    attention_mask = attention_mask[:, -k.shape[1]:]
                     cache_start = (k.shape[1] - attention_mask.sum(-1)).to(torch.int32)
                 # single-token step -> optimized vector decode; chunked prefill -> tile kernel
                 decode_fn = parallax_decode_one_step if q_len == 1 else parallax_decode
