@@ -285,3 +285,37 @@ def test_chunk_varlen(
     assert_close("  o", ref, tri, 0.005)
     assert_close(" ht", ref_ht, tri_ht, 0.005)
     assert_close("hbt", ref_hbt, tri_hbt, 0.005)
+
+
+def test_chunk_fp16_large_qk_no_nan():
+    """Regression test for #2052: large FP16 q/k dot products must not overflow before eta scaling."""
+    torch.manual_seed(42)
+    B, T, H, D = 1, 64, 2, 64
+    dtype = torch.float16
+
+    # constant large q/k/v (matches #2052: b_A = 640000 > 65504, eta * b_A = 6400)
+    q = torch.full((B, T, H, D), 100.0, dtype=dtype, device=device)
+    k = torch.full((B, T, H, D), 100.0, dtype=dtype, device=device)
+    v = torch.full((B, T, H, D), 100.0, dtype=dtype, device=device)
+    w = torch.ones((H, D), dtype=dtype, device=device)
+    b = torch.zeros((H, D), dtype=dtype, device=device)
+    eta = torch.full((B, T, H, 1), 0.01, dtype=dtype, device=device)
+
+    tri, _, _ = chunk_ttt_linear(q, k, v, w, b, eta, scale=D ** -0.5, chunk_size=16)
+    ref, _, _ = chunk_ttt_linear_ref(q, k, v, w, b, eta, scale=D ** -0.5, mini_batch_size=16)
+    assert not torch.isnan(tri).any(), f"chunk_ttt_linear produced {torch.isnan(tri).sum().item()} NaNs"
+    assert_close("o", ref, tri, 0.005)
+
+    # non-zero output with b_A = 65536 > 65504 and eta * b_A = 65.536
+    q = torch.full((B, T, H, D), 1024.0, dtype=dtype, device=device)
+    k = torch.full((B, T, H, D), 1.0, dtype=dtype, device=device)
+    v = torch.randn((B, T, H, D), dtype=dtype, device=device)
+    w = torch.randn((H, D), dtype=dtype, device=device)
+    b = torch.randn((H, D), dtype=dtype, device=device)
+    eta = torch.full((B, T, H, 1), 1e-3, dtype=dtype, device=device)
+    hb0 = torch.randn((B, H, 1, D), dtype=torch.float32, device=device)
+
+    tri, _, _ = chunk_ttt_linear(q, k, v, w, b, eta, scale=D ** -0.5, chunk_size=16, initial_state_bias=hb0.clone())
+    ref, _, _ = chunk_ttt_linear_ref(q, k, v, w, b, eta, scale=D ** -0.5, mini_batch_size=16, initial_state_bias=hb0.clone())
+    assert not torch.isnan(tri).any(), f"chunk_ttt_linear produced {torch.isnan(tri).sum().item()} NaNs"
+    assert_close("o_nonzero", ref, tri, 0.005)
