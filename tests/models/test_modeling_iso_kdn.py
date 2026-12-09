@@ -13,19 +13,19 @@ from fla.models import IsoKDNConfig
 from .utils import check_forward, check_generation
 
 
-# ===================================================================================
-# Test for Modeling (Forward/Backward Pass)
-# ===================================================================================
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
 @pytest.mark.parametrize(
-    ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'attnres_block_size', 'dtype'],
+    ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'attnres_block_size', 'dtype', 'varlen'],
     [
-        pytest.param(*test, id="L{}-B{}-T{}-H{}-D{}-l2{}-bs{}-{}".format(*test))
+        pytest.param(*test, id="L{}-B{}-T{}-H{}-D{}-l2{}-bs{}-{}-{}".format(*test[:-1], 'varlen' if test[-1] else 'dense'))
         for test in [
-            (4, 4, 1024, 4, 64, True,  None, torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, None, torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, 1,    torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, 4,    torch.bfloat16),
+            (4, 4, 1024, 4, 64, True,  None, torch.bfloat16, False),
+            (4, 4, 1024, 4, 64, False, None, torch.bfloat16, False),
+            (4, 4, 1024, 4, 64, False, 1,    torch.bfloat16, False),
+            (4, 4, 1024, 4, 64, False, 4,    torch.bfloat16, False),
+            (4, 4, 1024, 4, 64, True,  None, torch.bfloat16, True),
+            (4, 4, 1024, 4, 64, False, None, torch.bfloat16, True),
+            (4, 4, 1024, 4, 64, False, 1,    torch.bfloat16, True),
+            (4, 4, 1024, 4, 64, False, 4,    torch.bfloat16, True),
         ]
     ],
 )
@@ -54,9 +54,6 @@ def test_modeling(
     )
 
 
-# ===================================================================================
-# Test for Generation
-# ===================================================================================
 @pytest.mark.parametrize(
     ['L', 'B', 'T', 'H', 'D', 'dtype'],
     [

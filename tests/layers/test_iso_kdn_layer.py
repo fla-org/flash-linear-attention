@@ -15,8 +15,18 @@ from fla.models.utils import Cache
 from fla.utils import assert_close, device
 
 
-@pytest.mark.parametrize('T', [8, 100])
-@pytest.mark.parametrize('use_short_conv', [False, True])
+@pytest.mark.parametrize(
+    ('T', 'use_short_conv'),
+    [
+        pytest.param(*case, id='T{}-conv{}'.format(*case))
+        for case in [
+            (8, False),
+            (100, False),
+            (8, True),
+            (100, True),
+        ]
+    ],
+)
 @torch.no_grad()
 def test_cache_without_state_uses_learned_prior(T: int, use_short_conv: bool):
     torch.manual_seed(42)
