@@ -18,7 +18,7 @@ from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard
+from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
 
 try:
     from causal_conv1d import causal_conv1d_fn as causal_conv1d_fn_cuda
@@ -1116,6 +1116,12 @@ def causal_conv1d(
         raise ValueError(f"Unsupported backend: {backend}")
 
 
+@tensor_cache
+def _is_one_token_per_sequence(cu_seqlens: torch.LongTensor) -> bool:
+    # reads the device once per cu_seqlens tensor, not once per convolution layer
+    return bool((cu_seqlens.diff() == 1).all())
+
+
 class ShortConvolution(nn.Conv1d):
     """Depthwise causal convolution with optional activation and state caching.
 
@@ -1247,7 +1253,7 @@ class ShortConvolution(nn.Conv1d):
             x = x.mul_(mask.unsqueeze(-1))
 
         # the in-place decode kernel requires autograd off and exactly one token per sequence, including packed inputs.
-        if not torch.is_grad_enabled() and B * T == N and (cu_seqlens is None or bool((cu_seqlens.diff() == 1).all())):
+        if not torch.is_grad_enabled() and B * T == N and (cu_seqlens is None or _is_one_token_per_sequence(cu_seqlens)):
             y, cache = self.step(
                 x=x,
                 residual=residual,
