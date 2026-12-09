@@ -17,6 +17,12 @@ from fla.utils import assert_close, device
 # https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/deepseek_v4/modeling_deepseek_v4.py
 
 
+@pytest.fixture(autouse=True)
+def full_precision_matmul(monkeypatch):
+    # keep the FP32 references at full precision
+    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+
+
 def reference_compress(kv, gate, position_bias, ratio, overlap):
     batch = kv.shape[0]
     usable = (kv.shape[1] // ratio) * ratio
@@ -61,7 +67,7 @@ def reference_attention(q, kv, compressed_kv, sinks, window_size, compress_rate,
     q, kv = q.transpose(1, 2), kv[:, None]
     i = torch.arange(T, device=q.device)
     allowed = (i[:, None] >= i[None, :]) & (i[:, None] - i[None, :] < window_size)
-    attention_mask = torch.zeros(B, 1, T, T, device=q.device).masked_fill(~allowed, float("-inf"))
+    attention_mask = torch.zeros(B, 1, T, T, device=q.device, dtype=q.dtype).masked_fill(~allowed, float("-inf"))
     if compressed_kv is not None:
         compressed_kv = compressed_kv[:, None]
         compressed_len = compressed_kv.shape[2]
