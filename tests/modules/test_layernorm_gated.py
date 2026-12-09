@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fla import backends
 from fla.modules import (
     FusedLayerNormGated,
     FusedLayerNormGatedLinear,
@@ -37,6 +38,11 @@ from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
             (2, 2, 50, 50, False, "sigmoid", False, torch.float32, torch.float32),
             (2, 2, 63, 128, True, "silu", False, torch.bfloat16, torch.float32),
         ]
+    ] + [
+        pytest.param(2, 2, 32, 2048, True, "silu", True, torch.float32, torch.float32,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D2048_affineTrue_silu_biasTrue'),
     ],
 )
 def test_layernorm_gated(
