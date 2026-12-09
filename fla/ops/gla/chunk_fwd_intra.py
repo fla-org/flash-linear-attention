@@ -42,7 +42,7 @@ def _prune_diag_configs(configs, nargs, **kwargs):
         for num_warps in [1, 2]
         for num_stages in [2, 3]
     ],
-    key=['H', 'K', 'BT', 'SAFE_GATE'],
+    key=['H', 'K', 'BT'],
     prune_configs_by={'early_config_prune': _prune_fwd_intra_configs},
     **autotune_cache_kwargs,
 )
@@ -62,17 +62,14 @@ def chunk_gla_fwd_kernel_intra_sub_chunk(
     BT: tl.constexpr,
     BC: tl.constexpr,
     BK: tl.constexpr,
-    SAFE_GATE: tl.constexpr,
     GATE_SHIFT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """Compute each ``2*BC x 2*BC`` diagonal sub-chunk of ``A`` (or the ``BC x BC`` block when ``BT == BC``).
+    """Compute each ``2*BC x 2*BC`` diagonal sub-chunk of ``A`` (or the ``BC x BC`` block when ``BT == BC``) for ``safe_gate=True``.
 
-    With ``SAFE_GATE=True``, diagonal ``BC x BC`` blocks use the causal first-row shifted anchor
-    ``C_m = G_{16m} - 0.5 * (BC - 1) * s`` with ``bf16x3`` dots, while off-diagonal ``(1, 0)`` blocks anchor
-    at the query block start so both ``exp2`` factors stay in ``(0, 1]``. With ``SAFE_GATE=False``, only the
-    off-diagonal ``(1, 0)`` block and upper-triangular zeros are written, leaving diagonal blocks to
-    ``chunk_gla_fwd_kernel_intra_diag``.
+    Diagonal ``BC x BC`` blocks use the causal first-row shifted anchor ``C_m = G_{16m} - 0.5 * (BC - 1) * s`` with
+    ``bf16x3`` dots, while off-diagonal ``(1, 0)`` blocks anchor at the query block start so both ``exp2`` factors
+    stay in ``(0, 1]``.
     """
     NC: tl.constexpr = 1 if BT == BC else BT // (2 * BC)
     i_bh, i_i, i_t = unflatten_program_id(B * H, NC)
@@ -132,9 +129,8 @@ def chunk_gla_fwd_kernel_intra_sub_chunk(
     m_tc0 = o_c0 < T
     m_tc1 = o_c1 < T
 
-    if SAFE_GATE:
-        b_A00 = tl.zeros([BC, BC], dtype=tl.float32)
-        b_A11 = tl.zeros([BC, BC], dtype=tl.float32)
+    b_A00 = tl.zeros([BC, BC], dtype=tl.float32)
+    b_A11 = tl.zeros([BC, BC], dtype=tl.float32)
     b_A10 = tl.zeros([BC, BC], dtype=tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
@@ -145,38 +141,35 @@ def chunk_gla_fwd_kernel_intra_sub_chunk(
 
         b_k0 = tl.load(k + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
         b_g0 = tl.load(g + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0).to(tl.float32)
+        b_gn0 = tl.load(g + i_tc0 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
         b_gn1 = tl.load(g + i_tc1 * (H * K) + o_k, mask=m_k & (i_tc1 < T), other=0.0).to(tl.float32)[None, :]
 
-        if SAFE_GATE:
-            b_gn0 = tl.load(g + i_tc0 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
-            b_gm0 = b_g0 - (b_gn0 - 0.5 * (BC - 1) * GATE_SHIFT)
-            b_gq0 = tl.where(m_tc0[:, None], exp2(tl.where(m_tc0[:, None], b_gm0, 0.0)), 0.0)
-            b_kgt0 = tl.trans(b_k0 * tl.where(m_tc0[:, None], exp2(tl.where(m_tc0[:, None], -b_gm0, 0.0)), 0.0))
-            b_q0 = tl.load(q + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
-            b_A00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_A00, input_precision=SAFE_GATE_DOT_PRECISION)
+        b_gm0 = b_g0 - (b_gn0 - 0.5 * (BC - 1) * GATE_SHIFT)
+        b_gq0 = tl.where(m_tc0[:, None], exp2(tl.where(m_tc0[:, None], b_gm0, 0.0)), 0.0)
+        b_kgt0 = tl.trans(b_k0 * tl.where(m_tc0[:, None], exp2(tl.where(m_tc0[:, None], -b_gm0, 0.0)), 0.0))
+        b_q0 = tl.load(q + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_ck0, other=0.0)
+        b_A00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_A00, input_precision=SAFE_GATE_DOT_PRECISION)
 
         m_k10 = m_tc0[:, None] & (i_tc1 < T)
         b_kgt10 = tl.trans(b_k0 * tl.where(m_k10, exp2(tl.where(m_k10, b_gn1 - b_g0, 0.0)), 0.0))
 
         b_g1 = tl.load(g + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0).to(tl.float32)
         b_q1 = tl.load(q + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
+        b_k1 = tl.load(k + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
 
-        if SAFE_GATE:
-            b_k1 = tl.load(k + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
-            b_gm1 = b_g1 - (b_gn1 - 0.5 * (BC - 1) * GATE_SHIFT)
-            b_gq1 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_gm1, 0.0)), 0.0)
-            b_kgt1 = tl.trans(b_k1 * tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], -b_gm1, 0.0)), 0.0))
-            b_A11 = tl.dot(b_q1 * b_gq1, b_kgt1, b_A11, input_precision=SAFE_GATE_DOT_PRECISION)
+        b_gm1 = b_g1 - (b_gn1 - 0.5 * (BC - 1) * GATE_SHIFT)
+        b_gq1 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_gm1, 0.0)), 0.0)
+        b_kgt1 = tl.trans(b_k1 * tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], -b_gm1, 0.0)), 0.0))
+        b_A11 = tl.dot(b_q1 * b_gq1, b_kgt1, b_A11, input_precision=SAFE_GATE_DOT_PRECISION)
 
         b_gqn1 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_g1 - b_gn1, 0.0)), 0.0)
         b_A10 = tl.dot(b_q1 * b_gqn1, b_kgt10, b_A10)
 
-    if SAFE_GATE:
-        tl.store(
-            A + o_c0[:, None] * (H * BT) + (i_i * 2 * BC + o_i)[None, :],
-            tl.where(m_A, b_A00 * scale, 0.0).to(A.dtype.element_ty),
-            mask=m_tc0[:, None],
-        )
+    tl.store(
+        A + o_c0[:, None] * (H * BT) + (i_i * 2 * BC + o_i)[None, :],
+        tl.where(m_A, b_A00 * scale, 0.0).to(A.dtype.element_ty),
+        mask=m_tc0[:, None],
+    )
     # zero strictly upper-right BC x BC block (0, 1)
     tl.store(
         A + o_c0[:, None] * (H * BT) + (i_i * 2 * BC + BC + o_i)[None, :],
@@ -189,12 +182,11 @@ def chunk_gla_fwd_kernel_intra_sub_chunk(
             (b_A10 * scale).to(A.dtype.element_ty),
             mask=m_tc1[:, None],
         )
-        if SAFE_GATE:
-            tl.store(
-                A + o_c1[:, None] * (H * BT) + (i_i * 2 * BC + BC + o_i)[None, :],
-                tl.where(m_A, b_A11 * scale, 0.0).to(A.dtype.element_ty),
-                mask=m_tc1[:, None],
-            )
+        tl.store(
+            A + o_c1[:, None] * (H * BT) + (i_i * 2 * BC + BC + o_i)[None, :],
+            tl.where(m_A, b_A11 * scale, 0.0).to(A.dtype.element_ty),
+            mask=m_tc1[:, None],
+        )
     if BT > 2 * BC and i_i == 0:
         o_j = tl.arange(0, 2 * BC)
         o_c = i_tc0 + o_j
@@ -211,10 +203,10 @@ def chunk_gla_fwd_kernel_intra_sub_chunk(
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK, num_warps in [(32, 1), (32, 2), (64, 2)]
+        for BK, num_warps in [(32, 1), (32, 2), (64, 2), (64, 4)]
         for num_stages in [2, 3]
     ],
-    key=['H', 'K', 'BT'],
+    key=['H', 'K', 'BT', 'INCLUDE_SUB'],
     prune_configs_by={'early_config_prune': _prune_fwd_intra_configs},
     **autotune_cache_kwargs,
 )
@@ -233,9 +225,15 @@ def chunk_gla_fwd_kernel_intra_inter(
     K: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
+    INCLUDE_SUB: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """Compute the bottom-left ``(BT/2) x (BT/2)`` off-diagonal block of ``A`` anchored at ``G[i_tc2]``."""
+    """Compute off-diagonal sub-blocks of ``A`` anchored at each query block start.
+
+    With ``INCLUDE_SUB=False`` (paired with ``chunk_gla_fwd_kernel_intra_sub_chunk``), computes only the bottom-left
+    ``(BT/2) x (BT/2)`` block. With ``INCLUDE_SUB=True`` (``safe_gate=False``), computes all off-diagonal sub-blocks
+    and zeros strictly upper-right blocks in a single launch.
+    """
     i_bh, i_t = unflatten_program_id(B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
@@ -247,41 +245,140 @@ def chunk_gla_fwd_kernel_intra_inter(
         T = T.to(tl.int64)
         bos, eos = i_b * T, i_b * T + T
 
-    BC: tl.constexpr = BT // 2
-    i_tc0 = i_t * BT
-    i_tc2 = i_tc0 + BC
-    if i_tc2 >= T:
-        return
-
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
     g += (bos * H + i_h) * K
     A += (bos * H + i_h) * BT
 
-    o_i = tl.arange(0, BC)
-    o_c01 = i_tc0 + o_i
-    o_c23 = i_tc2 + o_i
-    m_tc01 = o_c01 < T
-    m_tc23 = o_c23 < T
+    i_tc0 = i_t * BT
+    if not INCLUDE_SUB:
+        HALF: tl.constexpr = BT // 2
+        i_tc2 = i_tc0 + HALF
+        if i_tc2 >= T:
+            return
+        o_h = tl.arange(0, HALF)
+        o_c01 = i_tc0 + o_h
+        o_c23 = i_tc2 + o_h
+        m_tc23 = o_c23 < T
+        b_A = tl.zeros([HALF, HALF], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            m_ck23 = m_tc23[:, None] & m_k[None, :]
+            b_gn2 = tl.load(g + i_tc2 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+            b_g01 = tl.load(g + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+            b_kgt01 = tl.trans(b_k01 * exp2(b_gn2 - b_g01))
+            b_g23 = tl.load(g + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0).to(tl.float32)
+            b_gqn23 = tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_g23 - b_gn2, 0.0)), 0.0)
+            b_q23 = tl.load(q + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+            b_A = tl.dot(b_q23 * b_gqn23, b_kgt01, b_A)
+        tl.store(A + o_c23[:, None] * (H * BT) + o_h[None, :], (b_A * scale).to(A.dtype.element_ty), mask=m_tc23[:, None])
+        return
 
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
+    if i_tc0 >= T:
+        return
+    BC: tl.constexpr = 16
+    o_i = tl.arange(0, BC)
+    i_tc1 = i_tc0 + BC
+    o_c0 = i_tc0 + o_i
+    o_c1 = i_tc1 + o_i
+    m_tc0 = o_c0 < T
+    m_tc1 = o_c1 < T
+
+    # zero strictly upper-right (0, 1) block
+    tl.store(A + o_c0[:, None] * (H * BT) + (BC + o_i)[None, :],
+             tl.zeros([BC, BC], dtype=A.dtype.element_ty), mask=m_tc0[:, None])
+
+    if BT == 32:
+        if i_tc1 >= T:
+            return
+        b_A10 = tl.zeros([BC, BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            m_ck1 = m_tc1[:, None] & m_k[None, :]
+            b_gn1 = tl.load(g + i_tc1 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+            b_k0 = tl.load(k + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+            b_g0 = tl.load(g + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+            b_kgt10 = tl.trans(b_k0 * exp2(b_gn1 - b_g0))
+            b_g1 = tl.load(g + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0).to(tl.float32)
+            b_gqn10 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_g1 - b_gn1, 0.0)), 0.0)
+            b_q1 = tl.load(q + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
+            b_A10 = tl.dot(b_q1 * b_gqn10, b_kgt10, b_A10)
+        tl.store(A + o_c1[:, None] * (H * BT) + o_i[None, :], (b_A10 * scale).to(A.dtype.element_ty), mask=m_tc1[:, None])
+        return
+
+    # BT == 64: zero upper-right (0..31, 32..63) and (32..47, 48..63) blocks
+    o_h = tl.arange(0, 2 * BC)
+    i_tc2 = i_tc0 + 2 * BC
+    i_tc3 = i_tc0 + 3 * BC
+    o_c01 = i_tc0 + o_h
+    o_c23 = i_tc2 + o_h
+    o_c2 = i_tc2 + o_i
+    o_c3 = i_tc3 + o_i
+    m_tc23 = o_c23 < T
+    m_tc3 = o_c3 < T
+
+    tl.store(
+        A + o_c01[:, None] * (H * BT) + (2 * BC + o_h)[None, :],
+        tl.zeros([2 * BC, 2 * BC], dtype=A.dtype.element_ty),
+        mask=(o_c01 < T)[:, None],
+    )
+    if i_tc2 < T:
+        tl.store(
+            A + o_c2[:, None] * (H * BT) + (3 * BC + o_i)[None, :],
+            tl.zeros([BC, BC], dtype=A.dtype.element_ty),
+            mask=(o_c2 < T)[:, None],
+        )
+    if i_tc1 >= T:
+        return
+
+    b_A10 = tl.zeros([BC, BC], dtype=tl.float32)
+    b_A20 = tl.zeros([2 * BC, 2 * BC], dtype=tl.float32)
+    b_A32 = tl.zeros([BC, BC], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
-        m_ck01 = m_tc01[:, None] & m_k[None, :]
-        m_ck23 = m_tc23[:, None] & m_k[None, :]
+        m_ck1 = m_tc1[:, None] & m_k[None, :]
 
-        b_gn2 = tl.load(g + i_tc2 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
-        b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0)
-        b_g01 = tl.load(g + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_ck01, other=0.0).to(tl.float32)
-        b_kgt01 = tl.trans(b_k01 * exp2(b_gn2 - b_g01))
+        b_gn1 = tl.load(g + i_tc1 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+        b_k0 = tl.load(k + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+        b_g0 = tl.load(g + o_c0[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+        b_kgt10 = tl.trans(b_k0 * exp2(b_gn1 - b_g0))
+        b_g1 = tl.load(g + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0).to(tl.float32)
+        b_gqn10 = tl.where(m_tc1[:, None], exp2(tl.where(m_tc1[:, None], b_g1 - b_gn1, 0.0)), 0.0)
+        b_q1 = tl.load(q + o_c1[:, None] * (H * K) + o_k[None, :], mask=m_ck1, other=0.0)
+        b_A10 = tl.dot(b_q1 * b_gqn10, b_kgt10, b_A10)
 
-        b_g23 = tl.load(g + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0).to(tl.float32)
-        b_gqn23 = tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_g23 - b_gn2, 0.0)), 0.0)
-        b_q23 = tl.load(q + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
-        b_A = tl.dot(b_q23 * b_gqn23, b_kgt01, b_A)
+        if i_tc2 < T:
+            m_ck23 = m_tc23[:, None] & m_k[None, :]
+            b_gn2 = tl.load(g + i_tc2 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+            b_k01 = tl.load(k + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+            b_g01 = tl.load(g + o_c01[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+            b_kgt01 = tl.trans(b_k01 * exp2(b_gn2 - b_g01))
+            b_g23 = tl.load(g + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0).to(tl.float32)
+            b_gqn23 = tl.where(m_tc23[:, None], exp2(tl.where(m_tc23[:, None], b_g23 - b_gn2, 0.0)), 0.0)
+            b_q23 = tl.load(q + o_c23[:, None] * (H * K) + o_k[None, :], mask=m_ck23, other=0.0)
+            b_A20 = tl.dot(b_q23 * b_gqn23, b_kgt01, b_A20)
 
-    tl.store(A + o_c23[:, None] * (H * BT) + o_i[None, :], (b_A * scale).to(A.dtype.element_ty), mask=m_tc23[:, None])
+        if i_tc3 < T:
+            m_ck3 = m_tc3[:, None] & m_k[None, :]
+            b_gn3 = tl.load(g + i_tc3 * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+            b_k2 = tl.load(k + o_c2[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0)
+            b_g2 = tl.load(g + o_c2[:, None] * (H * K) + o_k[None, :], mask=m_k[None, :], other=0.0).to(tl.float32)
+            b_kgt32 = tl.trans(b_k2 * exp2(b_gn3 - b_g2))
+            b_g3 = tl.load(g + o_c3[:, None] * (H * K) + o_k[None, :], mask=m_ck3, other=0.0).to(tl.float32)
+            b_gqn32 = tl.where(m_tc3[:, None], exp2(tl.where(m_tc3[:, None], b_g3 - b_gn3, 0.0)), 0.0)
+            b_q3 = tl.load(q + o_c3[:, None] * (H * K) + o_k[None, :], mask=m_ck3, other=0.0)
+            b_A32 = tl.dot(b_q3 * b_gqn32, b_kgt32, b_A32)
+
+    tl.store(A + o_c1[:, None] * (H * BT) + o_i[None, :], (b_A10 * scale).to(A.dtype.element_ty), mask=m_tc1[:, None])
+    if i_tc2 < T:
+        tl.store(A + o_c23[:, None] * (H * BT) + o_h[None, :], (b_A20 * scale).to(A.dtype.element_ty), mask=m_tc23[:, None])
+    if i_tc3 < T:
+        tl.store(A + o_c3[:, None] * (H * BT) + (2 * BC + o_i)[None, :],
+                 (b_A32 * scale).to(A.dtype.element_ty), mask=m_tc3[:, None])
 
 
 @triton.heuristics({
@@ -456,7 +553,7 @@ def chunk_gla_fwd_intra_gk(
         return A
 
     BC = 16
-    if safe_gate or BT > BC:
+    if safe_gate:
         NC = 1 if BT == BC else BT // (2 * BC)
         chunk_gla_fwd_kernel_intra_sub_chunk[(B * H * NC * NT,)](
             q=q,
@@ -472,25 +569,41 @@ def chunk_gla_fwd_intra_gk(
             K=K,
             BT=BT,
             BC=BC,
-            SAFE_GATE=safe_gate,
             GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.0) * RCP_LN2,
         )
-    if BT > 2 * BC:
-        chunk_gla_fwd_kernel_intra_inter[(B * H * NT,)](
-            q=q,
-            k=k,
-            g=g,
-            A=A,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            scale=scale,
-            T=T,
-            B=B,
-            H=H,
-            K=K,
-            BT=BT,
-        )
-    if not safe_gate:
+        if BT > 2 * BC:
+            chunk_gla_fwd_kernel_intra_inter[(B * H * NT,)](
+                q=q,
+                k=k,
+                g=g,
+                A=A,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                scale=scale,
+                T=T,
+                B=B,
+                H=H,
+                K=K,
+                BT=BT,
+                INCLUDE_SUB=False,
+            )
+    else:
+        if BT > BC:
+            chunk_gla_fwd_kernel_intra_inter[(B * H * NT,)](
+                q=q,
+                k=k,
+                g=g,
+                A=A,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                scale=scale,
+                T=T,
+                B=B,
+                H=H,
+                K=K,
+                BT=BT,
+                INCLUDE_SUB=True,
+            )
         BK = min(128, max(16, triton.next_power_of_2(K)))
         HALF_BC = BC // 2
         NC_diag = BT // BC

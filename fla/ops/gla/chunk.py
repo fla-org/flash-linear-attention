@@ -11,9 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
-from fla.ops.gla.chunk_bwd_h import chunk_gla_bwd_dh_dv
-from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra, chunk_gla_bwd_dqkg_intra_safe
-from fla.ops.gla.chunk_fwd_h import chunk_gla_fwd_h_o
+from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra
 from fla.ops.gla.chunk_fwd_intra import chunk_gla_fwd_intra_gk
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
@@ -23,9 +21,7 @@ from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_BF16X3_SUPPORTED,
     IS_NVIDIA,
-    IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
-    IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_6_0,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
@@ -36,23 +32,9 @@ from fla.utils import (
 BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 DV_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
-BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
 
-def _prune_gla_fwd_o_configs(configs, nargs, **kwargs):
-    args = {**(nargs or {}), **kwargs}
-    K, V = args['K'], args['V']
-    min_bk = min(c.kwargs['BK'] for c in configs)
-    min_bv = min(c.kwargs['BV'] for c in configs)
-    max_bk = max(min_bk, triton.next_power_of_2(K))
-    max_bv = max(min_bv, triton.next_power_of_2(V))
-    return [
-        c for c in configs
-        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
-    ]
-
-
-def _prune_gla_bwd_configs(configs, nargs, **kwargs):
+def _prune_gla_kv_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     K, V = args['K'], args['V']
     min_bk = min(c.kwargs['BK'] for c in configs)
@@ -66,7 +48,7 @@ def _prune_gla_bwd_configs(configs, nargs, **kwargs):
 
 
 def _prune_gla_bwd_inter_configs(configs, nargs, **kwargs):
-    configs = _prune_gla_bwd_configs(configs, nargs, **kwargs)
+    configs = _prune_gla_kv_configs(configs, nargs, **kwargs)
     args = {**(nargs or {}), **kwargs}
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_6_0 and not TRITON_ABOVE_3_8_0 and args['STATE_V_FIRST']:
         # avoid a Hopper ptxas WGMMA miscompile: https://github.com/triton-lang/triton/issues/11366
@@ -87,7 +69,7 @@ def _prune_gla_bwd_inter_configs(configs, nargs, **kwargs):
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
-    prune_configs_by={'early_config_prune': _prune_gla_fwd_o_configs},
+    prune_configs_by={'early_config_prune': _prune_gla_kv_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -254,7 +236,7 @@ def chunk_gla_bwd_kernel_dA(
         for BK in ([64, 128] if IS_NVIDIA and 128 in BV_LIST else [])
     ],
     key=['BT', 'STATE_V_FIRST', 'K', 'V'],
-    prune_configs_by={'early_config_prune': _prune_gla_bwd_configs},
+    prune_configs_by={'early_config_prune': _prune_gla_kv_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -529,8 +511,7 @@ def chunk_gla_bwd_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    max_bv = 128 if check_shared_mem('hopper', v.device.index) else 64
-    BV = min(max_bv, max(16, triton.next_power_of_2(V)))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
     if NT == 0:
@@ -668,8 +649,7 @@ def chunk_gla_fwd(
     chunk_indices: torch.LongTensor | None = None,
     safe_gate: bool = False,
     lower_bound: float | None = None,
-    return_h: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     if g_cumsum is None:
         g_cumsum = chunk_local_cumsum(
             g,
@@ -678,18 +658,6 @@ def chunk_gla_fwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-
-    B, T, H, K = q.shape
-    N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
-    NT = (
-        triton.cdiv(T, chunk_size)
-        if cu_seqlens is None
-        else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
-    )
-    max_seq_chunks = NT if cu_seqlens is None else triton.cdiv(NT, N)
-
-    can_fuse = IS_TF32_SUPPORTED and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
-    fuse_h_o = can_fuse and not return_h and K <= 64 and max_seq_chunks <= 16
 
     # intra A is kept in fp32
     A = chunk_gla_fwd_intra_gk(
@@ -703,49 +671,32 @@ def chunk_gla_fwd(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
     )
-
-    if fuse_h_o:
-        o, ht = chunk_gla_fwd_h_o(
-            q=q,
-            k=k,
-            v=v,
-            g=g_cumsum,
-            A=A,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            state_v_first=state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-        )
-        h = None
-    else:
-        h, ht = chunk_fwd_h(
-            k=k,
-            v=v,
-            g=None,
-            gk=g_cumsum,
-            gv=None,
-            h0=initial_state,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            states_in_fp32=False,
-            state_v_first=state_v_first,
-            chunk_indices=chunk_indices,
-        )
-        o = chunk_gla_fwd_o_gk(
-            q=q,
-            v=v,
-            g=g_cumsum,
-            A=A,
-            h=h,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
-        )
+    h, ht = chunk_fwd_h(
+        k=k,
+        v=v,
+        g=None,
+        gk=g_cumsum,
+        gv=None,
+        h0=initial_state,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        states_in_fp32=False,
+        state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
+    )
+    o = chunk_gla_fwd_o_gk(
+        q=q,
+        v=v,
+        g=g_cumsum,
+        A=A,
+        h=h,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        state_v_first=state_v_first,
+    )
     return g_cumsum, A, h, ht, o
 
 
@@ -778,32 +729,6 @@ def chunk_gla_bwd(
             chunk_indices=chunk_indices,
         )
 
-    B, T, H, K = q.shape
-    V = v.shape[-1]
-    N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
-    NT = (
-        triton.cdiv(T, chunk_size)
-        if cu_seqlens is None
-        else (len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, chunk_size) + N)
-    )
-    max_seq_chunks = NT if cu_seqlens is None else triton.cdiv(NT, N)
-    num_chunks = B * NT * H
-
-    can_fuse = (
-        IS_TF32_SUPPORTED
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and q.dtype == k.dtype == v.dtype == do.dtype
-    )
-    fuse_dh_dv = can_fuse and K <= 64 and max_seq_chunks <= 16
-    fuse_dqkg_intra_safe = (
-        can_fuse
-        and safe_gate
-        and chunk_size == 64
-        and K <= 64
-        and V <= 64
-        and num_chunks <= BWD_SAFE_MAX_CHUNKS
-    )
-
     if h is None:
         h, _ = chunk_fwd_h(
             k=k,
@@ -820,106 +745,70 @@ def chunk_gla_bwd(
             chunk_indices=chunk_indices,
         )
 
-    if fuse_dh_dv:
-        dh, dh0, dv = chunk_gla_bwd_dh_dv(
-            q=q,
-            k=k,
-            g=g_cumsum,
-            A=A,
-            do=do,
-            scale=scale,
-            h0=initial_state,
-            dht=dht,
-            state_v_first=state_v_first,
-            states_in_fp32=True,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_size=chunk_size,
-        )
-    else:
-        dh, dh0 = chunk_bwd_dh(
-            q=q,
-            k=k,
-            v=v,
-            g=None,
-            gk=g_cumsum,
-            gv=None,
-            do=do,
-            h0=initial_state,
-            dht=dht,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            states_in_fp32=True,
-            state_v_first=state_v_first,
-            chunk_indices=chunk_indices,
-        )
-        dv = chunk_gla_bwd_dv(
-            k=k,
-            g=g_cumsum,
-            A=A,
-            do=do,
-            dh=dh,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
-        )
-
-    if fuse_dqkg_intra_safe:
-        dq, dk, dg = chunk_gla_bwd_dqkg_intra_safe(
-            q=q,
-            k=k,
-            v=v,
-            h=h,
-            g=g_cumsum,
-            do=do,
-            dh=dh,
-            scale=scale,
-            lower_bound=lower_bound,
-            state_v_first=state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            output_dtype=output_dtype,
-        )
-    else:
-        dA = chunk_gla_bwd_dA(
-            v=v,
-            do=do,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-        )
-        dq, dk = chunk_gla_bwd_dqk_intra(
-            q=q,
-            k=k,
-            g=g_cumsum,
-            dA=dA,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            safe_gate=safe_gate,
-            lower_bound=lower_bound,
-        )
-        dq, dk, dg = chunk_gla_bwd_dqkg(
-            q=q,
-            k=k,
-            v=v,
-            h=h,
-            g=g_cumsum,
-            do=do,
-            dh=dh,
-            dq=dq,
-            dk=dk,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
-            output_dtype=output_dtype,
-        )
+    dh, dh0 = chunk_bwd_dh(
+        q=q,
+        k=k,
+        v=v,
+        g=None,
+        gk=g_cumsum,
+        gv=None,
+        do=do,
+        h0=initial_state,
+        dht=dht,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        states_in_fp32=True,
+        state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
+    )
+    dv = chunk_gla_bwd_dv(
+        k=k,
+        g=g_cumsum,
+        A=A,
+        do=do,
+        dh=dh,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        state_v_first=state_v_first,
+    )
+    dA = chunk_gla_bwd_dA(
+        v=v,
+        do=do,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+    )
+    dq, dk = chunk_gla_bwd_dqk_intra(
+        q=q,
+        k=k,
+        g=g_cumsum,
+        dA=dA,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+    )
+    dq, dk, dg = chunk_gla_bwd_dqkg(
+        q=q,
+        k=k,
+        v=v,
+        h=h,
+        g=g_cumsum,
+        do=do,
+        dh=dh,
+        dq=dq,
+        dk=dk,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        state_v_first=state_v_first,
+        output_dtype=output_dtype,
+    )
     return dq, dk, dv, dg, dh0
 
 
@@ -968,7 +857,6 @@ class ChunkGLAFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
-            return_h=return_intermediate_states,
         )
         if return_intermediate_states:
             return o, ht, h
