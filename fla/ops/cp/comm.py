@@ -20,9 +20,20 @@ def all_gather_into_tensor(
     inp: torch.Tensor,
     out: torch.Tensor | None = None,
     group: ProcessGroup | None = None,
-    async_op: bool = False,
+    async_op: bool = False
 ) -> tuple[torch.Tensor, dist.Work | None]:
-    """All-gather a tensor across ranks."""
+    """
+    All-gather a tensor across ranks.
+
+    Args:
+        inp: Input tensor to gather
+        out: Optional output tensor of shape [world_size, *inp.shape]
+        group: Process group
+        async_op: Whether to perform async operation
+
+    Returns:
+        Tuple of (output tensor, handle if async_op else None)
+    """
     world_size = dist.get_world_size(group=group)
     if out is None:
         out = torch.empty(world_size, *inp.shape, device=inp.device, dtype=inp.dtype)
