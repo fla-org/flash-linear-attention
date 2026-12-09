@@ -9,7 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.modules.layernorm import group_norm
+from fla.backends import dispatch
+from fla.modules.norm.layernorm import group_norm
 from fla.utils import IS_NVIDIA_HOPPER, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 NUM_WARPS = [1, 2] if IS_NVIDIA_HOPPER else [1, 2, 4, 8]
@@ -448,6 +449,7 @@ def fused_chunk_ttt_linear_bwd_kernel_dh(
         tl.store(p_dhb0, b_dhb.to(p_dhb0.dtype.element_ty), mask=o_v < V)
 
 
+@dispatch('ttt')
 def fused_chunk_ttt_linear_bwd_h(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -506,6 +508,7 @@ def fused_chunk_ttt_linear_bwd_h(
     return dq, h, v2, x, y, r
 
 
+@dispatch('ttt')
 def fused_chunk_ttt_linear_bwd_dh(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -579,6 +582,7 @@ def fused_chunk_ttt_linear_bwd_dh(
     return dk, dv, de, dw, db, dh0, dhb0
 
 
+@dispatch('ttt')
 def fused_chunk_ttt_linear_fwd(
     q: torch.Tensor,
     k: torch.Tensor,

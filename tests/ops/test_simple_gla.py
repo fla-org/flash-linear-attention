@@ -6,17 +6,21 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import os
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from fla import utils
+from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
 from fla.ops.simple_gla.chunk import chunk_simple_gla
 from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_parallel_simple_gla, naive_recurrent_simple_gla
 from fla.ops.simple_gla.parallel import parallel_simple_gla
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -32,6 +36,7 @@ from fla.utils import assert_close, device
             (4, 2048, 8, 64, 0.1, 1, torch.float),
             (2, 1024, 8, 128, 1, 0.1, torch.float16),
             (2, 1024, 8, 128, 1, 10, torch.float16),
+            (2, 63, 4, 128, 1, 1, torch.bfloat16),
         ]
     ],
 )
@@ -43,8 +48,14 @@ def test_fused_recurrent(
     scale: float,
     gate_logit_normalizer: float,
     dtype: torch.dtype,
+    monkeypatch,
 ):
     torch.manual_seed(42)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.simple_gla.backends.triton_ascend import fused_recurrent as ascend_recurrent
+
+        solve_fwd = Mock(wraps=ascend_recurrent.fused_recurrent_fwd)
+        monkeypatch.setattr(ascend_recurrent, 'fused_recurrent_fwd', solve_fwd)
 
     q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -93,6 +104,16 @@ def test_fused_recurrent(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005, err_atol=2e-4)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, scale=scale,
+                                                   initial_state=h0, output_final_state=True, out=out)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        assert any(c.kwargs.get('out') is out for c in solve_fwd.call_args_list)
+    assert o_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref, o_out, 0.005)
+    assert_close('ht_out', ref_ht, ht_out, 0.005)
 
 
 @pytest.mark.parametrize(
@@ -313,6 +334,60 @@ def test_chunk(
     assert_close('dk', ref_dk, tri_dk, 0.005)
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'dtype'),
+    [
+        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
+        for test in [
+            (1, 63, 4, 64, torch.float),
+            (2, 100, 4, 64, torch.float),
+            (2, 500, 4, 60, torch.float),
+            (2, 1000, 4, 128, torch.float16),
+        ]
+    ],
+)
+@pytest.mark.parametrize('impl', [chunk_simple_gla, fused_chunk_simple_gla], ids=['chunk', 'fused_chunk'])
+def test_chunk_g_gamma(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    dtype: torch.dtype,
+    impl,
+):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+    # per-head decays as strong as lightning attention's, where the last partial chunk used to overflow
+    g_gamma = -(8 / H) * torch.arange(H, dtype=torch.float32, device=device)
+    h0 = torch.rand((B, H, D, D), dtype=torch.float32, device=device).requires_grad_(True)
+    dht = torch.randn_like(h0)
+    do = torch.randn_like(v)
+
+    ref, ref_ht = fused_recurrent_simple_gla(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True)
+    ((ref * do).sum() + (dht * ref_ht).sum()).backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dh0, h0.grad = h0.grad.clone(), None
+
+    tri, tri_ht = impl(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True)
+    ((tri * do).sum() + (dht * tri_ht).sum()).backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dh0, h0.grad = h0.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.004)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
@@ -717,6 +792,8 @@ def test_parallel(
         ref_dg, g.grad = g.grad.clone(), None
 
     tri, tri_A = parallel_simple_gla(q=q, k=k, v=v, g=g, scale=scale, output_attentions=True)
+    assert not tri_A.requires_grad
+    assert tri_A.grad_fn is None
     tri.backward(do)
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
@@ -730,6 +807,44 @@ def test_parallel(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     if USE_G:
         assert_close('dg', ref_dg, tri_dg, 0.015)
+
+
+@pytest.mark.parametrize('use_g', [True, False], ids=['with_g', 'no_g'])
+def test_parallel_output_attentions_non_differentiable(use_g: bool):
+    torch.manual_seed(0)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    B, T, H, K, V = 1, 64, 2, 16, 16
+    q = torch.randn((B, T, H, K), dtype=torch.float32, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=torch.float32, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=torch.float32, device=device).requires_grad_()
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=torch.float32, device=device)).requires_grad_() if use_g else None
+    do = torch.randn_like(v)
+    w = torch.randn((B, H, T, T), dtype=torch.float32, device=device)
+
+    ref_g = g if use_g else torch.zeros((B, T, H), dtype=torch.float32, device=device)
+    ref_o, ref_attn = naive_parallel_simple_gla(q=q, k=k, v=v, g=ref_g)
+    ref_o.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg = None
+    if use_g:
+        ref_dg, g.grad = g.grad.clone(), None
+
+    o, attn = parallel_simple_gla(q=q, k=k, v=v, g=g, output_attentions=True)
+    assert not attn.requires_grad
+    assert attn.grad_fn is None
+    with pytest.raises(RuntimeError, match='does not require grad'):
+        (attn * w).sum().backward()
+
+    o.backward(do)
+    assert_close('o', ref_o, o, 0.005)
+    assert_close('A', ref_attn, attn, 0.005)
+    assert_close('dq', ref_dq, q.grad, 0.005)
+    assert_close('dk', ref_dk, k.grad, 0.005)
+    assert_close('dv', ref_dv, v.grad, 0.005)
+    if use_g:
+        assert_close('dg', ref_dg, g.grad, 0.005)
 
 
 @pytest.mark.parametrize(
@@ -861,3 +976,59 @@ def test_simple_gla_to_mamba2(vary_A, dtype):
     assert y_rearrange.allclose(outputs_gla_fuse, 0, atol), f'y diff: {torch.abs(y_rearrange - outputs_gla_fuse).max()}'
     final_gla_fuse = final_gla_fuse.to(dtype)  # states hard-coded to float32 in FLA kernel
     assert final_rearrange.allclose(final_gla_fuse, 0, atol), f'final diff: {torch.abs(final_ssd - final_gla_fuse).max()}'
+
+
+@pytest.mark.parametrize(
+    ('is_npu', 'device', 'accepted', 'reason'),
+    [
+        (False, 'cpu', False, 'not running on NPU'),
+        (True, 'cpu', False, 'input device is not NPU'),
+        (True, None, False, 'input device is not NPU'),
+        (True, 'npu', True, None),
+    ],
+    ids=['off-npu', 'cpu-input', 'missing-input', 'npu-input'],
+)
+def test_simple_gla_ascend_verifier(monkeypatch, is_npu, device, accepted, reason):
+    monkeypatch.setattr(utils, 'IS_NPU', is_npu)
+    q = SimpleNamespace(device=SimpleNamespace(type=device)) if device is not None else None
+    assert simple_gla_verifier(q=q, k=q, v=q) == (accepted, reason)
+
+
+def test_retention_ascend_registration_import_order(run_python):
+    run_python(
+        """
+        import importlib
+        import inspect
+        import sys
+
+        from fla import backends
+        from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
+
+        backends.TritonAscendBackend.is_available = classmethod(lambda cls: True)
+        for operation, name in [
+            ('common.chunk_o', 'chunk_bwd_dv'),
+            ('simple_gla.fused_chunk', 'fused_chunk_simple_gla'),
+            ('simple_gla.parallel', 'parallel_simple_gla'),
+            ('simple_gla.fused_recurrent', 'fused_recurrent_simple_gla'),
+        ]:
+            module = 'fla.ops.' + operation
+            owner, file = operation.split('.')
+            backend_module = f'fla.ops.{owner}.backends.triton_ascend.{file}'
+            importlib.reload(importlib.import_module(f'fla.ops.{owner}'))
+            entry = getattr(importlib.import_module(module), name)
+            implementation = sys.modules[backend_module]
+            registry = backends._function_registries[inspect.unwrap(entry)]
+            assert len(registry._backends) == 1
+            candidate = registry._backends['triton_ascend']
+            assert candidate.implementation is getattr(implementation, name + '_npu')
+            assert candidate.verifier is (simple_gla_verifier if owner == 'simple_gla' else None)
+            expected = inspect.signature(entry).parameters
+            actual = inspect.signature(candidate.implementation).parameters
+            assert expected.keys() == actual.keys()
+            for parameter in expected:
+                assert expected[parameter].kind == actual[parameter].kind
+                assert expected[parameter].default == actual[parameter].default
+        assert 'simple_gla' not in backends._operation_registries
+        """,
+        FLA_DISABLE_BACKEND_DISPATCH='0',
+    )

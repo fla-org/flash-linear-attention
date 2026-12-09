@@ -10,7 +10,7 @@ import torch
 
 from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.based.naive import naive_parallel_based
-from fla.utils import device
+from fla.utils import assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -18,6 +18,8 @@ from fla.utils import device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
+            (1, 65, 2, 16, torch.float16),
+            (1, 65, 2, 257, torch.float16),
             (1, 63, 1, 60, torch.float16),
             (3, 111, 2, 64, torch.float16),
             (3, 1024, 4, 100, torch.float16),
@@ -35,36 +37,74 @@ def test_based(
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
-    q = torch.randn((B, H, T, 16), dtype=dtype, device=device).requires_grad_()
-    k = torch.randn((B, H, T, 16), dtype=dtype, device=device).requires_grad_()
-    v = torch.randn((B, H, T, D), dtype=dtype, device=device).requires_grad_()
+    # the ops take [B, T, H, D]; the naive reference attends over dim -2, so it gets [B, H, T, D]
+    q = torch.randn((B, T, H, 16), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((B, T, H, 16), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
     do = torch.randn_like(v)
-    ref = naive_parallel_based(q, k, v, use_norm=True)
+    # the reference runs in fp32 so the tolerances below measure the kernels' error
+    ref = naive_parallel_based(*(x.float().transpose(1, 2) for x in (q, k, v)), use_norm=True).transpose(1, 2)
     ref.backward(do)
     ref_dq, q.grad = q.grad.clone(), None
     ref_dk, k.grad = k.grad.clone(), None
     ref_dv, v.grad = v.grad.clone(), None
 
-    tri = parallel_based(q, k, v, use_norm=True)
-    tri.backward(do)
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
+    for fn in (parallel_based, fused_chunk_based):
+        tri = fn(q, k, v, use_norm=True)
+        tri.backward(do)
+        tri_dq, q.grad = q.grad.clone(), None
+        tri_dk, k.grad = k.grad.clone(), None
+        tri_dv, v.grad = v.grad.clone(), None
 
-    if dtype == torch.float32:
-        assert ref.allclose(tri, 0, 1e-4)
-        assert ref_dq.allclose(tri_dq, 0, 1e-4)
-        assert ref_dk.allclose(tri_dk, 0, 1e-4)
-        assert ref_dv.allclose(tri_dv, 0, 1e-4)
+        assert_close(f'{fn.__name__} o', ref, tri, 0.005)
+        assert_close(f'{fn.__name__} dq', ref_dq, tri_dq, 0.005)
+        assert_close(f'{fn.__name__} dk', ref_dk, tri_dk, 0.005)
+        assert_close(f'{fn.__name__} dv', ref_dv, tri_dv, 0.005)
 
-    tri = fused_chunk_based(q, k, v, use_norm=True)
-    tri.backward(do)
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
 
-    if dtype == torch.float32:
-        assert ref.allclose(tri, 0, 1e-4)
-        assert ref_dq.allclose(tri_dq, 0, 1e-4)
-        assert ref_dk.allclose(tri_dk, 0, 1e-4)
-        assert ref_dv.allclose(tri_dv, 0, 1e-4)
+@pytest.mark.smoke
+def test_based_fp16_normalization_overflow():
+    # Issue #1763: In float16, Based attention numerators and denominators can exceed
+    # 65504 for long sequences (e.g. 128 tokens with large activation magnitude),
+    # causing inf / inf = nan if cast to fp16 before normalization division.
+    shape = (1, 128, 1, 16)
+    for fn in (parallel_based, fused_chunk_based):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            q = torch.full(shape, 3.0, dtype=dtype, device=device, requires_grad=True)
+            k = torch.full_like(q, 3.0, requires_grad=True)
+            v = torch.ones_like(q, requires_grad=True)
+            out = fn(q, k, v, use_norm=True)
+            assert out.dtype == dtype, f"{fn.__name__} {dtype} output dtype mismatch: got {out.dtype}"
+            assert torch.isfinite(out).all(), f"{fn.__name__} {dtype} produced non-finite output"
+            assert torch.allclose(out, torch.ones_like(out), atol=0.01, rtol=0.01), f"{fn.__name__} {dtype} output not ~1"
+            loss = out.sum()
+            loss.backward()
+            assert torch.isfinite(q.grad).all(), f"{fn.__name__} {dtype} q.grad non-finite"
+            assert torch.isfinite(k.grad).all(), f"{fn.__name__} {dtype} k.grad non-finite"
+            assert torch.isfinite(v.grad).all(), f"{fn.__name__} {dtype} v.grad non-finite"
+
+
+@pytest.mark.parametrize("fn", [parallel_based, fused_chunk_based])
+@pytest.mark.parametrize("use_norm", [True, False])
+def test_based_backward_last_row(fn, use_norm):
+    shape = (1, 128, 2, 16)
+    magnitude = 3.0 if use_norm else 0.125
+    q = torch.full(shape, magnitude, dtype=torch.float16, device=device, requires_grad=True)
+    pattern = torch.arange(128, device=device).remainder(4) * 0.5
+    # Keep the logits equal while giving the last query a nonzero gradient.
+    shift = ((pattern >= 1).to(q.dtype) - 0.5).view(1, 128, 1) * magnitude
+    k = torch.full_like(q, magnitude)
+    k[..., 0] += shift
+    k[..., 1] -= shift
+    k.requires_grad_()
+    v = pattern.to(q.dtype).view(1, 128, 1, 1).expand(shape).contiguous().requires_grad_()
+    inputs = (q, k, v)
+    ref = naive_parallel_based(*(x.float().transpose(1, 2) for x in inputs), use_norm=use_norm).transpose(1, 2)
+    out = fn(*inputs, use_norm=use_norm)
+    if use_norm:
+        torch.testing.assert_close(out[:, -1], torch.full_like(out[:, -1], 0.75))
+    assert_close("o", ref, out, 0.005)
+    ref_grads = torch.autograd.grad(ref[:, -1].sum(), inputs)
+    grads = torch.autograd.grad(out[:, -1].sum(), inputs)
+    for name, reference, actual in zip(("dq", "dk", "dv"), ref_grads, grads, strict=True):
+        assert_close(name, reference, actual, 0.005)

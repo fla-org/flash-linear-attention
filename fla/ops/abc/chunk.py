@@ -15,7 +15,7 @@ from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import input_guard
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_h(
     k,
     v,
@@ -29,7 +29,7 @@ def chunk_abc_fwd_kernel_h(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NORMK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
@@ -62,7 +62,8 @@ def chunk_abc_fwd_kernel_h(
         # [BT, BV]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         if NORMK:
-            o_zc = (i_t * BT + BT - 1).to(tl.int64) * K + i_k * BK + tl.arange(0, BK)
+            # the last row of the chunk, which is row T - 1 for a partial last chunk
+            o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * K + i_k * BK + tl.arange(0, BK)
             p_zc = z + i_bh * T*K + o_zc
             # [BK,]
             b_zc = tl.load(p_zc, mask=o_zc < T*K, other=0.0)
@@ -71,7 +72,8 @@ def chunk_abc_fwd_kernel_h(
             b_h = b_h * b_r[:, None]
             b_k = exp(b_k - b_zc[:, None]).to(b_k.dtype)
         else:
-            o_zc = (i_t * BT + BT - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
+            # the last row of the chunk, which is row T - 1 for a partial last chunk
+            o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
             p_zc = z + i_bh * T*V + o_zc
             # [BV,]
             b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
@@ -147,7 +149,7 @@ def chunk_abc_fwd_kernel_intra_K(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_rv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_K(
     q,
     k,
@@ -162,7 +164,7 @@ def chunk_abc_fwd_kernel_K(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -281,7 +283,7 @@ def chunk_abc_fwd_kernel_intra_V(
             tl.store(A + o_A + j, b_A.to(b_q.dtype), mask=m_A)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_V(
     q,
     v,
@@ -296,7 +298,7 @@ def chunk_abc_fwd_kernel_V(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -344,7 +346,7 @@ def chunk_abc_fwd_kernel_V(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_dh(
     q,
     z,
@@ -357,7 +359,7 @@ def chunk_abc_bwd_kernel_dh(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NORMK: tl.constexpr,
 ):
     i_k, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
@@ -412,7 +414,7 @@ def chunk_abc_bwd_kernel_dh(
         b_dh = tl.dot(b_q, b_do, b_dh, allow_tf32=False)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_V(
     k,
     v,
@@ -432,7 +434,7 @@ def chunk_abc_bwd_kernel_V(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -692,7 +694,7 @@ def chunk_abc_bwd_kernel_intra_K(
             tl.store(dA + o_A + j, b_dA.to(b_do.dtype), mask=m_A)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_K(
     q,
     k,
@@ -713,7 +715,7 @@ def chunk_abc_bwd_kernel_K(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -860,7 +862,7 @@ def chunk_abc_bwd_kernel_intra_KV(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_rv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_rcum_inter(
     s,
     z,
@@ -870,7 +872,7 @@ def chunk_abc_bwd_kernel_rcum_inter(
     S: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
     i_m, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 

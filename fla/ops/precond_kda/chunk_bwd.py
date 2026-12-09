@@ -9,9 +9,10 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -106,6 +107,7 @@ def chunk_precond_kda_bwd_kernel_dAv(
     tl.store(p_dA, b_dA.to(dA.dtype.element_ty), mask=m_t[:, None] & (o_A[None, :] < BT))
 
 
+@dispatch('precond_kda')
 def chunk_precond_kda_bwd_dAv(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -159,7 +161,7 @@ def chunk_precond_kda_bwd_dAv(
 
 # ==============================================================================
 # WY + inter-chunk backward kernel: compute dq, dk, dkg, dv, db, dg, dA
-# Matches KDA's chunk_kda_bwd_kernel_wy_dqkg_fused with k/k_precond asymmetry
+# Matches KDA's chunk_kda_bwd_kernel_wy_dqkg with k/k_precond asymmetry
 # ==============================================================================
 
 @triton.heuristics({
@@ -173,6 +175,7 @@ def chunk_precond_kda_bwd_dAv(
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
+        if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
     ],
     key=['BT', 'TRANSPOSE_STATE', 'K', 'V'],
     **autotune_cache_kwargs,
@@ -374,6 +377,7 @@ def chunk_precond_kda_bwd_kernel_wy_dqkg(
     tl.store(db + o_t*H, b_db.to(db.dtype.element_ty), mask=m_t)
 
 
+@dispatch('precond_kda')
 def chunk_precond_kda_bwd_wy_dqkg(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -396,7 +400,7 @@ def chunk_precond_kda_bwd_wy_dqkg(
     """
     Inter-chunk + WY backward for preconditioned KDA.
 
-    Matches KDA's chunk_kda_bwd_wy_dqkg_fused but with k/k_precond asymmetry:
+    Matches KDA's chunk_kda_bwd_wy_dqkg but with k/k_precond asymmetry:
     - WY backward uses original k (for w = A @ (k * beta * exp(gk)))
     - Inter backward uses k_precond (for kg = k_precond * exp(gn - gk))
 

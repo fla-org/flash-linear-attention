@@ -7,18 +7,55 @@
 
 # Tests for preconditioned gated delta rule kernel
 
+import math
 import os
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from fla.ops.atk import chunk_atk_fwd
 from fla.ops.precond_gated_delta_rule import (
     chunk_precond_gated_delta_rule,
     fused_recurrent_precond_gated_delta_rule,
 )
+from fla.ops.precond_gated_delta_rule.fused_recurrent import fused_recurrent_precond_gated_delta_rule_fwd
 from fla.ops.precond_gated_delta_rule.naive import naive_recurrent_precond_gated_delta_rule
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend ATK path requires NPU')
+def test_chunk_atk_fwd_small_feature_dim():
+    torch.manual_seed(42)
+    B, T, H, D = 1, 35, 1, 8
+    x = 1.5
+    eps = 1e-6
+    k = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    beta = torch.rand(B, T, H, dtype=torch.float32, device=device)
+    log_g = -torch.rand(B, T, H, dtype=torch.float32, device=device) * 0.1
+    log_atk_scale = torch.zeros(H, dtype=torch.float32, device=device)
+
+    actual_kp, actual_state = chunk_atk_fwd(
+        k=k,
+        beta=beta,
+        log_g=log_g,
+        output_final_state=True,
+        x=x,
+        eps=eps,
+        log_atk_scale=log_atk_scale,
+    )
+
+    state = torch.zeros(B, H, D, dtype=torch.float32, device=device)
+    expected_kp = []
+    for t in range(T):
+        state = log_g[:, t, :, None].exp() * state + beta[:, t, :, None] * k[:, t].square()
+        r = torch.log(state + eps) - log_atk_scale[None, :, None]
+        s = r / (1 + r.abs())
+        expected_kp.append(k[:, t] * torch.exp(-math.log(x) * s))
+    expected_kp = torch.stack(expected_kp, dim=1)
+
+    assert_close('k_precond', expected_kp, actual_kp, 1e-5)
+    assert_close('final_state', state, actual_state, 1e-5)
 
 
 @pytest.mark.parametrize(
@@ -69,7 +106,7 @@ def test_fused_recurrent(
 
     # Reference implementation: manually L2 normalize; the naive reference
     # applies the GVA repeat internally when HV > H
-    ref, ref_ht, _ = naive_recurrent_precond_gated_delta_rule(
+    ref, ref_ht, ref_at = naive_recurrent_precond_gated_delta_rule(
         q=F.normalize(q.clone(), p=2, dim=-1).to(dtype),
         k=F.normalize(k.clone(), p=2, dim=-1).to(dtype),
         v=v.clone(),
@@ -104,6 +141,32 @@ def test_fused_recurrent(
     assert_close('o', ref, tri, 0.002)
     assert_close('ht', ref_ht, tri_ht, 0.002)
 
+    state = h0.clone()
+    out = torch.empty_like(v)
+    o_out, ht_out, at_out = fused_recurrent_precond_gated_delta_rule_fwd(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g_atk=g_atk.clone(),
+        g=g.clone(),
+        beta_atk=beta_atk.clone(),
+        beta=beta.clone(),
+        initial_state=state,
+        initial_A_state=A0.clone(),
+        scale=D ** -0.5,
+        use_qk_l2norm_in_kernel=True,
+        output_final_state=True,
+        inplace_final_state=True,
+        x=x,
+        log_atk_scale=log_atk_scale.clone(),
+        out=out,
+    )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert ht_out.data_ptr() == state.data_ptr()
+    assert_close('o_out', ref, o_out, 0.002)
+    assert_close('ht_out', ref_ht, ht_out, 0.002)
+    assert_close('at_out', ref_at, at_out, 0.002)
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
@@ -121,6 +184,9 @@ def test_fused_recurrent(
             (4, 1024, 4, 128, 0.1, 1, 0, True, torch.float16),
             (2, 1500, 4, 128, 0.1, 10, 0, False, torch.float16),
             (4, 2048, 8, 64, 0.1, 1, 0, False, torch.float16),
+            (1, 75, 1, 129, 0.1, 1, 0, False, torch.float16),
+            (1, 33, 1, 256, 0.1, 1, 0, False, torch.float16),
+            (1, 129, 1, 256, 0.1, 1, 0, False, torch.float16),
         ]
     ],
 )
@@ -234,6 +300,8 @@ def test_chunk(
             (4, 64, 0, [0, 256, 500, 1000]),
             (4, 64, 0.5, [0, 256, 500, 1000]),
             (4, 100, 0, [0, 15, 100, 300, 1200, 2000]),
+            (1, 129, 0, [0, 75, 110]),
+            (1, 256, 0, [0, 75, 110]),
         ]
     ],
 )
@@ -792,6 +860,7 @@ def test_chunk_A_state(
 
     assert_close('o', ref, tri, 0.005)
     assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert tri_at.dtype == torch.float32
     assert_close('at', ref_at, tri_at, 0.005)
     assert_close('dq', q.grad, tri_dq, 0.008)
     assert_close('dk', k.grad, tri_dk, 0.008)
@@ -883,6 +952,7 @@ def test_chunk_varlen_empty_A_state(with_initial_A_state: bool):
 
     assert_close('o', ref, tri, 0.005)
     assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert tri_at.dtype == torch.float32
     assert_close('at', ref_at, tri_at, 0.005)
     names = ('dq', 'dk', 'dv', 'dg_atk', 'dg', 'dbeta_atk', 'dbeta', 'dh0')
     if with_initial_A_state:
@@ -891,3 +961,65 @@ def test_chunk_varlen_empty_A_state(with_initial_A_state: bool):
     for name, ref_grad, tri_grad in zip(names, ref_grads, tri_grads, strict=True):
         tolerance = 0.008 if name in ('dq', 'dk', 'dv', 'dh0') else 0.02
         assert_close(name, ref_grad, tri_grad, tolerance)
+
+
+@pytest.mark.parametrize('with_initial_A_state', [True, False], ids=['initial_A_state', 'no_initial_A_state'])
+def test_chunk_varlen_all_empty_A_state(with_initial_A_state: bool):
+    """A packing of only empty sequences has no chunk; each sequence keeps the state it came in with."""
+    torch.manual_seed(42)
+    H, D = 1, 16
+    cu_seqlens = [0, 0, 0]
+    N = len(cu_seqlens) - 1
+
+    q = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
+    k = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
+    v = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
+    g_atk = torch.rand(1, 0, H, dtype=torch.float32, device=device)
+    g = torch.rand(1, 0, H, dtype=torch.float32, device=device)
+    beta_atk = torch.rand(1, 0, H, dtype=torch.float32, device=device)
+    beta = torch.rand(1, 0, H, dtype=torch.float32, device=device)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+    A0 = torch.rand(N, H, D, dtype=torch.float32, device=device) if with_initial_A_state else None
+
+    tri, tri_ht, tri_at = chunk_precond_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g_atk=g_atk,
+        g=g,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h0,
+        initial_A_state=A0,
+        output_final_state=True,
+        cu_seqlens=torch.tensor(cu_seqlens, device=device),
+        x=1.5,
+        log_atk_scale=torch.rand(H, dtype=torch.float32, device=device) - 1.0,
+    )
+
+    assert tri.shape == v.shape
+    assert torch.equal(tri_ht, h0)
+    assert tri_at.dtype == torch.float32
+    assert torch.equal(tri_at, A0 if with_initial_A_state else torch.zeros(N, H, D, device=device))
+
+
+def test_fused_recurrent_default_beta_gva():
+    """`beta=None` must default to ones over the HV value heads; sizing it from
+    q ([B, T, H]) makes the kernel read out of bounds under GVA (HV > H)."""
+    torch.manual_seed(42)
+    B, T, H, HV, D = 2, 64, 2, 4, 64
+    q = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    v = torch.randn(B, T, HV, D, dtype=torch.float32, device=device)
+    g = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+    g_atk = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta_atk = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+    log_atk_scale = torch.rand(H, dtype=torch.float32, device=device) - 1.0
+    kwargs = dict(q=q, k=k, v=v, g=g, g_atk=g_atk, beta_atk=beta_atk, log_atk_scale=log_atk_scale, output_final_state=True)
+
+    o_default, ht_default, _ = fused_recurrent_precond_gated_delta_rule(beta=None, **kwargs)
+    o_ones, ht_ones, _ = fused_recurrent_precond_gated_delta_rule(
+        beta=torch.ones(B, T, HV, dtype=torch.float32, device=device), **kwargs,
+    )
+    assert torch.equal(o_default, o_ones)
+    assert torch.equal(ht_default, ht_ones)

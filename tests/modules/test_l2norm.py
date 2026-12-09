@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fla.modules.l2norm import l2_norm
+from fla.modules.norm.l2norm import l2_norm
 from fla.utils import assert_close, device
 
 
@@ -28,6 +28,8 @@ from fla.utils import assert_close, device
             (4, 1024, 5, 1024, torch.bfloat16),
             (5, 1024, 6, 2048, torch.float16),
             (5, 1024, 6, 2048, torch.bfloat16),
+            (1, 65537, 1, 128, torch.bfloat16),
+            (5, 65537, 1, 64, torch.bfloat16),
         ]
     ],
 )

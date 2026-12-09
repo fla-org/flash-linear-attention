@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from einops import repeat
 
 from fla.ops.comba import chunk_comba, fused_recurrent_comba
+from fla.ops.comba.fused_recurrent import fused_recurrent_comba_fwd
 from fla.ops.comba.naive import naive_chunk_comba, naive_recurrent_comba
 from fla.ops.comba.utils import chunk_comba_cumsum_scalar_fwd
 from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
@@ -158,6 +159,18 @@ def test_fused_recurrent(
     )
     assert_close('o', ref, tri, 0.002)
     assert_close('ht', ref_ht, tri_ht, 0.002)
+
+    state = h0.detach().clone()
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_comba_fwd(
+            q=q, k=k, v=v, p=p, beta=beta, g=g,
+            scale=scale, initial_state=state, inplace_final_state=True, out=out,
+        )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert ht_out.data_ptr() == state.data_ptr()
+    assert_close('o_out', ref, o_out, 0.002)
+    assert_close('ht_out', ref_ht, ht_out, 0.002)
 
 
 @pytest.mark.parametrize(
@@ -346,3 +359,23 @@ def test_chunk_varlen(
     assert_close('db', ref_dbeta, tri_dbeta, 0.015)
     assert_close('dg', ref_dg, tri_dg, 0.015)
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
+
+
+def test_fused_recurrent_default_beta_gva():
+    """`beta=None` must default to ones over the HV value heads; sizing it from
+    q ([B, T, H]) makes the kernel read out of bounds under GVA (HV > H)."""
+    torch.manual_seed(42)
+    B, T, H, HV, D = 2, 64, 2, 4, 64
+    q = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1)
+    v = torch.randn(B, T, HV, D, dtype=torch.float32, device=device)
+    g = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+
+    o_default, ht_default = fused_recurrent_comba(
+        q=q, k=k, p=None, v=v, g=g, beta=None, output_final_state=True,
+    )
+    o_ones, ht_ones = fused_recurrent_comba(
+        q=q, k=k, p=None, v=v, g=g, beta=torch.ones(B, T, HV, dtype=torch.float32, device=device), output_final_state=True,
+    )
+    assert torch.equal(o_default, o_ones)
+    assert torch.equal(ht_default, ht_ones)

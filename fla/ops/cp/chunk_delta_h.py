@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from fla.backends import dispatch
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_merge
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
 
 
+@dispatch('cp')
 def chunk_gated_delta_rule_fwd_h_pre_process(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -136,6 +138,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     return initial_state
 
 
+@dispatch('cp')
 def chunk_gated_delta_rule_bwd_dhu_pre_process(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -271,7 +274,7 @@ def compress_h0(h0: torch.Tensor | None, context: FLACPContext) -> torch.Tensor 
             # both parts can carry a cross-rank state
             return h0
         # only the first segment of each part can carry a cross-rank state
-        return h0[[0, context.front_num_seqs]]
+        return torch.stack((h0[0], h0[context.front_num_seqs]), dim=0)
     # clone so autograd does not retain storage for all local sequences
     return h0[:1].clone()
 
@@ -284,7 +287,8 @@ def expand_h0(h0: torch.Tensor | None, context: FLACPContext) -> torch.Tensor | 
         if B == 2:
             return h0
         expanded = h0.new_zeros(B, *h0.shape[1:])
-        expanded[[0, context.front_num_seqs]] = h0
+        expanded[0].copy_(h0[0])
+        expanded[context.front_num_seqs].copy_(h0[1])
         return expanded
     expanded = h0.new_zeros(B, *h0.shape[1:])
     expanded[:1] = h0

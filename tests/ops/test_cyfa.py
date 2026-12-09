@@ -5,14 +5,53 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import weakref
+
 import pytest
 import torch
+import triton
 
-from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
+from fla.ops.cyfa import chunk_cyfa, fused_recurrent, fused_recurrent_cyfa
+from fla.ops.cyfa.chunk import _prune_table_grad_configs
+from fla.ops.cyfa.fused_recurrent import _fused_recurrent_cyfa_fwd
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
-from fla.utils import IS_NVIDIA, assert_close, device
+from fla.ops.cyfa.qk_norm import qk_rmsnorm_fwd
+from fla.ops.cyfa.utils import build_readout_table
+from fla.utils import IS_NVIDIA, IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, assert_close, device
 
 pytestmark = pytest.mark.skipif(not IS_NVIDIA, reason='CyFA kernels currently require NVIDIA GPUs')
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ('dtype', 'as_kwargs'),
+    [
+        pytest.param(torch.float32, False, id='fp32-nargs'),
+        pytest.param(torch.float32, True, id='fp32-kwargs'),
+        pytest.param(torch.float16, False, id='fp16'),
+        pytest.param(torch.bfloat16, False, id='bf16'),
+        pytest.param(None, False, id='missing-right-a'),
+    ],
+)
+def test_prune_table_grad_configs(dtype, as_kwargs):
+    configs = [
+        triton.Config({'BN': 64, 'BR': 32, 'BC': 64}, num_warps=4),
+        triton.Config({'BN': 64, 'BR': 64, 'BC': 64}, num_warps=4),
+        triton.Config({'BN': 64, 'BR': 64, 'BC': 64}, num_warps=8),
+        triton.Config({'BN': 64, 'BR': 64, 'BC': 64}, num_warps=2),
+        triton.Config({'BN': 64, 'BR': 32, 'BC': 64}, num_warps=8),
+    ]
+    args = {} if dtype is None else {'right_a': torch.empty(1, dtype=dtype, device=device)}
+
+    actual = _prune_table_grad_configs(configs, None, **args) if as_kwargs else _prune_table_grad_configs(configs, args)
+
+    expected = configs
+    if dtype == torch.float32:
+        if IS_NVIDIA_SM100:
+            expected = [configs[0], configs[3], configs[4]]
+        elif IS_NVIDIA_HOPPER:
+            expected = [configs[0], *configs[2:]]
+    assert actual == expected
 
 
 def make_inputs(B, T, H, K, V, M, dtype, initial_state=False, cu_seqlens=None):
@@ -72,6 +111,8 @@ def compare_chunk(inputs, checkpoint_level):
     ('B', 'T', 'H', 'K', 'V', 'M', 'dtype', 'initial_state'),
     [
         pytest.param(1, 64, 2, 32, 32, 128, torch.float32, False, id='fp32', marks=pytest.mark.smoke),
+        pytest.param(1, 65, 2, 64, 64, 64, torch.float32, False, id='fp32-slots64', marks=pytest.mark.smoke),
+        pytest.param(1, 65, 2, 64, 64, 128, torch.float32, False, id='fp32-slots128-v64', marks=pytest.mark.smoke),
         pytest.param(2, 256, 2, 64, 64, 128, torch.float32, True, id='fp32-state'),
         pytest.param(2, 100, 3, 64, 64, 128, torch.float16, True, id='fp16-ragged'),
         pytest.param(1, 64, 1, 128, 128, 128, torch.bfloat16, False, id='bf16-d128'),
@@ -83,6 +124,16 @@ def compare_chunk(inputs, checkpoint_level):
 def test_chunk(B, T, H, K, V, M, dtype, initial_state, checkpoint_level):
     torch.manual_seed(42)
     compare_chunk(make_inputs(B, T, H, K, V, M, dtype, initial_state), checkpoint_level)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize('checkpoint_level', [0, 1])
+def test_chunk_split_dqk_dv(monkeypatch, checkpoint_level):
+    # Pre-Hopper parts route K <= 128 to the separate dqk/dv kernels; force that
+    # branch here so the Hopper CI part exercises it too.
+    monkeypatch.setattr('fla.ops.cyfa.chunk.USE_FUSED_DQK_DV', False)
+    torch.manual_seed(42)
+    compare_chunk(make_inputs(1, 64, 1, 128, 128, 128, torch.bfloat16, True), checkpoint_level)
 
 
 @pytest.mark.parametrize('checkpoint_level', [0, 1])
@@ -166,6 +217,33 @@ def test_fused_recurrent(T, varlen, dtype):
 
 
 @pytest.mark.smoke
+@torch.no_grad()
+def test_fused_recurrent_readout_cache(monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setattr(fused_recurrent, '_READOUT_TABLE_CACHE', {})
+    cache = fused_recurrent._READOUT_TABLE_CACHE
+    inputs = make_inputs(1, 1, 1, 32, 32, 16, torch.bfloat16)
+    readout = inputs['readout']
+    previous_table = None
+    for _ in range(3):
+        readout.add_(0.1)
+        ref, _ = naive_recurrent_cyfa(**inputs)
+        actual, _ = fused_recurrent_cyfa(**inputs)
+        assert_close('o', ref.float(), actual.float(), 0.005)
+        assert len(cache) == 1
+        assert previous_table is None or previous_table() is None
+        previous_table = weakref.ref(next(iter(cache.values()))[-1])
+        fused_recurrent_cyfa(**inputs)
+        assert next(iter(cache.values()))[-1] is previous_table()
+
+    readout_ref = weakref.ref(readout)
+    del inputs['readout'], readout
+    assert readout_ref() is None
+    assert not cache
+    assert previous_table() is None
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize('T', [1, 64])
 @pytest.mark.parametrize('name', ['k', 'q_norm_weight', 'k_norm_weight'])
 @torch.no_grad()
@@ -220,3 +298,73 @@ def test_fused_recurrent_requires_grad(state_only):
         inputs = {name: x.detach() if isinstance(x, torch.Tensor) else x for name, x in inputs.items()}
     with pytest.raises(NotImplementedError, match='inference-only'):
         fused_recurrent_cyfa(**inputs)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'M', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(2, 1, 2, 64, 64, 128, None, torch.float32, id='decode'),
+        pytest.param(1, 400, 2, 64, 64, 128, [0, 15, 250, 400], torch.float32, id='varlen'),
+    ],
+)
+@torch.no_grad()
+def test_fused_recurrent_fwd_buffers(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    M: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    k = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    g = -0.1 * torch.rand(B, T, H, device=device)
+    delta = torch.randn(B, T, H, device=device).sigmoid()
+    beta = torch.randn(B, T, H, device=device).sigmoid()
+    readout = torch.eye(M - 1, device=device).expand(H, -1, -1).clone()
+    readout = readout + 0.05 * torch.randn(H, M - 1, M - 1, device=device)
+    q_norm_weight = 1 + 0.1 * torch.randn(K, device=device)
+    k_norm_weight = 1 + 0.1 * torch.randn(K, device=device)
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    h0 = (
+        0.1 * torch.randn(N, H, K, M, device=device),
+        0.1 * torch.randn(N, H, M, V, device=device),
+        17 + torch.rand(N, H, device=device),
+    )
+    is_decode = T == 1 and cu_seqlens is None
+    if is_decode:
+        q, k, q_rstd = q.contiguous(), k.contiguous(), None
+    else:
+        q, k, q_rstd, _ = qk_rmsnorm_fwd(q, k, q_norm_weight, k_norm_weight, 1e-6, 1e-6, store_q=False, store_rstd=True)
+    readout_table = build_readout_table(readout).to(q.dtype)
+
+    kwargs = dict(
+        q=q, q_norm_weight=q_norm_weight, q_rstd=q_rstd, k=k, k_norm_weight=k_norm_weight,
+        v=v, delta=delta, beta=beta, g=g, readout_table=readout_table,
+        scale=K ** -0.5, q_norm_eps=1e-6, k_norm_eps=1e-6, cu_seqlens=cu_seqlens,
+    )
+    ref, ref_state = _fused_recurrent_cyfa_fwd(initial_state=tuple(s.clone() for s in h0), output_final_state=True, **kwargs)
+    state = tuple(s.clone() for s in h0)
+    out = torch.empty_like(v)
+    tri, tri_state = _fused_recurrent_cyfa_fwd(
+        initial_state=state, output_final_state=True, inplace_final_state=is_decode, out=out, **kwargs,
+    )
+
+    assert tri.data_ptr() == out.data_ptr()
+    assert torch.equal(ref, tri)
+    for expected, result in zip(ref_state, tri_state, strict=True):
+        assert torch.equal(expected, result)
+    if is_decode:
+        assert tri_state[0].data_ptr() == state[0].data_ptr()
+        assert tri_state[1].data_ptr() == state[1].data_ptr()
+        assert tri_state[2].data_ptr() == state[2].data_ptr()
+        assert torch.equal(state[2], ref_state[2])
+        bad_state = (state[0].to(torch.bfloat16), state[1], state[2])
+        with pytest.raises(ValueError, match="contiguous float32"):
+            _fused_recurrent_cyfa_fwd(initial_state=bad_state, inplace_final_state=True, out=out, **kwargs)

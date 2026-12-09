@@ -290,6 +290,13 @@ class LegacyFLACache(HFCacheBase):
             if layer_idx == len(self.states) - 1:
                 self._seen_tokens += offset
             state = self.states[layer_idx]
+            if state is None:
+                state = self.states[layer_idx] = dict(
+                    recurrent_state=None,
+                    attn_state=None,
+                    conv_state=None,
+                    ffn_state=None,
+                )
             if recurrent_state is not None:
                 state['recurrent_state'] = recurrent_state
             if attn_state is not None:
