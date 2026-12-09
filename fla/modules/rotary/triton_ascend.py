@@ -38,6 +38,7 @@ NUM_STAGES_AUTOTUNE = [1, 2]
         for num_stages in NUM_STAGES_AUTOTUNE
     ],
     key=['B', 'H', 'D', 'INTERLEAVED'],
+    restore_value=['x'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])

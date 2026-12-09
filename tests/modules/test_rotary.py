@@ -10,8 +10,8 @@ from itertools import product
 import pytest
 import torch
 
-from fla.modules.rotary import RotaryEmbedding
-from fla.modules.rotary.ops import rotary_embedding_ref
+from fla.modules.rotary import RotaryEmbedding, rotary_embedding
+from fla.modules.rotary.ops import rotary_embedding_kernel, rotary_embedding_ref
 from fla.utils import assert_close, device, device_torch_lib
 
 
@@ -220,3 +220,56 @@ def test_rotary_left_padding_no_uninit_leak(B: int, T: int, H: int, D: int, dtyp
     tri_q, tri_k = rotary(q, k, seqlen_offset=seqlen_offset, max_seqlen=T)
     assert torch.isfinite(tri_q).all(), "rotary leaked uninitialized memory into q under left-padding"
     assert torch.isfinite(tri_k).all(), "rotary leaked uninitialized memory into k under left-padding"
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_rotary_inplace_cold_autotune(interleaved: bool, dtype: torch.dtype):
+    torch.manual_seed(0)
+    B, T, H, D = 2, 128, 4, 64
+    x = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    cos = torch.cos(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(dtype)
+    sin = torch.sin(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(dtype)
+
+    ref = rotary_embedding_ref(x.float(), cos.float(), sin.float(), interleaved=interleaved).to(dtype)
+
+    # Clear autotune cache to force cold autotuning over all configs with inplace=True.
+    fn = rotary_embedding_kernel
+    while fn is not None:
+        cache = getattr(fn, "cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        fn = getattr(fn, "fn", None)
+
+    x_inplace = x.clone()
+    out = rotary_embedding(x_inplace, cos, sin, interleaved=interleaved, inplace=True)
+    assert out.data_ptr() == x_inplace.data_ptr()
+    assert_close("y_inplace", ref, out, ratio=1e-3 if dtype == torch.float16 else 1e-5)
+
+    # Verify backward with inplace=True also survives cold autotuning.
+    x_leaf = x.clone().requires_grad_(True)
+    y = rotary_embedding(x_leaf.clone(), cos, sin, interleaved=interleaved, inplace=True)
+    do = torch.randn_like(y)
+    ref_y = rotary_embedding_ref(x_leaf.float(), cos.float(), sin.float(), interleaved=interleaved).to(dtype)
+    ref_dx = torch.autograd.grad(ref_y, x_leaf, do)[0]
+    fn = rotary_embedding_kernel
+    while fn is not None:
+        cache = getattr(fn, "cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        fn = getattr(fn, "fn", None)
+    tri_dx = torch.autograd.grad(y, x_leaf, do.clone())[0]
+    assert_close("dx_inplace", ref_dx, tri_dx, ratio=1e-3 if dtype == torch.float16 else 1e-5)
+
+
+def test_rotary_inplace_rejects_noncontiguous():
+    torch.manual_seed(0)
+    B, T, H, D = 2, 64, 4, 64
+    qkv = torch.randn(B, T, 3 * H, D, device=device, dtype=torch.float16)
+    q_slice = qkv[:, :, :H, :]
+    assert not q_slice.is_contiguous()
+    cos = torch.cos(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(torch.float16)
+    sin = torch.sin(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(torch.float16)
+
+    with pytest.raises(ValueError, match="contiguous"):
+        rotary_embedding(q_slice, cos, sin, inplace=True)

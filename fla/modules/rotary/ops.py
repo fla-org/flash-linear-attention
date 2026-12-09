@@ -25,6 +25,7 @@ NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
         for num_stages in [2, 3, 4]
     ],
     key=['B', 'H', 'D', 'INTERLEAVED'],
+    restore_value=['x'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -244,7 +245,7 @@ def rotary_embedding_fwdbwd(
 class RotaryEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
-    @input_guard
+    @input_guard(no_guard_contiguous=['x'])
     def forward(
         ctx,
         x,
@@ -256,6 +257,11 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
         cu_seqlens: torch.Tensor | None = None,
         chunk_indices: torch.LongTensor | None = None,
     ):
+        if inplace:
+            if not x.is_contiguous():
+                raise ValueError('rotary_embedding(..., inplace=True) requires a contiguous input tensor x.')
+        else:
+            x = x.contiguous()
         y = rotary_embedding_fwdbwd(
             x=x,
             cos=cos,
