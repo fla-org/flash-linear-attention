@@ -14,6 +14,7 @@ from fla.ops.common.chunk_o import chunk_bwd_dv_local
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
+from fla.ops.gated_delta_rule.chunk_bwd_h import chunk_gated_delta_rule_bwd_dhu_dv
 from fla.ops.gated_delta_rule.chunk_bwd_wy import (
     BK_LIST,
     chunk_gated_delta_rule_bwd_wy_dqkg,
@@ -46,6 +47,7 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    Aqk: torch.Tensor | None = None,
     q_rstd: torch.Tensor | None = None,
     k_rstd: torch.Tensor | None = None,
     beta_raw: torch.Tensor | None = None,
@@ -63,6 +65,20 @@ def chunk_gated_delta_rule_bwd(
     num_chunks = B * NT * HV
     use_qk_l2norm = q_rstd is not None and k_rstd is not None
 
+    can_fuse = (
+        IS_NVIDIA
+        and IS_TF32_SUPPORTED
+        and cp_context is None
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == k.dtype == v.dtype == do.dtype
+    )
+    # when Aqk is saved from forward, fused bwd_dhu_dv avoids K@Q^T spills and wins across all chunk counts;
+    # without Aqk (K <= 64 small shapes or external callers), inline K@Q^T stays faster up to 2048 chunks
+    fuse_dhu_dv = (
+        can_fuse
+        and K <= 128
+        and (Aqk is not None or (K <= 64 and num_chunks <= 2048))
+    )
     # fusing gate/beta epilogue wins across all chunk counts for K <= 64 and up to 4096 chunks for wider K
     fuse_bwd_epilogue = (
         IS_NVIDIA
@@ -106,49 +122,67 @@ def chunk_gated_delta_rule_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-    dv = chunk_bwd_dv_local(
-        q=q,
-        k=k,
-        do=do,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
 
-    if cp_context is not None:
-        dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+    if fuse_dhu_dv:
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu_dv(
+            q=q,
+            k=k,
+            w=w,
+            do=do,
+            g=g,
+            Aqk=Aqk,
+            scale=scale,
+            h0=initial_state,
+            dht=dht,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+        )
+    else:
+        dv = chunk_bwd_dv_local(
+            q=q,
+            k=k,
+            do=do,
+            g=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+
+        if cp_context is not None:
+            dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+                q=q,
+                k=k,
+                w=w,
+                do=do,
+                dv=dv,
+                g=g,
+                scale=scale,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                dht=dht,
+                initial_state=initial_state,
+                context=cp_context,
+                chunk_size=chunk_size,
+            )
+
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
             q=q,
             k=k,
             w=w,
             do=do,
             dv=dv,
             g=g,
+            h0=initial_state,
+            dht=dht,
             scale=scale,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
-            dht=dht,
-            initial_state=initial_state,
-            context=cp_context,
             chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
         )
-
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
-        q=q,
-        k=k,
-        w=w,
-        do=do,
-        dv=dv,
-        g=g,
-        h0=initial_state,
-        dht=dht,
-        scale=scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
 
     if fuse_bwd_epilogue:
         dq, dk, dv, db, dg, dA_log, ddt_bias = chunk_gated_delta_rule_bwd_wy_dqkg_fused(

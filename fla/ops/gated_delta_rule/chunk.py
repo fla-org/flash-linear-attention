@@ -70,7 +70,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             )
         elif cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-        g, beta, o, A, _, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
+        g, beta, o, A, Aqk, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -108,6 +108,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             beta_raw,
             beta,
             A,
+            Aqk,
             initial_state,
             cu_seqlens,
             chunk_indices,
@@ -149,6 +150,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             beta_raw,
             beta,
             A,
+            Aqk,
             initial_state,
             cu_seqlens,
             chunk_indices,
@@ -182,9 +184,10 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w=w,
             v_new=v_new,
             h=h,
+            Aqk=Aqk,
             q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
             k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
-            beta_raw=beta_raw,
+            beta_raw=beta_raw if ctx.use_beta_sigmoid_in_kernel else None,
             use_beta_sigmoid_in_kernel=ctx.use_beta_sigmoid_in_kernel,
             allow_neg_eigval=ctx.allow_neg_eigval,
         )
