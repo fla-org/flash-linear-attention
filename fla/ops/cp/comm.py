@@ -30,13 +30,13 @@ def all_gather_into_tensor(
     return out, handle
 
 
-def shift_boundary(
+def send_recv(
     send_tensor: torch.Tensor,
     group: ProcessGroup | None,
     *,
     reverse: bool = False,
 ) -> torch.Tensor:
-    """Shift a boundary tensor by one rank along the process group.
+    """Send a tensor to the adjacent rank and receive from the opposite neighbor.
 
     Example for ``world_size = 4`` with per-rank inputs ``x0..x3``::
 

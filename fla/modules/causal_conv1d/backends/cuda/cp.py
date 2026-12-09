@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from fla.ops.cp.comm import shift_boundary
+from fla.ops.cp.comm import send_recv
 from fla.ops.utils import prepare_sequence_ids
 
 if TYPE_CHECKING:
@@ -27,11 +27,11 @@ class ConvBoundaryExchangeFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tails: torch.Tensor, group: ProcessGroup) -> torch.Tensor:
         ctx.group = group
-        return shift_boundary(tails, group)
+        return send_recv(tails, group)
 
     @staticmethod
     def backward(ctx, dheads: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return shift_boundary(dheads.contiguous(), ctx.group, reverse=True), None
+        return send_recv(dheads.contiguous(), ctx.group, reverse=True), None
 
 
 def causal_conv1d_cuda_cp(

@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from fla.ops.cp import FLACPContext
-from fla.ops.cp.comm import all_gather_into_tensor, shift_boundary
+from fla.ops.cp.comm import all_gather_into_tensor, send_recv
 from fla.ops.utils import prepare_chunk_indices
 
 
@@ -87,7 +87,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             assert x.dim() == 3 and x.shape[0] == 1, f"CP requires [1, T, D], got {x.shape}"
             x_2d = x.squeeze(0)  # [T, D]
             tails = x_2d[-(W-1):].contiguous()  # [W-1, D]
-            heads = shift_boundary(tails, group)  # [W-1, D]
+            heads = send_recv(tails, group)  # [W-1, D]
             # construct initial_state: [N, D, W]
             N = len(cu_seqlens) - 1
             initial_state = torch.zeros(N, D, W, device=x.device, dtype=x.dtype)
@@ -100,7 +100,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             x_2d = x.squeeze(0)
             tails = x_2d[-(W-1):].contiguous()
             # send but don't use
-            _ = shift_boundary(tails, group)
+            _ = send_recv(tails, group)
 
         return initial_state
 
@@ -166,7 +166,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             assert cp_context.is_first_rank, "dh0 should not be None when is_first_rank=False"
             d_initial_state = torch.zeros(W-1, D, device=dx.device, dtype=dx.dtype)
         # Sync communication: send d_initial_state to previous rank, receive from next rank
-        recv_d_init = shift_boundary(d_initial_state, group, reverse=True)  # [W-1, D]
+        recv_d_init = send_recv(d_initial_state, group, reverse=True)  # [W-1, D]
         # Add to current rank's last W-1 tokens (these tokens are used as initial_state by next rank)
         dx[0, -(W-1):, :].add_(recv_d_init)
 
