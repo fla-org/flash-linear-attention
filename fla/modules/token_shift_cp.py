@@ -20,7 +20,8 @@ import torch
 import torch.distributed as dist
 
 from fla.modules.token_shift import token_shift_bwd, token_shift_fwd
-from fla.ops.cp import FLACPContext, conv_cp_send_recv_bwd, conv_cp_send_recv_fwd
+from fla.ops.cp import FLACPContext
+from fla.ops.cp.comm import shift_boundary
 
 
 class TokenShiftCPFunction(torch.autograd.Function):
@@ -67,7 +68,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
             assert x.dim() == 3 and x.shape[0] == 1, f"CP requires [1, T, D], got {x.shape}"
             x_2d = x.squeeze(0)  # [T, D]
             last_token = x_2d[-1:].contiguous()  # [1, D]
-            prev_last_token = conv_cp_send_recv_fwd(last_token, group)  # [1, D]
+            prev_last_token = shift_boundary(last_token, group)  # [1, D]
 
             # For varlen: only the first sequence needs cache from prev rank
             N = len(cu_seqlens) - 1 if cu_seqlens is not None else 1
@@ -83,7 +84,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
             # First rank: participate in send but don't use received data
             x_2d = x.squeeze(0)
             last_token = x_2d[-1:].contiguous()
-            _ = conv_cp_send_recv_fwd(last_token, group)
+            _ = shift_boundary(last_token, group)
 
         return cache, pre_num_tokens
 
@@ -117,7 +118,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
             d_cache = torch.zeros(1, D, device=dx.device, dtype=dx.dtype)
 
         # Send to previous rank, receive from next rank
-        recv_grad = conv_cp_send_recv_bwd(d_cache, group)  # [1, D]
+        recv_grad = shift_boundary(d_cache, group, reverse=True)  # [1, D]
 
         # Add received gradient to current rank's last token
         dx[0, -1, :].add_(recv_grad[0])
