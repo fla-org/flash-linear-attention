@@ -12,9 +12,12 @@ import torch
 
 from fla.layers.attn import Attention
 from fla.layers.bitattn import BitAttention
+from fla.layers.gated_deltanet import GatedDeltaNet
+from fla.layers.kda import KimiDeltaAttention
 from fla.layers.memory_attn import MemoryAttention
 from fla.layers.parallax import Parallax
 from fla.layers.rodimus import SlidingWindowSharedKeyAttention
+from fla.layers.rwkv6 import RWKV6Attention
 from fla.models.cache_utils import Cache, FLACache, FLALayer, LegacyFLACache
 from fla.ops.log_linear_attn.chunk import LogLinearAttentionState
 from fla.utils import assert_close, device, device_name
@@ -211,6 +214,34 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
     assert cache.get_seq_length(0) == P + T
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ('make_layer', 'cache_class', 'q_len'),
+    [
+        pytest.param(lambda **kw: GatedDeltaNet(head_dim=64, num_heads=2, **kw), Cache, 3, id='gdn-chunk'),
+        pytest.param(lambda **kw: GatedDeltaNet(head_dim=64, num_heads=2, **kw), LegacyFLACache, 1, id='gdn-decode'),
+        pytest.param(lambda **kw: KimiDeltaAttention(head_dim=64, num_heads=2, **kw), Cache, 3, id='kda-chunk'),
+        pytest.param(lambda **kw: RWKV6Attention(num_heads=2, **kw), LegacyFLACache, 3, id='rwkv6-chunk'),
+        pytest.param(lambda **kw: RWKV6Attention(num_heads=2, **kw), Cache, 1, id='rwkv6-decode'),
+    ],
+)
+@torch.no_grad()
+def test_recurrent_prefill_with_uninitialized_legacy_cache(make_layer, cache_class, q_len):
+    B, P, H, D = 1, 5, 2, 64
+    torch.manual_seed(42)
+    layer = make_layer(hidden_size=H * D, layer_idx=0).to(device=device, dtype=torch.float16).eval()
+    hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
+    cache = cache_class.from_legacy_cache(past_key_values=[None], seen_tokens=P)
+
+    expected = layer(hidden_states)[0]
+    actual = layer(hidden_states, past_key_values=cache, use_cache=True)[0]
+
+    assert_close('prefill', expected, actual, 0.005)
+    assert cache[0]['recurrent_state'] is not None
+    assert cache[0]['conv_state'] is not None
+    assert cache.get_seq_length(0) == P + q_len
+
+
 @pytest.mark.parametrize('operation', ['reorder_cache', 'batch_repeat_interleave', 'batch_select_indices'])
 def test_batch_operations(operation):
     cache = FLACache()
@@ -356,18 +387,11 @@ def test_legacy_conversion(cache, container, seen_tokens):
     legacy_state = container([None, *cache.to_legacy_cache()])
     restored = type(cache).from_legacy_cache(past_key_values=legacy_state, seen_tokens=seen_tokens)
 
-    empty_state = dict(recurrent_state=None, attn_state=None, conv_state=None, ffn_state=None)
-    assert restored[0] == empty_state
-    torch.testing.assert_close(restored.to_legacy_cache(), (empty_state, *legacy_state[1:]))
-    if isinstance(cache, LegacyFLACache):
-        assert restored[1] is legacy_state[1]
+    torch.testing.assert_close(restored.to_legacy_cache(), tuple(legacy_state))
     assert restored.get_seq_length() == seen_tokens
 
     restored.update(attn_state=make_attention_state(length=2, offset=4), layer_idx=0, offset=2)
     torch.testing.assert_close(restored[0]['attn_state'], make_attention_state(length=2, offset=4))
-    assert restored[0]['recurrent_state'] is None
-    assert restored[0]['conv_state'] is None
-    assert restored[0]['ffn_state'] is None
 
 
 @pytest.mark.parametrize('seen_tokens', [0, 5], ids=['zero-tokens', 'seen-tokens'])

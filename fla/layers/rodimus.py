@@ -326,7 +326,8 @@ class SlidingWindowSharedKeyAttention(nn.Module):
 
             cache_has_content = past_key_values.get_seq_length(layer_idx) > 0
             attn_state = [k.flatten(-2, -1), v.flatten(-2, -1)]
-            cached_attn_state = past_key_values[layer_idx]['attn_state'] if cache_has_content else None
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
                 recurrent_state=recurrent_state,
                 conv_state=conv_state,

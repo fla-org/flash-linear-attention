@@ -113,7 +113,7 @@ class PaTHAttention(nn.Module):
         cu_seqlens = kwargs.get('cu_seqlens')
         last_state = None
         cached_attn_state = None
-        if past_key_values is not None and not self.training and cu_seqlens is None:
+        if use_cache and past_key_values is not None and not self.training and cu_seqlens is None:
             try:
                 last_state = past_key_values[self.layer_idx]
             except KeyError:

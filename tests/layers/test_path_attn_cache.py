@@ -134,3 +134,42 @@ def test_prefill_without_cached_attention_state(
     assert cache.get_seq_length(0) == P + q_len + 1
     assert cache[0]['recurrent_state'] is recurrent_state
     assert cache[0]['attn_state'][0].shape[1] == q_len + 1
+
+
+@pytest.mark.parametrize(
+    ('cache_class', 'q_len', 'use_forget_gate'),
+    [
+        pytest.param(Cache, 3, False, id='cache-chunk'),
+        pytest.param(Cache, 1, True, id='cache-decode-gated'),
+        pytest.param(LegacyFLACache, 1, False, id='legacy-decode'),
+    ],
+)
+@torch.no_grad()
+def test_read_only_call_keeps_cache(cache_class: type, q_len: int, use_forget_gate: bool):
+    """A call with an existing cache and `use_cache=False` leaves every cached state and the token count unchanged."""
+    B, T, H, D = 2, 8, 2, 64
+    torch.manual_seed(42)
+    dtype = torch.float16
+    layer = PaTHAttention(
+        hidden_size=H * D,
+        num_heads=H,
+        use_forget_gate=use_forget_gate,
+        layer_idx=0,
+    ).to(device=device, dtype=dtype).eval()
+    cache = cache_class()
+    layer(torch.randn(B, T, H * D, device=device, dtype=dtype), past_key_values=cache, use_cache=True)
+
+    state = cache[0]
+    attn_state = [s.clone() for s in state['attn_state']]
+    conv_state = state['conv_state'].clone()
+    seen = cache.get_seq_length(0)
+
+    hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=dtype)
+    expected = layer(hidden_states)[0]
+    actual = layer(hidden_states, past_key_values=cache, use_cache=False)[0]
+
+    assert cache.get_seq_length(0) == seen
+    for saved, current in zip(attn_state, cache[0]['attn_state']):
+        assert torch.equal(saved, current)
+    assert torch.equal(conv_state, cache[0]['conv_state'])
+    assert_close('read-only', expected, actual, 0.005)
