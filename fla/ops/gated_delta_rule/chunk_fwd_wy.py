@@ -13,10 +13,24 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import IS_INTEL, autotune_cache_kwargs
+from fla.utils import IS_INTEL, autotune_cache_kwargs, check_shared_mem
 
 # Intel keeps scaling past the warp counts NVIDIA prefers: 16 warps is ~1.3x faster than 8.
 FWD_WY_NUM_WARPS = [2, 4, 8, 16] if IS_INTEL else [2, 4, 8]
+BKV_LIST = [64, 128] if check_shared_mem('ampere') else [64]
+
+
+def _prune_fwd_wy_configs(configs, named_args, **kwargs):
+    args = {**(named_args or {}), **kwargs}
+    max_bk = max(64, triton.next_power_of_2(args['K']))
+    max_bv = max(64, triton.next_power_of_2(args['V']))
+    return [
+        c for c in configs
+        if 'BK' in c.kwargs
+        and 'BV' in c.kwargs
+        and c.kwargs['BK'] <= max_bk
+        and c.kwargs['BV'] <= max_bv
+    ]
 
 
 @triton.heuristics({
@@ -25,11 +39,15 @@ FWD_WY_NUM_WARPS = [2, 4, 8, 16] if IS_INTEL else [2, 4, 8]
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in BKV_LIST
+        for BV in BKV_LIST
         for num_warps in FWD_WY_NUM_WARPS
         for num_stages in [2, 3, 4]
+        if num_warps >= 4 or (BK == 64 and BV == 64)
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'IS_VARLEN'],
+    prune_configs_by={'early_config_prune': _prune_fwd_wy_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -116,8 +134,6 @@ def chunk_gated_delta_rule_fwd_wy(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
     BT = A.shape[-1]
-    BK = 64
-    BV = 64
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -141,8 +157,6 @@ def chunk_gated_delta_rule_fwd_wy(
         K=K,
         V=V,
         BT=BT,
-        BK=BK,
-        BV=BV,
         USE_GRAPH=use_graph,
     )
     return w, u
