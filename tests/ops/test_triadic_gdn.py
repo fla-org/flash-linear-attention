@@ -19,6 +19,12 @@ from fla.ops.triadic_gdn import (
 from fla.utils import assert_close, device
 
 
+@pytest.fixture(autouse=True)
+def full_precision_matmul(monkeypatch):
+    # keep the FP32 references at full precision
+    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+
+
 def _make_inputs(B, T, H, K, V, E, gate_logit_normalizer, dtype):
     q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype)
     k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype)
