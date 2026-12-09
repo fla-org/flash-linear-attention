@@ -13,6 +13,7 @@ import triton.language as tl
 from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
 from fla.modules.norm.l2norm import l2norm_bwd_kernel, l2norm_fwd_kernel
 from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
+from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_kernel_wy
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.utils import device
@@ -108,6 +109,39 @@ def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted
     })
 
     autotuner.maybe_load_cached_config(key=key, nargs={}, runtime_kwargs={'K': 32, 'V': 64, 'STATE_V_FIRST': True})
+
+    if accepted:
+        assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()
+    else:
+        assert key.autotune_key not in autotuner.cache
+
+
+@pytest.mark.parametrize(
+    ('kwargs', 'accepted'),
+    [
+        pytest.param({}, False, id='legacy-empty-kwargs'),
+        pytest.param({'BK': 64}, False, id='missing-bv'),
+        pytest.param({'BV': 64}, False, id='missing-bk'),
+        pytest.param({'BK': 128, 'BV': 64}, False, id='oversized-bk'),
+        pytest.param({'BK': 64, 'BV': 128}, False, id='oversized-bv'),
+        pytest.param({'BK': 64, 'BV': 64}, True, id='valid-config'),
+    ],
+)
+def test_gdn_fwd_wy_cached_config_respects_pruning(monkeypatch, kwargs, accepted):
+    autotuner = chunk_gated_delta_rule_fwd_kernel_wy.fn
+    configs = [triton.Config({'BK': bk, 'BV': bv}, num_warps=4, num_stages=2) for bk in (64, 128) for bv in (64, 128)]
+    cfg = triton.Config(kwargs, num_warps=4, num_stages=2)
+    key = AutotuneKey(autotune_key=(4, 4, 64, 64, 64, False))
+    monkeypatch.setattr(autotuner, 'configs', configs)
+    monkeypatch.setattr(autotuner, 'cache', {key.autotune_key: cfg})
+    monkeypatch.setattr('fla.ops.utils.cache.load_cached_config', lambda kernel_name, key: {
+        'kwargs': cfg.kwargs,
+        'num_warps': cfg.num_warps,
+        'num_stages': cfg.num_stages,
+        'num_ctas': 1,
+    })
+
+    autotuner.maybe_load_cached_config(key=key, nargs={}, runtime_kwargs={'K': 64, 'V': 64})
 
     if accepted:
         assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()

@@ -26,7 +26,10 @@ def _prune_fwd_wy_configs(configs, named_args, **kwargs):
     max_bv = max(64, triton.next_power_of_2(args['V']))
     return [
         c for c in configs
-        if c.kwargs.get('BK', 64) <= max_bk and c.kwargs.get('BV', 64) <= max_bv
+        if 'BK' in c.kwargs
+        and 'BV' in c.kwargs
+        and c.kwargs['BK'] <= max_bk
+        and c.kwargs['BV'] <= max_bv
     ]
 
 
