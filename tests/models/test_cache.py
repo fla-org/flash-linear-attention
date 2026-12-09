@@ -12,6 +12,7 @@ import torch
 
 from fla.layers.attn import Attention
 from fla.layers.bitattn import BitAttention
+from fla.layers.memory_attn import MemoryAttention
 from fla.layers.parallax import Parallax
 from fla.layers.rodimus import SlidingWindowSharedKeyAttention
 from fla.models.cache_utils import Cache, FLACache, FLALayer, LegacyFLACache
@@ -172,30 +173,39 @@ def test_sliding_window_cached_continuation(layer_class, continuation_length):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    'layer_class',
+    ('make_layer', 'cache_class', 'with_states'),
     [
-        pytest.param(Attention, id='attention'),
-        pytest.param(BitAttention, id='bitattention'),
-        pytest.param(Parallax, id='parallax'),
-        pytest.param(SlidingWindowSharedKeyAttention, id='rodimus-shared-key'),
+        pytest.param(Attention, Cache, False, id='attention-none'),
+        pytest.param(Attention, LegacyFLACache, True, id='attention-states'),
+        pytest.param(BitAttention, Cache, True, id='bitattention-states'),
+        pytest.param(BitAttention, LegacyFLACache, False, id='bitattention-none'),
+        pytest.param(Parallax, Cache, False, id='parallax-none'),
+        pytest.param(Parallax, LegacyFLACache, True, id='parallax-states'),
+        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), Cache, True, id='memory-attention-states'),
+        pytest.param(lambda **kw: MemoryAttention(vocab_size=32, **kw), LegacyFLACache, False, id='memory-attention-none'),
+        pytest.param(SlidingWindowSharedKeyAttention, Cache, True, id='rodimus-shared-key-states'),
+        pytest.param(SlidingWindowSharedKeyAttention, LegacyFLACache, False, id='rodimus-shared-key-none'),
     ],
 )
-@pytest.mark.parametrize('cache_class', [Cache, LegacyFLACache], ids=['cache', 'legacy'])
-def test_cached_continuation_without_attention_state(layer_class, cache_class):
+def test_cached_continuation_without_attention_state(make_layer, cache_class, with_states):
     B, P, T, H, D, W = 1, 5, 3, 2, 64, 4
     torch.manual_seed(42)
-    layer = layer_class(hidden_size=H * D, num_heads=H, window_size=W, layer_idx=0)
+    layer = make_layer(hidden_size=H * D, num_heads=H, window_size=W, layer_idx=0)
     layer = layer.to(device=device, dtype=torch.float16).eval()
     hidden_states = torch.randn(B, T, H * D, device=device, dtype=torch.float16)
-    cache = cache_class()
-    recurrent_state = torch.zeros(1, device=device)
-    conv_state = torch.zeros(1, device=device)
-    cache.update(recurrent_state=recurrent_state, conv_state=conv_state, offset=P)
+    input_ids = torch.randint(0, 32, (B, T), device=device)
+    recurrent_state = torch.zeros(1, device=device) if with_states else None
+    conv_state = torch.zeros(1, device=device) if with_states else None
+    legacy_state = None if not with_states else dict(
+        recurrent_state=recurrent_state, attn_state=None, conv_state=conv_state, ffn_state=None,
+    )
+    cache = cache_class.from_legacy_cache(past_key_values=[legacy_state], seen_tokens=P)
 
     with torch.no_grad():
-        output = layer(hidden_states=hidden_states, past_key_values=cache, use_cache=True)[0]
+        output = layer(hidden_states=hidden_states, input_ids=input_ids, past_key_values=cache, use_cache=True)[0]
 
     assert torch.isfinite(output).all()
+    assert cache[0]['attn_state'] is not None
     assert cache[0]['recurrent_state'] is recurrent_state
     assert cache[0]['conv_state'] is conv_state
     assert cache.get_seq_length(0) == P + T
@@ -346,11 +356,18 @@ def test_legacy_conversion(cache, container, seen_tokens):
     legacy_state = container([None, *cache.to_legacy_cache()])
     restored = type(cache).from_legacy_cache(past_key_values=legacy_state, seen_tokens=seen_tokens)
 
-    torch.testing.assert_close(restored.to_legacy_cache(), tuple(legacy_state))
+    empty_state = dict(recurrent_state=None, attn_state=None, conv_state=None, ffn_state=None)
+    assert restored[0] == empty_state
+    torch.testing.assert_close(restored.to_legacy_cache(), (empty_state, *legacy_state[1:]))
+    if isinstance(cache, LegacyFLACache):
+        assert restored[1] is legacy_state[1]
     assert restored.get_seq_length() == seen_tokens
 
     restored.update(attn_state=make_attention_state(length=2, offset=4), layer_idx=0, offset=2)
     torch.testing.assert_close(restored[0]['attn_state'], make_attention_state(length=2, offset=4))
+    assert restored[0]['recurrent_state'] is None
+    assert restored[0]['conv_state'] is None
+    assert restored[0]['ffn_state'] is None
 
 
 @pytest.mark.parametrize('seen_tokens', [0, 5], ids=['zero-tokens', 'seen-tokens'])

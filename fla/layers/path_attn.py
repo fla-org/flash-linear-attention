@@ -111,11 +111,21 @@ class PaTHAttention(nn.Module):
         beta = self.bt_proj(hidden_states).float().sigmoid() * 2  # allowing negative eigenvalues
         g = F.logsigmoid(self.g_proj(hidden_states).float()) if self.use_forget_gate else None
         cu_seqlens = kwargs.get('cu_seqlens')
-        if use_cache and not self.training and cu_seqlens is None and attention_mask is None:
-            # `generate()` passes no mask when nothing is padded, so every cached and new token is real
-            attention_mask = hidden_states.new_ones(
-                batch_size, past_key_values.get_seq_length(self.layer_idx) + q_len, dtype=torch.long,
-            )
+        last_state = None
+        cached_attn_state = None
+        if past_key_values is not None and not self.training and cu_seqlens is None:
+            try:
+                last_state = past_key_values[self.layer_idx]
+            except KeyError:
+                last_state = None
+            if last_state is not None:
+                cached_attn_state = last_state.get('attn_state')
+            cached_length = cached_attn_state[0].shape[1] if cached_attn_state is not None else 0
+            if attention_mask is None:
+                # `generate()` passes no mask when nothing is padded, so every cached and new token is real
+                attention_mask = hidden_states.new_ones(batch_size, cached_length + q_len, dtype=torch.long)
+            else:
+                attention_mask = attention_mask[:, -(cached_length + q_len):]
         # Training
         if cu_seqlens is not None or attention_mask is None:
             assert use_cache is False, "use_cache should be False in training"
@@ -132,17 +142,13 @@ class PaTHAttention(nn.Module):
         # Prefilling or decoding
         else:
             assert self.training is False, "attention mask is not supported in training. Please use variable length input."
-            try:
-                last_state = past_key_values[self.layer_idx]
-            except KeyError:
-                last_state = None
             # Decoding
-            if last_state is not None:
+            if cached_attn_state is not None:
                 assert q_len == 1, "only support q_len == 1 for decoding"
                 if g is not None:
-                    past_k, past_v, past_g = last_state['attn_state']
+                    past_k, past_v, past_g = cached_attn_state
                 else:
-                    past_k, past_v = last_state['attn_state']
+                    past_k, past_v = cached_attn_state
                     past_g = None
                 w_conv_state = last_state['conv_state']
                 past_k = rearrange(past_k, '... (h d) -> ... h d', d=self.head_dim)

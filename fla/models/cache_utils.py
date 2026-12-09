@@ -349,7 +349,10 @@ class LegacyFLACache(HFCacheBase):
 
         cache = cls(seen_tokens=seen_tokens)
         if isinstance(past_key_values, (list, tuple)):
-            cache.states.extend(past_key_values)
+            cache.states.extend(
+                dict(recurrent_state=None, attn_state=None, conv_state=None, ffn_state=None) if state is None else state
+                for state in past_key_values
+            )
         return cache
 
 
@@ -466,6 +469,8 @@ class FLACache(HFCacheBase):
             if state is not None:
                 layer.update(**state, offset=0)
                 layer.state = dict(state)
+            else:
+                layer.state = dict(recurrent_state=None, attn_state=None, conv_state=None, ffn_state=None)
             layer._seen_tokens = int(seen_tokens)
             cache.layers.append(layer)
         return cache
