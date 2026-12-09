@@ -316,7 +316,7 @@ def fused_recurrent_slstm_bwd(
     else:
         h_prev = torch.cat([h_fp32.new_zeros(1, 1, H, D), h_fp32[:, :-1]], dim=1)
         bos = cu_seqlens[:-1]
-        valid = bos < T
+        valid = (cu_seqlens[1:] > bos) & (bos < T)
         if h0 is not None:
             h_prev[0, bos[valid]] = h0[valid].float()
         else:

@@ -92,6 +92,7 @@ def test_saturated_gates():
     ('cu_seqlens', 'H', 'D', 'use_h0', 'dtype'),
     [
         pytest.param([0, 1, 17, 40, 65], 2, 25, True, torch.float, id='varlen-h0True-D25-fp32', marks=pytest.mark.smoke),
+        pytest.param([0, 5, 5, 10], 2, 25, True, torch.float, id='varlen-empty-h0True-D25-fp32'),
         pytest.param([0, 1, 12, 13, 45], 2, 32, False, torch.float, id='varlen-h0False-D32-fp32'),
         pytest.param([0, 1, 32, 64, 128], 2, 32, True, torch.bfloat16, id='varlen-h0True-D32-bf16'),
     ],
