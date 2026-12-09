@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -14,6 +16,10 @@ from fla.ops.common.chunk_o import chunk_fwd_o
 from fla.ops.common.gate import chunk_gate_cumsum_fwd, fused_beta_sigmoid
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
+from fla.ops.gated_delta_rule.chunk_fwd_h import (
+    chunk_gated_delta_rule_fwd_aqk,
+    chunk_gated_delta_rule_fwd_h_o,
+)
 from fla.ops.gated_delta_rule.chunk_fwd_intra import (
     USE_RECURSIVE_DOUBLING,
     chunk_gated_delta_rule_fwd_intra,
@@ -126,7 +132,7 @@ def chunk_gated_delta_rule_fwd(
     use_graph: bool = False,
 ):
     g_input = g if use_gate_in_kernel else None
-    B, T, _, _ = q.shape
+    B, T, _, K = q.shape
     HV = v.shape[2]
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
     NT = (
@@ -142,6 +148,22 @@ def chunk_gated_delta_rule_fwd(
         and q.dtype in (torch.bfloat16, torch.float16)
         and q.dtype == k.dtype == v.dtype
     )
+    use_intracard_cp = (
+        cu_seqlens is not None
+        and chunk_offsets is None
+        and torch.is_inference_mode_enabled()
+        and os.environ.get('FLA_INTRACARD_CP', '0') != '0'
+    )
+    fuse_h_o = (
+        can_fuse
+        and cp_context is None
+        and not use_intracard_cp
+        and not disable_recompute
+        and not return_intermediate_states
+        and K <= 128
+    )
+    # precompute Aqk outside the sequential scan when K > 64 or num_chunks > 2048 to avoid 2-warp register spills
+    use_aqk = fuse_h_o and (K > 64 or num_chunks > 2048)
     # single-CTA intra+WY wins up to 4096 chunks; above that, split sub_chunk + inter_solve has higher occupancy
     fuse_intra_wy = (
         can_fuse
@@ -192,49 +214,79 @@ def chunk_gated_delta_rule_fwd(
             use_graph=use_graph,
         )
 
-    if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+    Aqk = None
+    if fuse_h_o:
+        if use_aqk:
+            Aqk = chunk_gated_delta_rule_fwd_aqk(
+                q=q,
+                k=k,
+                g=g,
+                HV=HV,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                use_graph=use_graph,
+            )
+        o, final_state = chunk_gated_delta_rule_fwd_h_o(
+            q=q,
             k=k,
             w=w,
             u=u,
             g=g,
+            Aqk=Aqk,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        h, v_new = None, None
+    else:
+        if cp_context is not None:
+            initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                chunk_size=chunk_size,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                initial_state=initial_state,
+                context=cp_context,
+            )
+
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
             chunk_size=chunk_size,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
-            initial_state=initial_state,
-            context=cp_context,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
         )
 
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        chunk_size=chunk_size,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        chunk_offsets=chunk_offsets,
-    )
+        if cp_context is not None:
+            initial_state = compress_h0(initial_state, context=cp_context)
 
-    if cp_context is not None:
-        initial_state = compress_h0(initial_state, context=cp_context)
-
-    o = chunk_fwd_o(
-        q=q,
-        k=k,
-        v=v_new,
-        h=h,
-        g=g,
-        scale=scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-        use_graph=use_graph,
-    )
+        o = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v_new,
+            h=h,
+            g=g,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            use_graph=use_graph,
+        )
     if disable_recompute:
-        return g, beta, o, A, final_state, initial_state, g_input, h, w, v_new
-    return g, beta, o, A, final_state, initial_state, g_input, h if return_intermediate_states else None, None, None
+        return g, beta, o, A, Aqk, final_state, initial_state, g_input, h, w, v_new
+    return g, beta, o, A, Aqk, final_state, initial_state, g_input, h if return_intermediate_states else None, None, None
