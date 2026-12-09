@@ -38,8 +38,10 @@ def shift_boundary(
 ) -> torch.Tensor:
     """Shift a boundary tensor by one rank along the process group.
 
-    When ``reverse=False`` (forward), rank ``r`` receives from ``r - 1`` (zeros on rank 0).
-    When ``reverse=True`` (backward), rank ``r`` receives from ``r + 1`` (zeros on rank ``W - 1``).
+    Example for ``world_size = 4`` with per-rank inputs ``x0..x3``::
+
+        reverse=False (fwd):  [0]  r0 --x0--> r1 --x1--> r2 --x2--> r3
+        reverse=True  (bwd):       r0 <--x1-- r1 <--x2-- r2 <--x3-- r3  [0]
     """
     rank = dist.get_rank(group)
     world_size = dist.get_world_size(group)
