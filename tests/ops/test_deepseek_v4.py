@@ -12,8 +12,9 @@ import torch.nn.functional as F
 from fla.ops.deepseek_v4 import naive_compress, naive_v4_attention, naive_v4_indexer
 from fla.utils import assert_close, device
 
-# Transcriptions of the DeepSeek-V4 modules of transformers (no cache, before `kv_norm` and rotary embeddings), in their
-# [B, H, T, D] layout.
+# Transcriptions of the DeepSeek-V4 modules of transformers v5.15.0 (5eddc12edfaf8cafde8c9bae4ccb12f8a139b4f9),
+# no cache, before `kv_norm` and rotary embeddings, in their [B, H, T, D] layout:
+# https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/deepseek_v4/modeling_deepseek_v4.py
 
 
 def reference_compress(kv, gate, position_bias, ratio, overlap):
