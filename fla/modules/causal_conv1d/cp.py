@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from fla.ops.cp.comm import send_recv, send_recv_zigzag
+from fla.ops.cp.comm import exchange_cp_halo, send_recv, send_recv_zigzag
 from fla.ops.utils import prepare_chunk_indices
 
 if TYPE_CHECKING:
@@ -72,8 +72,11 @@ def _prepare_initial_state_for_cp(
             parts.append(x.new_zeros(back_num_seqs - 1, D, W))
         return x, torch.cat(parts, dim=0)
 
-    x, heads = send_recv(x=x, group=group, length=W - 1)
     valid_len = 0 if cp_context.is_first_rank else min(W - 1, cp_context.pre_num_conv_tokens or 0)
+    if cp_context.state_method == 'p2p':
+        x, heads = exchange_cp_halo(x=x, context=cp_context, length=W - 1)
+    else:
+        x, heads = send_recv(x=x, group=group, length=W - 1)
     if valid_len == 0:
         return x, None
     row0 = _pack_conv_state_row(heads=heads[0], valid_len=valid_len, W=W)

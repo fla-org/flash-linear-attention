@@ -250,6 +250,8 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    state_method: str = 'summary',
+    p2p_head_chunks: int = 1,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -292,6 +294,8 @@ def _run_chunk(
         cu_seqlens=cu_seqlens_global,
         group=dist.group.WORLD,
         layout=layout,
+        state_method=state_method,
+        p2p_head_chunks=p2p_head_chunks,
         **({'use_tf32x3_affine_chain': use_tf32x3_affine_chain} if use_tf32x3_affine_chain is not None else {}),
     )
 
@@ -336,14 +340,14 @@ def _run_chunk(
     db_cp_global = gather_global(beta_local.grad, world_size=world_size, layout=layout)
 
     if rank == 0:
-        # dg remains diagnostic: single-GPU chunk-vs-naive error is already ~0.0085;
-        # db's cross-rank reduction adds ~1.5-2.4% error, so it also remains warning-only.
+        # Existing summary cases retain their diagnostic dg/db checks. New state-method
+        # cases require every gradient to meet the same 8e-3 recurrent-reference tolerance.
         assert_close("Output", ref_out, o_cp_global, ratio=8e-3, warning=False)
         assert_close("dq", ref_dq, dq_cp_global, ratio=8e-3, warning=False)
         assert_close("dk", ref_dk, dk_cp_global, ratio=8e-3, warning=False)
         assert_close("dv", ref_dv, dv_cp_global, ratio=8e-3, warning=False)
-        assert_close("dg", ref_dg, dg_cp_global, ratio=8e-3, warning=True)
-        assert_close("db", ref_db, db_cp_global, ratio=8e-3, warning=True)
+        assert_close("dg", ref_dg, dg_cp_global, ratio=8e-3, warning=state_method == 'summary')
+        assert_close("db", ref_db, db_cp_global, ratio=8e-3, warning=state_method == 'summary')
 
 
 @pytest.mark.parametrize(
@@ -398,4 +402,13 @@ def test_chunk(
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="state P2P currently requires Ascend")
+@pytest.mark.parametrize(('lengths', 'chunks'), [([2048], 1), ([700, 324, 1024], 2)])
+def test_state_p2p(run_distributed, lengths, chunks):
+    run_distributed(
+        _run_chunk, 4, H=3, D=64, lengths=lengths, dtype=torch.bfloat16,
+        state_method='p2p', p2p_head_chunks=chunks, use_gate_in_kernel=True,
     )

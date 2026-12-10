@@ -30,6 +30,8 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    state_method: str = 'summary',
+    p2p_head_chunks: int = 1,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +103,9 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(
+        cu_seqlens_global, group=dist.group.WORLD, state_method=state_method, p2p_head_chunks=p2p_head_chunks,
+    )
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -187,4 +191,16 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="state P2P currently requires Ascend")
+@pytest.mark.parametrize(('world_size', 'lengths', 'chunks', 'v_first'), [
+    (3, [3072], 1, False),
+    (4, [1300, 748, 2048], 4, True),
+])
+def test_state_p2p(run_distributed, world_size, lengths, chunks, v_first):
+    run_distributed(
+        _run_chunk, world_size, H=6, Hq=2, D=64, lengths=lengths, dtype=torch.bfloat16,
+        state_method='p2p', p2p_head_chunks=chunks, state_v_first=v_first,
     )

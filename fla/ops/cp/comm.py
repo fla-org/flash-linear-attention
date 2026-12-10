@@ -17,6 +17,8 @@ from fla.utils import input_guard
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
+    from fla.ops.cp.context import FLACPContext
+
 
 def all_gather_into_tensor(
     inp: torch.Tensor,
@@ -349,3 +351,96 @@ def send_recv_zigzag(
             `(x_view, front_recv, back_recv)` where `x_view` shares storage with `x`.
     """
     return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)
+
+
+def check_p2p_backend(group: ProcessGroup, device: torch.device) -> None:
+    """Reject unsupported transports before posting any point-to-point operation."""
+    if device.type != 'npu' or dist.get_backend(group) != 'hccl':
+        raise NotImplementedError("State P2P currently requires the Ascend HCCL backend.")
+
+
+def _exchange_cp_halo(
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+    is_first_rank: bool,
+    is_last_rank: bool,
+    forward: bool,
+) -> torch.Tensor:
+    rank = dist.get_rank(group)
+    source = rank - 1 if forward else rank + 1
+    target = rank + 1 if forward else rank - 1
+    receive = not (is_first_rank if forward else is_last_rank)
+    send = not (is_last_rank if forward else is_first_rank)
+    incoming = torch.zeros_like(tensor)
+    handles = []
+    if receive:
+        handles.append(dist.irecv(incoming, dist.get_global_rank(group, source), group=group))
+    if send:
+        handles.append(dist.isend(tensor, dist.get_global_rank(group, target), group=group))
+    for handle in handles:
+        handle.wait()
+    return incoming
+
+
+class ExchangeCPHaloFunction(torch.autograd.Function):
+
+    @staticmethod
+    @input_guard(no_guard_contiguous=['x'])
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        context: FLACPContext,
+        length: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        T = x.shape[1]
+        if length <= 0:
+            raise ValueError(f"`length` must be positive, got {length}.")
+        if length > T:
+            raise ValueError("Neighbor halo exchange requires at least kernel_size - 1 local tokens.")
+        group = context.group
+        check_p2p_backend(group, x.device)
+        start = T - length
+        boundary = x.narrow(1, start, length).contiguous()
+        recv = _exchange_cp_halo(boundary, group, context.is_first_rank, context.is_last_rank, forward=True)
+
+        ctx.group = group
+        ctx.is_first_rank = context.is_first_rank
+        ctx.is_last_rank = context.is_last_rank
+        ctx.start = start
+        ctx.length = length
+        ctx.x_shape = x.shape
+        ctx.boundary_shape = boundary.shape
+        return x.view_as(x), recv
+
+    @staticmethod
+    @input_guard(no_guard_contiguous=True)
+    def backward(
+        ctx,
+        dx: torch.Tensor | None,
+        drecv: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, None, None]:
+        if drecv is None:
+            drecv = dx.new_zeros(ctx.boundary_shape)
+        else:
+            drecv = drecv.contiguous()
+        dboundary = _exchange_cp_halo(drecv, ctx.group, ctx.is_first_rank, ctx.is_last_rank, forward=False)
+        if dx is None:
+            dx = dboundary.new_zeros(ctx.x_shape)
+        elif not ctx.is_last_rank and any(s == 0 for s in dx.stride()):
+            dx = dx.clone()
+        if not ctx.is_last_rank:
+            dx.narrow(1, ctx.start, ctx.length).add_(dboundary)
+        return dx, None, None
+
+
+def exchange_cp_halo(
+    x: torch.Tensor,
+    context: FLACPContext,
+    length: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange trailing halo slices only between ranks sharing a document, returning `(x_view, recv)`.
+
+    Backward sends the received slice's gradient to the previous document neighbor and accumulates
+    the next neighbor's gradient into `dx` in place, so every rank enters the exchange symmetrically.
+    """
+    return ExchangeCPHaloFunction.apply(x, context, length)
