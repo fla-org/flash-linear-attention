@@ -5,4 +5,9 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_fwd, gate, wy_fast  # noqa: F401
+from fla.ops.gated_delta_rule.backends.triton_ascend import (  # noqa: F401
+    chunk_bwd_wy,
+    chunk_fwd_intra,
+    chunk_fwd_wy,
+    gate,
+)

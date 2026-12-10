@@ -491,6 +491,8 @@ def chunk_gate_cumsum_bwd_npu(
     use_gate: bool = True,
     use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    # gate parameter reductions read the full capacity, including unused varlen rows
+    use_graph = use_graph or (use_gate and cu_seqlens is not None)
     dg_cs = chunk_local_cumsum(
         g=dg,
         chunk_size=chunk_size,

@@ -261,7 +261,7 @@ def chunk_precond_kda_bwd(
         state_v_first=transpose_state_layout,
     )
 
-    # Step 5+6: Inter-chunk + WY backward (matching KDA's chunk_kda_bwd_wy_dqkg_fused)
+    # Step 5+6: Inter-chunk + WY backward (matching KDA's chunk_kda_bwd_wy_dqkg)
     dq, dk, dkg, dv, dbeta, dg, dAkk = chunk_precond_kda_bwd_wy_dqkg(
         q=q,
         k=k,
