@@ -280,15 +280,19 @@ class WallAttention(nn.Module):
     def _rescale_new_keys(k, p_new, prior_p, prior_len, C, G):
         """``k_tilde[i] = k[i] * exp2(R_{c(i)} - P[i])`` for the new tokens only."""
         q_len = k.shape[1]
-        abs_idx = torch.arange(prior_len, prior_len + q_len, device=k.device)
-        chunk_start = (abs_idx // C) * C
-        # Anchors live in the prior cache (open chunk) or in p_new (a chunk opened this step).
-        in_prior = chunk_start < prior_len
-        idx_prior = chunk_start.clamp(max=prior_len - 1)
-        idx_new = (chunk_start - prior_len).clamp(min=0)
-        r_prior = prior_p.index_select(1, idx_prior).float()
-        r_new = p_new.index_select(1, idx_new).float()
-        r = torch.where(in_prior[None, :, None, None], r_prior, r_new)  # [B, q_len, HQ, K]
+        if q_len == 1 and not torch.is_grad_enabled():
+            chunk_start = prior_len - prior_len % C
+            r = (p_new if chunk_start == prior_len else prior_p[:, chunk_start:chunk_start + 1]).float()
+        else:
+            abs_idx = torch.arange(prior_len, prior_len + q_len, device=k.device)
+            chunk_start = (abs_idx // C) * C
+            # Anchors live in the prior cache (open chunk) or in p_new (a chunk opened this step).
+            in_prior = chunk_start < prior_len
+            idx_prior = chunk_start.clamp(max=prior_len - 1)
+            idx_new = (chunk_start - prior_len).clamp(min=0)
+            r_prior = prior_p.index_select(1, idx_prior).float()
+            r_new = p_new.index_select(1, idx_new).float()
+            r = torch.where(in_prior[None, :, None, None], r_prior, r_new)  # [B, q_len, HQ, K]
         k_q = k.repeat_interleave(G, dim=2).float()
         return (k_q * torch.exp2(r - p_new)).to(torch.bfloat16)
 
