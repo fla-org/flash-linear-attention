@@ -27,7 +27,7 @@ from fla.layers.utils import (
     update_layer_cache,
 )
 from fla.modules import RMSNorm, RotaryEmbedding, ShortConvolution
-from fla.modules.layernorm_gated import RMSNormGated
+from fla.modules.norm.layernorm_gated import RMSNormGated
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
 
 if TYPE_CHECKING:
@@ -313,7 +313,6 @@ class SlidingWindowSharedKeyAttention(nn.Module):
             if cu_seqlens is None and attention_mask is not None:
                 # to eliminate the offsets of padding tokens
                 seqlen_offset = seqlen_offset + attention_mask.sum(-1) - attention_mask.shape[-1]
-                max_seqlen = q.shape[1] + max(seqlen_offset)
 
         if self.max_position_embeddings is not None:
             max_seqlen = max(max_seqlen, self.max_position_embeddings)
@@ -327,7 +326,8 @@ class SlidingWindowSharedKeyAttention(nn.Module):
 
             cache_has_content = past_key_values.get_seq_length(layer_idx) > 0
             attn_state = [k.flatten(-2, -1), v.flatten(-2, -1)]
-            cached_attn_state = past_key_values[layer_idx]['attn_state'] if cache_has_content else None
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
                 recurrent_state=recurrent_state,
                 conv_state=conv_state,
@@ -342,7 +342,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
@@ -356,7 +356,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(
                 q=q,
                 states=(k, v),
-                attention_mask=attention_mask[:, -max(self.window_size, q_len):],
+                attention_mask=attention_mask[:, -k.shape[1]:],
                 q_len=q_len,
             )
             cu_seqlens_q, cu_seqlens_k = cu_seqlens

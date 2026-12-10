@@ -15,23 +15,20 @@ Pass the selected input and layout flag to the kernel. `HV == 1` is already cont
 
 ## Kernel addressing
 
-Save the total packed length before computing a local sequence length. Promote batch, head, and packed sequence offsets before multiplying them; see [address arithmetic](TRAPS.md#address-arithmetic).
+Save the total packed length before computing a local sequence length. Promote batch, head, and packed sequence offsets before multiplying them; keep time-block `tl.arange` lanes narrow unless a specific offset needs int64. See [address arithmetic](TRAPS.md#address-arithmetic).
 
 | Input mode              | Contiguous gate base                    |
 | ----------------------- | --------------------------------------- |
 | Fixed batch             | `g + batch * HV * T_seq + head * T_seq` |
 | Packed variable lengths | `g + bos + head * T_seq`                |
 
-Here `batch`, `head`, and `bos` are int64 values, `T_seq` is the host-passed storage length, and the block-pointer bound uses the local sequence length. Block offsets are relative to that sequence's start.
+Here `batch`, `head`, and `bos` are int64 values, and `T_seq` is the host-passed storage length. Mask the load with the local sequence length, and keep element offsets relative to that sequence's start.
 
 For a contiguous gate base, use stride 1 along time. The original-layout branch instead uses `g + bos * HV + head` with time stride `HV`. Apply the base offset once and keep every load in a branch consistent with that layout. Reusing the original stride or offset after transposing produces wrong values or alignment faults.
 
 ## Validation
 
-Compare both layout paths against the same reference, including head sharing, variable lengths, non-aligned tails, and long sequences. The focused tests are:
-
-- `tests/ops/test_gdn_kernels.py::test_chunk_bwd_dv_local`
-- `tests/ops/test_gdn_kernels.py::test_chunk_bwd_dqkwg`
+Compare both layout paths against the same reference, including head sharing, variable lengths, non-aligned tails, and long sequences. The focused tests live in `tests/ops/test_gdn.py`.
 
 Inspect wall-clock duration and MTE activity before and after, including transpose and gradient-finalization work. Sum-of-block profiler durations may differ from one launch's elapsed time.
 

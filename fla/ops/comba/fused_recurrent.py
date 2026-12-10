@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import IS_NVIDIA_HOPPER, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
 
 
 @triton.heuristics({
@@ -129,9 +129,11 @@ def fused_recurrent_comba_fwd(
     beta: torch.Tensor,
     scale: float,
     initial_state: torch.Tensor,
-    output_final_state: bool,
+    output_final_state: bool = False,
+    inplace_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -146,8 +148,19 @@ def fused_recurrent_comba_fwd(
     num_stages = 3
     num_warps = 1
 
-    o = q.new_empty(NK, *v.shape)
-    if output_final_state:
+    if out is None:
+        o = q.new_empty(NK, *v.shape)
+    else:
+        assert_inference_only(q, k, v, p, g, beta, initial_state)
+        assert out.shape == v.shape
+        assert out.is_contiguous()
+        o = out.unsqueeze(0)
+    if inplace_final_state:
+        assert_inference_only(q, k, v, p, g, beta, initial_state)
+        assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        assert initial_state.is_contiguous()
+        final_state = initial_state
+    elif output_final_state:
         final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
     else:
         final_state = None

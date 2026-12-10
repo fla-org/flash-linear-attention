@@ -8,7 +8,8 @@
 import pytest
 import torch
 
-from fla.models import WallTransformerConfig
+from fla.models import WallTransformerConfig, WallTransformerForCausalLM
+from fla.utils import assert_close, device
 
 from .utils import check_forward, check_generation
 
@@ -69,3 +70,21 @@ def test_generation(
     dtype: torch.dtype,
 ):
     check_generation(L, B, T, H, D, WallTransformerConfig, dtype)
+
+
+@torch.no_grad()
+def test_greedy_decode_across_chunk_boundary():
+    torch.manual_seed(42)
+    config = WallTransformerConfig(hidden_size=128, num_hidden_layers=2, num_heads=2, num_kv_heads=1, vocab_size=256)
+    model = WallTransformerForCausalLM(config).to(device=device, dtype=torch.float16).eval()
+    prompt = torch.randint(3, config.vocab_size, (1, 63), device=device)
+    out = model(input_ids=prompt, use_cache=True)
+    logits = [out.logits[:, -1:]]
+    tokens = [prompt]
+    for _ in range(3):
+        token = logits[-1].argmax(dim=-1)
+        tokens.append(token)
+        out = model(input_ids=token, past_key_values=out.past_key_values, use_cache=True)
+        logits.append(out.logits)
+    expected = model(input_ids=torch.cat(tokens, dim=1), use_cache=False).logits[:, -len(logits):]
+    assert_close('logits', expected.float(), torch.cat(logits, dim=1).float(), 2e-3)

@@ -200,10 +200,10 @@ def test_fused_bwd_verifiers_decline_compact_layouts():
     """`BackendRegistry.verify` swallows a verifier signature error as a rejection, so a verifier
     that omits the compact arguments would hide behind `TypeError` instead of declining them."""
     from fla.ops.kda.backends.tilelang import (
-        chunk_kda_bwd_wy_dqkg_fused_verifier as tilelang_verifier,
+        chunk_kda_bwd_wy_dqkg_verifier as tilelang_verifier,
     )
     from fla.ops.kda.backends.triton_ascend.chunk_bwd import (
-        chunk_kda_bwd_wy_dqkg_fused_verifier as ascend_verifier,
+        chunk_kda_bwd_wy_dqkg_verifier as ascend_verifier,
     )
 
     args, compact = _fused_bwd_inputs()
@@ -254,14 +254,14 @@ def test_intracard_verifier_names_compact_arguments():
 def test_compact_layout_routes_away_from_tilelang(monkeypatch):
     from fla.backends import TileLangBackend
     from fla.ops.kda.backends import tilelang  # noqa: F401  registers the adapter
-    from fla.ops.kda.chunk_bwd import chunk_kda_bwd_wy_dqkg_fused
+    from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 
     args, compact = _fused_bwd_inputs()
-    expected = chunk_kda_bwd_wy_dqkg_fused(**args, **compact)
+    expected = chunk_kda_bwd_wy_dqkg(**args, **compact)
 
     monkeypatch.setattr(TileLangBackend, "is_available", classmethod(lambda cls: True))
     monkeypatch.setattr(TileLangBackend, "is_enabled", lambda self: True)
-    routed = chunk_kda_bwd_wy_dqkg_fused(**args, **compact)
+    routed = chunk_kda_bwd_wy_dqkg(**args, **compact)
 
     for actual, reference in zip(routed, expected, strict=True):
         _assert_bitwise(actual, reference)

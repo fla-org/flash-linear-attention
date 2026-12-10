@@ -9,10 +9,11 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs
+from fla.utils import autotune_cache_kwargs, maxnreg_kwargs, restore_cuda_stack
 
 
 @triton.heuristics({
@@ -24,12 +25,13 @@ from fla.utils import autotune_cache_kwargs
 # and skips those that do not fit.
 @fla_cache_autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
         for num_warps in [2, 4, 8]
         for num_stages in [1, 2]
     ],
     key=['H', 'K', 'BT', 'PART'],
     restore_value=['dk', 'dg'],
+    do_bench=restore_cuda_stack(),
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_gka_bwd_kernel_dk_intra(
@@ -134,13 +136,13 @@ def chunk_gka_bwd_kernel_dk_intra(
             b_dg -= b_dgl
             b_dg_last = tl.sum(b_dgl)
         if PART != 1:
-            b_dg_last += tl.sum(b_dh * b_h) * exp2(b_g_last)
+            b_dg_last += tl.sum(b_dh.to(tl.float32) * b_h.to(tl.float32)) * exp2(b_g_last)
         b_dg = tl.where(tl.arange(0, BT) == i_last, b_dg + b_dg_last, b_dg)
 
     # path through lamb_t = ridge_ratio * ||H_t||_F
     if PART != 1:
         b_fro = tl.load(fro + o_t * H, mask=m_t, other=1.)
-        b_tmp = ridge_ratio * tl.sum(b_dq * b_x, axis=1)
+        b_tmp = ridge_ratio * tl.sum(b_dq.to(tl.float32) * b_x.to(tl.float32), axis=1)
         if USE_GK:
             b_dg += b_tmp * b_fro
         b_w = tl.where(m_t, 2 * b_tmp / b_fro, 0.)
@@ -261,6 +263,7 @@ def chunk_gka_bwd_kernel_dk_inter(
         tl.store(dh0 + i_nh * K*K + o_k[:, None] * K + o_k[None, :], b_hs.to(dh0.dtype.element_ty), mask=m_kk)
 
 
+@dispatch
 def chunk_gka_solve_bwd(
     k: torch.Tensor,
     x: torch.Tensor,

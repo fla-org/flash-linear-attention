@@ -770,7 +770,7 @@ def chunk_gla_bwd_kernel_dv(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'STATE_V_FIRST', 'K', 'V'],
+    key=['H', 'K', 'V', 'BT', 'IS_VARLEN', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_gla_bwd_inter_configs},
     **autotune_cache_kwargs,
 )
@@ -1014,8 +1014,9 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # Please ensure zeros, since vllm will use padding v
-    o = torch.zeros_like(v)
+    # varlen calls keep zeros: vllm pads v, and the graph path skips padding chunks;
+    # otherwise the kernel writes every element of o
+    o = torch.zeros_like(v) if cu_seqlens is not None else torch.empty_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
@@ -1249,6 +1250,7 @@ def chunk_gla_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     # the intra A is kept in fp32
@@ -1315,6 +1317,7 @@ def chunk_gla_bwd(
             chunk_size=chunk_size,
             states_in_fp32=True,
             state_v_first=state_v_first,
+            chunk_indices=chunk_indices,
         )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -1331,6 +1334,7 @@ def chunk_gla_bwd(
         chunk_size=chunk_size,
         states_in_fp32=True,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     dv = chunk_gla_bwd_dv(
@@ -1398,6 +1402,7 @@ class ChunkGLAFunction(torch.autograd.Function):
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        return_intermediate_states,
     ):
         chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
         if cu_seqlens is not None:
@@ -1409,7 +1414,7 @@ class ChunkGLAFunction(torch.autograd.Function):
         else:
             chunk_indices = None
 
-        g_cumsum, A, _, ht, o = chunk_gla_fwd(
+        g_cumsum, A, h, ht, o = chunk_gla_fwd(
             q=q,
             k=k,
             v=v,
@@ -1418,11 +1423,13 @@ class ChunkGLAFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
         )
+        if return_intermediate_states:
+            return o, ht, h
         # recompute g_cumsum in bwd pass
         if g.dtype != torch.float:
             g_cumsum = None
@@ -1447,17 +1454,17 @@ class ChunkGLAFunction(torch.autograd.Function):
             g=g,
             g_cumsum=g_cumsum,
             scale=scale,
+            initial_state=initial_state,
             h=None,
             A=A,
-            initial_state=initial_state,
             do=do,
             dht=dht,
+            state_v_first=ctx.state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            state_v_first=ctx.state_v_first,
         )
-        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None
+        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None
 
 
 @torch.compiler.disable
@@ -1472,7 +1479,8 @@ def chunk_gla(
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_intermediate_states: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     r"""
     Args:
         q (torch.Tensor):
@@ -1499,6 +1507,9 @@ def chunk_gla(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        return_intermediate_states (bool, Optional):
+            Return the recurrent state entering each chunk as a third output.
+            Requires `torch.no_grad()` or `torch.inference_mode()`; backward is unsupported. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -1506,6 +1517,13 @@ def chunk_gla(
         final_state (torch.Tensor):
             Final state of shape `[N, H, K, V]` (or `[N, H, V, K]` if `state_v_first=True`)
             if `output_final_state=True` else `None`.
+        h (torch.Tensor):
+            Returned only when `return_intermediate_states=True`, with shape `[B, NT, H, K, V]`
+            (or `[B, NT, H, V, K]` if `state_v_first=True`) and dtype `k.dtype`.
+            Each entry is the state before its chunk; the first entry is the initial state or zero.
+            The chunk size is `min(64, max(16, next_power_of_2(T)))` and `NT = ceil(T / chunk_size)`.
+            For variable-length inputs, `B=1` and `NT` is the sum of per-sequence chunk counts,
+            with entries ordered by sequence and then chunk. The final state is returned separately.
 
     Examples::
         >>> import torch
@@ -1535,6 +1553,8 @@ def chunk_gla(
             cu_seqlens=cu_seqlens
         )
     """
+    if return_intermediate_states:
+        assert not torch.is_grad_enabled(), "return_intermediate_states requires gradients to be disabled"
     if cu_seqlens is not None:
         if q.shape[0] != 1:
             raise ValueError(
@@ -1552,7 +1572,7 @@ def chunk_gla(
         assert initial_state.dtype == torch.float32, "initial_state must be in float32."
     assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
     assert v.shape == (*q.shape[:3], v.shape[-1]), "v must be of shape (batch size, seq len, num of head, head dim)."
-    o, final_state = ChunkGLAFunction.apply(
+    return ChunkGLAFunction.apply(
         q,
         k,
         v,
@@ -1563,5 +1583,5 @@ def chunk_gla(
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        return_intermediate_states,
     )
-    return o, final_state
