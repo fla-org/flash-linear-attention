@@ -5,21 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from fla.modules.token_shift.naive import naive_token_shift
-from fla.modules.token_shift.ops import (
-    TokenShift,
-    token_shift,
-    token_shift_bwd,
-    token_shift_fwd,
-)
+from fla.modules.token_shift.ops import TokenShift, token_shift
 
-token_shift_ref = naive_token_shift
-
-__all__ = [
-    'TokenShift',
-    'naive_token_shift',
-    'token_shift',
-    'token_shift_bwd',
-    'token_shift_fwd',
-    'token_shift_ref',
-]
+__all__ = ['TokenShift', 'token_shift']

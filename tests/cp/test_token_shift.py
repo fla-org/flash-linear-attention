@@ -11,7 +11,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from fla.modules.token_shift import naive_token_shift, token_shift
+from fla.modules.token_shift import token_shift
+from fla.modules.token_shift.naive import naive_token_shift
 from fla.ops.cp import build_cp_context
 from fla.utils import assert_close, device
 from tests.cp.utils import gather_global, shard_tensor
