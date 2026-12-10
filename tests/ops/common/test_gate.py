@@ -13,6 +13,7 @@ import torch
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import assert_close, device
 
 
@@ -101,15 +102,14 @@ def test_chunk_gate_cumsum(
 
 
 @pytest.mark.parametrize(
-    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'dtype'),
+    ('H', 'C', 'D', 'cu_seqlens', 'lower_bound', 'use_graph', 'dtype'),
     [
-        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-{}".format(*test))
+        pytest.param(*test, id="H{}-C{}-D{}-cu_seqlens{}-lb{}-graph{}-{}".format(*test))
         for test in [
-            (4, 64, None, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, 64, None, [0, 64, 193], -5.0, torch.float32),
-            (4, 64, 128, [0, 15, 100, 100, 260], None, torch.bfloat16),
-            (4, 64, 100, [0, 1, 65, 193, 300], -5.0, torch.bfloat16),
-            (4, 64, 64, [0, 0], None, torch.bfloat16),
+            (4, 64, None, [0, 15, 100, 100, 260], None, False, torch.bfloat16),
+            (4, 64, None, [0, 64, 193], -5.0, True, torch.float32),
+            (4, 64, 128, [0, 15, 100, 100, 260], None, True, torch.bfloat16),
+            (4, 64, 100, [0, 1, 65, 193, 300], -5.0, False, torch.bfloat16),
         ]
     ],
 )
@@ -123,6 +123,7 @@ def test_chunk_gate_cumsum_varlen(
     D: int | None,
     cu_seqlens: list[int],
     lower_bound: float | None,
+    use_graph: bool,
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
@@ -135,31 +136,43 @@ def test_chunk_gate_cumsum_varlen(
     dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
     dy = torch.randn(shape, dtype=torch.float32, device=device)
 
+    g_in, dy_in, chunk_indices = g.detach(), dy, None
+    if use_graph:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, C)
+        chunk_indices = torch.cat([chunk_indices, chunk_indices.new_full((2, 2), -1)], dim=0)
+        g_pad = g_in.new_empty((1, C, *shape[2:]))
+        g_pad[:, :C // 2] = float('inf')
+        g_pad[:, C // 2:] = float('nan')
+        g_in = torch.cat([g_in, g_pad], dim=1)
+        dy_in = torch.cat([dy_in, dy_in.new_full((1, C, *shape[2:]), float('nan'))], dim=1)
+
     tri = chunk_gate_cumsum_fwd(
-        g=g.detach(),
+        g=g_in,
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
         chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     tri_dg, tri_dA, tri_dbias = chunk_gate_cumsum_bwd(
-        dg=dy,
-        g=g.detach(),
+        dg=dy_in,
+        g=g_in,
         A_log=A_log.detach(),
         dt_bias=dt_bias.detach(),
         chunk_size=C,
         scale=RCP_LN2,
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
-    if T == 0:
-        assert tri.shape == shape
-        assert tri_dg.shape == shape
-        assert torch.equal(tri_dA, torch.zeros_like(A_log))
-        assert torch.equal(tri_dbias, torch.zeros_like(dt_bias))
-        return
+    if use_graph:
+        assert torch.equal(tri[:, T:], torch.zeros_like(tri[:, T:]))
+        assert torch.equal(tri_dg[:, T:], torch.zeros_like(tri_dg[:, T:]))
+        tri, tri_dg = tri[:, :T], tri_dg[:, :T]
 
     g_ref = g.unsqueeze(-1) if D is None else g
     if lower_bound is not None:

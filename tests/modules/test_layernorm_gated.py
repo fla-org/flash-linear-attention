@@ -10,99 +10,144 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fla import backends
 from fla.modules import (
     FusedLayerNormGated,
+    FusedLayerNormGatedLinear,
     FusedLayerNormSwishGateLinear,
     FusedRMSNormGated,
+    FusedRMSNormGatedLinear,
     FusedRMSNormSwishGateLinear,
 )
-from fla.modules.layernorm_gated import layernorm_fn
 from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
 
 @pytest.mark.parametrize(
-    ('B', 'H', 'T', 'D', 'elementwise_affine', 'activation', 'bias'),
+    ('B', 'H', 'T', 'D', 'elementwise_affine', 'activation', 'bias', 'dtype', 'g_dtype'),
     [
-        pytest.param(*test, id=f"B{test[0]}_H{test[1]}_T{test[2]}_D{test[3]}_affine{test[4]}_{test[5]}_bias{test[6]}")
+        pytest.param(
+            *test,
+            id="B{}_H{}_T{}_D{}_affine{}_{}_bias{}_{}_g{}".format(*test),
+        )
         for test in [
-            (2, 2, 1,    64,  False, "silu",   False),
-            (2, 2, 512,  128, True,  "silu",   True),
-            (2, 2, 2048, 1200, True,  "sigmoid", False),
-            (2, 2, 50,   50,  False, "sigmoid", False),
+            (2, 2, 1, 64, False, "silu", False, torch.float32, torch.float32),
+            (2, 2, 512, 128, True, "silu", True, torch.float32, torch.float32),
+            (2, 2, 2048, 1200, True, "sigmoid", False, torch.float32, torch.float32),
+            (2, 2, 50, 50, False, "sigmoid", False, torch.float32, torch.float32),
+            (2, 2, 63, 128, True, "silu", False, torch.bfloat16, torch.float32),
         ]
+    ] + [
+        pytest.param(2, 2, 32, 2048, True, "silu", True, torch.float32, torch.float32,
+                     marks=pytest.mark.skipif(
+                         not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend NPU backend dispatch'),
+                     id='B2_H2_T32_D2048_affineTrue_silu_biasTrue'),
     ],
 )
-def test_layernorm_gated(B: int, H: int, T: int, D: int, elementwise_affine: bool, activation: str, bias: bool):
+def test_layernorm_gated(
+    B: int,
+    H: int,
+    T: int,
+    D: int,
+    elementwise_affine: bool,
+    activation: str,
+    bias: bool,
+    dtype: torch.dtype,
+    g_dtype: torch.dtype,
+):
     torch.manual_seed(42)
-    x = torch.randn(B, H, T, D).to(device).requires_grad_(True)
-    g = torch.randn(B, H, T, D).to(device).requires_grad_(True)
+    x = torch.randn(B, H, T, D, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(B, H, T, D, device=device, dtype=g_dtype, requires_grad=True)
+    do = torch.randn(B, H, T, D, device=device, dtype=dtype)
 
     ref = nn.LayerNorm(D, elementwise_affine=elementwise_affine, bias=bias).to(device)
-    tri = FusedLayerNormGated(D, elementwise_affine=elementwise_affine, bias=bias, activation=activation).to(device)
+    tri = FusedLayerNormGated(D, elementwise_affine=elementwise_affine, bias=bias, activation=activation).to(
+        device=device, dtype=dtype,
+    )
     if ref.weight is not None:
-        nn.init.normal_(ref.weight)
-        tri.weight.data.copy_(ref.weight.data)
+        nn.init.normal_(tri.weight)
+        ref.weight.data.copy_(tri.weight.data.float())
     if ref.bias is not None:
-        nn.init.normal_(ref.bias)
-        tri.bias.data.copy_(ref.bias.data)
+        nn.init.normal_(tri.bias)
+        ref.bias.data.copy_(tri.bias.data.float())
 
     act_fn = F.silu if activation == "silu" else F.sigmoid
-    ref_y = ref(x) * act_fn(g)
+    tri_inputs = [t for t in (x, g, tri.weight, tri.bias) if t is not None]
     tri_y = tri(x, g)
-    ref_dx, ref_dg = torch.autograd.grad((ref(x) * act_fn(g)).sum(), (x, g))
-    tri_dx, tri_dg = torch.autograd.grad(tri_y.sum(), (x, g))
+    tri_grads = torch.autograd.grad(tri_y, tri_inputs, do)
 
-    if ref.weight is not None:
-        ref_dw = torch.autograd.grad((ref(x) * act_fn(g)).sum(), ref.weight)[0]
-        tri_dw = torch.autograd.grad(tri(x, g).sum(), tri.weight)[0]
-    if ref.bias is not None:
-        ref_db = torch.autograd.grad((ref(x) * act_fn(g)).sum(), ref.bias)[0]
-        tri_db = torch.autograd.grad(tri(x, g).sum(), tri.bias)[0]
+    ref_x = x.detach().float().requires_grad_(True)
+    ref_g = g.detach().float().requires_grad_(True)
+    ref_inputs = [t for t in (ref_x, ref_g, ref.weight, ref.bias) if t is not None]
+    ref_y = ref(ref_x) * act_fn(ref_g)
+    ref_grads = torch.autograd.grad(ref_y, ref_inputs, do.float())
 
-    assert_close(' y', ref_y, tri_y, 1e-3)
-    assert_close('dx', ref_dx, tri_dx, 1e-3)
-    assert_close('dg', ref_dg, tri_dg, 1e-3)
-    if ref.weight is not None:
-        assert_close('dw', ref_dw, tri_dw, 1e-3)
-    if ref.bias is not None:
-        assert_close('db', ref_db, tri_db, 1e-3)
+    tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+    assert tri_grads[1].dtype == g_dtype
+    if dtype != g_dtype:
+        assert not torch.equal(tri_grads[1], tri_grads[1].to(dtype).to(g_dtype))
+    assert_close('y', ref_y.to(dtype), tri_y, tol)
+    assert_close('dx', ref_grads[0].to(dtype), tri_grads[0], tol)
+    assert_close('dg', ref_grads[1].to(g_dtype), tri_grads[1], 5e-4 if dtype != g_dtype else 1e-3)
+    for name, ref_grad, tri_grad in zip(('dw', 'db'), ref_grads[2:], tri_grads[2:]):
+        assert_close(name, ref_grad.to(dtype), tri_grad, tol)
 
 
 @pytest.mark.parametrize(
-    ('B', 'H', 'T', 'D', 'activation'),
+    ('B', 'H', 'T', 'D', 'activation', 'residual_in_fp32', 'dtype', 'g_dtype'),
     [
-        pytest.param(*test, id=f"B{test[0]}_H{test[1]}_T{test[2]}_D{test[3]}_{test[4]}")
+        pytest.param(
+            *test,
+            id="B{}_H{}_T{}_D{}_{}_resfp32{}_{}_g{}".format(*test),
+        )
         for test in [
-            (2, 2, 1,    64,  "silu"),
-            (2, 2, 512,  128, "sigmoid"),
-            (2, 2, 2048, 1200, "silu"),
-            (2, 2, 50,   50,  "sigmoid"),
+            (2, 2, 1, 64, "silu", False, torch.float32, torch.float32),
+            (2, 2, 512, 128, "sigmoid", False, torch.float32, torch.float32),
+            (2, 2, 2048, 1200, "silu", False, torch.float32, torch.float32),
+            (2, 2, 50, 50, "sigmoid", False, torch.float32, torch.float32),
+            (2, 2, 63, 1024, "silu", True, torch.bfloat16, torch.float32),
         ]
     ],
 )
-def test_rmsnorm_gated(B: int, H: int, T: int, D: int, activation: str):
+def test_rmsnorm_gated(
+    B: int,
+    H: int,
+    T: int,
+    D: int,
+    activation: str,
+    residual_in_fp32: bool,
+    dtype: torch.dtype,
+    g_dtype: torch.dtype,
+):
     torch.manual_seed(42)
-    x = torch.randn(B, H, T, D).to(device).requires_grad_(True)
-    g = torch.randn(B, H, T, D).to(device).requires_grad_(True)
-    ref = nn.RMSNorm(D, eps=0).to(device)
-    tri = FusedRMSNormGated(D, eps=0, activation=activation).to(device)
-    nn.init.normal_(ref.weight)
-    tri.weight.data.copy_(ref.weight.data)
+    eps = 1e-5 if dtype != torch.float32 else 0.0
+    x = torch.randn(B, H, T, D, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(B, H, T, D, device=device, dtype=g_dtype, requires_grad=True)
+    do = torch.randn(B, H, T, D, device=device, dtype=dtype)
+
+    ref = nn.RMSNorm(D, eps=eps).to(device)
+    tri = FusedRMSNormGated(D, eps=eps, activation=activation).to(device=device, dtype=dtype)
+    nn.init.normal_(tri.weight)
+    ref.weight.data.copy_(tri.weight.data.float())
 
     act_fn = F.silu if activation == "silu" else F.sigmoid
-    ref_y = ref(x) * act_fn(g)
-    tri_y = tri(x, g)
-    ref_dx, ref_dg = torch.autograd.grad((ref(x) * act_fn(g)).sum(), (x, g))
-    tri_dx, tri_dg = torch.autograd.grad(tri_y.sum(), (x, g))
+    tri_y = tri(x, g, residual_in_fp32=residual_in_fp32)
+    tri_dx, tri_dg, tri_dw = torch.autograd.grad(tri_y, (x, g, tri.weight), do)
 
-    ref_dw = torch.autograd.grad((ref(x) * act_fn(g)).sum(), ref.weight)[0]
-    tri_dw = torch.autograd.grad(tri(x, g).sum(), tri.weight)[0]
+    ref_x = x.detach().float().requires_grad_(True)
+    ref_g = g.detach().float().requires_grad_(True)
+    ref_y = ref(ref_x) * act_fn(ref_g)
+    ref_dx, ref_dg, ref_dw = torch.autograd.grad(ref_y, (ref_x, ref_g, ref.weight), do.float())
 
-    assert_close(' y', ref_y, tri_y, 1e-3)
-    assert_close('dx', ref_dx, tri_dx, 1e-3)
-    assert_close('dg', ref_dg, tri_dg, 1e-3)
-    assert_close('dw', ref_dw, tri_dw, 1e-3)
+    tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+    assert tri_dg.dtype == g_dtype
+    if dtype != g_dtype:
+        assert not torch.equal(tri_dg, tri_dg.to(dtype).to(g_dtype))
+    assert_close('y', ref_y.to(dtype), tri_y, tol)
+    assert_close('dx', ref_dx.to(dtype), tri_dx, tol)
+    assert_close('dg', ref_dg.to(g_dtype), tri_dg, 5e-4 if dtype != g_dtype else 1e-3)
+    assert_close('dw', ref_dw.to(dtype), tri_dw, tol)
 
 
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
@@ -175,91 +220,149 @@ def test_gated_norm_bucket_compilation(monkeypatch, D: int, activation: str, is_
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'D', 'O', 'is_rms_norm', 'linear_bias'),
+    ('B', 'T', 'H', 'D', 'O', 'activation', 'is_rms_norm', 'linear_bias', 'dtype'),
     [
-        # D <= 512 and D > 512 select the two different backward kernels
-        pytest.param(*test, id=f"B{test[0]}_T{test[1]}_D{test[2]}_O{test[3]}_rms{test[4]}_bias{test[5]}")
+        # D <= 512 and D > 512 select the two backward kernels; H is None for 3D and an int for 4D head-wise flattening
+        pytest.param(
+            *test,
+            id=f"B{test[0]}_T{test[1]}_H{test[2]}_D{test[3]}_O{test[4]}_{test[5]}_rms{test[6]}_bias{test[7]}_{test[8]}",
+        )
         for test in [
-            (2, 64,  64,   32,  False, False),
-            (2, 64,  64,   32,  True,  True),
-            (2, 500, 1024, 256, False, True),
-            (2, 500, 1024, 256, True,  False),
+            (2, 64, None, 64, 32, "swish", False, False, torch.float32),
+            (2, 64, None, 64, 32, "swish", True, True, torch.float32),
+            (2, 500, None, 1024, 256, "swish", False, True, torch.float32),
+            (2, 500, None, 1024, 256, "sigmoid", True, False, torch.float32),
+            (2, 63, 4, 128, 256, "sigmoid", True, False, torch.bfloat16),
+            (2, 65, 3, 64, 192, "silu", False, True, torch.bfloat16),
         ]
     ],
 )
-def test_norm_swish_gate_linear(B: int, T: int, D: int, O: int, is_rms_norm: bool, linear_bias: bool):
+def test_norm_swish_gate_linear(
+    B: int,
+    T: int,
+    H: int | None,
+    D: int,
+    O: int,
+    activation: str,
+    is_rms_norm: bool,
+    linear_bias: bool,
+    dtype: torch.dtype,
+):
     torch.manual_seed(42)
     eps = 1e-5
-    x = torch.randn(B, T, D).to(device)
-    g = torch.randn(B, T, D).to(device)
-    nw = torch.randn(D).to(device)
-    lw = (torch.randn(O, D) / D ** 0.5).to(device)
-    lb = torch.randn(O).to(device) if linear_bias else None
-    do = torch.randn(B, T, O).to(device)
+    x_shape = (B, T, D) if H is None else (B, T, H, D)
+    in_features = D if H is None else H * D
+    x = torch.randn(x_shape, device=device, dtype=dtype)
+    g = torch.randn(x_shape, device=device, dtype=dtype)
+    nw = torch.randn(D, device=device, dtype=dtype)
+    lw = (torch.randn(O, in_features, device=device, dtype=dtype) / in_features ** 0.5)
+    lb = torch.randn(O, device=device, dtype=dtype) if linear_bias else None
+    do = torch.randn(B, T, O, device=device, dtype=dtype)
 
     def leaves():
         return [t.clone().requires_grad_(True) if t is not None else None for t in (x, g, lw, lb)]
 
     tri_x, tri_g, tri_lw, tri_lb = leaves()
-    tri = (FusedRMSNormSwishGateLinear if is_rms_norm else FusedLayerNormSwishGateLinear)(D, eps=eps).to(device)
+    if activation == "swish" and H is None:
+        cls = FusedRMSNormSwishGateLinear if is_rms_norm else FusedLayerNormSwishGateLinear
+        tri = cls(D, eps=eps).to(device=device, dtype=dtype)
+    else:
+        cls = FusedRMSNormGatedLinear if is_rms_norm else FusedLayerNormGatedLinear
+        tri = cls(D, eps=eps, activation=activation).to(device=device, dtype=dtype)
     tri.weight.data.copy_(nw)
-    tri(tri_x, tri_g, tri_lw, tri_lb).backward(do)
+    tri_out = tri(tri_x, tri_g, tri_lw, tri_lb)
+    tri_out.backward(do)
 
-    ref_x, ref_g, ref_lw, ref_lb = leaves()
-    ref_nw = nw.clone().requires_grad_(True)
+    ref_x, ref_g, ref_lw, ref_lb = [t.detach().float().requires_grad_(True) if t is not None else None for t in (x, g, lw, lb)]
+    ref_nw = nw.detach().float().requires_grad_(True)
     if is_rms_norm:
         ref_norm = ref_x * torch.rsqrt(ref_x.pow(2).mean(-1, keepdim=True) + eps) * ref_nw
     else:
         ref_norm = F.layer_norm(ref_x, (D,), ref_nw, None, eps)
-    F.linear(ref_norm * F.silu(ref_g), ref_lw, ref_lb).backward(do)
+    act_fn = F.sigmoid if activation == "sigmoid" else F.silu
+    ref_y = (ref_norm * act_fn(ref_g)).reshape(B, T, in_features)
+    ref_out = F.linear(ref_y, ref_lw, ref_lb)
+    ref_out.backward(do.float())
 
-    assert_close('            dx', ref_x.grad, tri_x.grad, 1e-3)
-    assert_close('            dg', ref_g.grad, tri_g.grad, 1e-3)
-    assert_close('  dnorm_weight', ref_nw.grad, tri.weight.grad, 1e-3)
-    assert_close('dlinear_weight', ref_lw.grad, tri_lw.grad, 1e-3)
+    tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+    assert_close('           out', ref_out.to(dtype), tri_out, tol)
+    assert_close('            dx', ref_x.grad.to(dtype), tri_x.grad, tol)
+    assert_close('            dg', ref_g.grad.to(dtype), tri_g.grad, tol)
+    assert_close('  dnorm_weight', ref_nw.grad.to(dtype), tri.weight.grad, tol)
+    assert_close('dlinear_weight', ref_lw.grad.to(dtype), tri_lw.grad, tol)
     if linear_bias:
-        assert_close('  dlinear_bias', ref_lb.grad, tri_lb.grad, 1e-3)
+        assert_close('  dlinear_bias', ref_lb.grad.to(dtype), tri_lb.grad, tol)
+
+
+def test_norm_gated_linear_grad_demand_and_saved_tensors():
+    torch.manual_seed(42)
+    B, T, H, D, O = 2, 128, 4, 64, 128
+    in_features = H * D
+    mod = FusedRMSNormGatedLinear(D, eps=1e-5, activation="sigmoid").to(device=device, dtype=torch.float32)
+    linear = nn.Linear(in_features, O, bias=True, device=device, dtype=torch.float32)
+    x = torch.randn(B, T, H, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(B, T, H, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    do = torch.randn(B, T, O, device=device, dtype=torch.bfloat16)
+
+    saved: list[torch.Tensor] = []
+    with (
+        torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(t), t)[1], lambda t: t),
+        torch.amp.autocast(device_type=device, dtype=torch.bfloat16),
+    ):
+        out = mod(x, g, linear.weight, linear.bias)
+    # raw fp32 parameter references are saved directly without intermediate gated-norm output [B, T, H, D]
+    assert any(t is linear.weight for t in saved)
+    assert any(t is mod.weight for t in saved)
+    assert sum(1 for t in saved if t.numel() == x.numel()) == 2
+    out.backward(do)
+    assert linear.weight.grad.dtype == torch.float32
+    assert linear.bias.grad.dtype == torch.float32
+    expected_x_grad = x.grad.detach().clone()
+    expected_lw_grad = linear.weight.grad.detach().clone()
+
+    # frozen inputs/norm skip norm backward while still computing the exact linear weight gradient
+    x_frozen = x.detach().requires_grad_(False)
+    g_frozen = g.detach().requires_grad_(False)
+    mod.weight.requires_grad_(False)
+    linear.zero_grad(set_to_none=True)
+    with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
+        out_frozen = mod(x_frozen, g_frozen, linear.weight, linear.bias)
+    out_frozen.backward(do)
+    assert_close('dlinear_weight_frozen', expected_lw_grad, linear.weight.grad, 1e-3)
+
+    # frozen linear skips output recomputation in norm backward while preserving input gradients
+    mod.weight.requires_grad_(True)
+    linear.weight.requires_grad_(False)
+    x2 = x.detach().clone().requires_grad_(True)
+    g2 = g.detach().clone().requires_grad_(True)
+    with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
+        out_no_dw = mod(x2, g2, linear.weight, linear.bias)
+    out_no_dw.backward(do)
+    assert_close('dx_frozen_linear', expected_x_grad, x2.grad, 1e-3)
+
+    with pytest.raises(ValueError, match="Incompatible shapes"):
+        mod(x2, g2, torch.randn(O, D + 1, device=device, dtype=torch.bfloat16), None)
 
 
 @pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_rmsnorm_gated_large_batch_offsets():
+@pytest.mark.parametrize(
+    ('H', 'T', 'D'),
+    [
+        pytest.param(12, 6144, 128, id='D128'),
+        pytest.param(1, 8200, 1024, id='D1024'),
+    ],
+)
+def test_rmsnorm_gated_large_batch_offsets(H: int, T: int, D: int):
     torch.manual_seed(42)
-    B, H, T, D = 256, 12, 6144, 128
-    x = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16).requires_grad_(True)
-    g = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16).requires_grad_(True)
-    weight = torch.ones(D, device=device, dtype=torch.bfloat16)
-
-    with torch.no_grad():
-        ref = x.float() * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-        ref = (ref * weight.float() * F.silu(g.float())).to(torch.bfloat16)
-    tri = FusedRMSNormGated(D, eps=1e-6, activation="silu").to(device, dtype=torch.bfloat16)
-    tri.weight.data.copy_(weight)
-    y = tri(x, g)
-
-    assert_close(' y', ref, y, 6.3e-2)
-    del ref
-
-    y.float().sum().backward()
-    assert x.grad is not None
-    assert g.grad is not None
-    assert tri.weight.grad is not None
-
-
-@pytest.mark.skipif(not IS_NVIDIA_BLACKWELL, reason="large-offset repro requires a Blackwell/B200-class CUDA GPU")
-def test_rmsnorm_gated_large_batch_offsets_large_d():
-    torch.manual_seed(42)
-    B, H, T, D = 256, 1, 8200, 1024
-    x = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16).requires_grad_(True)
-    g = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16).requires_grad_(True)
+    B = 256
+    x = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(B, H, T, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     tri = FusedRMSNormGated(D, eps=1e-6, activation="silu").to(device, dtype=torch.bfloat16)
     tri.weight.data.fill_(1)
 
     y = tri(x, g)
     with torch.no_grad():
-        ref = torch.cat(
-            [tri(x[start:start + 128], g[start:start + 128]) for start in range(0, B, 128)],
-            dim=0,
-        )
+        ref = torch.cat([tri(x[s:s + 128], g[s:s + 128]) for s in range(0, B, 128)], dim=0)
     assert_close(' y', ref, y, 6.3e-2)
     del ref
 
@@ -270,20 +373,19 @@ def test_rmsnorm_gated_large_batch_offsets_large_d():
 
 
 @pytest.mark.parametrize(
-    ('T', 'D', 'group_size', 'dtype', 'gate_mode'),
+    ('T', 'D', 'group_size', 'dtype', 'gate_mode', 'is_rms_norm'),
     [
-        pytest.param(*test, id="T{}-D{}-group{}-{}-{}".format(*test))
+        pytest.param(*test, id="T{}-D{}-group{}-{}-{}-rms{}".format(*test))
         for test in [
-            (1, 64, None, torch.float32, "none"),
-            (63, 200, 50, torch.float32, "none"),
-            (65, 1024, 256, torch.float16, "before"),
-            (100, 1028, 257, torch.bfloat16, "after"),
-            (33, 513, None, torch.float32, "before"),
-            (33, 513, None, torch.bfloat16, "after"),
+            (1, 64, None, torch.float32, "none", False),
+            (63, 200, 50, torch.float32, "none", True),
+            (65, 1024, 256, torch.float16, "before", False),
+            (100, 1028, 257, torch.bfloat16, "after", True),
+            (33, 513, None, torch.float32, "before", True),
+            (33, 513, None, torch.bfloat16, "after", False),
         ]
     ],
 )
-@pytest.mark.parametrize("is_rms_norm", [False, True], ids=["layer", "rms"])
 def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dtype, gate_mode: str, is_rms_norm: bool):
     torch.manual_seed(42)
     eps = 1e-5

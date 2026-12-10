@@ -18,7 +18,7 @@ from functools import cache
 import torch
 import triton
 
-from fla.utils.env import check_pytorch_version
+from fla.utils.env import TRITON_ABOVE_3_6_0, check_pytorch_version
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ IS_INTEL = (device_platform == 'xpu')
 IS_INTEL_ALCHEMIST = (IS_INTEL and 'Intel(R) Arc(TM) A' in torch.xpu.get_device_name(0))
 
 IS_NPU = (device_platform == 'npu')
+IS_ASCEND_950 = (IS_NPU and get_device_arch().lower().startswith(('ascend950', 'ascend910_95')))
 
 IS_NVIDIA = (device_platform == 'cuda')
 IS_NVIDIA_HOPPER = (
@@ -113,6 +114,8 @@ maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
 
 # Nvidia Ampere or newer, haven't check AMD and intel yet.
 IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
+# pre-Ampere CUDA lacks BF16 MMA for Triton's bf16x3 lowering; Triton-Ascend only accepts ieee/hf32
+IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and (IS_TF32_SUPPORTED or IS_AMD or IS_INTEL)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
 # AMD architectures whose Triton backend lowers `tl.make_tensor_descriptor` onto real
 # hardware tensor-descriptor loads/stores. gfx1250 is the first one; gfx942/gfx950 are not.
@@ -188,7 +191,10 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
 
 if check_pytorch_version('2.4'):
     if device == 'cpu':
-        device = 'cuda'
+        # Triton reported cpu (e.g. detection failed);
+        # only take an accelerator torch can actually use,
+        # since `torch.cuda.device(i)` raises on builds without CUDA (e.g. XPU or CPU-only wheels).
+        device = next((d for d in ('cuda', 'xpu') if getattr(torch, d).is_available()), 'cpu')
         device_torch_lib = getattr(torch, device)
     autocast_custom_fwd = functools.partial(torch.amp.custom_fwd, device_type=device)
     autocast_custom_bwd = functools.partial(torch.amp.custom_bwd, device_type=device)
@@ -215,10 +221,9 @@ else:
 
 
 def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_multibuffer: int = 1) -> dict:
-    """Return NPU Triton launch kwargs that disable auto-multi-buffer.
+    """Return Ascend Triton launch options, or an empty dict on other devices.
 
-    Empty on non-NPU devices. When ``blacklist_auto_blockify`` is set, also
-    disable AutoBlockify if the installed compiler accepts that override.
+    Set ``blacklist_auto_blockify=True`` to disable AutoBlockify when the compiler supports it.
     """
     if not IS_NPU:
         return {}
@@ -235,6 +240,18 @@ def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_mu
     if blacklist_auto_blockify and blacklist_field is not None and blacklist_field.init:
         kwargs['has_auto_blockify_blacklist_op'] = True
     return kwargs
+
+
+def ascend_disable_dynamiccv() -> dict:
+    """Disable DynamicCV on Ascend 950 when the compiler supports the option."""
+    if not IS_ASCEND_950:
+        return {}
+    try:
+        from triton.backends.ascend.compiler import NPUOptions
+    except ImportError:
+        return {}
+    field = getattr(NPUOptions, '__dataclass_fields__', {}).get('enable_dynamic_cv_pipeline')
+    return {'enable_dynamic_cv_pipeline': False} if field is not None and field.init else {}
 
 
 # expose extra.cann as extra.ascend for torch_npu inductor

@@ -17,10 +17,10 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import _pad_head_dim, mload, mstore, time_axis_needs_mask
-from fla.ops.kda.backends.triton_ascend import wy_fast
-from fla.ops.kda.backends.triton_ascend.wy_fast import recompute_w_u_fwd_kda_npu as _recompute_w_u_fwd_npu
-from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra, chunk_kda_fwd_intra
-from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
+from fla.ops.kda.backends.triton_ascend import chunk_fwd_wy
+from fla.ops.kda.backends.triton_ascend.chunk_fwd_wy import chunk_kda_fwd_wy_npu as _chunk_kda_fwd_wy_npu
+from fla.ops.kda.chunk_bwd_intra import chunk_kda_bwd_intra
+from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra, chunk_kda_fwd_intra_token_parallel
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
@@ -120,8 +120,8 @@ def get_inter_bk(K: int) -> int:
     return _get_inter_bk(K, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
 
 
-def _recompute_w_u_fwd(*args, **kwargs):
-    return _recompute_w_u_fwd_npu(*args, **kwargs)
+def _chunk_kda_fwd_wy(*args, **kwargs):
+    return _chunk_kda_fwd_wy_npu(*args, **kwargs)
 
 
 def _launch_full_tail_chunks(
@@ -401,7 +401,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk_npu(
 
 
 @triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
-def chunk_kda_fwd_kernel_inter_solve_fused_npu(
+def chunk_kda_fwd_kernel_inter_solve_npu(
     q,
     k,
     g,
@@ -778,7 +778,7 @@ def _chunk_kda_fwd_intra_tail(
     inter_bk = get_inter_bk(K)
     _launch_full_tail_chunks(
         launch_inter_kernel,
-        chunk_kda_fwd_kernel_inter_solve_fused_npu,
+        chunk_kda_fwd_kernel_inter_solve_npu,
         partitions=partitions,
         nt=NT,
         bh_total=B * HV,
@@ -808,7 +808,7 @@ def _chunk_kda_fwd_intra_tail(
             BH_OFFSET=0,
         ),
     )
-    w, u, qg, kg = _recompute_w_u_fwd(
+    w, u, qg, kg = _chunk_kda_fwd_wy(
         k=k,
         v=v,
         beta=beta,
@@ -1233,7 +1233,7 @@ def chunk_kda_fwd_intra_npu(
 
     inter_bk = get_inter_bk(K)
     launch_inter_kernel(
-        chunk_kda_fwd_kernel_inter_solve_fused_npu,
+        chunk_kda_fwd_kernel_inter_solve_npu,
         nt=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -1262,7 +1262,7 @@ def chunk_kda_fwd_intra_npu(
             BH_OFFSET=0,
         ),
     )
-    w, u, qg, kg = wy_fast.recompute_w_u_fwd_kda_npu(
+    w, u, qg, kg = chunk_fwd_wy.chunk_kda_fwd_wy_npu(
         k=k,
         v=v,
         beta=beta,
@@ -1323,6 +1323,7 @@ def chunk_kda_bwd_intra_verifier(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    output_dtype: torch.dtype | None = None,
 ) -> tuple[bool, str | None]:
     chunk_size = 64 if chunk_size is None else int(chunk_size)
     if chunk_size not in (32, 64):
@@ -1354,6 +1355,7 @@ def chunk_kda_bwd_intra_npu(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    output_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -1375,6 +1377,7 @@ def chunk_kda_bwd_intra_npu(
             chunk_size=BT,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
+            output_dtype=output_dtype,
         )
     # padded inputs can feed the Cube while stores retain the caller's contiguous width.
     dq, dk, dg = tuple(_pad_head_dim(x, K) if output_width < K else x.contiguous() for x in (dq, dk, dg))
@@ -1382,7 +1385,7 @@ def chunk_kda_bwd_intra_npu(
         # Outside the validated single-block UB envelope. The dispatch verifier
         # routes these calls to the mainline kernel already; this covers direct
         # callers of the backend function.
-        from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra as _mainline_bwd_intra
+        from fla.ops.kda.chunk_bwd_intra import chunk_kda_bwd_intra as _mainline_bwd_intra
         # __wrapped__ skips re-dispatch back into this backend; bare fn when dispatch is disabled
         return getattr(_mainline_bwd_intra, '__wrapped__', _mainline_bwd_intra)(
             q=q,
@@ -1401,6 +1404,7 @@ def chunk_kda_bwd_intra_npu(
             safe_gate=safe_gate,
             lower_bound=lower_bound,
             use_graph=use_graph,
+            output_dtype=output_dtype,
         )
     # fixed safe-gate and graph launches retain their validated UB envelope.
     if safe_gate:
@@ -1446,4 +1450,9 @@ def chunk_kda_bwd_intra_npu(
         USE_GRAPH=use_graph,
         **launch_kwargs,
     )
+    if output_dtype is not None:
+        if dq2.dtype != output_dtype:
+            dq2 = dq2.to(output_dtype)
+        if dk2.dtype != output_dtype:
+            dk2 = dk2.to(output_dtype)
     return dq2, dk2, db2.sum(0).add_(db), dg2
