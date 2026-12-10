@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
 from fla.utils import get_multiprocessor_count
 
@@ -40,7 +41,7 @@ def gdn2_bwd_diagonal(q, k, b, g_raw, dAqk, dAkk, start, T, o_k,
         b_br = tl.gather(b_b, row_indices, axis=0)
         # the reverse scan includes only gates j+1 through destination r
         interval = tl.where(o_r[:, None, None] > o_i[None, :, None], b_g[None, :, :], 0.)
-        decay = exp2(tl.cumsum(interval, axis=1, reverse=True) * 1.4426950408889634)
+        decay = exp2(tl.cumsum(interval, axis=1, reverse=True) * RCP_LN2)
         valid = (o_r[:, None] >= o_i[None, :]) & (start + o_r[:, None] < T) & (o_t[None, :] < T)
         offsets_a = (start + o_r[:, None]) * H * BT + start % BT + o_i[None, :]
         b_daq = tl.load(dAqk + offsets_a, mask=valid, other=0).to(tl.float32)

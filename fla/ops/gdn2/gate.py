@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.ops.kda.gate import kda_gate_fwd
 from fla.ops.utils import prepare_chunk_indices
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
 
 
@@ -36,7 +37,7 @@ def gdn2_local_log_cumsum(g, start, end, o_k, H: tl.constexpr, K: tl.constexpr, 
     # the reverse scan excludes the source token's gate without subtracting a rounded prefix
     o_t = start + tl.arange(0, BT) + (1 if REVERSE else 0)
     b_g = tl.load(g + o_t[:, None] * H * K + o_k[None, :], (o_t[:, None] < end) & (o_k[None, :] < K), other=0).to(tl.float32)
-    return tl.cumsum(b_g, axis=0, reverse=REVERSE) * 1.4426950408889634
+    return tl.cumsum(b_g, axis=0, reverse=REVERSE) * RCP_LN2
 
 
 @triton.jit(do_not_specialize=['T'])
@@ -146,7 +147,7 @@ def gdn2_chunk_gate_kernel(
         b_g = tl.load(g + offsets, mask, other=0).to(tl.float32)
         value = tl.cumsum(b_dg, axis=0, reverse=True)
         # an underflowed decay has zero derivative, even when prefix-gradient cancellation leaves roundoff
-        value = tl.where(exp2(b_g * 1.4426950408889634) == 0, 0., value)
+        value = tl.where(exp2(b_g * RCP_LN2) == 0, 0., value)
     tl.store(out + offsets, value, mask)
 
 

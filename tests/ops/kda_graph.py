@@ -5,30 +5,28 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Share graph capacities, sequence layouts, and inputs between ordinary and CP KDA tests."""
+"""Shared static graph capacities, sequence layouts, and input builders for KDA graph tests."""
 
 import torch
 import torch.nn.functional as F
 
 from fla.utils import device
 
-# static capture capacity
 T = 1024
 H = 4
 D = 64
 MAX_NUM_SEQS = 4
 
-# (tag, cu_seqlens) -- all cover [0, T]; trailing repeats are zero-length padding sequences
+# (tag, cu_seqlens) covering [0, T]; repeated trailing offsets represent zero-length padding sequences
 VARLEN_CASES = [
-    ("4seq", [0, 300, 600, 900, 1024]),
-    ("2seq_zerotail", [0, 512, 1024, 1024, 1024]),
-    ("4seq_alt", [0, 100, 400, 700, 1024]),
-    ("1seq_zerotail", [0, 1024, 1024, 1024, 1024]),
+    ('4seq', [0, 300, 600, 900, 1024]),
+    ('2seq_zerotail', [0, 512, 1024, 1024, 1024]),
+    ('4seq_alt', [0, 100, 400, 700, 1024]),
+    ('1seq_zerotail', [0, 1024, 1024, 1024, 1024]),
 ]
 
 
 def make_inputs(seed: int, gate: bool, safe_gate: bool, hv: int = H) -> dict[str, torch.Tensor | None]:
-    # q/k carry H heads; v/g/beta/state carry HV heads (HV>H exercises GVA).
     generator = torch.Generator(device).manual_seed(seed)
     dtype = torch.bfloat16
     q = torch.randn(1, T, H, D, dtype=dtype, device=device, generator=generator)
