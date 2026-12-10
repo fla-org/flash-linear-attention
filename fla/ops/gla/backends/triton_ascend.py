@@ -25,12 +25,18 @@ from fla.ops.gla.chunk import (
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
+from fla.utils import (
+    IS_ASCEND_950PR,
+    ascend_compile_kwargs,
+    autotune_cache_kwargs,
+    input_guard,
+)
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
     launch_grid_chunked,
 )
+from fla.utils.env import TRITON_ASCEND_LEGACY_DYNAMIC_CV
 
 MAX_HEAD_DIM = 512
 SUB_CHUNK_SIZE = 16
@@ -41,6 +47,11 @@ SAFETY_MARGIN = 0.80
 
 # disable auto-multi-buffer on inter and K>256 intra-A split/merge launches
 GLA_COMPILE_KWARGS = ascend_compile_kwargs()
+# legacy DynamicCV compilation stalls on 950PR; newer builds retain compiler defaults.
+# https://github.com/triton-lang/triton-ascend/issues/3809
+GLA_DQK_INTRA_COMPILE_KWARGS = ascend_compile_kwargs(
+    disable_dynamic_cv=IS_ASCEND_950PR and TRITON_ASCEND_LEGACY_DYNAMIC_CV,
+)
 
 
 def _prune_fwd_o_configs(configs, nargs, **kwargs):
@@ -1032,8 +1043,7 @@ def chunk_gla_bwd_dqk_intra_npu(
         kernel=chunk_gla_bwd_kernel_intra_npu,
         grid=(NK * NC, NT, B * H),
         offset_keys=('A_OFFSET', 'NT_OFFSET', 'BH_OFFSET'),
-        # dynamic CV allocation planning stalls for this kernel on Ascend 950
-        compile_kwargs={'enable_dynamic_cv_pipeline': False},
+        compile_kwargs=GLA_DQK_INTRA_COMPILE_KWARGS,
         kernel_kwargs=dict(
             q=q,
             k=k,
