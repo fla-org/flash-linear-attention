@@ -2089,13 +2089,16 @@ def chunk_bwd_dv_npu(
         BH_OFFSET=0,
         SCORE_STRIDE=grid[0] if materialize_score else 0,
     )
+    compile_kwargs = ascend_compile_kwargs(
+        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
             grid=grid,
             offset_keys=('PID_OFFSET', 'BH_OFFSET'),
             kernel_kwargs=dv_kwargs,
+            compile_kwargs=compile_kwargs,
         )
     else:
-        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs)
+        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs, **compile_kwargs)
     return dv
