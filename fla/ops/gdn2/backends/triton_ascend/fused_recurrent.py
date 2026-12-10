@@ -46,17 +46,17 @@ def get_recurrent_bv(K: int, V: int) -> int:
 
 @triton.heuristics(
     {
-        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
-        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "IS_CONTINUOUS_BATCHING": lambda args: args["ssm_state_indices"] is not None,
-        "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
-        "HAS_A": lambda args: args["A_log"] is not None,
-        "HAS_BIAS": lambda args: args["dt_bias"] is not None,
-        "USE_LOWER_BOUND": lambda args: args["lower_bound"] is not None,
+        'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
+        'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
+        'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+        'IS_CONTINUOUS_BATCHING': lambda args: args['ssm_state_indices'] is not None,
+        'IS_SPEC_DECODING': lambda args: args['num_accepted_tokens'] is not None,
+        'HAS_A': lambda args: args['A_log'] is not None,
+        'HAS_BIAS': lambda args: args['dt_bias'] is not None,
+        'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
     }
 )
-@triton.jit(do_not_specialize=["T", "task_num", "num_core"])
+@triton.jit(do_not_specialize=['T', 'task_num', 'num_core'])
 def fused_recurrent_gdn2_fwd_kernel_npu(
     q,
     k,
@@ -322,12 +322,12 @@ def fused_recurrent_gdn2_fwd_npu(
     BK = triton.next_power_of_2(K)
 
     if initial_state is not None and not initial_state.is_contiguous():
-        raise ValueError("`initial_state` must be contiguous")
+        raise ValueError('`initial_state` must be contiguous')
     user_out = out
     if user_out is not None:
         assert user_out.shape == v.shape
         if not user_out.is_contiguous():
-            raise ValueError("`out` must be contiguous")
+            raise ValueError('`out` must be contiguous')
 
     BV = get_recurrent_bv(K, V)
     h0 = initial_state
@@ -347,7 +347,7 @@ def fused_recurrent_gdn2_fwd_npu(
     out = torch.zeros_like(v) if user_out is None else user_out
 
     if inplace_final_state:
-        assert initial_state is not None, "inplace_final_state=True requires an initial_state"
+        assert initial_state is not None, 'inplace_final_state=True requires an initial_state'
         final_state = h0
     elif output_final_state:
         state_shape = (N, HV, V, K) if kernel_v_first else (N, HV, K, V)

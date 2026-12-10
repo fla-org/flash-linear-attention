@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.momentum_delta_rule.backends.triton_ascend.chunk_kernels import (
     chunk_momentum_delta_fwd_h_npu,
     chunk_momentum_delta_fwd_o_npu,
