@@ -145,6 +145,15 @@ def test_cu_seqlens_cpu_matches_device(name, impl, ref):
     torch.testing.assert_close(impl(cu_seqlens).long(), impl(cu_seqlens, cu_seqlens_cpu).long(), msg=f"{name} mismatch")
 
 
+@pytest.mark.parametrize('inference', [False, True], ids=['ordinary', 'inference'])
+def test_chunk_indices_after_cu_seqlens_mutation(inference: bool):
+    with torch.inference_mode(inference):
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0]]))
+        cu.copy_(cu.new_tensor([0, 32, 128]))
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0], [1, 1]]))
+
+
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("max_seq_len", [100, 500])
 @pytest.mark.parametrize("chunk_size", [16, 32, 64, 128])

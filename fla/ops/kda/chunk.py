@@ -12,7 +12,7 @@ import warnings
 import torch
 
 from fla.backends import dispatch
-from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
+from fla.modules.norm.l2norm import l2norm_fwd
 from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
@@ -96,21 +96,21 @@ class ChunkKDAFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            use_gate_in_kernel=use_gate_in_kernel,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            return_intermediate_states=return_intermediate_states,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
-            safe_gate=safe_gate,
-            lower_bound=lower_bound,
-            use_gate_in_kernel=use_gate_in_kernel,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            disable_recompute=disable_recompute,
-            return_intermediate_states=return_intermediate_states,
             cp_context=cp_context,
             use_graph=use_graph,
-            chunk_offsets=chunk_offsets,
         )
 
         if return_intermediate_states:
@@ -178,30 +178,29 @@ class ChunkKDAFunction(torch.autograd.Function):
             dht=dht,
             g=g_cumsum,
             g_org=g_input if ctx.use_gate_in_kernel else None,
-            state_v_first=ctx.state_v_first,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_size=ctx.chunk_size,
-            safe_gate=ctx.safe_gate,
-            lower_bound=ctx.lower_bound,
-            use_gate_in_kernel=ctx.use_gate_in_kernel,
             A_log=A_log,
             dt_bias=dt_bias,
-            disable_recompute=ctx.disable_recompute,
-            cp_context=ctx.cp_context,
+            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
             w=w,
             u=u,
             qg=qg,
             kg=kg,
             v_new=v_new,
             h=h,
-            use_graph=ctx.use_graph,
+            use_gate_in_kernel=ctx.use_gate_in_kernel,
+            safe_gate=ctx.safe_gate,
+            lower_bound=ctx.lower_bound,
+            disable_recompute=ctx.disable_recompute,
+            state_v_first=ctx.state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            chunk_size=ctx.chunk_size,
+            cp_context=ctx.cp_context,
+            use_graph=ctx.use_graph,
             output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
         )
-        if ctx.use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, q_rstd, dq)
-            dk = l2norm_bwd(k, k_rstd, dk)
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
 

@@ -6,10 +6,13 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import ctypes
+import threading
 import warnings
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from fla import utils
 from fla.utils.env import CU_LIMIT_STACK_SIZE, cuda_driver, cuda_stack_limit
@@ -123,6 +126,41 @@ def test_restore_cuda_stack_leaves_other_backends_alone(monkeypatch):
 
     assert utils.restore_cuda_stack(do_bench) is do_bench
     assert utils.restore_cuda_stack() is None
+
+
+@pytest.mark.skipif(not utils.IS_NVIDIA, reason='Launches a kernel written for the CUDA backend')
+def test_serialize_autotune_lets_threads_share_an_untuned_kernel():
+    """Threads that enter one kernel while it is being tuned must all get its result; unserialized, one raises."""
+    @triton.autotune(
+        configs=[triton.Config({'BS': BS}, num_warps=num_warps) for BS in (64, 128, 256, 512) for num_warps in (2, 4)],
+        key=['T'],
+    )
+    @triton.jit
+    def add_one(x, y, T, BS: tl.constexpr):
+        o_t = tl.program_id(0) * BS + tl.arange(0, BS)
+        m_t = o_t < T
+        tl.store(y + o_t, tl.load(x + o_t, mask=m_t) + 1, mask=m_t)
+
+    T, n_threads = 4133, 4
+    barrier, failures = threading.Barrier(n_threads), []
+
+    def launch():
+        x = torch.arange(T, dtype=torch.float32, device=utils.device)
+        y = torch.zeros_like(x)
+        barrier.wait()
+        try:
+            add_one[(triton.cdiv(T, 64),)](x, y, T)
+            assert torch.equal(y, x + 1)
+        except Exception as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=launch) for _ in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not failures, failures
 
 
 def test_public_utils_are_reexported():

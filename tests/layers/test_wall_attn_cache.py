@@ -71,6 +71,27 @@ def test_cache_continuation(
     assert cache.get_seq_length(0) == T + q_len
 
 
+@torch.no_grad()
+def test_single_token_chunk_boundary():
+    torch.manual_seed(42)
+    layer = WallAttention(hidden_size=256, num_heads=4, num_kv_heads=2, layer_idx=0).to(device=device, dtype=torch.bfloat16)
+    # moderate decay keeps rescaled keys in range while separating adjacent anchors
+    layer.g_proj.bias.fill_(2.)
+    hidden_states = torch.randn(1, 66, 256, device=device, dtype=torch.bfloat16)
+    ref_cache = Cache()
+    expected = layer(hidden_states, past_key_values=ref_cache, use_cache=True)[0]
+    cache = Cache()
+    layer(hidden_states[:, :63], past_key_values=cache, use_cache=True)
+
+    for t in range(63, 66):
+        actual = layer(hidden_states[:, t:t+1], past_key_values=cache, use_cache=True)[0]
+        assert_close('continuation', expected[:, t:t+1], actual, 0.02)
+        assert cache.get_seq_length(0) == t + 1
+        for ref, state in zip(ref_cache[0]['attn_state'], cache[0]['attn_state'], strict=True):
+            assert state.shape[1] == t + 1
+            assert_close('cache', ref[:, t].float(), state[:, t].float(), 0.02)
+
+
 @pytest.mark.parametrize("window_size", [None, 16], ids=["full", "windowed"])
 def test_cache_with_attention_mask_guard(window_size: int | None):
     B, T, H, D = 2, 16, 2, 64

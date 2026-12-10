@@ -64,3 +64,19 @@ def test_single_layer():
     config = RWKV7Config(hidden_size=64, head_dim=32, num_hidden_layers=1, vocab_size=128)
     model = AutoModelForCausalLM.from_config(config)
     assert all(torch.isfinite(p).all() for p in model.parameters())
+
+
+@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
+def test_expanded_value_dim(varlen: bool):
+    check_forward(
+        L=2,
+        B=2,
+        T=128,
+        H=2,
+        D=64,
+        config_class=RWKV7Config,
+        use_l2warp=False,
+        dtype=torch.bfloat16,
+        varlen=varlen,
+        value_dim=256,
+    )

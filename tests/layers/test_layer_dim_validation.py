@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import pytest
+import torch
 
 from fla.layers.comba import Comba
 from fla.layers.delta_net import DeltaNet
@@ -56,6 +57,17 @@ def test_rwkv7_head_dim_divisibility():
     RWKV7Attention(hidden_size=1000, head_dim=100)
     with pytest.raises(AssertionError):
         RWKV7Attention(hidden_size=1000, head_dim=64)
+
+
+@pytest.mark.parametrize("value_dim", [64, 256])
+def test_rwkv7_value_dim_init(value_dim: int):
+    torch.manual_seed(42)
+    layer = RWKV7Attention(hidden_size=128, head_dim=32, value_dim=value_dim, layer_idx=1, num_hidden_layers=2)
+    bias = layer.v_lora(torch.zeros(1, 1, 128)).squeeze()
+    assert bias.shape == (value_dim,)
+    assert torch.isfinite(bias).all()
+    assert bias[0].item() == pytest.approx(0.93, abs=1e-6)
+    assert bias[-1].item() == pytest.approx(0.53, abs=1e-6)
 
 
 def test_mamba2_n_groups_divisibility():
