@@ -11,14 +11,11 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
-
-    from fla.ops.cp.context import FLACPContext
 
 
 def all_gather_into_tensor(
@@ -46,43 +43,43 @@ def all_gather_into_tensor(
     return out, handle
 
 
+def send_recv_fwd(
+    x: torch.Tensor,
+    group: ProcessGroup | None = None,
+    reverse: bool = False,
+) -> torch.Tensor | None:
+    world_size = dist.get_world_size(group=group)
+    if world_size == 1:
+        return None
+
+    rank = dist.get_rank(group=group)
+    if not reverse:
+        send_rank = rank + 1 if rank < world_size - 1 else None
+        recv_rank = rank - 1 if rank > 0 else None
+    else:
+        send_rank = rank - 1 if rank > 0 else None
+        recv_rank = rank + 1 if rank < world_size - 1 else None
+
+    # sparse splits dispatch coalesced neighbor send/recv on the group communicator in one call
+    input_split_sizes = [0] * world_size
+    output_split_sizes = [0] * world_size
+    if send_rank is not None:
+        input_split_sizes[send_rank] = 1
+    if recv_rank is not None:
+        output_split_sizes[recv_rank] = 1
+    send_tensor = x.unsqueeze(0) if send_rank is not None else x.new_empty(0, *x.shape)
+    recv_tensor = x.new_empty(1 if recv_rank is not None else 0, *x.shape)
+    dist.all_to_all_single(
+        output=recv_tensor,
+        input=send_tensor,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+    return recv_tensor.squeeze(0) if recv_rank is not None else None
+
+
 class SendRecvFunction(torch.autograd.Function):
-
-    @staticmethod
-    def exchange(
-        x: torch.Tensor,
-        group: ProcessGroup | None = None,
-        reverse: bool = False,
-    ) -> torch.Tensor | None:
-        world_size = dist.get_world_size(group=group)
-        if world_size == 1:
-            return None
-
-        rank = dist.get_rank(group=group)
-        if not reverse:
-            send_rank = rank + 1 if rank < world_size - 1 else None
-            recv_rank = rank - 1 if rank > 0 else None
-        else:
-            send_rank = rank - 1 if rank > 0 else None
-            recv_rank = rank + 1 if rank < world_size - 1 else None
-
-        # sparse splits dispatch coalesced neighbor send/recv on the group communicator in one call
-        input_split_sizes = [0] * world_size
-        output_split_sizes = [0] * world_size
-        if send_rank is not None:
-            input_split_sizes[send_rank] = 1
-        if recv_rank is not None:
-            output_split_sizes[recv_rank] = 1
-        send_tensor = x.unsqueeze(0) if send_rank is not None else x.new_empty(0, *x.shape)
-        recv_tensor = x.new_empty(1 if recv_rank is not None else 0, *x.shape)
-        dist.all_to_all_single(
-            output=recv_tensor,
-            input=send_tensor,
-            output_split_sizes=output_split_sizes,
-            input_split_sizes=input_split_sizes,
-            group=group,
-        )
-        return recv_tensor.squeeze(0) if recv_rank is not None else None
 
     @staticmethod
     @input_guard
@@ -98,7 +95,7 @@ class SendRecvFunction(torch.autograd.Function):
         ctx.x_shape = x.shape
         ctx.dtype = x.dtype
         ctx.device = x.device
-        recv = SendRecvFunction.exchange(x=x, group=group, reverse=reverse)
+        recv = send_recv_fwd(x=x, group=group, reverse=reverse)
         return torch.zeros_like(x) if recv is None else recv
 
     @staticmethod
@@ -110,7 +107,7 @@ class SendRecvFunction(torch.autograd.Function):
     ) -> tuple[torch.Tensor, None, None]:
         if drecv is None:
             drecv = torch.zeros(ctx.x_shape, dtype=ctx.dtype, device=ctx.device)
-        dx = SendRecvFunction.exchange(x=drecv, group=ctx.group, reverse=not ctx.reverse)
+        dx = send_recv_fwd(x=drecv, group=ctx.group, reverse=not ctx.reverse)
         return (torch.zeros_like(drecv) if dx is None else dx), None, None
 
 
@@ -136,7 +133,7 @@ class SendRecvSliceFunction(torch.autograd.Function):
 
         start = 0 if reverse else T - length
         send = x.narrow(dim=dim, start=start, length=length).contiguous()
-        recv = SendRecvFunction.exchange(x=send, group=group, reverse=reverse)
+        recv = send_recv_fwd(x=send, group=group, reverse=reverse)
         if recv is None:
             recv = torch.zeros_like(send)
 
@@ -163,7 +160,7 @@ class SendRecvSliceFunction(torch.autograd.Function):
         device = dx.device if dx is not None else ctx.device
         if drecv is None:
             drecv = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
-        dsend = SendRecvFunction.exchange(x=drecv, group=ctx.group, reverse=not ctx.reverse)
+        dsend = send_recv_fwd(x=drecv, group=ctx.group, reverse=not ctx.reverse)
         if dx is None:
             dx = torch.zeros(ctx.x_shape, dtype=drecv.dtype, device=drecv.device)
         elif dsend is not None and any(s == 0 for s in dx.stride()):
@@ -216,57 +213,57 @@ def send_recv(
     return SendRecvSliceFunction.apply(x, group, length, dim, reverse)
 
 
+def send_recv_zigzag_fwd(
+    front: torch.Tensor,
+    back: torch.Tensor,
+    group: ProcessGroup | None = None,
+    reverse: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    world_size = dist.get_world_size(group=group)
+    rank = dist.get_rank(group=group)
+    send_next, send_prev = (back, front) if reverse else (front, back)
+    if world_size == 1:
+        return (send_next.clone(), None) if reverse else (None, send_next.clone())
+
+    input_split_sizes = [0] * world_size
+    output_split_sizes = [0] * world_size
+    if rank == 0:
+        input_split_sizes[1] = 1
+        output_split_sizes[1] = 1
+        send_tensor = send_next.unsqueeze(0)
+        recv_tensor = send_next.new_empty(1, *send_next.shape)
+    elif rank == world_size - 1:
+        input_split_sizes[rank - 1] = 1
+        output_split_sizes[rank - 1] = 1
+        send_tensor = send_prev.unsqueeze(0)
+        recv_tensor = send_prev.new_empty(1, *send_prev.shape)
+    else:
+        input_split_sizes[rank - 1] = 1
+        input_split_sizes[rank + 1] = 1
+        output_split_sizes[rank - 1] = 1
+        output_split_sizes[rank + 1] = 1
+        send_tensor = torch.stack((send_prev, send_next), dim=0)
+        recv_tensor = send_tensor.new_empty(2, *send_next.shape)
+
+    dist.all_to_all_single(
+        output=recv_tensor,
+        input=send_tensor,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+    if rank == 0:
+        recv_prev, recv_next = None, recv_tensor[0]
+    elif rank == world_size - 1:
+        recv_prev, recv_next = recv_tensor[0], send_next.clone()
+    else:
+        recv_prev, recv_next = recv_tensor[0], recv_tensor[1]
+
+    return (recv_next, recv_prev) if reverse else (recv_prev, recv_next)
+
+
 class SendRecvZigzagFunction(torch.autograd.Function):
-
-    @staticmethod
-    def exchange(
-        front: torch.Tensor,
-        back: torch.Tensor,
-        group: ProcessGroup | None = None,
-        reverse: bool = False,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        world_size = dist.get_world_size(group=group)
-        rank = dist.get_rank(group=group)
-        send_next, send_prev = (back, front) if reverse else (front, back)
-        if world_size == 1:
-            return (send_next.clone(), None) if reverse else (None, send_next.clone())
-
-        input_split_sizes = [0] * world_size
-        output_split_sizes = [0] * world_size
-        if rank == 0:
-            input_split_sizes[1] = 1
-            output_split_sizes[1] = 1
-            send_tensor = send_next.unsqueeze(0)
-            recv_tensor = send_next.new_empty(1, *send_next.shape)
-        elif rank == world_size - 1:
-            input_split_sizes[rank - 1] = 1
-            output_split_sizes[rank - 1] = 1
-            send_tensor = send_prev.unsqueeze(0)
-            recv_tensor = send_prev.new_empty(1, *send_prev.shape)
-        else:
-            input_split_sizes[rank - 1] = 1
-            input_split_sizes[rank + 1] = 1
-            output_split_sizes[rank - 1] = 1
-            output_split_sizes[rank + 1] = 1
-            send_tensor = torch.stack((send_prev, send_next), dim=0)
-            recv_tensor = send_tensor.new_empty(2, *send_next.shape)
-
-        dist.all_to_all_single(
-            output=recv_tensor,
-            input=send_tensor,
-            output_split_sizes=output_split_sizes,
-            input_split_sizes=input_split_sizes,
-            group=group,
-        )
-
-        if rank == 0:
-            recv_prev, recv_next = None, recv_tensor[0]
-        elif rank == world_size - 1:
-            recv_prev, recv_next = recv_tensor[0], send_next.clone()
-        else:
-            recv_prev, recv_next = recv_tensor[0], recv_tensor[1]
-
-        return (recv_next, recv_prev) if reverse else (recv_prev, recv_next)
 
     @staticmethod
     @input_guard(no_guard_contiguous=['x'])
@@ -293,7 +290,7 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         back_start = part_len if reverse else T - length
         front = x.narrow(dim=dim, start=front_start, length=length).contiguous()
         back = x.narrow(dim=dim, start=back_start, length=length).contiguous()
-        front_recv, back_recv = SendRecvZigzagFunction.exchange(front=front, back=back, group=group, reverse=reverse)
+        front_recv, back_recv = send_recv_zigzag_fwd(front=front, back=back, group=group, reverse=reverse)
         if front_recv is None:
             front_recv = torch.zeros_like(front)
         if back_recv is None:
@@ -327,12 +324,7 @@ class SendRecvZigzagFunction(torch.autograd.Function):
             dfront = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
         if dback is None:
             dback = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
-        dfront_recv, dback_recv = SendRecvZigzagFunction.exchange(
-            front=dfront,
-            back=dback,
-            group=ctx.group,
-            reverse=not ctx.reverse,
-        )
+        dfront_recv, dback_recv = send_recv_zigzag_fwd(front=dfront, back=dback, group=ctx.group, reverse=not ctx.reverse)
         if dx is None:
             dx = torch.zeros(ctx.x_shape, dtype=dfront.dtype, device=dfront.device)
         elif (dfront_recv is not None or dback_recv is not None) and any(s == 0 for s in dx.stride()):
@@ -387,56 +379,3 @@ def send_recv_zigzag(
             `(x_view, front_recv, back_recv)` corresponding to `x` and the received front and back boundary slices.
     """
     return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)
-
-
-def send_recv_history(
-    x: torch.Tensor,
-    cp_context: FLACPContext,
-    length: int,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Exchange up to `length` preceding same-sequence tokens per local sequence for context parallelism.
-
-    Positions before a local sequence's global start are zero-padded.
-
-    Args:
-        x (torch.Tensor):
-            Local packed input tensor of shape `[1, T, D]`.
-        cp_context (FLACPContext):
-            CP context carrying the process group, layout, local `cu_seqlens`, and preceding-token counts.
-        length (int):
-            Number of preceding tokens required before each local sequence.
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor | None]:
-            `(x_view, history)` where `history` has shape `[N, length, D]`, or `(x, None)` when no tokens cross a boundary.
-    """
-    group = cp_context.group
-    if group is None or length == 0:
-        return x, None
-    if x.ndim != 3 or x.shape[0] != 1:
-        raise ValueError(f"CP requires input shape [1, T, D], got {tuple(x.shape)}.")
-
-    N = len(cp_context.cu_seqlens) - 1
-    D = x.shape[-1]
-    if cp_context.layout != 'zigzag':
-        x, recv = send_recv(x=x, group=group, length=length)
-        valid_len = 0 if cp_context.is_first_rank else min(length, cp_context.pre_num_conv_tokens or 0)
-        if valid_len == 0:
-            return x, None
-        if valid_len == length and N == 1:
-            return x, recv
-        return x, F.pad(recv[:, -valid_len:], (0, 0, length - valid_len, 0, 0, N - 1))
-
-    x, front, back = send_recv_zigzag(x=x, group=group, length=length)
-    front_valid = 0 if cp_context.is_first_by_part[0] else min(length, cp_context.pre_num_conv_tokens_by_part[0])
-    back_valid = 0 if cp_context.is_first_by_part[1] else min(length, cp_context.pre_num_conv_tokens_by_part[1])
-    if front_valid == 0 and back_valid == 0:
-        return x, None
-
-    front_num_seqs = cp_context.front_num_seqs
-    back_num_seqs = N - front_num_seqs
-    front_pad = (0, 0, length - front_valid, 0, 0, front_num_seqs - 1)
-    back_pad = (0, 0, length - back_valid, 0, 0, back_num_seqs - 1)
-    front_part = F.pad(front[:, -front_valid:], front_pad) if front_valid > 0 else x.new_zeros(front_num_seqs, length, D)
-    back_part = F.pad(back[:, -back_valid:], back_pad) if back_valid > 0 else x.new_zeros(back_num_seqs, length, D)
-    return x, torch.cat((front_part, back_part), dim=0)

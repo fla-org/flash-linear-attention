@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from fla.ops.cp.comm import send_recv_history
+from fla.ops.cp.comm import send_recv, send_recv_zigzag
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import input_guard
 
@@ -91,9 +91,37 @@ def causal_conv1d_cp(
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
-    x, initial_state = send_recv_history(x=x, cp_context=cp_context, length=weight.shape[-1] - 1)
-    if initial_state is not None:
-        initial_state = F.pad(initial_state.transpose(1, 2), (1, 0))
+    D, W = weight.shape
+    group = cp_context.group
+    has_cp = group is not None and W > 1
+    if has_cp and (x.ndim != 3 or x.shape[0] != 1):
+        raise ValueError(f"CP requires input shape [1, T, D], got {tuple(x.shape)}.")
+
+    N = len(cu_seqlens) - 1
+    initial_state = None
+    if has_cp and cp_context.layout != 'zigzag':
+        x, recv = send_recv(x=x, group=group, length=W - 1)
+        valid_len = 0 if cp_context.is_first_rank else min(W - 1, cp_context.pre_num_conv_tokens or 0)
+        if valid_len > 0:
+            initial_state = F.pad(recv[:, -valid_len:].transpose(1, 2), (W - valid_len, 0, 0, 0, 0, N - 1))
+    elif has_cp:
+        x, front, back = send_recv_zigzag(x=x, group=group, length=W - 1)
+        front_valid = 0 if cp_context.is_first_by_part[0] else min(W - 1, cp_context.pre_num_conv_tokens_by_part[0])
+        back_valid = 0 if cp_context.is_first_by_part[1] else min(W - 1, cp_context.pre_num_conv_tokens_by_part[1])
+        if front_valid > 0 or back_valid > 0:
+            front_num_seqs = cp_context.front_num_seqs
+            back_num_seqs = N - front_num_seqs
+            front_pad = (W - front_valid, 0, 0, 0, 0, front_num_seqs - 1)
+            back_pad = (W - back_valid, 0, 0, 0, 0, back_num_seqs - 1)
+            front_state = (
+                F.pad(front[:, -front_valid:].transpose(1, 2), front_pad)
+                if front_valid > 0 else x.new_zeros(front_num_seqs, D, W)
+            )
+            back_state = (
+                F.pad(back[:, -back_valid:].transpose(1, 2), back_pad)
+                if back_valid > 0 else x.new_zeros(back_num_seqs, D, W)
+            )
+            initial_state = torch.cat((front_state, back_state), dim=0)
 
     y, _ = CausalConv1dFunction.apply(
         x,
