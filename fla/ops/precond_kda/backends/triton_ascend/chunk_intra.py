@@ -27,7 +27,7 @@ from fla.ops.precond_kda.backends.triton_ascend.chunk_intra_token_parallel impor
 # Direct `_npu` import: the dispatched mainline entry would re-enter dispatch
 # only to route straight back into this backend (kda backend precedent).
 from fla.ops.precond_kda.backends.triton_ascend.wy_fast import recompute_w_u_fwd_npu as recompute_w_u_fwd
-from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.utils import IS_GATHER_SUPPORTED, ascend_compile_kwargs
@@ -1020,12 +1020,4 @@ def chunk_precond_kda_bwd_intra_npu(
     dk = dk2
     dk_precond = dk_precond2
     db = db2.sum(0).add_(db)
-    dg = chunk_local_cumsum(
-        dg2,
-        chunk_size=chunk_size,
-        reverse=True,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-
-    return dq, dk, dk_precond, db, dg
+    return dq, dk, dk_precond, db, dg2

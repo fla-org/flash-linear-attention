@@ -132,11 +132,25 @@ def assert_split_namespace_installed(python: Path) -> None:
     run([str(python), "-c", code], cwd=tempfile.gettempdir(), env=python_env())
 
 
-def install_wheel(python: Path, wheel: Path, *, with_deps: bool) -> None:
+def install_wheel(
+    python: Path,
+    wheel: Path,
+    *,
+    with_deps: bool,
+    extra: str | None = None,
+    find_links: Path | None = None,
+    extra_index_url: str | None = None,
+) -> None:
     cmd = [str(python), "-m", "pip", "install"]
     if not with_deps:
         cmd.extend(["--no-index", "--no-deps"])
-    cmd.append(str(wheel))
+    else:
+        if find_links is not None:
+            cmd.extend(["--find-links", str(find_links)])
+        if extra_index_url is not None:
+            cmd.extend(["--extra-index-url", extra_index_url])
+    target = f"{wheel}[{extra}]" if with_deps and extra else str(wheel)
+    cmd.append(target)
     run(cmd, timeout=900)
 
 
@@ -145,6 +159,8 @@ def main() -> int:
     parser.add_argument("dist_dir", type=Path, help="directory containing split package wheels")
     parser.add_argument("--version", help="expected package version")
     parser.add_argument("--with-deps", action="store_true", help="install runtime dependencies and run full import smoke")
+    parser.add_argument("--extra", default="cpu", help="backend extra to install when --with-deps is set")
+    parser.add_argument("--extra-index-url", help="optional extra PyTorch wheel index URL when --with-deps is set")
     args = parser.parse_args()
 
     core_wheel = find_wheel(args.dist_dir, "fla_core")
@@ -163,10 +179,24 @@ def main() -> int:
         venv.EnvBuilder(with_pip=True).create(venv_dir)
         python = venv_python(venv_dir)
 
-        install_wheel(python, core_wheel, with_deps=args.with_deps)
+        install_wheel(
+            python=python,
+            wheel=core_wheel,
+            with_deps=args.with_deps,
+            extra=args.extra,
+            find_links=args.dist_dir,
+            extra_index_url=args.extra_index_url,
+        )
         assert_core_only_import(python, version)
 
-        install_wheel(python, ext_wheel, with_deps=args.with_deps)
+        install_wheel(
+            python=python,
+            wheel=ext_wheel,
+            with_deps=args.with_deps,
+            extra=args.extra,
+            find_links=args.dist_dir,
+            extra_index_url=args.extra_index_url,
+        )
         assert_split_namespace_installed(python)
         if args.with_deps:
             run([str(python), "-m", "pip", "check"])

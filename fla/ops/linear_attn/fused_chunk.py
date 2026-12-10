@@ -70,6 +70,10 @@ def fused_chunk_linear_attn(
             )
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    out_dtype = q.dtype
+    if normalize and out_dtype in (torch.float16, torch.bfloat16):
+        # keep the unnormalized numerator in float32 so it does not overflow before normalization
+        q, k, v = q.float(), k.float(), v.float()
     o, final_state = fused_chunk_simple_gla(
         q=q,
         k=k,
@@ -81,5 +85,5 @@ def fused_chunk_linear_attn(
     )
     if normalize:
         o, z_state = normalize_with_z_state(o, q, k, scale, z_init, reverse=False, cu_seqlens=cu_seqlens)
-        return o, (final_state, z_state)
+        return o.to(out_dtype), (final_state, z_state)
     return o, final_state
