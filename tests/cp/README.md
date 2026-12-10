@@ -12,7 +12,6 @@ Each component keeps its inputs, reference, CP call, and assertions in one test 
 | File                                  | Coverage                                                                                |
 | ------------------------------------- | --------------------------------------------------------------------------------------- |
 | `test_context.py`                     | Sequence partitions, precision keywords, and hardware requirements.                     |
-| `test_comm.py`                        | Neighbor exchange (`send_recv` and `send_recv_zigzag`) outputs and gradients.           |
 | `test_state.py`                       | Per-head vector-gate addressing in backward summaries.                                  |
 | `test_intracard.py`                   | Backend selection, index caching, and grouped heads.                                    |
 | `test_graph.py`                       | KDA graph replay with one or multiple ranks and changing sequence cuts.                 |

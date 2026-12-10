@@ -27,28 +27,10 @@ def shard_tensor(tensor: torch.Tensor, rank: int, world_size: int, layout: str =
     return torch.cat((front, tensor[:, back_start:back_start + part_len]), dim=1)
 
 
-def split_group(rank: int, world_size: int, group_size: int) -> dist.ProcessGroup:
-    """Split `WORLD` into contiguous subgroups of `group_size` and return the caller's group."""
-    assert world_size % group_size == 0
-    group = None
-    for start in range(0, world_size, group_size):
-        ranks = list(range(start, start + group_size))
-        subgroup = dist.new_group(ranks=ranks)
-        if rank in ranks:
-            group = subgroup
-    assert group is not None
-    return group
-
-
-def gather_global(
-    tensor: torch.Tensor,
-    world_size: int,
-    layout: str = 'contiguous',
-    group: dist.ProcessGroup | None = None,
-) -> torch.Tensor:
+def gather_global(tensor: torch.Tensor, world_size: int, layout: str = 'contiguous') -> torch.Tensor:
     tensor = tensor.contiguous()
     gathered = [torch.empty_like(tensor) for _ in range(world_size)]
-    dist.all_gather(gathered, tensor, group=group)
+    dist.all_gather(gathered, tensor)
     if layout == 'zigzag':
         part_len = tensor.shape[1] // 2
         # undo the zigzag permutation: fronts in rank order, then backs reversed
