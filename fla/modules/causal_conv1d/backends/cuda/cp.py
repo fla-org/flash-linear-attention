@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from fla.ops.cp.comm import send_recv
+from fla.ops.cp.comm import send_recv_history
 from fla.ops.utils import prepare_sequence_ids
 
 if TYPE_CHECKING:
@@ -50,14 +50,9 @@ def causal_conv1d_cuda_cp(
     if activation not in (None, 'silu', 'swish'):
         raise NotImplementedError("activation must be None, silu, or swish")
 
-    initial_state = None
-    if cp_context.group is not None:
-        x, recv = send_recv(x=x, group=cp_context.group, length=width - 1)
-        valid_len = min(width - 1, cp_context.pre_num_conv_tokens or 0)
-        # history must not cross the first local document's global start
-        if valid_len > 0:
-            pad_len = width - 1 - valid_len
-            initial_state = F.pad(recv[:, pad_len:], (0, 0, pad_len, 0)) if pad_len > 0 else recv
+    x, initial_state = send_recv_history(x=x, cp_context=cp_context, length=width - 1)
+    if initial_state is not None:
+        initial_state = initial_state[:1]
 
     channels = x.shape[-1]
     # the CUDA channel-last kernels require strides divisible by eight
