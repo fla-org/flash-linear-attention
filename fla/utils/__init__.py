@@ -34,6 +34,7 @@ from fla.utils.env import (
     find_spec_cached,
     has_usable_nvcc,
     restore_cuda_stack,
+    serialize_autotune,
     supports_transformers_next_sequence_length,
 )
 from fla.utils.hardware import (
