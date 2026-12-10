@@ -37,7 +37,7 @@ on:
         description: Backend dispatch mode
         required: true
         type: string
-        default: off
+        default: on
       source_ref:
         description: Trusted source ref for the runner and catalog
         required: false
@@ -56,7 +56,7 @@ jobs:
     runs-on: linux-aarch64-a2-8
     timeout-minutes: 180
     container:
-      image: ascendai/cann:9.1.0-910b-ubuntu22.04-py3.12
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.1.0-910b-ubuntu22.04-py3.12
       options: >-
         --shm-size 16g
       env:
@@ -80,11 +80,15 @@ jobs:
             echo "::error::source_ref must be main or the reviewed agent-dispatchable-ci migration branch"
             exit 1
           fi
+          if [[ "$GITHUB_REF" != "refs/heads/$EXPECTED_SOURCE_REF" ]]; then
+            echo "::error::workflow_dispatch ref ($GITHUB_REF) must match refs/heads/$EXPECTED_SOURCE_REF"
+            exit 1
+          fi
 
       - name: Check out trusted workflow sources
         uses: actions/checkout@v7.0.0
         with:
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 

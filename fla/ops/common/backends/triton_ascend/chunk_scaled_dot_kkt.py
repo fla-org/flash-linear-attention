@@ -127,6 +127,7 @@ def chunk_scaled_dot_kkt_fwd_verifier(
     chunk_size=64,
     output_dtype=torch.float32,
     chunk_indices=None,
+    use_graph=False,
 ) -> tuple[bool, str | None]:
     from fla.utils import IS_NPU
     if not IS_NPU:
@@ -149,6 +150,7 @@ def chunk_scaled_dot_kkt_fwd_npu(
     chunk_size: int = 64,
     output_dtype: torch.dtype = torch.float32,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> torch.Tensor:
     r"""
     Compute beta * K * K^T.
