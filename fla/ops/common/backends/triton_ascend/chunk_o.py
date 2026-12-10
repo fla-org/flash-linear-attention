@@ -1897,10 +1897,12 @@ def chunk_bwd_dqkwg_npu(
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    # AutoBlockify miscompiles only the fp32 g_gamma dot. 16-bit specializations keep the pass.
+    'FP32_OUT': lambda args: args['do'].dtype == torch.float32,
 })
 @fla_cache_autotune(
     configs=[triton.Config({})],
-    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'STATE_V_FIRST'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'FP32_OUT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T', 'PID_OFFSET', 'BH_OFFSET'])
@@ -1925,6 +1927,7 @@ def chunk_bwd_kernel_dv_npu(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     USE_G_GAMMA: tl.constexpr,
+    FP32_OUT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     PID_OFFSET,
@@ -1982,7 +1985,12 @@ def chunk_bwd_kernel_dv_npu(
         b_g = tl.load(p_g, mask=m_t, other=0.0)
         b_g_last = tl.load(g + tl.cast(min(row_base + BT, T) - 1, tl.int64) * HV)
     if USE_G_GAMMA:
-        b_gamma = tl.load(g_gamma + i_h)
+        # The fp32 dot is miscompiled when AutoBlockify stores a 32x32 UB tile into a 32x16 GM slot.
+        # A volatile load disables that pass for this specialization only. 16-bit outputs compile with it on.
+        if FP32_OUT:
+            b_gamma = tl.load(g_gamma + i_h, volatile=True)
+        else:
+            b_gamma = tl.load(g_gamma + i_h)
         b_g = b_gamma * (tl.arange(0, BT) + 1)
         b_g_last = b_gamma * min(BT, T - row_base)
 
