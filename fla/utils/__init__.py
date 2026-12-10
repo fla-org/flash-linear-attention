@@ -42,6 +42,7 @@ from fla.utils.hardware import (
     IS_AMD_TMA_ARCH,
     IS_ARM,
     IS_ASCEND_950,
+    IS_ASCEND_950PR,
     IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_INTEL,

@@ -5,8 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import os
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -36,11 +34,13 @@ def poison_tail(x: torch.Tensor, chunk_size: int) -> torch.Tensor:
         pytest.param(1, 64, 2, 32, 32, 'g_gamma', True, torch.float32, None, True, id='gamma-aligned'),
         pytest.param(1, 1025, 2, 64, 60, 'gk', True, torch.float16, None, True, id='key-gate-long-tail'),
         pytest.param(2, 129, 2, 33, 35, 'none', False, torch.float32, None, True, id='ungated-multi-chunk-tail'),
+        pytest.param(1, 17, 2, 8, 8, 'gk', False, torch.float16, None, True, id='sub-16-key-value-tail'),
+        pytest.param(1, 17, 2, 32, 8, 'gv', True, torch.float32, [0, 1, 17], True, id='sub-16-value-packed'),
     ],
 )
-def test_chunk_state_poisoned_tail(B, T, H, K, V, gate_kind, state_v_first, dtype, offsets, states_in_fp32):
+def test_chunk_state_poisoned_tail(B, T, H, K, V, gate_kind, state_v_first, dtype, offsets, states_in_fp32, monkeypatch):
     torch.manual_seed(42)
-    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     chunk_size = 64
     scale = K**-0.5
     q = poison_tail(torch.randn(B, T, H, K, dtype=dtype, device=device), chunk_size)
@@ -59,7 +59,7 @@ def test_chunk_state_poisoned_tail(B, T, H, K, V, gate_kind, state_v_first, dtyp
     h0 = torch.randn(len(segments), H, K, V, device=device, requires_grad=True)
     dht = torch.randn_like(h0)
     loss = h0.new_zeros(())
-    chunk_states, final_states = [], []
+    chunk_states, final_states, boundary_states = [], [], []
     for i_n, (i_b, bos, eos) in enumerate(segments):
         state = h0[i_n]
         states = []
@@ -79,10 +79,14 @@ def test_chunk_state_poisoned_tail(B, T, H, K, V, gate_kind, state_v_first, dtyp
             state = state * decay + k[i_b, i_t].float()[:, :, None] * v[i_b, i_t].float()[:, None, :]
             out = torch.einsum('hk,hkv->hv', q[i_b, i_t].float(), state) * scale
             loss = loss + (out * do[i_b, i_t]).sum()
+            if (i_t - bos + 1) % chunk_size == 0 or i_t == eos - 1:
+                state = state.clone()
+                boundary_states.append(state)
         loss = loss + (state * dht[i_n]).sum()
         chunk_states.append(torch.stack(states))
         final_states.append(state)
-    ref_dh0, = torch.autograd.grad(loss, h0)
+    ref_dh0, *ref_dh = torch.autograd.grad(loss, (h0, *boundary_states))
+    ref_dh = torch.stack(ref_dh).reshape(B, -1, H, K, V)
     ref_h = torch.stack(chunk_states) if offsets is None else torch.cat(chunk_states).unsqueeze(0)
     ref_ht = torch.stack(final_states)
     cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=device) if offsets is not None else None
@@ -104,8 +108,9 @@ def test_chunk_state_poisoned_tail(B, T, H, K, V, gate_kind, state_v_first, dtyp
         state_v_first=state_v_first, cu_seqlens=cu_seqlens, chunk_size=chunk_size, states_in_fp32=states_in_fp32,
     )
     if state_v_first:
-        h, ht, dh0 = (x.transpose(-1, -2) for x in (h, ht, dh0))
+        h, ht, dh, dh0 = (x.transpose(-1, -2) for x in (h, ht, dh, dh0))
     assert_close('h', ref_h, h, 0.005)
     assert_close('ht', ref_ht, ht, 0.005)
     assert_close('dh0', ref_dh0, dh0, 0.005)
+    assert_close('dh', ref_dh, dh, 0.005)
     assert torch.isfinite(dh).all()

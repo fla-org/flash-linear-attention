@@ -33,7 +33,7 @@ _BV = 32
 
 def _chunk_h_tile_size(K: int, V: int) -> tuple[int, int]:
     """Bound live fp32 state and dot buffers while avoiding unnecessary padding."""
-    return min(_BK, triton.next_power_of_2(K)), min(_BV, triton.next_power_of_2(V))
+    return max(16, min(_BK, triton.next_power_of_2(K))), max(16, min(_BV, triton.next_power_of_2(V)))
 
 
 @triton.heuristics({

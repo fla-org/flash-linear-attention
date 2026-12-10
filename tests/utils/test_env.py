@@ -17,6 +17,31 @@ env = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(env)
 
 
+class TritonAscendDynamicCVVersionTest(unittest.TestCase):
+    def test_characterized_legacy_interval(self):
+        for installed, expected in [
+            ('3.2.1', False),
+            ('3.2.2', True),
+            ('3.2.2.post1', True),
+            ('3.2.2.post2', True),
+            ('3.2.2.post3', False),
+        ]:
+            with (
+                self.subTest(installed=installed),
+                mock.patch.object(env.importlib.metadata, 'version', return_value=installed),
+                mock.patch.object(env.triton, '__version__', '3.2.0'),
+            ):
+                version_env = importlib.util.module_from_spec(SPEC)
+                SPEC.loader.exec_module(version_env)
+                self.assertEqual(version_env.TRITON_ASCEND_LEGACY_DYNAMIC_CV, expected)
+
+    def test_missing_distribution_keeps_default(self):
+        with mock.patch.object(env.importlib.metadata, 'version', side_effect=env.importlib.metadata.PackageNotFoundError):
+            version_env = importlib.util.module_from_spec(SPEC)
+            SPEC.loader.exec_module(version_env)
+        self.assertFalse(version_env.TRITON_ASCEND_LEGACY_DYNAMIC_CV)
+
+
 class TritonVersionWarningTest(unittest.TestCase):
     def setUp(self):
         self.messages = []
