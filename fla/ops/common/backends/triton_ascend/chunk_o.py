@@ -349,7 +349,7 @@ def chunk_o_fwd_kernel(
         b_v = mload(p_v, m_p_v, MASK_DMA)
         # to fix mma -> mma layout conversion
         # already solved by triton v3.2 or higher
-        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
         mstore(p_o, b_o.to(p_o.dtype.element_ty), m_p_v, MASK_DMA)
 
 
@@ -967,6 +967,8 @@ def chunk_dqkwg_bwd_kernel(
         elif USE_G_GAMMA:
             b_gr = b_gamma * (r * BC + o_i + 1).to(tl.float32)
             b_dq_r = b_dq_r * exp2(b_gr)[:, None] * scale
+        else:
+            b_dq_r = b_dq_r * scale
 
         o_t = i_tc_r + tl.arange(0, BC)
         m_t = (o_t >= 0) & (o_t < T)
@@ -1002,6 +1004,8 @@ def chunk_dqkwg_bwd_kernel(
             elif USE_G_GAMMA:
                 b_gc = b_gamma * (c * BC + o_i + 1).to(tl.float32)
                 b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
+            else:
+                b_ds = b_ds * scale
 
             if r == c:
                 m_blk = (o_i[:, None] >= o_i[None, :]) & (m_r[:, None] & m_c)
@@ -1019,13 +1023,8 @@ def chunk_dqkwg_bwd_kernel(
             p_dk_acc = dk_f32 + o_t_2[:, None] * (HV * K) + o_k[None, :]
             b_dk_acc = tl.load(p_dk_acc, mask=m_p_k_c, other=0)
             b_ds_dk = tl.dot(tl.trans(b_ds_c), b_q_r, allow_tf32=False)
-            if not USE_G and not USE_G_GAMMA:
-                b_ds_dk = b_ds_dk * scale
             b_dk_acc += b_ds_dk
             tl.store(p_dk_acc, b_dk_acc, mask=m_p_k_c)
-
-        if not USE_G and not USE_G_GAMMA:
-            b_dq_r *= scale
 
         p_dq_r = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         p_dq_f32_r = dq_f32 + o_t[:, None] * (HV * K) + o_k[None, :]
