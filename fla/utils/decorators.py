@@ -34,14 +34,16 @@ def tensor_cache(
     fn: Callable[..., torch.Tensor],
 ) -> Callable[..., torch.Tensor]:
     """
-    A decorator that memoizes the most recent results of a function call by argument identity.
+    Memoize recent results by argument identity and tensor mutation version.
 
-    The decorator keeps a bounded queue of up to ``FLA_TENSOR_CACHE_SIZE`` (default 4)
-    recent ``(args, kwargs, result)`` triples. On each call, every cached entry is checked
-    in order; an entry is considered a hit when the positional arg count and kwarg key set
-    match and every argument is the *same object* (``is`` identity) as the cached one. On a
-    hit the cached result is returned and ``fn`` is skipped; on a miss ``fn`` is invoked and
-    the new triple is appended (evicting the oldest when the queue is full).
+    The decorator keeps up to ``FLA_TENSOR_CACHE_SIZE`` (default 4) recent ``(args, kwargs, versions, result)`` entries.
+    A hit requires matching positional argument counts and keyword names, identical argument objects,
+    and tensor mutation versions matching the snapshots saved at insertion.
+    On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
+    evicting the oldest when the queue is full.
+
+    Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
+    Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
 
     Caching is fully bypassed when the ``FLA_DISABLE_TENSOR_CACHE`` environment variable is
     set to ``'1'``.
@@ -53,7 +55,7 @@ def tensor_cache(
 
     Returns:
         Callable[..., torch.Tensor]:
-            A wrapped version of ``fn`` backed by an identity-based bounded cache.
+            A wrapped version of ``fn`` backed by a mutation-aware bounded cache.
     """
     cached: deque = deque(maxlen=FLA_TENSOR_CACHE_SIZE)
 
@@ -66,7 +68,16 @@ def tensor_cache(
         if cache_disabled():
             return fn(*args, **kwargs)
 
-        for cached_args, cached_kwargs, cached_result in cached:
+        versions = {}
+        for arg in (*args, *kwargs.values()):
+            if isinstance(arg, torch.Tensor):
+                if arg.is_inference():
+                    return fn(*args, **kwargs)
+                versions[id(arg)] = arg._version
+
+        for cached_args, cached_kwargs, cached_versions, cached_result in cached:
+            if versions != cached_versions:
+                continue
             if len(args) != len(cached_args) or len(kwargs) != len(cached_kwargs):
                 continue
             if all(a is b for a, b in zip(args, cached_args, strict=False)) and \
@@ -74,7 +85,7 @@ def tensor_cache(
                 return cached_result
 
         result = fn(*args, **kwargs)
-        cached.append((args, kwargs, result))
+        cached.append((args, kwargs, versions, result))
         return result
 
     return wrapper
