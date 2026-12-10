@@ -22,7 +22,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NPU, ascend_compile_kwargs, get_device_arch, input_guard
+from fla.utils import IS_NPU, ascend_compile_kwargs, ascend_disable_dynamiccv, get_device_arch, input_guard
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
@@ -141,7 +141,7 @@ def chunk_h_fwd_kernel(
             p_g = g + bos * H + o_t * H + i_h
             b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
             b_h *= exp2(b_g_last)
-            b_v = b_v * exp2(b_g_last - b_g)[:, None]
+            b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
         if USE_G_GAMMA:
             b_g_last = b_gamma * min(BT, T - i_t * BT)
@@ -428,6 +428,8 @@ def chunk_fwd_h_npu(
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
     BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
     state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=gamma_only) if use_portable_lowering else {}
+    if g is not None and T % BT:
+        state_compile_kwargs.update(ascend_disable_dynamiccv())
     # manual dot implements the gamma-only decay; gk/gv gating is not applied there
     manual_dot = (
         gamma_only
