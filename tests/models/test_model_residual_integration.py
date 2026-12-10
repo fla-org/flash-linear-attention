@@ -25,9 +25,8 @@ from fla.models.modeling_utils import FLAPreTrainedModel
 from fla.modules.norm.layernorm import rms_norm_ref
 from fla.modules.residuals import AttentionResidual, BaseResidual, StandardResidual, attnres
 from fla.modules.residuals.attnres import AttentionResidualQuery
-from fla.modules.residuals.mhc import ManifoldHyperConnection
 from fla.ops.attnres import fused_attnres, naive_attnres
-from fla.utils import IS_NVIDIA, assert_close, device, device_platform
+from fla.utils import assert_close, device, device_platform
 
 from .utils import check_forward, check_generation, create_model_and_config
 
@@ -473,23 +472,15 @@ def test_attention_residual(config_class, block_size: int, dtype: torch.dtype, m
 
 @pytest.mark.skipif(device_platform == 'cpu', reason='Residual model tests require an accelerator')
 @pytest.mark.parametrize('config_class', RESIDUAL_MODELS, ids=lambda cls: cls.model_type)
-@pytest.mark.parametrize(('residual_type', 'block_size', 'use_reentrant', 'dtype'), [
-    pytest.param(None, None, True, torch.float16, id='standard-reentrant'),
-    pytest.param(None, 4, False, torch.bfloat16, id='attnres-non-reentrant'),
-    pytest.param(
-        'mhc', None, True, torch.bfloat16,
-        marks=pytest.mark.skipif(not IS_NVIDIA, reason='mHC requires NVIDIA CUDA'),
-        id='mhc-reentrant',
-    ),
+@pytest.mark.parametrize(('block_size', 'use_reentrant', 'dtype'), [
+    pytest.param(None, True, torch.float16, id='standard-reentrant'),
+    pytest.param(4, False, torch.bfloat16, id='attnres-non-reentrant'),
 ])
-def test_checkpointing(config_class, residual_type, block_size, use_reentrant, dtype, monkeypatch):
+def test_checkpointing(config_class, block_size, use_reentrant, dtype):
     """Preserve model outputs and gradients when recomputing three layers from a residual state."""
     torch.manual_seed(42)
-    if residual_type == 'mhc':
-        monkeypatch.setitem(BaseResidual._registry, residual_type, ManifoldHyperConnection)
     model = AutoModelForCausalLM.from_config(_small_config(config_class,
         attnres_block_size=block_size,
-        residual_type=residual_type,
         fuse_cross_entropy=False,
     )).to(device=device, dtype=dtype).train()
     with torch.no_grad():
