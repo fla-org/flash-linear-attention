@@ -35,9 +35,14 @@ def _run_causal_conv1d(
     conv_backend: str,
     group_size: int | None = None,
 ) -> None:
-    group = split_group(rank=rank, world_size=world_size, group_size=group_size) if group_size else dist.group.WORLD
-    torch.manual_seed(42 + (rank // group_size if group_size else 0))
-    rank, world_size = dist.get_rank(group=group), dist.get_world_size(group=group)
+    group = dist.group.WORLD
+    if group_size is not None:
+        group = split_group(rank=rank, world_size=world_size, group_size=group_size)
+        # offset seed per subgroup so cross-group leaks cannot match identical tensors
+        torch.manual_seed(42 + rank // group_size)
+        rank, world_size = dist.get_rank(group=group), group_size
+    else:
+        torch.manual_seed(42)
     T = sum(lengths)
     assert T % world_size == 0
     assert layout != 'zigzag' or T % (2 * world_size) == 0
