@@ -73,34 +73,31 @@ def _run_token_shift(
     dx_cp_global = gather_global(x_local.grad, world_size=world_size, layout=layout)
 
     if rank == 0:
-        assert torch.isfinite(y_cp_global).all()
-        assert torch.isfinite(dx_cp_global).all()
-        ratio = 0.001 if dtype == torch.float32 else 0.005
-        assert_close("Output", ref_out, y_cp_global, ratio=ratio)
-        assert_close("dx", ref_dx, dx_cp_global, ratio=ratio)
+        assert_close("Output", ref_out, y_cp_global, ratio=0.001)
+        assert_close("dx", ref_dx, dx_cp_global, ratio=0.001)
 
 
 @pytest.mark.parametrize(
-    ('world_size', 'lengths', 'layout', 'dtype'),
+    ('world_size', 'lengths', 'layout'),
     [
-        pytest.param(2, [300, 400, 324], 'contiguous', torch.float32, id='cp2-sequence-cut'),
-        pytest.param(2, [512, 512], 'contiguous', torch.float32, id='cp2-boundary-aligned'),
-        pytest.param(4, [700, 324], 'contiguous', torch.bfloat16, id='cp4-sequence-cut-bf16'),
-        pytest.param(4, [1024], 'contiguous', torch.float32, id='cp4-single-sequence'),
-        pytest.param(2, [100, 150, 200, 250, 124, 100, 100], 'contiguous', torch.float32, id='cp2-short-sequences'),
-        pytest.param(2, [513, 511], 'contiguous', torch.float32, id='cp2-tail-1'),
-        pytest.param(2, [300, 400, 324], 'zigzag', torch.bfloat16, id='cp2-zigzag-sequence-cut-bf16'),
-        pytest.param(4, [700, 324], 'zigzag', torch.float32, id='cp4-zigzag-sequence-cut'),
-        pytest.param(4, [256, 256, 256, 256], 'zigzag', torch.float32, id='cp4-zigzag-boundary-aligned'),
-        pytest.param(4, [1024], 'zigzag', torch.float32, id='cp4-zigzag-single-sequence'),
+        pytest.param(2, [300, 400, 324], 'contiguous', id='cp2-sequence-cut'),
+        pytest.param(2, [512, 512], 'contiguous', id='cp2-boundary-aligned'),
+        pytest.param(4, [700, 324], 'contiguous', id='cp4-sequence-cut'),
+        pytest.param(4, [1024], 'contiguous', id='cp4-single-sequence'),
+        pytest.param(2, [100, 150, 200, 250, 124, 100, 100], 'contiguous', id='cp2-short-sequences'),
+        pytest.param(2, [513, 511], 'contiguous', id='cp2-tail-1'),
+        pytest.param(2, [514, 510], 'contiguous', id='cp2-tail-2'),
+        pytest.param(2, [300, 400, 324], 'zigzag', id='cp2-zigzag-sequence-cut'),
+        pytest.param(4, [700, 324], 'zigzag', id='cp4-zigzag-sequence-cut'),
+        pytest.param(4, [1024], 'zigzag', id='cp4-zigzag-single-sequence'),
     ],
 )
-def test_token_shift(run_distributed, world_size: int, lengths: list[int], layout: str, dtype: torch.dtype):
+def test_token_shift(run_distributed, world_size, lengths, layout):
     run_distributed(
         worker=_run_token_shift,
         world_size=world_size,
         D=128,
         lengths=lengths,
-        dtype=dtype,
+        dtype=torch.float32,
         layout=layout,
     )

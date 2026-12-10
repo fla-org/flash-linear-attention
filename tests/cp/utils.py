@@ -27,23 +27,17 @@ def shard_tensor(tensor: torch.Tensor, rank: int, world_size: int, layout: str =
     return torch.cat((front, tensor[:, back_start:back_start + part_len]), dim=1)
 
 
-def create_subgroup(
-    rank: int,
-    world_size: int,
-    subgroup_size: int | None,
-) -> tuple[dist.ProcessGroup, int, int, int]:
-    """Partition `WORLD` into equal subgroups and return `(group, group_rank, group_size, group_id)`."""
-    if subgroup_size is None:
-        return dist.group.WORLD, rank, world_size, 0
-    assert world_size % subgroup_size == 0
+def split_group(rank: int, world_size: int, group_size: int) -> dist.ProcessGroup:
+    """Split `WORLD` into contiguous subgroups of `group_size` and return the caller's group."""
+    assert world_size % group_size == 0
     group = None
-    for start in range(0, world_size, subgroup_size):
-        ranks = list(range(start, start + subgroup_size))
-        candidate = dist.new_group(ranks=ranks)
+    for start in range(0, world_size, group_size):
+        ranks = list(range(start, start + group_size))
+        subgroup = dist.new_group(ranks=ranks)
         if rank in ranks:
-            group = candidate
+            group = subgroup
     assert group is not None
-    return group, dist.get_rank(group=group), subgroup_size, rank // subgroup_size
+    return group
 
 
 def gather_global(
