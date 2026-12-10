@@ -25,6 +25,9 @@ from fla.utils import assert_close, device
             # Non-power-of-2 D with power-of-2 M (required by logcumsumexp_fwd_kernel)
             (2, 100, 2, 48, 16, torch.float16),
             (2, 130, 2, 64, 64, torch.float16),
+            # Non-power-of-two slot dimensions
+            (2, 64, 2, 32, 24, torch.float32),
+            (2, 64, 2, 32, 48, torch.float16),
         ]
     ],
 )
