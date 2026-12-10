@@ -7,6 +7,7 @@
 
 from fla.utils.decorators import (
     Action,
+    assert_inference_only,
     checkpoint,
     contiguous,
     deprecate_kwarg,
@@ -33,12 +34,14 @@ from fla.utils.env import (
     find_spec_cached,
     has_usable_nvcc,
     restore_cuda_stack,
+    serialize_autotune,
     supports_transformers_next_sequence_length,
 )
 from fla.utils.hardware import (
     IS_AMD,
     IS_AMD_TMA_ARCH,
     IS_ARM,
+    IS_ASCEND_950,
     IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_INTEL,
@@ -53,6 +56,7 @@ from fla.utils.hardware import (
     IS_TMA_SUPPORTED,
     Backend,
     ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
     autocast_custom_bwd,
     autocast_custom_fwd,
     check_shared_mem,
@@ -75,6 +79,7 @@ from fla.utils.testing import assert_close, get_abs_err, get_err_ratio
 is_amd = IS_AMD
 is_amd_tma_arch = IS_AMD_TMA_ARCH
 is_arm = IS_ARM
+is_ascend_950 = IS_ASCEND_950
 is_intel = IS_INTEL
 is_intel_alchemist = IS_INTEL_ALCHEMIST
 is_nvidia = IS_NVIDIA
