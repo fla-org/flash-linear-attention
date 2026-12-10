@@ -94,6 +94,7 @@ IS_INTEL = (device_platform == 'xpu')
 IS_INTEL_ALCHEMIST = (IS_INTEL and 'Intel(R) Arc(TM) A' in torch.xpu.get_device_name(0))
 
 IS_NPU = (device_platform == 'npu')
+IS_ASCEND_950 = (IS_NPU and get_device_arch().lower().startswith(('ascend950', 'ascend910_95')))
 
 IS_NVIDIA = (device_platform == 'cuda')
 IS_NVIDIA_HOPPER = (
@@ -220,10 +221,9 @@ else:
 
 
 def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_multibuffer: int = 1) -> dict:
-    """Return NPU Triton launch kwargs that disable auto-multi-buffer.
+    """Return Ascend Triton launch options, or an empty dict on other devices.
 
-    Empty on non-NPU devices. When ``blacklist_auto_blockify`` is set, also
-    disable AutoBlockify if the installed compiler accepts that override.
+    Set ``blacklist_auto_blockify=True`` to disable AutoBlockify when the compiler supports it.
     """
     if not IS_NPU:
         return {}
@@ -240,6 +240,18 @@ def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_mu
     if blacklist_auto_blockify and blacklist_field is not None and blacklist_field.init:
         kwargs['has_auto_blockify_blacklist_op'] = True
     return kwargs
+
+
+def ascend_disable_dynamiccv() -> dict:
+    """Disable DynamicCV on Ascend 950 when the compiler supports the option."""
+    if not IS_ASCEND_950:
+        return {}
+    try:
+        from triton.backends.ascend.compiler import NPUOptions
+    except ImportError:
+        return {}
+    field = getattr(NPUOptions, '__dataclass_fields__', {}).get('enable_dynamic_cv_pipeline')
+    return {'enable_dynamic_cv_pipeline': False} if field is not None and field.init else {}
 
 
 # expose extra.cann as extra.ascend for torch_npu inductor

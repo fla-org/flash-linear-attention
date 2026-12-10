@@ -141,8 +141,8 @@ def pre_process_fwd_kernel_merged_npu(
     Computes h (K x V) and m (K x K) matrices for cross-rank state passing.
     Grid: (V/BLOCK_SIZE + K-groups, HV) with host-side chunking via V_OFFSET/NH_OFFSET.
     """
-    i_col = (tl.program_id(0) + V_OFFSET).to(tl.int64)
-    i_h = (tl.program_id(1) + NH_OFFSET).to(tl.int64)
+    i_col = tl.program_id(0).to(tl.int64) + V_OFFSET
+    i_h = tl.program_id(1).to(tl.int64) + NH_OFFSET
 
     if MULTI_SEQS:
         i_n = tl.program_id(2).to(tl.int64)
@@ -152,14 +152,14 @@ def pre_process_fwd_kernel_merged_npu(
         hm += i_h * K * (K + V)
 
     # save the packed length before varlen overwrites T (used for g strides).
-    T_seq = T
+    T_seq = T.to(tl.int64)
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
-        NT = tl.cdiv(T, BT)
     else:
-        bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
-        NT = tl.cdiv(T, BT)
+        T = T_seq
+        bos, eos = i_n * T, i_n * T + T
+    NT = tl.cdiv(T, BT)
 
     if PART == 1:
         is_h_part = True
@@ -213,7 +213,7 @@ def pre_process_fwd_kernel_merged_npu(
         m_k4 = o_k4 < K
 
         for i_t in range(NT):
-            o_t = i_t * BT + tl.arange(0, BT)
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
             p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -239,7 +239,7 @@ def pre_process_fwd_kernel_merged_npu(
             else:
                 b_v = tl.load(p_v, mask=m_t[:, None] & m_vb[None, :], other=0.0) - b_v_decay
 
-            last_idx = min((i_t + 1) * BT, T) - 1
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx).to(tl.float32)
@@ -340,7 +340,7 @@ def pre_process_fwd_kernel_merged_npu(
             b_m2 += tl.where(row[:, None] == col2[None, :], 1.0, 0.0)
 
         for i_t in range(NT):
-            o_t = i_t * BT + tl.arange(0, BT)
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
             if USE_BG:
                 p_k = bg + o_t[:, None] * stride_k + row[None, :]
@@ -350,7 +350,7 @@ def pre_process_fwd_kernel_merged_npu(
             p_w = w + o_t[:, None] * stride_w + row[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & (row < K)[None, :], other=0.0)
 
-            last_idx = min((i_t + 1) * BT, T) - 1
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
 
             if USE_G:
                 b_g_last = tl.load(g + last_idx).to(tl.float32)
@@ -577,19 +577,19 @@ def pre_process_bwd_kernel_merged_npu(
     Computes dh (K x V) and dm (K x K) matrices for cross-rank gradient passing.
     Grid: (V/BLOCK_SIZE + K/BLOCK_SIZE, HV) with host-side chunking via V_OFFSET/NH_OFFSET.
     """
-    i_col = (tl.program_id(0) + V_OFFSET).to(tl.int64)
-    i_h = (tl.program_id(1) + NH_OFFSET).to(tl.int64)
+    i_col = tl.program_id(0).to(tl.int64) + V_OFFSET
+    i_h = tl.program_id(1).to(tl.int64) + NH_OFFSET
     i_n = 0
 
     # save the packed length before varlen overwrites T (used for g strides).
-    T_seq = T
+    T_seq = T.to(tl.int64)
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
-        NT = tl.cdiv(T, BT)
     else:
-        bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
-        NT = tl.cdiv(T, BT)
+        T = T_seq
+        bos, eos = i_n * T, i_n * T + T
+    NT = tl.cdiv(T, BT)
 
     is_dh_part = i_col * BLOCK_SIZE < V
 
@@ -635,8 +635,8 @@ def pre_process_bwd_kernel_merged_npu(
         m_k4 = o_k4 < K
 
         for i_t in range(NT - 1, -1, -1):
-            last_idx = min((i_t + 1) * BT, T) - 1
-            o_t = i_t * BT + tl.arange(0, BT)
+            last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
             m_t = o_t < T
 
             if USE_G:
@@ -768,7 +768,7 @@ def pre_process_bwd_kernel_merged_npu(
         b_m += tl.where(row[:, None] == col[None, :], 1.0, 0.0)
 
         for _i_t in range(NT):
-            i_t = NT - 1 - _i_t
+            i_t = (NT - 1 - _i_t).to(tl.int64)
             o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
 
