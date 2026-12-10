@@ -17,15 +17,17 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.norm.fused_norm_gate import layer_norm_gated_bwd, layer_norm_gated_fwd
-from fla.utils import get_multiprocessor_count
+from fla.utils import get_multiprocessor_count, is_ascend_950
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_row_tile_block_size, compute_ub_block_size
 
-# peak live fp32 tiles relative to [BT, BD].
+# empirical fp32 tile budgets relative to [BT, BD], not exact UB allocations.
 # BD uses a single-row budget so large D is not rejected when BT can still be 1.
 # fwd grid-stride keeps w/b resident (needs higher mult than one-tile launch).
-# bwd stores dg before the dx path. Calibration uses Ascend910 with 192 KiB UB and a 0.85 margin:
+# bwd stores dg before the dx path.
+# The original Ascend910 budgets were calibrated with 192 KiB UB and a 0.85 margin:
 # fwd BT=8 @ D=1024 (mult=3); bwd BT=4 @ D=1024 (mult=8).
-# do not lower bwd mult below ~6 without re-validating (BT=8 bwd overflows).
+# For Ascend910, do not lower bwd mult below ~6 without re-validating
+# (BT=8 bwd overflows).
 # recompute-output (norm+linear bwd) keeps b_y live for tl.store(y);
 # bwd BT=2 @ D=1024 (mult=11). Do not lower without re-validating.
 _BD_MEM_MULT = 6.0
@@ -41,6 +43,18 @@ _LARGE_BD = 2048
 _LARGE_BD_FWD_MEM_MULT = 4.0
 _LARGE_BD_BWD_MEM_MULT = 12.0
 _LARGE_BD_BWD_RECOMPUTE_MEM_MULT = 16.5
+# Ascend 950 needs a tighter fwd budget: the 192 KiB-era multiplier
+# picks tiles requiring 258.00-264.13 KiB under default multibuffering.
+# FP32 calibration on 950DT (CANN 9.1, 248 KiB UB):
+# 225.50-232.16 KiB allocated after calibration (6.39-9.07% headroom).
+# Absolute multiplier, not a factor of _FWD_MEM_MULT.
+_ASCEND_950_FWD_MEM_MULT = 6.0
+
+# Large-BD ordinary bwd: the original multiplier of 12 selects BT=2
+# at BD=2048, requiring 256.13-264.09 KiB under default multibuffering.
+# A multiplier of 16 reduces BT to 1, with 160.09-200.19 KiB allocated
+# for the calibrated tiles (19.28-35.45% headroom).
+_ASCEND_950_LARGE_BD_BWD_MEM_MULT = 16.0
 
 # ACTIVATION constexpr: 0 = swish/silu, 1 = sigmoid
 _ACTIVATION_SWISH = 0
@@ -63,21 +77,27 @@ def _tile_memory_multiplier(base: float, large_bd_mult: float, BD: int) -> float
 
 
 def _fwd_memory_multiplier(BD: int) -> float:
-    """Return fwd tile multiplier; grid-stride + large BD needs more headroom."""
-    return _tile_memory_multiplier(base=_FWD_MEM_MULT, large_bd_mult=_LARGE_BD_FWD_MEM_MULT, BD=BD)
+    """Return the forward tile-budget multiplier."""
+    memory_multiplier = _tile_memory_multiplier(base=_FWD_MEM_MULT, large_bd_mult=_LARGE_BD_FWD_MEM_MULT, BD=BD)
+    if is_ascend_950:
+        return max(memory_multiplier, _ASCEND_950_FWD_MEM_MULT)
+    return memory_multiplier
 
 
 def _bwd_memory_multiplier(is_rms_norm: bool, BD: int, *, recompute_output: bool = False) -> float:
-    """Return bwd tile multiplier; larger BD needs a higher mult (smaller BT).
+    """Return the backward tile-budget multiplier.
 
-    ``is_rms_norm`` is accepted for callers/host UB scripts; LN and RMS currently share the same calibrated budget.
-    ``recompute_output`` needs extra headroom because the kernel keeps pre-gate ``b_y`` live for the ``y`` store.
+    LayerNorm and RMSNorm share the same budget policy.
+    ``recompute_output`` uses a larger multiplier to account for
+    the pre-gate ``b_y`` kept live for the ``y`` store.
     """
-    # reserved if LN/RMS budgets diverge
     del is_rms_norm
     if recompute_output:
         return _tile_memory_multiplier(base=_BWD_RECOMPUTE_MEM_MULT, large_bd_mult=_LARGE_BD_BWD_RECOMPUTE_MEM_MULT, BD=BD)
-    return _tile_memory_multiplier(base=_BWD_MEM_MULT, large_bd_mult=_LARGE_BD_BWD_MEM_MULT, BD=BD)
+    memory_multiplier = _tile_memory_multiplier(base=_BWD_MEM_MULT, large_bd_mult=_LARGE_BD_BWD_MEM_MULT, BD=BD)
+    if BD >= _LARGE_BD and is_ascend_950:
+        return max(memory_multiplier, _ASCEND_950_LARGE_BD_BWD_MEM_MULT)
+    return memory_multiplier
 
 
 def _get_layer_norm_gated_tiles(
