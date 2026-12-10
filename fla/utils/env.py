@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 from functools import cache, lru_cache
 from importlib.util import find_spec
 from pathlib import Path
@@ -182,6 +183,32 @@ def restore_cuda_stack(do_bench=None):
 
 if "do_bench" in inspect.signature(triton.autotune).parameters:
     autotune_cache_kwargs["do_bench"] = restore_cuda_stack()
+
+AUTOTUNE_LOCK = threading.RLock()
+
+
+def serialize_autotune():
+    """Make every call of an autotuned kernel hold one reentrant lock, so two threads never tune a kernel at once.
+
+    An `Autotuner` keeps the arguments of the call it is tuning in `self.nargs` and clears them when it returns.
+    A second thread entering the same untuned kernel clears them under the first, which then fails with
+    `TypeError: 'NoneType' object is not a mapping` (triton-lang/triton#11494). Autograd runs the backward pass
+    of each device in its own thread, so a model split over two devices meets this on the first step.
+    """
+    run = triton.runtime.autotuner.Autotuner.run
+    if getattr(run, "serialized", False):
+        return
+
+    @functools.wraps(run)
+    def locked(self, *args, **kwargs):
+        with AUTOTUNE_LOCK:
+            return run(self, *args, **kwargs)
+
+    locked.serialized = True
+    triton.runtime.autotuner.Autotuner.run = locked
+
+
+serialize_autotune()
 
 
 @functools.cache
