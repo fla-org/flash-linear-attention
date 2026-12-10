@@ -13,6 +13,7 @@ import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
+from fla.ops.cp.chunk_merge import chunk_cp_merge
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
@@ -153,3 +154,50 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+def test_chunk_summary_h_only_and_prune_m():
+    """H_ONLY [K, V] summaries, compute_m=False, and has_m=False merge match full summaries."""
+    torch.manual_seed(42)
+    T, H, HV, K, V, BT = 200, 2, 4, 128, 128, 64
+    q, k = (torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16) * 0.05 for _ in range(2))
+    w = torch.randn(1, T, HV, K, device=device, dtype=torch.bfloat16) * 0.05
+    u, do, dv = (torch.randn(1, T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(3))
+    g = -0.05 * torch.rand(1, T, HV, device=device)
+    cu = torch.tensor([0, T], device=device, dtype=torch.long)
+    scale = K ** -0.5
+
+    ref_hm = torch.zeros(HV, K, V + K, device=device)
+    ref_dhm = torch.zeros(HV, K, V + K, device=device)
+    chunk_cp_fwd_h(k=k, w=w, u=u, hm=ref_hm, g=g, cu_seqlens=cu, chunk_size=BT)
+    chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=ref_dhm, g=g, scale=scale, cu_seqlens=cu, chunk_size=BT)
+
+    # [HV, K, V] H_ONLY buffer
+    h_only = torch.zeros(HV, K, V, device=device)
+    dh_only = torch.zeros(HV, K, V, device=device)
+    chunk_cp_fwd_h(k=k, w=w, u=u, hm=h_only, g=g, cu_seqlens=cu, chunk_size=BT, compute_m=False)
+    chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dh_only, g=g, scale=scale, cu_seqlens=cu, chunk_size=BT, compute_m=False)
+    assert_close('fwd_h_only', ref_hm[..., :V], h_only, 1e-5)
+    assert_close('bwd_dh_only', ref_dhm[..., :V], dh_only, 1e-5)
+
+    # [HV, K, V+K] buffer with compute_m=False leaves M untouched
+    hm_nom = torch.zeros(HV, K, V + K, device=device)
+    dhm_nom = torch.zeros(HV, K, V + K, device=device)
+    chunk_cp_fwd_h(k=k, w=w, u=u, hm=hm_nom, g=g, cu_seqlens=cu, chunk_size=BT, compute_m=False)
+    chunk_cp_bwd_dh(q=q, k=k, w=w, do=do, dv=dv, dhm=dhm_nom, g=g, scale=scale, cu_seqlens=cu, chunk_size=BT, compute_m=False)
+    assert_close('fwd_nom_h', ref_hm[..., :V], hm_nom[..., :V], 1e-5)
+    assert (hm_nom[..., V:] == 0).all()
+    assert_close('bwd_nom_dh', ref_dhm[..., :V], dhm_nom[..., :V], 1e-5)
+    assert (dhm_nom[..., V:] == 0).all()
+
+    # has_m=False merge on [W, HV, K, V] for nr in {0, 1} and both state layouts
+    ag_h = torch.randn(2, HV, K, V, device=device)
+    for svf in (False, True):
+        shape = (HV, V, K) if svf else (HV, K, V)
+        out0 = torch.full(shape, float('nan'), device=device)
+        out1 = torch.full(shape, float('nan'), device=device)
+        chunk_cp_merge(h=out0, ag_hm=ag_h, num_ranks=0, rank=0, state_v_first=svf, forward=True, has_m=False)
+        chunk_cp_merge(h=out1, ag_hm=ag_h, num_ranks=1, rank=1, state_v_first=svf, forward=True, has_m=False)
+        assert (out0 == 0).all()
+        expected = ag_h[0].transpose(-1, -2) if svf else ag_h[0]
+        assert_close(f'merge_nr1_svf{svf}', expected, out1, 1e-5)

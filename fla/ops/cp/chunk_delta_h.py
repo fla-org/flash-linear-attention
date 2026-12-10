@@ -46,6 +46,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
         return None
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
+    world_size = dist.get_world_size(group=context.group)
 
     B, _, _, K = k.shape
     HV, V = u.shape[2:]
@@ -57,15 +58,17 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
         if use_graph:
             raise NotImplementedError("use_graph is not supported with zigzag CP layout")
         front_num_seqs = context.front_num_seqs
-        hm = k.new_zeros(2, HV, K, V + K, dtype=torch.float32)
+        any_m = context.any_needs_m
+        hm = k.new_zeros(2, HV, K, V + K if any_m else V, dtype=torch.float32)
         if state_v_first:
             initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
         else:
             initial_state = k.new_zeros(N, HV, K, V, dtype=torch.float32)
         # each part exports the affine chain of its last segment, skipped when chain-last
-        for i_part, (cu_seqlens_part, is_last) in enumerate(zip(
+        for i_part, (cu_seqlens_part, is_last, needs_m) in enumerate(zip(
             (cu_seqlens[front_num_seqs - 1: front_num_seqs + 1], cu_seqlens[-2:]),
             context.is_last_by_part,
+            context.needs_m_by_part,
         )):
             if not is_last:
                 chunk_cp_fwd_h(
@@ -79,27 +82,31 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
                     v=v,
                     cu_seqlens=cu_seqlens_part,
                     chunk_size=chunk_size,
+                    compute_m=any_m and needs_m,
                 )
         ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
         # chain order: rank fronts in ascending order, then rank backs in descending order
         hm_chain = torch.cat([ag_hm[:, 0], ag_hm[:, 1].flip(0)])
-        world_size = dist.get_world_size(group=context.group)
 
         for i_part in range(2):
             if not context.is_first_by_part[i_part]:
+                nr = context.pre_num_ranks_by_part[i_part]
                 chunk_cp_merge(
                     h=initial_state[0] if i_part == 0 else initial_state[front_num_seqs],
                     ag_hm=hm_chain,
-                    num_ranks=context.pre_num_ranks_by_part[i_part],
+                    num_ranks=nr,
                     rank=rank if i_part == 0 else 2 * world_size - 1 - rank,
                     state_v_first=state_v_first,
                     forward=True,
                     h_seq_idx=None,
                     use_graph=False,
+                    has_m=any_m and nr > 1,
                 )
         return initial_state
 
-    hm = k.new_zeros(HV, K, V + K, dtype=torch.float32)
+    # graph capture freezes collective shapes; world_size <= 2 can never have an interior interval
+    any_m = (world_size >= 3) if use_graph else context.any_needs_m
+    hm = k.new_zeros(HV, K, V + K if any_m else V, dtype=torch.float32)
     if state_v_first:
         initial_state = k.new_zeros(N, HV, V, K, dtype=torch.float32)
     else:
@@ -123,6 +130,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             v=v,
             cu_seqlens=cu_seqlens_last,
             chunk_size=chunk_size,
+            compute_m=any_m if use_graph else context.needs_m,
         )
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
     # a zero-rank merge would only re-store the existing zeros
@@ -136,6 +144,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             forward=True,
             h_seq_idx=None,
             use_graph=use_graph,
+            has_m=any_m if use_graph else (any_m and context.pre_num_ranks > 1),
         )
     return initial_state
 
@@ -166,6 +175,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
         return None, None
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
+    world_size = dist.get_world_size(group=context.group)
 
     B, _, _, K = q.shape
     HV, V = do.shape[2:]
@@ -177,15 +187,17 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
         if use_graph:
             raise NotImplementedError("use_graph is not supported with zigzag CP layout")
         front_num_seqs = context.front_num_seqs
-        dhm = q.new_zeros(2, HV, K, V + K, dtype=torch.float32)
+        any_m = context.any_needs_m
+        dhm = q.new_zeros(2, HV, K, V + K if any_m else V, dtype=torch.float32)
         if state_v_first:
             dht = q.new_zeros(N, HV, V, K, dtype=torch.float32)
         else:
             dht = q.new_zeros(N, HV, K, V, dtype=torch.float32)
         # each part exports the backward affine chain of its first segment, skipped when chain-first
-        for i_part, (cu_seqlens_part, is_first) in enumerate(zip(
+        for i_part, (cu_seqlens_part, is_first, needs_m) in enumerate(zip(
             (cu_seqlens[:2], cu_seqlens[front_num_seqs: front_num_seqs + 2]),
             context.is_first_by_part,
+            context.needs_m_by_part,
         )):
             if not is_first:
                 chunk_cp_bwd_dh(
@@ -201,27 +213,30 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
                     scale=scale,
                     cu_seqlens=cu_seqlens_part,
                     chunk_size=chunk_size,
+                    compute_m=any_m and needs_m,
                 )
         ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
         # chain order: rank fronts in ascending order, then rank backs in descending order
         dhm_chain = torch.cat([ag_dhm[:, 0], ag_dhm[:, 1].flip(0)])
-        world_size = dist.get_world_size(group=context.group)
 
         for i_part in range(2):
             if not context.is_last_by_part[i_part]:
+                nr = context.post_num_ranks_by_part[i_part]
                 chunk_cp_merge(
                     h=dht[front_num_seqs - 1] if i_part == 0 else dht[-1],
                     ag_hm=dhm_chain,
-                    num_ranks=context.post_num_ranks_by_part[i_part],
+                    num_ranks=nr,
                     rank=rank if i_part == 0 else 2 * world_size - 1 - rank,
                     state_v_first=state_v_first,
                     forward=False,
                     h_seq_idx=None,
                     use_graph=False,
+                    has_m=any_m and nr > 1,
                 )
         return dht, None
 
-    dhm = q.new_zeros(HV, K, V + K, dtype=torch.float32)
+    any_m = (world_size >= 3) if use_graph else context.any_needs_m
+    dhm = q.new_zeros(HV, K, V + K if any_m else V, dtype=torch.float32)
     if state_v_first:
         dht = q.new_zeros(N, HV, V, K, dtype=torch.float32)
     else:
@@ -242,6 +257,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             scale=scale,
             cu_seqlens=cu_seqlens[:2],
             chunk_size=chunk_size,
+            compute_m=any_m if use_graph else context.needs_m,
         )
 
     ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
@@ -265,6 +281,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             forward=False,
             h_seq_idx=h_seq_idx,
             use_graph=use_graph,
+            has_m=any_m if use_graph else (any_m and context.post_num_ranks > 1),
         )
 
     return dht, None

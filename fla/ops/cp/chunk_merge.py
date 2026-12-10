@@ -79,14 +79,14 @@ def _prune_cp_configs(configs, nargs, **kwargs):
         for num_stages in [1, 2, 3, 4]
         for BV in [32, 64]
     ],
-    key=['HV', 'K', 'V', 'STATE_V_FIRST', 'IS_INTRACARD'],
+    key=['HV', 'K', 'V', 'STATE_V_FIRST', 'IS_INTRACARD', 'H_ONLY', 'HAS_M'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['num_ranks', 'rank', 'N'])
 def chunk_cp_fwd_bwd_kernel_merge(
     h,                   # [HV, K, V] or [num_non_first, HV, K, V]; K/V swapped for STATE_V_FIRST
-    ag_hm,               # [world_size, HV, K, V+K] or [num_subseqs, HV, K, V+K]
+    ag_hm,               # [world_size, HV, K, V(+K)] or [num_subseqs, HV, K, V+K]
     num_ranks,
     rank,
     seq_offsets,         # [num_split_seqs + 1] or None
@@ -106,10 +106,12 @@ def chunk_cp_fwd_bwd_kernel_merge(
     USE_H_SEQ_IDX: tl.constexpr,
     STATE_V_FIRST: tl.constexpr = False,
     NUM_RANKS_ON_DEVICE: tl.constexpr = False,
+    H_ONLY: tl.constexpr = False,
+    HAS_M: tl.constexpr = True,
 ):
     """Merge affine summaries across ranks or intra-card subsequences.
 
-    Summaries use [K, V+K]; STATE_V_FIRST selects [V, K] input and output states.
+    Summaries use [K, V+K], or [K, V] when HAS_M is False; STATE_V_FIRST selects [V, K] input and output states.
     Cross-rank mode writes one boundary state per head after composing the contributing ranks.
     Intra-card mode starts from each original sequence's h0 and writes the state entering each later subsequence.
     """
@@ -118,6 +120,7 @@ def chunk_cp_fwd_bwd_kernel_merge(
     m_k = o_k < K
     o_v = i_v * BV + tl.arange(0, BV)
     m_v = o_v < V
+    H_STRIDE: tl.constexpr = V if H_ONLY else (V + K)
     if IS_INTRACARD:
         i_n = tl.program_id(1).to(tl.int64)
         i_h = tl.program_id(2).to(tl.int64)
@@ -185,8 +188,8 @@ def chunk_cp_fwd_bwd_kernel_merge(
         else:
             NR = num_ranks.to(tl.int64)
         h += i_h * K * V
-        ag_hm += i_h * K * (K + V)
-        stride_hm = HV * K * (K + V)
+        ag_hm += i_h * K * H_STRIDE
+        stride_hm = HV * K * H_STRIDE
         if STATE_V_FIRST:
             b_h = tl.zeros([BV, BK], dtype=tl.float32)
         else:
@@ -197,17 +200,23 @@ def chunk_cp_fwd_bwd_kernel_merge(
                 i_r = rank - NR + i_s
             else:
                 i_r = rank + NR - i_s
-            b_h = chunk_cp_merge_state(
-                hm=ag_hm + i_r * stride_hm,
-                b_h=b_h,
-                o_k=o_k,
-                o_v=o_v,
-                K=K,
-                V=V,
-                BK=BK,
-                BV=BV,
-                STATE_V_FIRST=STATE_V_FIRST,
-            )
+            # the first step starts from b_h=0, so M @ 0 + h_local simplifies to h_local
+            if i_s == 0:
+                p_h_local = ag_hm + i_r * stride_hm + o_k[:, None] * H_STRIDE + o_v[None, :]
+                b_h_local = tl.load(p_h_local, mask=m_k[:, None] & m_v[None, :], other=0.).to(tl.float32)
+                b_h = tl.trans(b_h_local) if STATE_V_FIRST else b_h_local
+            elif HAS_M:
+                b_h = chunk_cp_merge_state(
+                    hm=ag_hm + i_r * stride_hm,
+                    b_h=b_h,
+                    o_k=o_k,
+                    o_v=o_v,
+                    K=K,
+                    V=V,
+                    BK=BK,
+                    BV=BV,
+                    STATE_V_FIRST=STATE_V_FIRST,
+                )
         if STATE_V_FIRST:
             p_h = h + o_v[:, None] * K + o_k[None, :]
             m_h = m_v[:, None] & m_k[None, :]
@@ -226,11 +235,16 @@ def chunk_cp_merge(
     forward: bool = True,
     h_seq_idx: torch.Tensor | None = None,
     use_graph: bool = False,
+    has_m: bool = True,
 ) -> None:
     """Merge gathered affine summaries into a rank's boundary state."""
     _check_cp_device(h.device)
-    _, HV, K, VK = ag_hm.shape
-    V = VK - K
+    _, HV, K, h_stride_k = ag_hm.shape
+    V = h.shape[-2] if state_v_first else h.shape[-1]
+    assert h_stride_k in (V, V + K), f"unexpected summary width {h_stride_k} for K={K}, V={V}"
+    h_only = h_stride_k == V
+    assert not (h_only and has_m), "cannot merge with has_m=True on an H-only [K, V] summary buffer"
+    assert has_m or use_graph or num_ranks <= 1, "has_m=False requires num_ranks <= 1"
     BK = triton.next_power_of_2(K)
 
     def grid(meta):
@@ -255,4 +269,6 @@ def chunk_cp_merge(
         N=0,
         STATE_V_FIRST=state_v_first,
         NUM_RANKS_ON_DEVICE=use_graph,
+        H_ONLY=h_only,
+        HAS_M=has_m,
     )
