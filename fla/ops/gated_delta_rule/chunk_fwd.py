@@ -13,7 +13,7 @@ from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
-from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 
 
 def chunk_gated_delta_rule_fwd(
@@ -49,6 +49,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
         use_graph=use_graph,
+        min_value=None if use_gate_in_kernel else GATE_LOG_MIN,
     )
     w, u, A = chunk_gated_delta_rule_fwd_intra(
         k=k,

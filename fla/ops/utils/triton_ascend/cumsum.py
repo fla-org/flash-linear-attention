@@ -587,6 +587,7 @@ def chunk_local_cumsum_npu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -595,6 +596,8 @@ def chunk_local_cumsum_npu(
         )
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
+    if min_value is not None:
+        g = g.clamp_min(min_value)
     if len(g.shape) == 3:
         return chunk_local_cumsum_scalar_npu(
             g=g,

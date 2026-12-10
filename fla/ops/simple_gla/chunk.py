@@ -10,7 +10,7 @@ import torch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
-from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -179,6 +179,7 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
                 scale=RCP_LN2,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
+                min_value=GATE_LOG_MIN,
             )
         if g_gamma is not None:
             g_gamma = g_gamma * RCP_LN2
@@ -263,6 +264,7 @@ def chunk_simple_gla(
         g (Optional[torch.Tensor]):
             Forget gates of shape `[B, T, H]`.
             Compared to GLA, the gating is head-wise instead of elementwise.
+            A gate of `-inf` resets the state; see `GATE_LOG_MIN` for its fp32 precision.
             Default: `None`.
         g_gamma (Optional[torch.Tensor]):
             Log decay of shape `[H]`.

@@ -502,10 +502,12 @@ def chunk_gate_cumsum_fwd(
     output_dtype: torch.dtype | None = torch.float,
     use_gate: bool = True,
     use_graph: bool = False,
+    min_value: float | None = None,
 ) -> torch.Tensor:
     r"""
     Fused gate activation and chunk-local cumulative sum for `[B, T, H]` or `[B, T, H, S]` inputs.
-    Delegates to `chunk_local_cumsum` when `use_gate=False`.
+    Delegates to `chunk_local_cumsum` when `use_gate=False`; `min_value` then clamps the input from below
+    before the cumsum.
     """
     if not use_gate:
         return chunk_local_cumsum(
@@ -517,7 +519,10 @@ def chunk_gate_cumsum_fwd(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            min_value=min_value,
         )
+    if min_value is not None:
+        raise ValueError("`min_value` is only supported with `use_gate=False`.")
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
