@@ -276,3 +276,25 @@ def test_rotary_inplace_rejects_noncontiguous():
 
     with pytest.raises(ValueError, match="contiguous"):
         rotary_embedding(q_slice, cos, sin, inplace=True)
+
+
+def test_rotary_inplace_marks_dirty():
+    torch.manual_seed(0)
+    B, T, H, D = 2, 64, 4, 64
+    cos = torch.cos(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(torch.float16)
+    sin = torch.sin(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(torch.float16)
+
+    # Clear autotune cache so iteration 0 runs cold and iteration 1 runs warm.
+    fn = rotary_embedding_inplace_kernel
+    while fn is not None:
+        cache = getattr(fn, "cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        fn = getattr(fn, "fn", None)
+
+    for _ in range(2):
+        a = torch.randn(B, T, H, D, device=device, dtype=torch.float16, requires_grad=True)
+        x = torch.sigmoid(a)
+        y = rotary_embedding(x, cos, sin, inplace=True)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y.sum().backward()

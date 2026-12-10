@@ -295,6 +295,8 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
         ctx.interleaved = interleaved
         ctx.inplace = inplace
         ctx.chunk_indices = chunk_indices
+        if inplace:
+            ctx.mark_dirty(x)
         return y if not inplace else x
 
     @staticmethod
