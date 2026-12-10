@@ -22,6 +22,7 @@ Contributions to Flash Linear Attention are welcome. This guide defines the deve
   * [Docstrings and Comments](#docstrings-and-comments)
   * [Prose and Markdown](#prose-and-markdown)
   * [Triton Kernels](#triton-kernels)
+  * [TileLang Kernels](#tilelang-kernels)
   * [PyTorch Operators](#pytorch-operators)
 * [Adding a New Operator](#adding-a-new-operator)
 * [Adding a New Model](#adding-a-new-model)
@@ -60,7 +61,7 @@ Read these before changing any kernel — they are the bar every PR is held to.
 
 1. **Match the reference numerically.** Every optimized kernel must agree with its reference within the existing `assert_close` tolerance. Refactors, fused paths, and autotune tweaks must preserve outputs **and supported gradients** within those tolerances — verify before vs. after, don't assume. Claim bitwise identity only when it has been checked.
 2. **Find the root cause before patching.** Don't land band-aid fixes. If a change appears to help but you can't explain why, keep digging.
-3. **Reuse over duplication.** Check `fla/ops/common/` and existing operators before writing new kernels; unify shared code paths instead of copying per-operator variants.
+3. **Reuse over duplication.** Check `fla/ops/common/`, `fla/ops/utils/`, and existing operators before writing new kernels or device helpers; reuse or lightly generalize shared code paths instead of copying per-operator variants or wrapping them in local duplicates.
 4. **Audit every callsite when touching shared code.** Renaming a symbol, changing a config field, or editing a common kernel/component means updating *all* of its uses in one pass — not one spot at a time. Changes in `fla/ops/` or `fla/modules/` ripple up to `fla/layers/` and `fla/models/`: check those consumers and decide explicitly whether the public interface needs to change. See [Triton Kernels](#triton-kernels) for the kernel-level checklist.
 5. **Protect battle-tested paths; keep diffs minimal.** Changes to converged kernels or public APIs can silently break user code or checkpoints. Change only what the fix or feature needs, plus light incidental cleanups — don't revert or rewrite working code just because it could be cleaner (note it as optional in review instead). Flag risky changes, and when in doubt, ask.
 
@@ -117,19 +118,21 @@ FLA_CI_ENV=0 pytest tests/
 
 ## Project Structure
 
-Organize code by responsibility. Use one file for a self-contained component and a package when it needs multiple cohesive implementation files. Keep each backend with its owning operation; add shared code only for behavior that is actually shared. Avoid wrapper-only layers and directories reserved for hypothetical extensions.
+Organize code by responsibility. Use one file for a self-contained component and a package when it needs multiple cohesive implementation files. Keep each backend with its owning operation; add shared code only for behavior that is actually shared. Avoid wrapper-only layers and directories reserved for hypothetical extensions. For multi-stage chunk operators, keep orchestration in `chunk_fwd.py` and `chunk_bwd.py`, split kernel stages into symmetric `chunk_fwd_*.py` and `chunk_bwd_*.py` modules, and mirror that layout under `backends/`.
 
 ```
 fla/
 ├── layers/          # PyTorch attention layer implementations
 ├── ops/             # Triton kernel operators (the core of the project)
 │   ├── common/      # Shared kernels reused across operators
+│   ├── utils/       # Shared kernel primitives and host helpers
 │   └── <op_name>/   # Each operator in its own directory
 │       ├── __init__.py
 │       ├── naive.py             # Reference implementation in pure PyTorch
-│       ├── chunk.py             # Chunk-based implementation
+│       ├── chunk.py             # Chunk entry point (multi-stage ops split chunk_{fwd,bwd}*.py)
 │       ├── parallel.py          # Parallel Triton kernel implementation
 │       ├── fused_recurrent.py   # Fused recurrent implementation
+│       ├── backends/            # (optional) Backend implementations and verifiers
 │       └── README.md            # (optional) Mathematical derivations
 ├── models/          # Full language model definitions (config + modeling)
 ├── modules/         # Utility modules (norms, feature maps, rotary, etc.)
@@ -150,6 +153,8 @@ tests/
 Implementation refactors preserve documented operator entry points exported from `fla.ops.<operator>` (for example, `fla.ops.kda.chunk_kda`), public imports from `fla.modules` and `fla.layers`, and documented model/configuration APIs in `fla.models`. This includes signatures, argument defaults, return structures, supported gradients, numerical tolerances, and checkpoint/state-dict compatibility. An intentional incompatible change needs prior agreement, a documented migration path, and compatibility aliases or a deprecation period where practical.
 
 Backend adapters, kernel files, private helpers, and their implementation paths are internal. Moving them does not change the public contract. Keep public re-exports stable, audit callers, and test old imports when reorganizing packages; compatibility shims do not make every internal symbol a permanent public API.
+
+Preserve the split-package boundary between `fla-core` and `flash-linear-attention`: `fla-core` ships `fla.ops`, `fla.modules`, and `fla.utils` without `fla.layers` or `fla.models`. Code in `fla/ops/` and `fla/modules/` must not import from `fla.layers` or `fla.models`, and `fla.ops` and `fla.modules` must remain importable in either order without circular imports. Place shared infrastructure in `fla.utils`, use canonical internal import paths, and export public operators alongside their `naive_*` references from `fla.ops.<operator>` and `fla.ops`.
 
 ## Code Style
 
@@ -174,12 +179,10 @@ We use [Ruff](https://docs.astral.sh/ruff/) for linting and [autopep8](https://g
 
 Key rules:
 
-- **Max line length**: 127 characters
+- **Line length**: 127 characters max; use the full width before reaching for a line break — a statement that fits on one line stays on one line.
 - **Target Python version**: 3.10+
 - **Import sorting**: `isort`-compatible via Ruff (`fla` as first-party)
-- **Type hints**: Use modern syntax (`X | None` instead of `Optional[X]`, `list[str]` instead of `List[str]`)
-- Use `TYPE_CHECKING` for imports only needed at type-check time
-- **Line width**: use the full 127 characters before reaching for a line break — a statement that fits on one line stays on one line.
+- **Type hints**: Use modern syntax (`X | None` instead of `Optional[X]`, `list[str]` instead of `List[str]`), and use `TYPE_CHECKING` for imports only needed at type-check time.
 - **Calls**: prefer keyword arguments over positional ones. A call that fits within the limit stays on one line; a call that overflows breaks with a hanging indent, **one keyword argument per line** — never several.
 - **Parameter order**: group related parameters in function and constructor signatures, and keep corresponding interfaces consistent. Pass keyword arguments in signature order. Preserve established positional APIs when refactoring.
 
@@ -204,6 +207,8 @@ For tests that monkeypatch module globals, retain the module object and patch th
 | Functions       | snake_case         | `chunk_delta_rule`, `fused_recurrent_gla` |
 | Constants       | UPPER_SNAKE_CASE   | `FLA_CI_ENV`, `SUPPORTS_AUTOTUNE_CACHE`   |
 | Private helpers | Leading underscore | `_guarded_empty`, `_is_called_from_fla`   |
+
+Follow existing names in the surrounding file, operator, or module before inventing new spellings or ad hoc abbreviations. Use leading-underscore names (`_foo`) with restraint: reserve them for genuinely reusable private helpers and real internal module state, not casual module temporaries or one-off micro-helpers when a direct inline expression or an existing shared utility suffices.
 
 ### Docstrings and Comments
 
@@ -250,27 +255,20 @@ Don't hard-wrap prose at an arbitrary short column — this covers Markdown file
 
 ### Triton Kernels
 
-- Kernel functions use `@triton.jit` with `do_not_specialize=['T']` for the sequence-length argument.
-- Use `tl.constexpr` for compile-time constants (block sizes, flags like `USE_INITIAL_STATE`).
-- Write block accesses as explicit offset vectors (`offset + tl.arange`) with
-  plain `tl.load` / `tl.store`. Masked loads must cover every dimension that
-  can overrun at any call site, with `other=` where masked lanes matter; assert
-  any divisibility you rely on. Do not use `tl.make_block_ptr` / `tl.advance`:
-  deprecated upstream and removed in triton main, and deprecated on triton-ascend.
-  That includes `triton_ascend.py` and `backends/triton_ascend/`.
-- `tl.make_tensor_descriptor` (TMA) is an opt-in optimization for hot-path tiles, not a default substitute for block access. Availability is `IS_TMA_SUPPORTED` in `fla/utils/hardware.py`, which covers Nvidia Hopper and newer plus AMD gfx1250, and is gated behind `FLA_USE_TMA=1` on every backend. The AMD side is an arch allowlist rather than a version floor — gfx942 and gfx950 have no such lowering — so extend `IS_AMD_TMA_ARCH` explicitly when another arch gains it, and don't assume a higher `gfx` number implies support. Note that no CI runner currently has a TMA-capable AMD arch, so that path is only exercised by local runs.
-- Descriptors require 16-byte-aligned bases and stride multiples, a stride-1 innermost dim, no transposed blocks, and a registered allocator for device-side descriptors. Nothing verifies the alignment for you and a violation faults at launch rather than failing to compile, so derive a guard on the host from the dtype and the shapes the op is actually tested at, and fall back to the plain-pointer path when it fails — a head dim of `K=60` in fp16, as KDA is tested at, is 120 bytes per row and cannot back a descriptor. Descriptor stores are also asynchronous, so a kernel must never read back a location it just stored through a descriptor.
-- Use TMA when a per-kernel benchmark in the PR shows it pays off, behind a `USE_TMA: tl.constexpr` flag that keeps the plain-pointer path intact, as in `fla/ops/utils/solve_tril.py`. A benchmark on one vendor does not carry over to the other: the descriptor path in `solve_tril` was tuned on Hopper and has not been measured on gfx1250.
-- Treat program IDs and grid-derived indices as potentially narrow integers.
-  Cast them to `tl.int64` before multiplying by sizes, strides, or sequence
-  offsets. This is especially important for non-first grid dimensions on NVIDIA
-  and for non-NVIDIA backends where every grid dimension may be narrow.
-- Keep all tensor address arithmetic in `tl.int64`: block bases, varlen offsets,
-  strides, sequence positions, and element offsets must not rely on `int16` or
-  `int32` overflow behavior.
-- Pass `**autotune_cache_kwargs` to autotune decorators for compatible cache-result handling.
-- Kernel naming: `<op>_fwd_kernel` / `<op>_bwd_kernel`, with a descriptive suffix for variants.
-- When renaming a symbol or adding/moving a parameter, sweep **every** site in one pass: the tensor, its `b_*` value, the `p_*` block pointer, comments, and — across the forward/backward kernels, host wrappers, and autograd `Function` — every signature, launch, return tuple, and `save_for_backward`/`saved_tensors` list.
+- **Naming and local conventions**: name kernels `<op>_fwd_kernel` / `<op>_bwd_kernel` with a descriptive suffix for variants, and follow the established in-kernel prefixes (`i_*` indices, `o_*` offset vectors, `m_*` masks, `b_*` block values, `p_*` pointers). Keep runtime scalar parameters lowercase and reserve `UPPER_SNAKE_CASE` for `tl.constexpr` flags and dimension symbols; use `USE_*` for consumed optional inputs and `STORE_*` for optional outputs. Reuse short module-level tuning constant names (such as `NUM_WARPS`, `BK_LIST`, `BV_LIST`) rather than repeating kernel-specific prefixes.
+- **JIT, autotune, and `tl.constexpr` parameters**: use `@triton.jit(do_not_specialize=['T'])` for the sequence-length argument, pass `**autotune_cache_kwargs` to autotune decorators, and use `tl.constexpr` for compile-time constants (block sizes, flags like `USE_INITIAL_STATE`). Keep kernel `tl.constexpr` parameters minimal and consistent with sibling kernels: derive internal constants inside the kernel or define shared compile-time policies at module level rather than exposing internal wiring flags as extra parameters.
+- **Scoped hardware and compiler guards**: express device capabilities and version checks with `fla.utils` flags (such as `IS_TF32_SUPPORTED`, `IS_BF16X3_SUPPORTED`, and `TRITON_ABOVE_*`) rather than runtime signature inspection or legacy checks below the minimum supported PyTorch version. Prefer explicit `if`/`elif` device branches over one-off helper wrappers. Scope compiler-bug workarounds narrowly to the affected kernel, architecture, and upper compiler version (with an issue anchor); avoid blanket warp or config caps on unaffected kernels, and prune only the failing configuration tuple when possible.
+- **Reuse shared device primitives**: call `@triton.jit` helpers in `fla/ops/utils/` directly (for example `unflatten_program_id` and `solve_tril` helpers) rather than wrapping or re-implementing them as local private helpers; extend the shared primitive when a small general branch serves both callers.
+- **Program IDs and `tl.int64` addressing**: treat program IDs and grid-derived indices as potentially narrow integers — cast them to `tl.int64` before multiplying by sizes, strides, or sequence offsets (especially for non-first grid dimensions on NVIDIA and all dimensions on non-NVIDIA backends). Keep all tensor address arithmetic (block bases, varlen offsets, strides, sequence positions, and element offsets) in `tl.int64` without relying on `int16` or `int32` overflow behavior.
+- **Flattened 1D grids**: when flattening 2D or 3D launch grids into 1D, unpack coordinates with `unflatten_program_id` from `fla/ops/utils/op.py` instead of hand-writing `pid % ...` / `pid // ...` arithmetic. Use `tl.cdiv` (not `triton.cdiv`) inside `@triton.jit` functions, and keep `B: tl.constexpr` with `do_not_specialize=['T']` when flattening `B * H` (as in `fla/ops/common/gate.py` and `fla/ops/utils/cumsum.py`).
+- **Explicit pointer loads and stores**: write block accesses as explicit offset vectors (`offset + tl.arange`) with plain `tl.load` / `tl.store`. Masked loads must cover every dimension that can overrun at any call site, with `other=` where masked lanes matter; assert any divisibility you rely on. Do not use `tl.make_block_ptr` / `tl.advance`: they are deprecated upstream, removed in Triton main, and deprecated on Triton-Ascend (including `triton_ascend.py` and `backends/triton_ascend/`).
+- **Opt-in TMA (`tl.make_tensor_descriptor`)**: TMA is an opt-in optimization for hot-path tiles gated behind `FLA_USE_TMA=1` and a `USE_TMA: tl.constexpr` flag that keeps the plain-pointer path intact (as in `fla/ops/utils/solve_tril.py`), used only when a per-kernel benchmark on the target vendor shows it pays off (Hopper numbers do not carry over to AMD `gfx1250`). Availability is controlled by `IS_TMA_SUPPORTED` in `fla/utils/hardware.py` (NVIDIA Hopper+ and an explicit `IS_AMD_TMA_ARCH` allowlist — `gfx942`/`gfx950` lack lowering, and CI has no TMA-capable AMD runner). Descriptors require 16-byte-aligned bases and stride multiples, a stride-1 innermost dim, no transposed blocks, and a registered device-side allocator; derive a host alignment guard from dtype and tested shapes to fall back cleanly (for example `K=60` in fp16 is 120 bytes per row), and never read back a location just stored through an asynchronous descriptor store.
+- **CUDA Graph (`use_graph`) safety**: in graph-mode kernels, mask or zero-initialize sentinel rows (`i_n < 0`) so padded slots never expose uninitialized values, and clone autograd outputs or gradients backed by reusable static buffers before returning. Centralize unsupported-mode checks at the public entry point or verifier instead of duplicating them in every stage backend.
+- **Full-site sweeps on renames and parameter changes**: when renaming a symbol or adding/moving a parameter, sweep **every** site in one pass — the tensor, its `b_*` value, the `p_*` block pointer, comments, and across forward/backward kernels, host wrappers, and autograd `Function`, every signature, launch, return tuple, and `save_for_backward`/`saved_tensors` list.
+
+### TileLang Kernels
+
+TileLang backends follow the same naming, import, and comment restraint as Triton kernels. Prefer a single `@T.prim_func` entry over split macro wrappers, accept `torch.dtype` directly instead of string dtype maps, and avoid underscore-prefixed closure rebindings or section banner comments.
 
 ### PyTorch Operators
 
@@ -282,11 +280,11 @@ Don't hard-wrap prose at an arbitrary short column — this covers Markdown file
 
 When adding a new operator under `fla/ops/<op_name>/`:
 
-1. **Create the directory** with an `__init__.py` that exports the public API.
-2. **Write a naive implementation** (`naive.py`) in pure PyTorch. This serves as the ground-truth reference for testing.
-3. **Implement the optimized kernel(s)** in `chunk.py`, `parallel.py`, and/or `fused_recurrent.py`.
-4. **Reuse shared kernels** from `fla/ops/common/` where possible (e.g., `chunk_fwd_o`, `chunk_gated_delta_rule_fwd_h`).
-5. **Add tests** in `tests/ops/test_<op_name>.py` (see [Testing](#testing) below).
+1. **Create the directory** with an `__init__.py` that exports the public API and `naive_*` references, and re-export them from `fla/ops/__init__.py`.
+2. **Write a naive implementation** (`naive.py`) in pure PyTorch as the ground-truth reference, covering both dense and variable-length (`cu_seqlens`) inputs.
+3. **Implement the optimized kernel(s)** in `chunk.py` (or stage modules), `parallel.py`, and/or `fused_recurrent.py` with packed `cu_seqlens` support across forward and backward, keeping states and gradients isolated across sequence boundaries.
+4. **Validate inputs and reuse shared primitives**: use descriptive public parameter names, validate tensor shapes, dtypes, devices, and varlen constraints before launching kernels, and reuse shared code from `fla/ops/common/` (e.g., `chunk_fwd_o`, `chunk_gated_delta_rule_fwd_h`) and `fla/ops/utils/` (e.g., `fla.ops.utils.op`, `unflatten_program_id`, `solve_tril`) rather than redefining local helpers.
+5. **Add tests** in `tests/ops/test_<op_name>.py` covering dense, varlen, states, and supported gradients (see [Testing](#testing) below).
 6. **(Optional)** Add a `README.md` with mathematical derivations.
 
 ## Adding a New Model
@@ -299,9 +297,11 @@ Each model lives under `fla/models/<model_name>/` with:
 
 Register the config and model with the appropriate Transformers auto classes in the model package's `__init__.py`, then import and export them from `fla/models/__init__.py`. See `fla/models/gla/__init__.py` for an example.
 
+Layers and models must preserve read-only cache semantics when `use_cache=False` (including convolution states and token offsets), mask shifted training targets across `cu_seqlens` sequence boundaries, and return consistent output dtypes across chunk prefill and recurrent decode paths.
+
 ## Testing
 
-Every change to `fla/ops/` or `fla/modules/` must add or update the matching test under `tests/`, and a new operator must ship with a naive reference to compare against. Correctness is checked by **numerical comparison** against that reference — forward outputs *and* gradients for training APIs. Forward-only inference APIs need reference output/state checks and an explicit statement that backward is unsupported.
+Changes to `fla/ops/` or `fla/modules/` must be covered by the matching tests under `tests/`: reuse existing entry-point tests when they already exercise the changed path, and add or update cases when introducing new behavior, contracts, or regression boundaries. A new operator must ship with a naive reference to compare against. Correctness is checked by **numerical comparison** against that reference — forward outputs *and* gradients for training APIs. Forward-only inference APIs need reference output/state checks and an explicit statement that backward is unsupported.
 
 Use `FLA_CI_ENV=0` for strict local validation. `assert_close` compares relative RMS error with an absolute-error shortcut; CI mode and explicitly warning-only checks can turn some tolerance failures into warnings. A green run with warnings is not evidence that the original tolerance passed. Preserve the existing per-test thresholds.
 
@@ -383,6 +383,8 @@ Keep each test function to **at most 10 cases**. Focused feature tests should us
 Choose inputs that are likely to expose bugs. For shape coverage, consider odd or non-power-of-2 dimensions, grouped heads, exact tile boundaries, partial tiles, one-token tails, and short segments in variable-length batches. For a specific feature, prefer relevant extremes: gate tests can exercise zero decay, maximal decay, alternating extremes, or saturated logits.
 
 **Do not use Cartesian products of test parameters**, whether through nested loops, stacked `parametrize` decorators, or manually expanded tables. Select complete configurations deliberately and list them in a single `parametrize`. A case may exercise several dimensions together, but it must have a clear reason to exist.
+
+**Test public contracts, not internal plumbing.** Do not add tests solely to show a diff under `tests/` when existing entry-point tests already exercise a pure performance, refactor, or guard change. Avoid tests that mock kernel launches, assert private attributes or autotuner configuration lists, or test pass-through verifier bindings in isolation, and avoid standalone unfused-parity tests when existing reference comparisons already cover the entry point. Never bypass production autotuning or weaken tolerances in tests to mask numerical discrepancies.
 
 Place coverage at the smallest suitable level:
 
@@ -551,8 +553,8 @@ The PR checks include:
 - **PR metadata** — Title prefix, the first four completed checklist items, a justification for checked minor PRs, and the acknowledgement and justification for PRs above 500 changed lines. Editing the PR body re-runs this check; missing evidence may leave a draft red.
 - **Linting** — Ruff + autopep8 via pre-commit
 - **License header check** — Ensures copyright headers are present
-- **Accelerator tests** — H100 smoke tests give early feedback. The full H100 pipeline is gated by maintainer permissions or review approval for external contributions; other backends have their own workflows. Check the actual jobs and tested commit before claiming coverage.
-- **Benchmarks** — Eligible benchmark jobs compare performance and publish results as a PR comment. They do not replace measurements for workloads or backends outside their coverage.
+- **Accelerator tests** — H100 and Ascend A2 provide agent-selected, exact-revision test workflows for focused validation. Legacy smoke, full, and benchmark pipelines remain available through manual dispatch; they do not run automatically for every PR or main push. Check the actual jobs and tested commit before claiming coverage.
+- **Benchmarks** — Agent-selected or manually dispatched benchmark jobs compare performance and may publish results as a PR comment. They do not replace measurements for workloads or backends outside their coverage.
 
 See [.github/workflows](.github/workflows) for current triggers and supported runners. For documentation-only changes, `[skip test]` in the commit message skips tests in workflows using the shared CI setup; it does not skip every accelerator workflow or benchmark. Do not use it to avoid validation of code changes.
 
@@ -569,7 +571,7 @@ Before submitting, please go through the following checklist:
 - The description records actual validation and affected users, with no unrelated changes or implementation inventory.
 - Code follows the project's style conventions.
 - Copyright header is present on new project Python source files.
-- Changes to `fla/ops/` or `fla/modules/` add or update the matching test in `tests/`.
+- Changes to `fla/ops/` or `fla/modules/` are covered by tests in `tests/` (reusing existing entry-point coverage where sufficient, or adding/updating cases for new behavior and regressions).
 - Tests pass locally (`FLA_CI_ENV=0 pytest tests/ops/test_<your_op>.py`).
 - New operators include a naive reference implementation.
 - Outputs and final states are checked against a reference; training APIs also check backward gradients.

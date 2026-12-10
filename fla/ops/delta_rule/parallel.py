@@ -10,7 +10,8 @@ import triton
 import triton.language as tl
 from einops import rearrange
 
-from fla.ops.delta_rule.wy_fast import fwd_prepare_T
+from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+from fla.ops.utils.solve_tril import solve_tril
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 
@@ -269,14 +270,29 @@ class ParallelDeltaRuleFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_fwd
     def forward(ctx, q, k, v, beta, scale, output_attentions):
-        B, H, T, K, V = *k.shape, v.shape[-1]
-        assert q.shape[-1] <= 128, 'The maximum supported sequence length is 128.'
+        B, T, H, K, V = *k.shape, v.shape[-1]
+        assert q.shape[-1] <= 128, 'The maximum supported head dimension is 128.'
         BT, BS = 128, 32
-        BK = triton.next_power_of_2(k.shape[-1])
-        BV = triton.next_power_of_2(v.shape[-1])
+        BK = triton.next_power_of_2(K)
+        BV = triton.next_power_of_2(V)
         assert BT % BS == 0
 
-        A = fwd_prepare_T(k, beta, BS)
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k,
+            beta=beta,
+            chunk_size=BS,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(
+            A=A,
+            output_dtype=k.dtype,
+        )
+        # the kernels below use head-first [B, H, T, ...] layout and beta-scaled v
+        q = q.transpose(1, 2).contiguous()
+        k = k.transpose(1, 2).contiguous()
+        v = (v * beta.unsqueeze(-1)).to(v.dtype).transpose(1, 2).contiguous()
+        beta = beta.transpose(1, 2).contiguous()
+        A = A.transpose(1, 2).contiguous()
         attn = q.new_zeros(B, H, T, T) if output_attentions else None
         q_new, k_new, o, A_local = chunk_transform_qk_fwd(
             q,
@@ -322,7 +338,7 @@ class ParallelDeltaRuleFunction(torch.autograd.Function):
                 T=T,
                 BT=BS,
             )
-        return o_new.to(q.dtype), attn
+        return o_new.transpose(1, 2).contiguous().to(q.dtype), attn
 
     @staticmethod
     @input_guard
@@ -361,6 +377,8 @@ def parallel_delta_rule(
         attn (torch.Tensor):
             Attention scores of shape `[B, H, T, T]` if `output_attentions=True` else `None`.
     """
+    if scale is None:
+        scale = k.shape[-1] ** -0.5
     o, attn = ParallelDeltaRuleFunction.apply(q, k, v, beta, scale, output_attentions)
     return o, attn
 
