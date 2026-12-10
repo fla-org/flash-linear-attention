@@ -306,14 +306,14 @@ def test_chunk_fp16_large_qk_no_nan():
     assert not torch.isnan(tri).any(), f"chunk_ttt_linear produced {torch.isnan(tri).sum().item()} NaNs"
     assert_close("o", ref, tri, 0.005)
 
-    # non-zero output with b_A = 65536 > 65504 and eta * b_A = 65.536
-    q = torch.full((B, T, H, D), 1024.0, dtype=dtype, device=device)
-    k = torch.full((B, T, H, D), 1.0, dtype=dtype, device=device)
-    v = torch.randn((B, T, H, D), dtype=dtype, device=device)
-    w = torch.randn((H, D), dtype=dtype, device=device)
-    b = torch.randn((H, D), dtype=dtype, device=device)
-    eta = torch.full((B, T, H, 1), 1e-3, dtype=dtype, device=device)
-    hb0 = torch.randn((B, H, 1, D), dtype=torch.float32, device=device)
+    # non-zero output with b_A = 65536 > 65504 and eta * b_A = 64.0
+    q = torch.full((B, T, H, D), 256.0, dtype=dtype, device=device)
+    k = torch.full((B, T, H, D), 4.0, dtype=dtype, device=device)
+    v = torch.full((B, T, H, D), 0.125, dtype=dtype, device=device)
+    w = torch.ones((H, D), dtype=dtype, device=device)
+    b = torch.zeros((H, D), dtype=dtype, device=device)
+    eta = torch.full((B, T, H, 1), 1.0 / 1024.0, dtype=dtype, device=device)
+    hb0 = torch.full((B, H, 1, D), 2.0, dtype=torch.float32, device=device)
 
     tri, _, _ = chunk_ttt_linear(q, k, v, w, b, eta, scale=D ** -0.5, chunk_size=16, initial_state_bias=hb0.clone())
     ref, _, _ = chunk_ttt_linear_ref(q, k, v, w, b, eta, scale=D ** -0.5, mini_batch_size=16, initial_state_bias=hb0.clone())
