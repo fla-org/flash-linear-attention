@@ -110,7 +110,8 @@ class ChunkGDN2Function(torch.autograd.Function):
         )
 
         if return_intermediate_states:
-            return o.type_as(q), final_state, h
+            # on Ascend's FP32 WY path, state allocation gives h the dtype of kg.
+            return o.type_as(q), final_state, h.type_as(k)
 
         ctx.save_for_backward(
             q, q_rstd, k, k_rstd, v, g_cumsum, g_input, b, w, A_log, dt_bias,
@@ -273,7 +274,8 @@ def chunk_gdn2(
         disable_recompute (bool, Optional):
             retain forward intermediates for a faster backward at the cost of memory. Default: `False`.
         return_intermediate_states (bool, Optional):
-            when ``True``, also returns the per-chunk pre-states ``h`` (shape ``[B, NT, H, K, V]``).
+            when ``True``, also returns the per-chunk pre-states ``h`` with the dtype of ``k``
+            (shape ``[B, NT, H, K, V]``, or ``[B, NT, H, V, K]`` when ``state_v_first=True``).
             Must be used inside ``torch.inference_mode()``. Default: `False`.
         state_v_first (bool, Optional):
             store the recurrent state in ``[V, K]`` layout instead of the default ``[K, V]``. Default: `False`.
