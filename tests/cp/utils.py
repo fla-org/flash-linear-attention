@@ -32,7 +32,7 @@ def create_subgroup(
     world_size: int,
     subgroup_size: int | None,
 ) -> tuple[dist.ProcessGroup, int, int, int]:
-    """Partition `WORLD` into equal subgroups and return `(group, local_rank, cp_size, group_idx)`."""
+    """Partition `WORLD` into equal subgroups and return `(group, group_rank, group_size, group_id)`."""
     if subgroup_size is None:
         return dist.group.WORLD, rank, world_size, 0
     assert world_size % subgroup_size == 0

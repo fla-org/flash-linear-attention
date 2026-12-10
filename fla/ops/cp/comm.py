@@ -54,29 +54,29 @@ def _send_recv(
 
     rank = dist.get_rank(group=group)
     if not reverse:
-        send_peer = rank + 1 if rank < world_size - 1 else None
-        recv_peer = rank - 1 if rank > 0 else None
+        send_rank = rank + 1 if rank < world_size - 1 else None
+        recv_rank = rank - 1 if rank > 0 else None
     else:
-        send_peer = rank - 1 if rank > 0 else None
-        recv_peer = rank + 1 if rank < world_size - 1 else None
+        send_rank = rank - 1 if rank > 0 else None
+        recv_rank = rank + 1 if rank < world_size - 1 else None
 
     # sparse splits dispatch coalesced neighbor send/recv on the group communicator in one call
-    in_splits = [0] * world_size
-    out_splits = [0] * world_size
-    if send_peer is not None:
-        in_splits[send_peer] = 1
-    if recv_peer is not None:
-        out_splits[recv_peer] = 1
-    send_buf = x.unsqueeze(0) if send_peer is not None else x.new_empty(0, *x.shape)
-    recv_buf = x.new_empty(1 if recv_peer is not None else 0, *x.shape)
+    input_split_sizes = [0] * world_size
+    output_split_sizes = [0] * world_size
+    if send_rank is not None:
+        input_split_sizes[send_rank] = 1
+    if recv_rank is not None:
+        output_split_sizes[recv_rank] = 1
+    send_tensor = x.unsqueeze(0) if send_rank is not None else x.new_empty(0, *x.shape)
+    recv_tensor = x.new_empty(1 if recv_rank is not None else 0, *x.shape)
     dist.all_to_all_single(
-        output=recv_buf,
-        input=send_buf,
-        output_split_sizes=out_splits,
-        input_split_sizes=in_splits,
+        output=recv_tensor,
+        input=send_tensor,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
         group=group,
     )
-    return recv_buf.squeeze(0) if recv_peer is not None else None
+    return recv_tensor.squeeze(0) if recv_rank is not None else None
 
 
 def _send_recv_zigzag(
@@ -91,40 +91,40 @@ def _send_recv_zigzag(
     if world_size == 1:
         return (send_next.clone(), None) if reverse else (None, send_next.clone())
 
-    in_splits = [0] * world_size
-    out_splits = [0] * world_size
+    input_split_sizes = [0] * world_size
+    output_split_sizes = [0] * world_size
     if rank == 0:
-        in_splits[1] = 1
-        out_splits[1] = 1
-        send_buf = send_next.unsqueeze(0)
-        recv_buf = send_next.new_empty(1, *send_next.shape)
+        input_split_sizes[1] = 1
+        output_split_sizes[1] = 1
+        send_tensor = send_next.unsqueeze(0)
+        recv_tensor = send_next.new_empty(1, *send_next.shape)
     elif rank == world_size - 1:
-        in_splits[rank - 1] = 1
-        out_splits[rank - 1] = 1
-        send_buf = send_prev.unsqueeze(0)
-        recv_buf = send_prev.new_empty(1, *send_prev.shape)
+        input_split_sizes[rank - 1] = 1
+        output_split_sizes[rank - 1] = 1
+        send_tensor = send_prev.unsqueeze(0)
+        recv_tensor = send_prev.new_empty(1, *send_prev.shape)
     else:
-        in_splits[rank - 1] = 1
-        in_splits[rank + 1] = 1
-        out_splits[rank - 1] = 1
-        out_splits[rank + 1] = 1
-        send_buf = torch.stack((send_prev, send_next), dim=0)
-        recv_buf = send_buf.new_empty(2, *send_next.shape)
+        input_split_sizes[rank - 1] = 1
+        input_split_sizes[rank + 1] = 1
+        output_split_sizes[rank - 1] = 1
+        output_split_sizes[rank + 1] = 1
+        send_tensor = torch.stack((send_prev, send_next), dim=0)
+        recv_tensor = send_tensor.new_empty(2, *send_next.shape)
 
     dist.all_to_all_single(
-        output=recv_buf,
-        input=send_buf,
-        output_split_sizes=out_splits,
-        input_split_sizes=in_splits,
+        output=recv_tensor,
+        input=send_tensor,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
         group=group,
     )
 
     if rank == 0:
-        recv_prev, recv_next = None, recv_buf[0]
+        recv_prev, recv_next = None, recv_tensor[0]
     elif rank == world_size - 1:
-        recv_prev, recv_next = recv_buf[0], send_next.clone()
+        recv_prev, recv_next = recv_tensor[0], send_next.clone()
     else:
-        recv_prev, recv_next = recv_buf[0], recv_buf[1]
+        recv_prev, recv_next = recv_tensor[0], recv_tensor[1]
 
     return (recv_next, recv_prev) if reverse else (recv_prev, recv_next)
 
@@ -182,10 +182,10 @@ class SendRecvSliceFunction(torch.autograd.Function):
             raise ValueError(f"Dimension {dim} size ({T}) must be at least `length` ({length}).")
 
         start = 0 if reverse else T - length
-        boundary = x.narrow(dim=dim, start=start, length=length).contiguous()
-        recv = _send_recv(x=boundary, group=group, reverse=reverse)
+        send = x.narrow(dim=dim, start=start, length=length).contiguous()
+        recv = _send_recv(x=send, group=group, reverse=reverse)
         if recv is None:
-            recv = torch.zeros_like(boundary)
+            recv = torch.zeros_like(send)
 
         ctx.group = group
         ctx.dim = dim
@@ -193,7 +193,7 @@ class SendRecvSliceFunction(torch.autograd.Function):
         ctx.length = length
         ctx.reverse = reverse
         ctx.x_shape = x.shape
-        ctx.boundary_shape = boundary.shape
+        ctx.slice_shape = send.shape
         ctx.dtype = x.dtype
         ctx.device = x.device
         return x.view_as(x), recv
@@ -209,14 +209,14 @@ class SendRecvSliceFunction(torch.autograd.Function):
         dtype = dx.dtype if dx is not None else ctx.dtype
         device = dx.device if dx is not None else ctx.device
         if drecv is None:
-            drecv = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
-        dboundary = _send_recv(x=drecv, group=ctx.group, reverse=not ctx.reverse)
+            drecv = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
+        dsend = _send_recv(x=drecv, group=ctx.group, reverse=not ctx.reverse)
         if dx is None:
             dx = torch.zeros(ctx.x_shape, dtype=drecv.dtype, device=drecv.device)
-        elif dboundary is not None and any(s == 0 for s in dx.stride()):
+        elif dsend is not None and any(s == 0 for s in dx.stride()):
             dx = dx.clone()
-        if dboundary is not None:
-            dx.narrow(dim=ctx.dim, start=ctx.start, length=ctx.length).add_(dboundary)
+        if dsend is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.start, length=ctx.length).add_(dsend)
         return dx, None, None, None, None
 
 
@@ -233,7 +233,8 @@ def send_recv(
 
     When `length` is `None`, the full tensor `x` is exchanged and `recv` is returned.
     When `length` is set, the boundary slice of `length` elements along `dim` is exchanged and `(x_view, recv)` is returned.
-    In slice mode, backward updates `dx` in place on the exchanged slice, so `x_view` should feed an op returning an unshared `dx`.
+    In slice mode, backward updates `dx` in place on the exchanged slice,
+    so `x_view` should feed an op returning an unshared `dx`.
 
     Example for `world_size = 4` with per-rank inputs `x0..x3`:
 
@@ -302,7 +303,7 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         ctx.length = length
         ctx.reverse = reverse
         ctx.x_shape = x.shape
-        ctx.boundary_shape = front.shape
+        ctx.slice_shape = front.shape
         ctx.dtype = x.dtype
         ctx.device = x.device
         return x.view_as(x), front_recv, back_recv
@@ -320,23 +321,18 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         dtype = ref.dtype if ref is not None else ctx.dtype
         device = ref.device if ref is not None else ctx.device
         if dfront is None:
-            dfront = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
+            dfront = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
         if dback is None:
-            dback = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
-        dfront_tail, dback_tail = _send_recv_zigzag(
-            front=dfront,
-            back=dback,
-            group=ctx.group,
-            reverse=not ctx.reverse,
-        )
+            dback = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
+        dfront_recv, dback_recv = _send_recv_zigzag(front=dfront, back=dback, group=ctx.group, reverse=not ctx.reverse)
         if dx is None:
             dx = torch.zeros(ctx.x_shape, dtype=dfront.dtype, device=dfront.device)
-        elif (dfront_tail is not None or dback_tail is not None) and any(s == 0 for s in dx.stride()):
+        elif (dfront_recv is not None or dback_recv is not None) and any(s == 0 for s in dx.stride()):
             dx = dx.clone()
-        if dfront_tail is not None:
-            dx.narrow(dim=ctx.dim, start=ctx.front_start, length=ctx.length).add_(dfront_tail)
-        if dback_tail is not None:
-            dx.narrow(dim=ctx.dim, start=ctx.back_start, length=ctx.length).add_(dback_tail)
+        if dfront_recv is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.front_start, length=ctx.length).add_(dfront_recv)
+        if dback_recv is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.back_start, length=ctx.length).add_(dback_recv)
         return dx, None, None, None, None
 
 

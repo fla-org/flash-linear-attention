@@ -52,12 +52,12 @@ def causal_conv1d_cuda_cp(
 
     initial_state = None
     if cp_context.group is not None:
-        x, prev = send_recv(x=x, group=cp_context.group, length=width - 1)
+        x, recv = send_recv(x=x, group=cp_context.group, length=width - 1)
         valid_len = min(width - 1, cp_context.pre_num_conv_tokens or 0)
         # history must not cross the first local document's global start
         if valid_len > 0:
             pad_len = width - 1 - valid_len
-            initial_state = F.pad(prev[:, pad_len:], (0, 0, pad_len, 0)) if pad_len > 0 else prev
+            initial_state = F.pad(recv[:, pad_len:], (0, 0, pad_len, 0)) if pad_len > 0 else recv
 
     channels = x.shape[-1]
     # the CUDA channel-last kernels require strides divisible by eight
