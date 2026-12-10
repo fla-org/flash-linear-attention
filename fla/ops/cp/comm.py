@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from fla.utils import input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -47,11 +47,10 @@ def _send_recv(
     x: torch.Tensor,
     group: ProcessGroup | None = None,
     reverse: bool = False,
-) -> tuple[torch.Tensor, bool]:
-    group = dist.group.WORLD if group is None else group
+) -> torch.Tensor | None:
     world_size = dist.get_world_size(group=group)
     if world_size == 1:
-        return torch.zeros_like(x), False
+        return None
 
     rank = dist.get_rank(group=group)
     if not reverse:
@@ -62,10 +61,14 @@ def _send_recv(
         recv_peer = rank + 1 if rank < world_size - 1 else None
 
     # sparse splits dispatch coalesced neighbor send/recv on the group communicator in one call
-    in_splits = [1 if i == send_peer else 0 for i in range(world_size)]
-    out_splits = [1 if i == recv_peer else 0 for i in range(world_size)]
+    in_splits = [0] * world_size
+    out_splits = [0] * world_size
+    if send_peer is not None:
+        in_splits[send_peer] = 1
+    if recv_peer is not None:
+        out_splits[recv_peer] = 1
     send_buf = x.unsqueeze(0) if send_peer is not None else x.new_empty(0, *x.shape)
-    recv_buf = x.new_empty(1, *x.shape) if recv_peer is not None else x.new_empty(0, *x.shape)
+    recv_buf = x.new_empty(1 if recv_peer is not None else 0, *x.shape)
     dist.all_to_all_single(
         output=recv_buf,
         input=send_buf,
@@ -73,9 +76,7 @@ def _send_recv(
         input_split_sizes=in_splits,
         group=group,
     )
-    if recv_peer is None:
-        return torch.zeros_like(x), False
-    return recv_buf.squeeze(0), True
+    return recv_buf.squeeze(0) if recv_peer is not None else None
 
 
 def _send_recv_zigzag(
@@ -83,15 +84,12 @@ def _send_recv_zigzag(
     back: torch.Tensor,
     group: ProcessGroup | None = None,
     reverse: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, bool, bool]:
-    group = dist.group.WORLD if group is None else group
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
     send_next, send_prev = (back, front) if reverse else (front, back)
     if world_size == 1:
-        if reverse:
-            return send_next.clone(), torch.zeros_like(send_next), True, False
-        return torch.zeros_like(send_next), send_next.clone(), False, True
+        return (send_next.clone(), None) if reverse else (None, send_next.clone())
 
     in_splits = [0] * world_size
     out_splits = [0] * world_size
@@ -122,39 +120,60 @@ def _send_recv_zigzag(
     )
 
     if rank == 0:
-        recv_prev = torch.zeros_like(send_next)
-        recv_next = recv_buf[0]
+        recv_prev, recv_next = None, recv_buf[0]
     elif rank == world_size - 1:
-        recv_prev = recv_buf[0]
-        recv_next = send_next.clone()
+        recv_prev, recv_next = recv_buf[0], send_next.clone()
     else:
-        recv_prev = recv_buf[0]
-        recv_next = recv_buf[1]
+        recv_prev, recv_next = recv_buf[0], recv_buf[1]
 
-    if reverse:
-        return recv_next, recv_prev, True, rank > 0
-    return recv_prev, recv_next, rank > 0, True
+    return (recv_next, recv_prev) if reverse else (recv_prev, recv_next)
 
 
 class SendRecvFunction(torch.autograd.Function):
 
     @staticmethod
-    @input_guard(no_guard_contiguous=['x'])
+    @input_guard
+    @autocast_custom_fwd
     def forward(
         ctx,
         x: torch.Tensor,
         group: ProcessGroup | None = None,
-        length: int | None = None,
+        reverse: bool = False,
+    ) -> torch.Tensor:
+        ctx.group = group
+        ctx.reverse = reverse
+        ctx.x_shape = x.shape
+        ctx.dtype = x.dtype
+        ctx.device = x.device
+        recv = _send_recv(x=x, group=group, reverse=reverse)
+        return torch.zeros_like(x) if recv is None else recv
+
+    @staticmethod
+    @input_guard
+    @autocast_custom_bwd
+    def backward(
+        ctx,
+        drecv: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, None, None]:
+        if drecv is None:
+            drecv = torch.zeros(ctx.x_shape, dtype=ctx.dtype, device=ctx.device)
+        dx = _send_recv(x=drecv, group=ctx.group, reverse=not ctx.reverse)
+        return (torch.zeros_like(drecv) if dx is None else dx), None, None
+
+
+class SendRecvSliceFunction(torch.autograd.Function):
+
+    @staticmethod
+    @input_guard(no_guard_contiguous=['x'])
+    @autocast_custom_fwd
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        group: ProcessGroup | None = None,
+        length: int = 1,
         dim: int = 1,
         reverse: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        ctx.group = group
-        ctx.length = length
-        ctx.reverse = reverse
-        if length is None:
-            recv, _ = _send_recv(x=x.contiguous(), group=group, reverse=reverse)
-            return recv
-
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         dim = dim % x.ndim
         T = x.shape[dim]
         if length <= 0:
@@ -163,41 +182,45 @@ class SendRecvFunction(torch.autograd.Function):
             raise ValueError(f"Dimension {dim} size ({T}) must be at least `length` ({length}).")
 
         start = 0 if reverse else T - length
-        boundary = x.narrow(dim, start, length).contiguous()
-        recv, _ = _send_recv(x=boundary, group=group, reverse=reverse)
+        boundary = x.narrow(dim=dim, start=start, length=length).contiguous()
+        recv = _send_recv(x=boundary, group=group, reverse=reverse)
+        if recv is None:
+            recv = torch.zeros_like(boundary)
 
+        ctx.group = group
         ctx.dim = dim
         ctx.start = start
+        ctx.length = length
+        ctx.reverse = reverse
         ctx.x_shape = x.shape
         ctx.boundary_shape = boundary.shape
+        ctx.dtype = x.dtype
+        ctx.device = x.device
         return x.view_as(x), recv
 
     @staticmethod
-    @input_guard(no_guard_contiguous=True)
+    @input_guard(no_guard_contiguous=['dx'])
+    @autocast_custom_bwd
     def backward(
         ctx,
-        *grads: torch.Tensor | None,
+        dx: torch.Tensor | None,
+        drecv: torch.Tensor | None,
     ) -> tuple[torch.Tensor, None, None, None, None]:
-        if ctx.length is None:
-            (drecv,) = grads
-            dx, _ = _send_recv(x=drecv.contiguous(), group=ctx.group, reverse=not ctx.reverse)
-            return dx, None, None, None, None
-
-        dx, drecv = grads
+        dtype = dx.dtype if dx is not None else ctx.dtype
+        device = dx.device if dx is not None else ctx.device
         if drecv is None:
-            drecv = dx.new_zeros(ctx.boundary_shape)
-        else:
-            drecv = drecv.contiguous()
-        dboundary, has_recv = _send_recv(x=drecv, group=ctx.group, reverse=not ctx.reverse)
+            drecv = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
+        dboundary = _send_recv(x=drecv, group=ctx.group, reverse=not ctx.reverse)
         if dx is None:
-            dx = dboundary.new_zeros(ctx.x_shape)
-        elif has_recv and any(s == 0 for s in dx.stride()):
+            dx = torch.zeros(ctx.x_shape, dtype=drecv.dtype, device=drecv.device)
+        elif dboundary is not None and any(s == 0 for s in dx.stride()):
             dx = dx.clone()
-        if has_recv:
-            dx.narrow(ctx.dim, ctx.start, ctx.length).add_(dboundary)
+        if dboundary is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.start, length=ctx.length).add_(dboundary)
         return dx, None, None, None, None
 
 
+@torch.compiler.disable
 def send_recv(
     x: torch.Tensor,
     group: ProcessGroup | None = None,
@@ -208,10 +231,9 @@ def send_recv(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Exchange a tensor or its boundary slice with adjacent ranks via differentiable neighbor communication.
 
-    When `length` is `None`, the full tensor `x` is sent and `recv` is returned.
-    When `length` is specified, the boundary slice of `length` elements along `dim` is exchanged and `(x_view, recv)`
-    is returned so backward merges the neighbor gradient directly into `dx` without `SliceBackward` full-tensor allocation.
-    In `length` mode, `dx` is updated in place on the boundary slice, so `x_view` should feed an op returning an unshared `dx`.
+    When `length` is `None`, the full tensor `x` is exchanged and `recv` is returned.
+    When `length` is set, the boundary slice of `length` elements along `dim` is exchanged and `(x_view, recv)` is returned.
+    In slice mode, backward updates `dx` in place on the exchanged slice, so `x_view` should feed an op returning an unshared `dx`.
 
     Example for `world_size = 4` with per-rank inputs `x0..x3`:
 
@@ -228,20 +250,23 @@ def send_recv(
         dim (int, Optional):
             Dimension along which `x` is sliced when `length` is specified. Default: 1.
         reverse (bool, Optional):
-            Whether to send to `rank - 1` and receive from `rank + 1` (using leading elements when `length` is set).
+            Whether to send to `rank - 1` and receive from `rank + 1`, using leading elements when `length` is set.
             Default: `False`.
 
     Returns:
         torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             Received tensor `recv` when `length` is `None`, or `(x_view, recv)` when `length` is provided.
     """
-    return SendRecvFunction.apply(x, group, length, dim, reverse)
+    if length is None:
+        return SendRecvFunction.apply(x, group, reverse)
+    return SendRecvSliceFunction.apply(x, group, length, dim, reverse)
 
 
 class SendRecvZigzagFunction(torch.autograd.Function):
 
     @staticmethod
     @input_guard(no_guard_contiguous=['x'])
+    @autocast_custom_fwd
     def forward(
         ctx,
         x: torch.Tensor,
@@ -262,9 +287,13 @@ class SendRecvZigzagFunction(torch.autograd.Function):
 
         front_start = 0 if reverse else part_len - length
         back_start = part_len if reverse else T - length
-        front = x.narrow(dim, front_start, length).contiguous()
-        back = x.narrow(dim, back_start, length).contiguous()
-        front_recv, back_recv, _, _ = _send_recv_zigzag(front=front, back=back, group=group, reverse=reverse)
+        front = x.narrow(dim=dim, start=front_start, length=length).contiguous()
+        back = x.narrow(dim=dim, start=back_start, length=length).contiguous()
+        front_recv, back_recv = _send_recv_zigzag(front=front, back=back, group=group, reverse=reverse)
+        if front_recv is None:
+            front_recv = torch.zeros_like(front)
+        if back_recv is None:
+            back_recv = torch.zeros_like(back)
 
         ctx.group = group
         ctx.dim = dim
@@ -274,10 +303,13 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         ctx.reverse = reverse
         ctx.x_shape = x.shape
         ctx.boundary_shape = front.shape
+        ctx.dtype = x.dtype
+        ctx.device = x.device
         return x.view_as(x), front_recv, back_recv
 
     @staticmethod
     @input_guard(no_guard_contiguous=['dx'])
+    @autocast_custom_bwd
     def backward(
         ctx,
         dx: torch.Tensor | None,
@@ -285,40 +317,42 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         dback: torch.Tensor | None,
     ) -> tuple[torch.Tensor, None, None, None, None]:
         ref = dx if dx is not None else (dfront if dfront is not None else dback)
+        dtype = ref.dtype if ref is not None else ctx.dtype
+        device = ref.device if ref is not None else ctx.device
         if dfront is None:
-            dfront = ref.new_zeros(ctx.boundary_shape)
+            dfront = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
         if dback is None:
-            dback = ref.new_zeros(ctx.boundary_shape)
-        dfront_tail, dback_tail, has_front, has_back = _send_recv_zigzag(
+            dback = torch.zeros(ctx.boundary_shape, dtype=dtype, device=device)
+        dfront_tail, dback_tail = _send_recv_zigzag(
             front=dfront,
             back=dback,
             group=ctx.group,
             reverse=not ctx.reverse,
         )
         if dx is None:
-            dx = dfront_tail.new_zeros(ctx.x_shape)
-        elif (has_front or has_back) and any(s == 0 for s in dx.stride()):
+            dx = torch.zeros(ctx.x_shape, dtype=dfront.dtype, device=dfront.device)
+        elif (dfront_tail is not None or dback_tail is not None) and any(s == 0 for s in dx.stride()):
             dx = dx.clone()
-        if has_front:
-            dx.narrow(ctx.dim, ctx.front_start, ctx.length).add_(dfront_tail)
-        if has_back:
-            dx.narrow(ctx.dim, ctx.back_start, ctx.length).add_(dback_tail)
+        if dfront_tail is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.front_start, length=ctx.length).add_(dfront_tail)
+        if dback_tail is not None:
+            dx.narrow(dim=ctx.dim, start=ctx.back_start, length=ctx.length).add_(dback_tail)
         return dx, None, None, None, None
 
 
+@torch.compiler.disable
 def send_recv_zigzag(
     x: torch.Tensor,
     group: ProcessGroup | None = None,
     *,
-    length: int,
+    length: int = 1,
     dim: int = 1,
     reverse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exchange front and back zigzag boundary slices of `x` along `dim` with adjacent chain neighbors.
 
     Rank `r` holds chain slots `r` (first half along `dim`) and `2 * world_size - 1 - r` (second half along `dim`).
-    Returns `(x_view, front_recv, back_recv)` so backward merges both neighbor gradients in place into `dx` without
-    `SliceBackward` full-tensor allocation; `x_view` should feed an op returning an unshared `dx`.
+    Backward updates `dx` in place on the exchanged slices, so `x_view` should feed an op returning an unshared `dx`.
 
     Example for `world_size = 4` (chain `f0 -> f1 -> f2 -> f3 -> b3 -> b2 -> b1 -> b0`):
 
@@ -337,8 +371,8 @@ def send_recv_zigzag(
             Local zigzag sequence tensor whose size along `dim` is `2 * part_len`.
         group (ProcessGroup, Optional):
             Process group for communication. Uses `dist.group.WORLD` when `None`. Default: `None`.
-        length (int):
-            Number of boundary elements per half along `dim` to exchange.
+        length (int, Optional):
+            Number of boundary elements per half along `dim` to exchange. Default: 1.
         dim (int, Optional):
             Dimension along which `x` is partitioned. Default: 1.
         reverse (bool, Optional):
@@ -346,6 +380,6 @@ def send_recv_zigzag(
 
     Returns:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            `(x_view, front_recv, back_recv)` where `x_view` shares storage with `x`.
+            `(x_view, front_recv, back_recv)` corresponding to `x` and the received front and back boundary slices.
     """
     return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)

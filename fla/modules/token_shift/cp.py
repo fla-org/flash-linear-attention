@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 
 from fla.ops.cp.comm import send_recv, send_recv_zigzag
 
@@ -17,11 +18,11 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-def _prepare_cache_for_cp(
+def _exchange_cp_cache(
     x: torch.Tensor,
     cp_context: FLACPContext,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Exchange boundary tokens with neighbors and pack `[N, D]` cache."""
+    """Exchange neighbor boundary tokens and assemble `[N, D]` cache."""
     group = cp_context.group
     if group is None:
         return x, None
@@ -32,29 +33,26 @@ def _prepare_cache_for_cp(
     D = x.shape[-1]
 
     if cp_context.layout == 'zigzag':
-        x, front_head, back_head = send_recv_zigzag(x=x, group=group, length=1)
+        x, front_prev, back_prev = send_recv_zigzag(x=x, group=group, length=1)
         has_front = not cp_context.is_first_by_part[0] and cp_context.pre_num_conv_tokens_by_part[0] > 0
         has_back = not cp_context.is_first_by_part[1] and cp_context.pre_num_conv_tokens_by_part[1] > 0
         if not has_front and not has_back:
             return x, None
-        row_front = front_head[0] if has_front else x.new_zeros(1, D)
-        row_back = back_head[0] if has_back else x.new_zeros(1, D)
         front_num_seqs = cp_context.front_num_seqs
         back_num_seqs = N - front_num_seqs
-        parts = [row_front]
-        if front_num_seqs > 1:
-            parts.append(x.new_zeros(front_num_seqs - 1, D))
-        parts.append(row_back)
-        if back_num_seqs > 1:
-            parts.append(x.new_zeros(back_num_seqs - 1, D))
-        return x, torch.cat(parts, dim=0)
+        front_cache = (
+            F.pad(front_prev[0], (0, 0, 0, front_num_seqs - 1)) if has_front else x.new_zeros(front_num_seqs, D)
+        )
+        back_cache = (
+            F.pad(back_prev[0], (0, 0, 0, back_num_seqs - 1)) if has_back else x.new_zeros(back_num_seqs, D)
+        )
+        return x, torch.cat((front_cache, back_cache), dim=0)
 
-    x, prev_last = send_recv(x=x, group=group, length=1)
+    x, prev = send_recv(x=x, group=group, length=1)
     has_prev = not cp_context.is_first_rank and (cp_context.pre_num_conv_tokens or 0) > 0
     if not has_prev:
         return x, None
-    row0 = prev_last[0]
-    return x, torch.cat((row0, x.new_zeros(N - 1, D)), dim=0) if N > 1 else row0
+    return x, F.pad(prev[0], (0, 0, 0, N - 1)) if N > 1 else prev[0]
 
 
 @torch.compiler.disable
@@ -82,15 +80,15 @@ def token_shift_cp(
     if cp_context.cu_seqlens is None:
         raise ValueError("`cp_context.cu_seqlens` must be provided for `token_shift_cp`.")
 
-    from fla.modules.token_shift.ops import TokenShift
+    # import here to avoid circular dependency
+    from fla.modules.token_shift.ops import token_shift
 
-    x, cache = _prepare_cache_for_cp(x=x, cp_context=cp_context)
-    y, _ = TokenShift.apply(
-        x,
-        cp_context.cu_seqlens,
-        cache,
-        False,
-        chunk_indices,
-        cp_context.cu_seqlens_cpu,
+    x, cache = _exchange_cp_cache(x=x, cp_context=cp_context)
+    return token_shift(
+        x=x,
+        cu_seqlens=cp_context.cu_seqlens,
+        cache=cache,
+        output_cache=False,
+        chunk_indices=chunk_indices,
+        cu_seqlens_cpu=cp_context.cu_seqlens_cpu,
     )
-    return y
