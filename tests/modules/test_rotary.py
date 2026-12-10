@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from fla.modules.rotary import RotaryEmbedding, rotary_embedding
-from fla.modules.rotary.ops import rotary_embedding_kernel, rotary_embedding_ref
+from fla.modules.rotary.ops import rotary_embedding_inplace_kernel, rotary_embedding_kernel, rotary_embedding_ref
 from fla.utils import assert_close, device, device_torch_lib
 
 
@@ -233,8 +233,11 @@ def test_rotary_inplace_cold_autotune(interleaved: bool, dtype: torch.dtype):
 
     ref = rotary_embedding_ref(x.float(), cos.float(), sin.float(), interleaved=interleaved).to(dtype)
 
+    assert not getattr(rotary_embedding_kernel, "restore_value", None)
+    assert list(getattr(rotary_embedding_inplace_kernel, "restore_value", [])) == ["x"]
+
     # Clear autotune cache to force cold autotuning over all configs with inplace=True.
-    fn = rotary_embedding_kernel
+    fn = rotary_embedding_inplace_kernel
     while fn is not None:
         cache = getattr(fn, "cache", None)
         if isinstance(cache, dict):
@@ -252,7 +255,7 @@ def test_rotary_inplace_cold_autotune(interleaved: bool, dtype: torch.dtype):
     do = torch.randn_like(y)
     ref_y = rotary_embedding_ref(x_leaf.float(), cos.float(), sin.float(), interleaved=interleaved).to(dtype)
     ref_dx = torch.autograd.grad(ref_y, x_leaf, do)[0]
-    fn = rotary_embedding_kernel
+    fn = rotary_embedding_inplace_kernel
     while fn is not None:
         cache = getattr(fn, "cache", None)
         if isinstance(cache, dict):
