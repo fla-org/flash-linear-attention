@@ -109,7 +109,7 @@ jobs:
         python:
           - "3.12"
         os:
-          - "linux-aarch64-a5-8"
+          - "linux-amd64-a5-8"
 
     runs-on: ${{ matrix.os }}
 
@@ -207,6 +207,7 @@ jobs:
             tests/modules/test_l2norm.py \
             tests/modules/test_l2warp.py \
             tests/modules/test_layernorm.py \
+            tests/modules/test_layernorm_gated.py \
             tests/modules/test_long_conv.py \
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \
