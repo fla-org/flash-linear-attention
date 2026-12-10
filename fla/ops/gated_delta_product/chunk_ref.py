@@ -17,21 +17,21 @@ def chunk_gated_delta_product_ref(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    g: torch.Tensor,
+    g: torch.Tensor | None,
     beta: torch.Tensor,
     num_householder: int,
-    scale: float = None,
-    initial_state: torch.Tensor = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
 ):
-    assert q.dtype != torch.float32, "ChunkGatedDeltaProductFunction does not support float32. Please use bfloat16."
+    assert q.dtype != torch.float32, 'ChunkGatedDeltaProductFunction does not support float32. Please use bfloat16.'
     B, T, H, K = q.shape
     V = v.shape[-1]
-    assert k.shape == (B, T*num_householder, H, K)
-    assert v.shape == (B, T*num_householder, H, V)
-    assert beta.shape == (B, T*num_householder, H)
+    assert k.shape == (B, T * num_householder, H, K)
+    assert v.shape == (B, T * num_householder, H, V)
+    assert beta.shape == (B, T * num_householder, H)
     if g is not None:
         assert g.shape == (B, T, H)
     q_new = q.new_zeros(B, T, num_householder, H, K)
@@ -48,11 +48,11 @@ def chunk_gated_delta_product_ref(
             v=v,
             g=g,
             beta=beta,
+            scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens * num_householder if cu_seqlens is not None else None,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            scale=scale,
+            cu_seqlens=cu_seqlens * num_householder if cu_seqlens is not None else None,
         )
     else:
         o, final_state = chunk_delta_rule(
@@ -60,11 +60,11 @@ def chunk_gated_delta_product_ref(
             k=k,
             v=v,
             beta=beta,
+            scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens * num_householder if cu_seqlens is not None else None,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            scale=scale,
+            cu_seqlens=cu_seqlens * num_householder if cu_seqlens is not None else None,
         )
     o = rearrange(o, 'b (t n) h d -> b t n h d', n=num_householder)
     return o[:, :, -1].contiguous(), final_state

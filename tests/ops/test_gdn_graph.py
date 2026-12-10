@@ -505,7 +505,7 @@ def test_persistent_kernels_skip_holes_without_losing_later_tasks(monkeypatch):
     from fla.ops.utils.triton_ascend.solve_tril import solve_tril_npu
 
     kkt = import_module('fla.ops.common.backends.triton_ascend.chunk_scaled_dot_kkt')
-    wy = import_module('fla.ops.gated_delta_rule.backends.triton_ascend.wy_fast')
+    wy = import_module('fla.ops.gated_delta_rule.backends.triton_ascend.chunk_fwd_wy')
     cs = import_module('fla.ops.utils.triton_ascend.cumsum')
     for module in (kkt, wy):
         monkeypatch.setattr(module, 'get_npu_properties', lambda: {'num_aicore': 1})
@@ -520,7 +520,7 @@ def test_persistent_kernels_skip_holes_without_losing_later_tasks(monkeypatch):
         cg = chunk_local_cumsum_npu(g, chunk_size=64, **common)
         a = kkt.chunk_scaled_dot_kkt_fwd_npu(k, cg, beta, **common)
         inv = solve_tril_npu(a, output_dtype=k.dtype, **common)
-        w, u = wy.recompute_w_u_fwd_npu(k, v, beta, inv, cg, **common)
+        w, u = wy.chunk_gated_delta_rule_fwd_wy_npu(k, v, beta, inv, cg, **common)
         return cg, a, inv, w, u
 
     for actual, expected in zip(run(holes), run(indices)):
@@ -823,7 +823,7 @@ def test_training_long_bf16_matches_eager(monkeypatch, tiled):
 def test_backward_kernels_skip_sentinel_holes(monkeypatch, tiled, dim):
     torch.manual_seed(42)
     output = import_module('fla.ops.common.backends.triton_ascend.chunk_o')
-    wy = import_module('fla.ops.gated_delta_rule.backends.triton_ascend.wy_fast')
+    wy = import_module('fla.ops.gated_delta_rule.backends.triton_ascend.chunk_bwd_wy')
 
     def properties():
         return {'num_aicore': 1, 'num_vectorcore': 1}
@@ -848,7 +848,7 @@ def test_backward_kernels_skip_sentinel_holes(monkeypatch, tiled, dim):
         common = dict(cu_seqlens=cu, chunk_indices=index, use_graph=True)
         dv_local = output.chunk_bwd_dv_local_npu(q=q, k=k, do=do, g=g, **common)
         grads = output.chunk_bwd_dqkwg_npu(q=q, k=k, v=v, do=do, h=states, dh=state_grads, w=k, g=g, dv=du, **common)
-        wy_grads = wy.prepare_wy_repr_bwd_npu(k=k, v=v, beta=beta, A=a, dw=dw, du=du, g=g, **common)
+        wy_grads = wy.chunk_gated_delta_rule_bwd_wy_npu(k=k, v=v, beta=beta, A=a, dw=dw, du=du, g=g, **common)
         return (dv_local,) + grads + wy_grads
 
     padded = []

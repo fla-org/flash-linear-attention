@@ -133,6 +133,7 @@ def chunk_scaled_dot_kkt_fwd_verifier(
     chunk_size=64,
     output_dtype=torch.float32,
     chunk_indices=None,
+    use_graph=False,
 ) -> tuple[bool, str | None]:
     from fla.utils import IS_NPU
     if not IS_NPU:

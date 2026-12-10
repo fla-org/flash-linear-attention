@@ -25,14 +25,14 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
     get_npu_properties,
+    iter_axis_launch_chunks,
     launch_grid_chunked,
-    max_grid_axis_chunks,
 )
 
 _BC_CANDIDATES = (32, 16)
@@ -496,44 +496,18 @@ def chunk_fwd_o_npu(
     return o
 
 
-def _launch_bwd_2d_kernel(kernel, *, nt: int, bh_total: int, kernel_kwargs: dict) -> None:
-    max_nt = max_grid_axis_chunks(axis_size=nt, other_grid_product=bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, nt, max_nt):
-        nt_len = min(max_nt, nt - nt_off)
-        chunk_indices = kernel_kwargs.get('chunk_indices')
-        cu_seqlens = kernel_kwargs.get('cu_seqlens')
-        if kernel_kwargs.get('USE_GRAPH', False):
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        elif cu_seqlens is not None and chunk_indices is not None:
-            kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-            kernel_kwargs['NT_OFFSET'] = 0
-        else:
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        max_bh = max_grid_axis_chunks(axis_size=bh_total, other_grid_product=nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for bh_off in range(0, bh_total, max_bh):
-            bh_len = min(max_bh, bh_total - bh_off)
-            kernel_kwargs['BH_OFFSET'] = bh_off
-            kernel[(nt_len, bh_len)](**kernel_kwargs)
-
-
 def _launch_bwd_3d_kernel(kernel, *, nk: int, nt: int, bh_total: int, kernel_kwargs: dict) -> None:
-    max_nt = max_grid_axis_chunks(axis_size=nt, other_grid_product=bh_total, max_grid=ASCEND_MAX_GRID_DIM)
+    kernel_kwargs.update(ascend_disable_dynamiccv())
+    # keep chunk_indices unsliced so NT_OFFSET addresses both chunk_indices and packed h/dh rows
     for k_idx in range(nk):
         kernel_kwargs['K_OFFSET'] = k_idx
-        for nt_off in range(0, nt, max_nt):
-            nt_len = min(max_nt, nt - nt_off)
-            chunk_indices = kernel_kwargs.get('chunk_indices')
-            cu_seqlens = kernel_kwargs.get('cu_seqlens')
-            if kernel_kwargs.get('USE_GRAPH', False):
-                kernel_kwargs['NT_OFFSET'] = nt_off
-            elif cu_seqlens is not None and chunk_indices is not None:
-                kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-                kernel_kwargs['NT_OFFSET'] = 0
-            else:
-                kernel_kwargs['NT_OFFSET'] = nt_off
-            max_bh = max_grid_axis_chunks(axis_size=bh_total, other_grid_product=nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-            for bh_off in range(0, bh_total, max_bh):
-                bh_len = min(max_bh, bh_total - bh_off)
+        for nt_off, nt_len in iter_axis_launch_chunks(axis_size=nt, other_grid_product=bh_total, max_grid=ASCEND_MAX_GRID_DIM):
+            kernel_kwargs['NT_OFFSET'] = nt_off
+            for bh_off, bh_len in iter_axis_launch_chunks(
+                axis_size=bh_total,
+                other_grid_product=nt_len,
+                max_grid=ASCEND_MAX_GRID_DIM,
+            ):
                 kernel_kwargs['BH_OFFSET'] = bh_off
                 kernel[(1, nt_len, bh_len)](**kernel_kwargs)
 
@@ -1735,10 +1709,14 @@ def chunk_bwd_dv_local_npu(
             }
             bwd_kernel[(pass_num_core,)](**pass_kwargs, **ascend_compile_kwargs())
     else:
-        kernel_kwargs['BC'] = BC
-        kernel_kwargs['NT_OFFSET'] = 0
-        kernel_kwargs['BH_OFFSET'] = 0
-        _launch_bwd_2d_kernel(kernel=bwd_kernel, nt=NT, bh_total=B * HV, kernel_kwargs=kernel_kwargs)
+        kernel_kwargs.update(BC=BC, NT_OFFSET=0, BH_OFFSET=0)
+        launch_grid_chunked(
+            kernel=bwd_kernel,
+            grid=(NT, B * HV),
+            offset_keys=('NT_OFFSET', 'BH_OFFSET'),
+            kernel_kwargs=kernel_kwargs,
+            budget=ASCEND_MAX_GRID_DIM,
+        )
     if V_orig != V:
         dv = dv[..., :V_orig].contiguous()
     return dv

@@ -127,9 +127,15 @@ def test_solve_tril_ascend_eager_forwarding(run_python):
         calls = []
         with patch.object(candidate, 'implementation', implementation), patch.object(candidate, 'is_enabled', return_value=True):
             assert solve.solve_tril(A) is expected
-            assert calls[-1] == dict(A=A, cu_seqlens=None, chunk_indices=None, output_dtype=ascend.torch.float, use_graph=False)
+            assert calls[-1] == dict(
+                A=A, cu_seqlens=None, chunk_indices=None, output_dtype=ascend.torch.float,
+                dot_precision=None, method=None, use_graph=False,
+            )
             assert solve.solve_tril(A, cu, indices, None) is expected
-            assert calls[-1] == dict(A=A, cu_seqlens=cu, chunk_indices=indices, output_dtype=None, use_graph=False)
+            assert calls[-1] == dict(
+                A=A, cu_seqlens=cu, chunk_indices=indices, output_dtype=None,
+                dot_precision=None, method=None, use_graph=False,
+            )
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )

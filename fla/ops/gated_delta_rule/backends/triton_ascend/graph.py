@@ -15,7 +15,7 @@ def chunk_gated_delta_rule_graph_fwd(
     from fla.ops.common.backends.triton_ascend.chunk_delta_h import chunk_gated_delta_rule_fwd_h_npu
     from fla.ops.common.backends.triton_ascend.chunk_o import chunk_fwd_o_npu
     from fla.ops.common.backends.triton_ascend.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_npu
-    from fla.ops.gated_delta_rule.backends.triton_ascend.wy_fast import recompute_w_u_fwd_npu
+    from fla.ops.gated_delta_rule.backends.triton_ascend.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy_npu
     from fla.ops.utils.constant import RCP_LN2
     from fla.ops.utils.triton_ascend.cumsum import chunk_local_cumsum_npu
     from fla.ops.utils.triton_ascend.solve_tril import solve_tril_npu
@@ -24,7 +24,7 @@ def chunk_gated_delta_rule_graph_fwd(
     g = chunk_local_cumsum_npu(g, chunk_size=64, scale=RCP_LN2, **common)
     A = chunk_scaled_dot_kkt_fwd_npu(k=k, g=g, beta=beta, chunk_size=64, **common)
     A = solve_tril_npu(A, output_dtype=k.dtype, **common)
-    w, u = recompute_w_u_fwd_npu(k=k, v=v, beta=beta, A=A, g=g, **common)
+    w, u = chunk_gated_delta_rule_fwd_wy_npu(k=k, v=v, beta=beta, A=A, g=g, **common)
     h, v_new, ht = chunk_gated_delta_rule_fwd_h_npu(
         k=k,
         w=w,

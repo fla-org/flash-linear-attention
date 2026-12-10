@@ -22,21 +22,35 @@ import pytest
 
 def _load_launch_helpers(max_grid):
     root = Path(__file__).resolve().parents[2]
-    namespace = {'ASCEND_MAX_GRID_DIM': max_grid, '_NUM_WARPS': 4}
+    namespace = {
+        'ASCEND_MAX_GRID_DIM': max_grid,
+        '_NUM_WARPS': 4,
+        'triton': SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+        'ascend_disable_dynamiccv': lambda: {},
+        'is_ascend_950': False,
+        'merge_16x16_to_64x64_inverse_kernel_npu': None,
+        'solve_tril_16x16_kernel_npu': None,
+        'get_multiprocessor_count': lambda *args, **kwargs: 1,
+    }
     sources = {
-        root / 'fla/utils/ascend_ub_manager.py': {'max_grid_axis_chunks'},
-        root / 'fla/ops/common/backends/triton_ascend/chunk_o.py': {
-            '_launch_bwd_2d_kernel', '_launch_bwd_3d_kernel',
+        root / 'fla/utils/ascend_ub_manager.py': {
+            'max_grid_axis_chunks', 'iter_axis_launch_chunks',
+            '_launch_grid_chunked_recursive', 'launch_grid_chunked',
         },
-        root / 'fla/ops/gated_delta_rule/backends/triton_ascend/wy_fast.py': {'_launch_wy_kernel'},
+        root / 'fla/ops/common/backends/triton_ascend/chunk_o.py': {'_launch_bwd_3d_kernel'},
+        root / 'fla/ops/gated_delta_rule/backends/triton_ascend/chunk_fwd_wy.py': {'launch_wy_kernel'},
         root / 'fla/ops/utils/triton_ascend/solve_tril.py': {'_launch_solve_tril_kernel'},
     }
     # load the production host functions without importing accelerator dependencies.
     for path, names in sources.items():
         tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                namespace.setdefault(node.targets[0].id, node.value.value)
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         assert {node.name for node in functions} == names
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), 'exec'), namespace)
+    namespace['ASCEND_MAX_GRID_DIM'] = max_grid
     return namespace
 
 
@@ -61,11 +75,17 @@ def test_graph_backward_partition_preserves_global_chunk_addresses(launcher, nk,
     kwargs = {'cu_seqlens': cu, 'chunk_indices': indices, 'USE_GRAPH': True}
     common = dict(kernel=Kernel(), nt=nt, bh_total=bh_total, kernel_kwargs=kwargs)
     if launcher == 'bwd2d':
-        helpers['_launch_bwd_2d_kernel'](**common)
+        helpers['launch_grid_chunked'](
+            kernel=common['kernel'],
+            grid=(nt, bh_total),
+            offset_keys=('NT_OFFSET', 'BH_OFFSET'),
+            kernel_kwargs=kwargs,
+            budget=max_grid,
+        )
     elif launcher == 'bwd3d':
         helpers['_launch_bwd_3d_kernel'](nk=nk, **common)
     else:
-        name = '_launch_wy_kernel' if launcher == 'wy' else '_launch_solve_tril_kernel'
+        name = 'launch_wy_kernel' if launcher == 'wy' else '_launch_solve_tril_kernel'
         common['NT'] = common.pop('nt')
         helpers[name](**common)
 
@@ -164,11 +184,14 @@ def _load_graph_launchers(capturing, tiled):
             'chunk_fwd_o_npu', 'chunk_bwd_dv_local_npu', 'chunk_bwd_dqkwg_npu',
         },
         'fla/ops/common/backends/triton_ascend/chunk_scaled_dot_kkt.py': {'chunk_scaled_dot_kkt_fwd_npu'},
-        'fla/ops/gated_delta_rule/backends/triton_ascend/wy_fast.py': {
+        'fla/ops/gated_delta_rule/backends/triton_ascend/chunk_fwd_wy.py': {
             'prepare_gate_input', 'prepare_beta_input', 'allocate_time_buffer',
-            'get_fwd_block_sizes', '_candidate_fwd_tiles', 'launch_wy_core_grid', 'launch_wy_kernel',
-            '_launch_wy_core_full_tail', '_launch_wy_kernel_full_tail',
-            'recompute_w_u_fwd_npu', 'prepare_wy_repr_bwd_npu',
+            'get_fwd_block_sizes', 'launch_wy_core_grid', 'launch_wy_kernel',
+            'launch_wy_core_full_tail', 'launch_wy_kernel_full_tail',
+            'chunk_gated_delta_rule_fwd_wy_npu',
+        },
+        'fla/ops/gated_delta_rule/backends/triton_ascend/chunk_bwd_wy.py': {
+            'chunk_gated_delta_rule_bwd_wy_npu',
         },
         'fla/ops/utils/triton_ascend/solve_tril.py': {'solve_tril_npu'},
     }
@@ -236,7 +259,7 @@ def test_graph_launches_keep_live_metadata_and_bind_current_kernel_interfaces(ca
     common = dict(cu_seqlens=cu, chunk_indices=indices, use_graph=True)
     A = helpers['chunk_scaled_dot_kkt_fwd_npu'](k=k, g=g, beta=beta, **common)
     Ai = helpers['solve_tril_npu'](A=A, output_dtype=k.dtype, **common)
-    w, u = helpers['recompute_w_u_fwd_npu'](k=k, v=v, g=g, beta=beta, A=Ai, **common)
+    w, u = helpers['chunk_gated_delta_rule_fwd_wy_npu'](k=k, v=v, g=g, beta=beta, A=Ai, **common)
     h, v_new, ht = helpers['chunk_gated_delta_rule_fwd_h_npu'](
         k=k, w=w, u=u, g=g, initial_state=h0, output_final_state=True, chunk_offsets=offsets, **common,
     )
@@ -248,7 +271,7 @@ def test_graph_launches_keep_live_metadata_and_bind_current_kernel_interfaces(ca
     dq, dk, dw, dg = helpers['chunk_bwd_dqkwg_npu'](
         q=q, k=k, v=v_new, do=v, h=h, dh=dh, w=w, g=g, dv=dv2, **common,
     )
-    dk2, dv3, db, dg2 = helpers['prepare_wy_repr_bwd_npu'](k=k, v=v, beta=beta, A=Ai, dw=dw, du=dv2, g=g, **common)
+    dk2, dv3, db, dg2 = helpers['chunk_gated_delta_rule_bwd_wy_npu'](k=k, v=v, beta=beta, A=Ai, dw=dw, du=dv2, g=g, **common)
     assert all(x.zero for x in (w, u, v_new, ht, o, dv, dh, dh0, dv2, dq, dk, dw, dg, dk2, dv3, db, dg2))
     recurrence_tasks = 4 * 2 * (dim // 32)
     for name, _, arguments in launches:
@@ -264,5 +287,5 @@ def test_graph_launches_keep_live_metadata_and_bind_current_kernel_interfaces(ca
             assert arguments['chunk_offsets'] is offsets
         else:
             assert arguments['USE_GRAPH'] is True
-    kv_launch = next(args for name, _, args in launches if name == 'prepare_wy_repr_bwd_kv_npu')
+    kv_launch = next(args for name, _, args in launches if name == 'chunk_gated_delta_rule_bwd_kernel_wy_kv_npu')
     assert kv_launch['dA'].zero

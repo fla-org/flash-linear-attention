@@ -18,7 +18,7 @@ def _validate_graph_config(q_shape, v_shape, dtype, options):
         'use_qk_l2norm_in_kernel': False, 'use_beta_sigmoid_in_kernel': False,
         'allow_neg_eigval': False, 'state_v_first': False, 'cu_seqlens_cpu': None,
         'chunk_indices': None, 'cp_context': None, 'use_gate_in_kernel': False,
-        'A_log': None, 'dt_bias': None, 'chunk_size': 64,
+        'A_log': None, 'dt_bias': None, 'chunk_size': 64, 'disable_recompute': False,
     }
     for name, value in options.items():
         expected = allowed.get(name)
