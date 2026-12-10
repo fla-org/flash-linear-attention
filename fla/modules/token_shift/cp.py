@@ -11,84 +11,50 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from fla.modules.token_shift.ops import token_shift_bwd, token_shift_fwd
-from fla.ops.cp.comm import send_recv
-from fla.ops.utils import prepare_chunk_indices
-from fla.utils import input_guard
+from fla.ops.cp.comm import send_recv, send_recv_zigzag
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-class TokenShiftCPFunction(torch.autograd.Function):
+def _prepare_cache_for_cp(
+    x: torch.Tensor,
+    cp_context: FLACPContext,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Exchange boundary tokens with neighbors and pack `[N, D]` cache."""
+    group = cp_context.group
+    if group is None:
+        return x, None
 
-    @staticmethod
-    @input_guard
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        cp_context: FLACPContext,
-        chunk_indices: torch.LongTensor | None = None,
-        chunk_size: int = 64,
-    ) -> torch.Tensor:
-        if x.ndim != 3 or x.shape[0] != 1:
-            raise ValueError(f"CP requires input shape [1, T, D], got {tuple(x.shape)}.")
-        cu_seqlens = cp_context.cu_seqlens
-        cu_seqlens_cpu = cp_context.cu_seqlens_cpu
-        if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(
-                cu_seqlens=cu_seqlens,
-                chunk_size=chunk_size,
-                cu_seqlens_cpu=cu_seqlens_cpu,
-            )
+    if x.ndim != 3 or x.shape[0] != 1:
+        raise ValueError(f"CP requires input shape [1, T, D], got {tuple(x.shape)}.")
+    N = len(cp_context.cu_seqlens) - 1
+    D = x.shape[-1]
 
-        group = cp_context.group
-        cache = None
-        if group is not None:
-            prev_last = send_recv(x[0, -1:].contiguous(), group)
-            has_prev = not cp_context.is_first_rank and (cp_context.pre_num_conv_tokens or 0) > 0
-            if has_prev:
-                N = len(cu_seqlens) - 1
-                cache = x.new_zeros(N, x.shape[-1])
-                cache[0] = prev_last[0]
+    if cp_context.layout == 'zigzag':
+        x, front_head, back_head = send_recv_zigzag(x=x, group=group, length=1)
+        has_front = not cp_context.is_first_by_part[0] and cp_context.pre_num_conv_tokens_by_part[0] > 0
+        has_back = not cp_context.is_first_by_part[1] and cp_context.pre_num_conv_tokens_by_part[1] > 0
+        if not has_front and not has_back:
+            return x, None
+        row_front = front_head[0] if has_front else x.new_zeros(1, D)
+        row_back = back_head[0] if has_back else x.new_zeros(1, D)
+        front_num_seqs = cp_context.front_num_seqs
+        back_num_seqs = N - front_num_seqs
+        parts = [row_front]
+        if front_num_seqs > 1:
+            parts.append(x.new_zeros(front_num_seqs - 1, D))
+        parts.append(row_back)
+        if back_num_seqs > 1:
+            parts.append(x.new_zeros(back_num_seqs - 1, D))
+        return x, torch.cat(parts, dim=0)
 
-        y, _ = token_shift_fwd(
-            x=x,
-            cu_seqlens=cu_seqlens,
-            cache=cache,
-            output_cache=False,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-            chunk_indices=chunk_indices,
-            chunk_size=chunk_size,
-        )
-        ctx.cu_seqlens = cu_seqlens
-        ctx.cu_seqlens_cpu = cu_seqlens_cpu
-        ctx.chunk_indices = chunk_indices
-        ctx.chunk_size = chunk_size
-        ctx.group = group
-        ctx.output_dcache = cache is not None
-        return y
-
-    @staticmethod
-    @input_guard
-    def backward(
-        ctx,
-        dy: torch.Tensor,
-    ) -> tuple[torch.Tensor, None, None, None]:
-        dx, dcache = token_shift_bwd(
-            dy=dy,
-            dcache_out=None,
-            cu_seqlens=ctx.cu_seqlens,
-            cu_seqlens_cpu=ctx.cu_seqlens_cpu,
-            chunk_indices=ctx.chunk_indices,
-            output_dcache=ctx.output_dcache,
-            chunk_size=ctx.chunk_size,
-        )
-        if ctx.group is not None:
-            dprev = dcache[0:1].contiguous() if dcache is not None else dx.new_zeros(1, dx.shape[-1])
-            recv_grad = send_recv(dprev, ctx.group, reverse=True)
-            dx[0, -1].add_(recv_grad[0])
-        return dx, None, None, None
+    x, prev_last = send_recv(x=x, group=group, length=1)
+    has_prev = not cp_context.is_first_rank and (cp_context.pre_num_conv_tokens or 0) > 0
+    if not has_prev:
+        return x, None
+    row0 = prev_last[0]
+    return x, torch.cat((row0, x.new_zeros(N - 1, D)), dim=0) if N > 1 else row0
 
 
 @torch.compiler.disable
@@ -115,4 +81,16 @@ def token_shift_cp(
         raise ValueError("`cp_context` must be provided for `token_shift_cp`.")
     if cp_context.cu_seqlens is None:
         raise ValueError("`cp_context.cu_seqlens` must be provided for `token_shift_cp`.")
-    return TokenShiftCPFunction.apply(x, cp_context, chunk_indices)
+
+    from fla.modules.token_shift.ops import TokenShift
+
+    x, cache = _prepare_cache_for_cp(x=x, cp_context=cp_context)
+    y, _ = TokenShift.apply(
+        x,
+        cp_context.cu_seqlens,
+        cache,
+        False,
+        chunk_indices,
+        cp_context.cu_seqlens_cpu,
+    )
+    return y
