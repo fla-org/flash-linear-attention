@@ -26,7 +26,7 @@ from fla.ops.utils.triton_ascend.addressing import (
     mload,
     mstore,
 )
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, get_multiprocessor_count, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, get_multiprocessor_count, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -584,6 +584,7 @@ def _dhu_peak_bytes(
     row_select: bool = False,
     use_gate: bool = False,
     state_v_first: bool = False,
+    gate_inline: bool = False,
 ) -> int:
     # dh slabs stay live. Non-v-first keeps dv, do, and the dot acc as [BT, BV] fp32.
     # V-first transpose copies are charged separately below when DMA is masked.
@@ -600,6 +601,10 @@ def _dhu_peak_bytes(
     if row_select:
         peak += BT * BV * 4
     if use_gate and partial_kv and n_slabs >= 2:
+        peak += 7 * BT * BV * 4
+    elif is_ascend_950 and gate_inline and n_slabs >= 4:
+        # Restrict the measured four-slab correction to Ascend 950.
+        # D256/BV64 varlen needs 285984 B even with ubuf_saving enabled.
         peak += 7 * BT * BV * 4
     if partial_kv or (state_v_first and row_select):
         # Partial features retain the DMA operand images alongside the state
@@ -683,7 +688,7 @@ def _select_bwd_dhu_tiles(
             # chunk, or a partial K/V tile.
             if _dhu_peak_bytes(
                 bk, bv, n_slabs, partial_kv=partial, row_select=masked or partial,
-                use_gate=use_gate,
+                use_gate=use_gate, gate_inline=gate_inline,
             ) <= cap:
                 cost = _dhu_tile_cost(K, V, bk, bv)
                 if best is None or cost < best[0] or (cost == best[0] and bk > best[1]):
