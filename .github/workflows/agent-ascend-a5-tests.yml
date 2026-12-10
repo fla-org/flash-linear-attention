@@ -99,7 +99,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/agent-ci" "$RUNNER_TEMP/agent-ci-results"
           cp scripts/agent_ci.py "$RUNNER_TEMP/agent-ci/agent_ci.py"
           cp .github/agent-tests/catalog.json "$RUNNER_TEMP/agent-ci/catalog.json"
-          cp .github/workflows/ascend-a5-ci.yml "$RUNNER_TEMP/agent-ci/ascend-a5-ci.yml"
           git rev-parse HEAD > "$RUNNER_TEMP/agent-ci-results/source_revision.txt"
 
       - name: Fetch and verify exact PR commits
@@ -176,7 +175,6 @@ jobs:
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           python "$RUNNER_TEMP/agent-ci/agent_ci.py" \
             --catalog "$RUNNER_TEMP/agent-ci/catalog.json" \
-            --a5-workflow "$RUNNER_TEMP/agent-ci/ascend-a5-ci.yml" \
             --platform ascend-a5 \
             --suite "$AGENT_TEST_SUITE" \
             --targets "$AGENT_TEST_TARGETS" \

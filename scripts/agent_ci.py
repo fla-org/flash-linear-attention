@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 PLATFORMS = {"h100", "ascend-a2", "ascend-a5"}
+A5_WORKFLOW = ".github/workflows/ascend-a5-ci.yml"
 
 
 class AgentCIError(ValueError):
@@ -59,13 +61,29 @@ def covers_target(parent: str, child: str) -> bool:
     return child.startswith(parent + separator)
 
 
-def select_a5_targets(workflow: Path, raw_targets: str) -> list[str]:
+def read_a5_workflow(repo: Path) -> str:
+    # The working tree contains the PR head by the time the agent runs pytest.
+    revision = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise AgentCIError("Expected a full GitHub Actions commit SHA in GITHUB_SHA")
+    try:
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", "show", f"{revision}:{A5_WORKFLOW}"],
+            cwd=repo,
+            encoding="utf-8",
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as error:
+        raise AgentCIError(f"Cannot read {A5_WORKFLOW} at dispatch commit {revision}") from error
+
+
+def select_a5_targets(workflow: str, raw_targets: str) -> list[str]:
     import yaml
 
-    config = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    config = yaml.safe_load(workflow)
     configured = config.get("env", {}).get("A5_TEST_TARGETS")
     if not isinstance(configured, str) or not configured.strip():
-        raise AgentCIError(f"Missing or empty A5_TEST_TARGETS in {workflow}")
+        raise AgentCIError("Missing or empty A5_TEST_TARGETS in A5 workflow")
 
     supported = [normalize_target(target) for target in configured.split()]
     selected = []
@@ -189,8 +207,10 @@ def main() -> int:
     catalog_path = args.catalog or repo / ".github/agent-tests/catalog.json"
     catalog = load_catalog(catalog_path)
     raw_targets = args.targets
-    if args.a5_workflow is not None and raw_targets.strip():
-        raw_targets = " ".join(select_a5_targets(args.a5_workflow, raw_targets))
+    a5_in_actions = args.platform == "ascend-a5" and os.environ.get("GITHUB_ACTIONS") == "true"
+    if raw_targets.strip() and (a5_in_actions or args.a5_workflow is not None):
+        workflow = read_a5_workflow(repo) if a5_in_actions else args.a5_workflow.read_text(encoding="utf-8")
+        raw_targets = " ".join(select_a5_targets(workflow, raw_targets))
         if not raw_targets:
             raise AgentCIError("No requested test targets are listed in A5_TEST_TARGETS")
     targets = validate_targets(catalog, args.suite, raw_targets, repo)
