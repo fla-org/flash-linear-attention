@@ -21,8 +21,7 @@ from fla.layers.utils import (
     unpad_hidden_states,
 )
 from fla.modules import RMSNorm
-from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn
-from fla.ops.stickbreaking_attn.decoding import stickbreaking_attn_decoding
+from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding
 
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
@@ -143,7 +142,7 @@ class StickBreakingAttention(nn.Module):
             k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
             v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
         if past_len > 0:
-            o, _ = stickbreaking_attn_decoding(
+            o, _ = parallel_stickbreaking_attn_decoding(
                 q=q,
                 k=k,
                 v=v,
