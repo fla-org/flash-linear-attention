@@ -564,6 +564,42 @@ register_op(OpConfig(
     category='gate_beta',
 ))
 
+
+def shape_BHEDD(B, T, H, D, E=8, **kw):
+    return (B, H, E, D, D)
+
+
+def _recurrent_triadic_gdn_post_init(inputs, B, T, H, D, packed=False, **kw):
+    init_triadic_gdn_inputs(inputs)
+    if packed:
+        for name in ('q', 'k', 'v', 'k2', 'q2', 'g', 'beta'):
+            tensor = inputs[name]
+            inputs[name] = tensor.reshape(1, B * T, *tensor.shape[2:])
+        offsets = torch.arange(B + 1, dtype=torch.long, device=inputs['q'].device) * T
+        offsets[1:-1] -= torch.arange(1, B, device=offsets.device) % 2 * (T // 2)
+        inputs['cu_seqlens'] = offsets
+
+
+for _name, _packed in (('fused_recurrent_triadic_gdn', False), ('fused_recurrent_triadic_gdn_varlen', True)):
+    register_op(OpConfig(
+        name=_name,
+        import_path='fla.ops.triadic_gdn',
+        func_name='fused_recurrent_triadic_gdn',
+        inputs={
+            **{name: TensorSpec(shape_BTHD, requires_grad=False) for name in ('q', 'k', 'v')},
+            'k2': TensorSpec(shape_BTHE, requires_grad=False, dtype='float32'),
+            'q2': TensorSpec(shape_BTHE, requires_grad=False, dtype='float32'),
+            'g': TensorSpec(shape_BTHE, requires_grad=False, dtype='float32', transform=logsigmoid),
+            'beta': TensorSpec(shape_BTH, requires_grad=False, dtype='float32', transform=sigmoid_transform),
+            'initial_state': TensorSpec(shape_BHEDD, requires_grad=False, dtype='float32'),
+        },
+        extra_kwargs={'output_final_state': True},
+        skip_backward=True,
+        post_init=_recurrent_triadic_gdn_post_init,
+        default_shapes={name: {**shape, 'packed': _packed} for name, shape in _recurrent_kda_shapes.items()},
+        category='gate_beta',
+    ))
+
 register_op(OpConfig(
     name='fused_recurrent_gdn2',
     import_path='fla.ops.gdn2',
@@ -596,6 +632,19 @@ register_op(OpConfig(
     dim_constraints={'D': [64, 128]},
     default_shapes={f'B4_T{T}_H8_D128': {'B': 4, 'T': T, 'H': 8, 'D': 128} for T in (1, 16, 64)},
     test_file='tests/ops/test_gated_oja_rule2.py',
+))
+
+register_op(OpConfig(
+    name='chunk_iso_kdn',
+    import_path='fla.ops.iso_kdn',
+    inputs={
+        **_simple_qkv,
+        'g': TensorSpec(shape_BTHD, transform=logsigmoid),
+        'omega': TensorSpec(shape_BTH, dtype='float32', transform=F.softplus),
+        'r': TensorSpec(shape_BTH, dtype='float32', transform=F.softplus),
+    },
+    extra_kwargs={'use_qk_l2norm_in_kernel': True},
+    category='gate_beta',
 ))
 
 register_op(OpConfig(
@@ -756,6 +805,16 @@ register_op(OpConfig(
     category='hgrn',
 ))
 
+register_op(OpConfig(
+    name='fused_recurrent_slstm',
+    import_path='fla.ops.slstm',
+    inputs={
+        'x': TensorSpec(lambda B, T, H, D, **kw: (B, T, 4, H, D)),
+        'recurrent_weight': TensorSpec(lambda B, T, H, D, **kw: (H, 4, D, D), transform=lambda t: t / t.shape[-1] ** 0.5),
+    },
+    category='slstm',
+))
+
 # --- Generalized delta rule (DPLR) ---
 
 register_op(OpConfig(
@@ -841,7 +900,26 @@ register_op(OpConfig(
     category='flash_attn',
 ))
 
-# attnres aggregates over an L axis of stacked residual sources.
+
+# --- Parallax (parameterized local linear attention) ---
+
+
+register_op(OpConfig(
+    name='parallel_parallax',
+    import_path='fla.ops.parallax',
+    inputs={
+        'q': TensorSpec(shape_BTHD),
+        'r': TensorSpec(shape_BTHD),
+        'k': TensorSpec(shape_BTHD),
+        'v': TensorSpec(shape_BTHD),
+    },
+    output_is_tuple=False,
+    category='parallax',
+))
+
+# --- layer-axis residual aggregation (AttnRes, mHC, ...) ---
+# These ops attend / aggregate over an `L` axis of stacked residual sources.
+# Inputs and shape sweeps are shared so future ops (mHC etc.) can reuse them.
 
 _layer_default_shapes = {
     'L8_B1_T8K_D2K':   {'L': 8,  'B': 1, 'T': 8192,  'H': 1, 'D': 2048},

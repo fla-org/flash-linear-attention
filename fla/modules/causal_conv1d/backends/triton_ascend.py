@@ -8,6 +8,7 @@
 """Causal 1D convolution kernels adapted for triton-ascend on Huawei NPU."""
 
 from collections.abc import Iterator
+from typing import NamedTuple
 
 import torch
 import triton
@@ -23,7 +24,7 @@ from fla.modules.causal_conv1d.ops import (
     compute_dh0_triton,
 )
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import get_multiprocessor_count, input_guard
+from fla.utils import get_multiprocessor_count, input_guard, is_ascend_950
 
 # triton-ascend exposes extract_slice/insert_slice via cann.extension on some versions.
 try:
@@ -35,6 +36,19 @@ try:
         tl.insert_slice = insert_slice
 except ImportError:
     pass
+
+
+class _Conv1dTileConfig(NamedTuple):
+    fp32_fwd_bd: int = 256
+    dx_tile_budget: int | None = None
+
+
+_DEFAULT_TILE_CONFIG = _Conv1dTileConfig()
+_ASCEND_950_TILE_CONFIG = _Conv1dTileConfig(fp32_fwd_bd=128, dx_tile_budget=8192)
+
+
+def _get_conv1d_tile_config() -> _Conv1dTileConfig:
+    return _ASCEND_950_TILE_CONFIG if is_ascend_950 else _DEFAULT_TILE_CONFIG
 
 
 def _select_coregrid_bd(D: int, preferred: int) -> int | None:
@@ -906,11 +920,10 @@ def causal_conv1d_bwd_dx_kernel(
 
     if USE_FINAL_STATE:
         if tl.cast(i_t, tl.int64) * BT + BT >= T - W:
-            start_tok = T - (W - 1)
+            start_tok = max(0, T - W)
             offset = o_t
-            tok_idx = offset - start_tok
             mask = (offset >= start_tok) & (offset < T)
-            w_idx = 1 + tok_idx
+            w_idx = offset + (W - T)
             dht_off = tl.cast(i_n, tl.int64) * D * W + o_d[None, :] * W + w_idx[:, None]
             b_dht = tl.load(dht + dht_off, mask=mask[:, None] & m_d[None, :], other=0.).to(tl.float32)
             b_dx += b_dht
@@ -923,6 +936,7 @@ def causal_conv1d_bwd_dx_kernel(
 
 
 def _launch_bwd_dx_core(dy, weight, dht, cu_seqlens, cu_seqlens_cpu, B, T, D, W, BT, BD=None) -> torch.Tensor:
+    tile_budget = _get_conv1d_tile_config().dx_tile_budget
     # dht needs smaller tiles because its extra branch overflows Ascend UB at the forward tile size.
     if BD is None:
         if dht is not None:
@@ -932,6 +946,14 @@ def _launch_bwd_dx_core(dy, weight, dht, cu_seqlens, cu_seqlens_cpu, B, T, D, W,
             BD = min(16, max(8, triton.next_power_of_2(D)))
         else:
             BD, BT = _npu_tile_config(T=T, BT=BT, D=D, dtype=dy.dtype, initial_state=None)
+    bd_limit = None
+    if tile_budget is not None:
+        BT = min(BT, tile_budget // 8)
+        bd_limit = tile_budget // BT
+        if B * triton.cdiv(D, bd_limit) > _NPU_MAX_TRITON_GRID:
+            # Even one time chunk exceeds the grid at this BD. Shorten BT to fit a wider BD.
+            bd_limit = _clamp_bd_for_grid(B=B, NT=1, D=D, BD=bd_limit)
+            BT = tile_budget // bd_limit
     if cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu)
         NT = len(chunk_indices)
@@ -939,6 +961,9 @@ def _launch_bwd_dx_core(dy, weight, dht, cu_seqlens, cu_seqlens_cpu, B, T, D, W,
         chunk_indices = None
         NT = triton.cdiv(T, BT)
     BD = _clamp_bd_for_grid(B=B, NT=NT, D=D, BD=BD)
+    if bd_limit is not None:
+        # Split excess time chunks across launches without growing BD past the UB budget.
+        BD = min(BD, bd_limit)
     BW = triton.next_power_of_2(W)
 
     stride_dy_n, stride_dy_t, stride_dy_d = dy.stride()
@@ -1264,9 +1289,10 @@ def causal_conv1d_states_fwd_kernel(
         seq_len = T
         p_x = x + i_n * stride_x_n
 
-    o_w = W - BW + tl.arange(0, BW)
-    m_w = o_w >= 0
-    o_t = tl.cast(seq_len, tl.int64) - BW + tl.arange(0, BW)
+    # Avoid a leading masked lane in Ascend stores: https://github.com/triton-lang/triton-ascend/issues/2457.
+    o_w = tl.arange(0, BW)
+    m_w = o_w < W
+    o_t = tl.cast(seq_len, tl.int64) - W + o_w
     m_t = (o_t >= 0) & (o_t < seq_len)
 
     b_x = tl.load(
@@ -1276,8 +1302,8 @@ def causal_conv1d_states_fwd_kernel(
     ).to(tl.float32)
 
     if USE_INITIAL_STATE:
-        if seq_len < BW:
-            o_c = W - (BW - seq_len) + tl.arange(0, BW)
+        if seq_len < W:
+            o_c = seq_len + o_w
             m_c = (o_c >= 0) & (o_c < W)
             b_cache = tl.load(
                 initial_state + i_n * D * W + o_d[None, :] * W + o_c[:, None],
@@ -1586,7 +1612,8 @@ def _launch_fwd_coregrid(
     W = weight.shape[1]
     weight_wd = weight.transpose(0, 1).contiguous()
     NUM_CORES = get_multiprocessor_count(x.device.index)
-    BD = _select_coregrid_bd(D=D, preferred=256)
+    preferred_bd = _get_conv1d_tile_config().fp32_fwd_bd if x.dtype == torch.float32 else 256
+    BD = _select_coregrid_bd(D=D, preferred=preferred_bd)
     if BD is None:
         raise RuntimeError(f'coregrid fwd: no aligned BD for D={D}')
     BT = min(32, triton.next_power_of_2(triton.cdiv(max(16, B * T), NUM_CORES)))
@@ -1840,18 +1867,20 @@ def causal_conv1d_bwd_npu(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     BT = chunk_size
     shape = x.shape
+    dr = dy if residual is not None else None
     y_linear = getattr(x, '_fla_causal_conv_y_linear', None)
     if y_linear is not None:
         del x._fla_causal_conv_y_linear
     if weight is not None and x.shape[-1] != weight.shape[0]:
         x = rearrange(x, 'b t ... -> b t (...)')
+        dy = rearrange(dy, 'b t ... -> b t (...)')
         if y_linear is not None and y_linear.shape != x.shape:
             y_linear = rearrange(y_linear, 'b t ... -> b t (...)')
     if _can_use_coregrid(x=x, residual=residual, initial_state=initial_state, dht=dht, layout_fallback=layout_fallback):
         # core-grid assumes packed BTD; cheap-copy strided dy from cat/split views.
         if dy is not None and not dy.is_contiguous():
             dy = dy.contiguous()
-        dx, dw, db, dr = _launch_bwd_coregrid(
+        dx, dw, db, _ = _launch_bwd_coregrid(
             x=x,
             dy=dy,
             weight=weight,
@@ -1872,7 +1901,6 @@ def causal_conv1d_bwd_npu(
     if not x.is_contiguous():
         x = x.contiguous()
 
-    dr = dy if residual is not None else None
     dy_conv = dy
 
     y_pre = None

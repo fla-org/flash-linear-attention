@@ -20,8 +20,16 @@ except ImportError:
     HAS_FLASH = False
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_empty_sliding_window_cache_prefill(dtype: torch.dtype):
+@pytest.mark.parametrize(
+    ('dtype', 'use_mask'),
+    [
+        pytest.param(torch.float16, True, id='fp16-with_mask'),
+        pytest.param(torch.float16, False, id='fp16-without_mask'),
+        pytest.param(torch.bfloat16, True, id='bf16-with_mask'),
+        pytest.param(torch.bfloat16, False, id='bf16-without_mask'),
+    ],
+)
+def test_empty_sliding_window_cache_prefill(dtype: torch.dtype, use_mask: bool):
     B, T, H, D, W = 2, 64, 2, 64, 16
     torch.manual_seed(42)
     layer = ForgettingAttention(
@@ -38,10 +46,15 @@ def test_empty_sliding_window_cache_prefill(dtype: torch.dtype):
         expected, _, _ = layer(hidden_states=hidden_states)
         expected_next, _, _ = layer(hidden_states=torch.cat([hidden_states, next_hidden_states], dim=1)[:, -W:])
         cache = Cache()
-        actual, _, returned_cache = layer(hidden_states=hidden_states, past_key_values=cache, use_cache=True)
+        actual, _, returned_cache = layer(
+            hidden_states=hidden_states,
+            attention_mask=torch.ones(B, T, dtype=torch.long, device=device) if use_mask else None,
+            past_key_values=cache,
+            use_cache=True,
+        )
         actual_next, _, _ = layer(
             hidden_states=next_hidden_states,
-            attention_mask=torch.ones(B, W, dtype=torch.long, device=device),
+            attention_mask=torch.ones(B, W, dtype=torch.long, device=device) if use_mask else None,
             past_key_values=cache,
             use_cache=True,
         )
