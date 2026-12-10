@@ -56,7 +56,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
             cache: Cache tensor of shape [N, D] or None
             pre_num_tokens: Number of tokens from previous rank for the first sequence
         """
-        if group is None:
+        if group is None or not context.needs_comm:
             return None, 0
 
         D = x.shape[-1]
@@ -95,6 +95,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
         group: dist.ProcessGroup | None,
         is_first_rank: bool,
         pre_num_tokens: int = 0,
+        needs_comm: bool = True,
     ) -> None:
         """Correct dx gradients for CP backward pass.
 
@@ -104,8 +105,9 @@ class TokenShiftCPFunction(torch.autograd.Function):
             group: Process group
             is_first_rank: Whether this is the first rank
             pre_num_tokens: Number of tokens from previous rank for first sequence
+            needs_comm: Whether any sequence crosses a rank boundary
         """
-        if group is None:
+        if group is None or not needs_comm:
             return
 
         D = dx.shape[-1]
@@ -154,6 +156,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
         ctx.has_cache = cache is not None
         ctx.is_first_rank = cp_context.is_first_rank
         ctx.pre_num_tokens = pre_num_tokens
+        ctx.needs_comm = cp_context.needs_comm
 
         # Call original forward
         y, N, T, use_short_kernel, cache_out = token_shift_fwd(
@@ -198,6 +201,7 @@ class TokenShiftCPFunction(torch.autograd.Function):
             group=group,
             is_first_rank=ctx.is_first_rank,
             pre_num_tokens=ctx.pre_num_tokens,
+            needs_comm=ctx.needs_comm,
         )
 
         return dx, None, None, None

@@ -56,6 +56,85 @@ def test_get_cp_cu_seqlens_varlen():
     assert not context.is_first_rank
     assert context.post_num_ranks == 1
     assert not context.is_last_rank
+    assert context.needs_comm is True
+    assert context.any_needs_m is False
+    assert context.needs_m is False
+
+
+@pytest.mark.parametrize(
+    ('lengths', 'world_size', 'layout', 'expected_comm', 'expected_any_m', 'expected_needs_m'),
+    [
+        pytest.param([128, 384], 1, 'contiguous', False, False, [False], id='cp1-contiguous'),
+        pytest.param([512, 512], 2, 'contiguous', False, False, [False, False], id='cp2-boundary-aligned'),
+        pytest.param([300, 400, 324], 2, 'contiguous', True, False, [False, False], id='cp2-cut'),
+        pytest.param([10240], 4, 'contiguous', True, True, [False, True, True, False], id='cp4-single'),
+        # rank 2 has is_first=False and is_last=False, yet splits two sequences so it needs no transition matrix M
+        pytest.param([7000, 3240], 4, 'contiguous', True, True, [False, True, False, False], id='cp4-packed-rank2-split'),
+        pytest.param([512, 512], 1, 'zigzag', False, False, [(False, False)], id='cp1-zigzag-aligned'),
+        pytest.param([1024], 1, 'zigzag', True, False, [(False, False)], id='cp1-zigzag-single'),
+        pytest.param([1024], 2, 'zigzag', True, True, [(False, False), (True, True)], id='cp2-zigzag-single'),
+        pytest.param(
+            [256, 256, 256, 256],
+            4,
+            'zigzag',
+            True,
+            False,
+            [(False, False)] * 4,
+            id='cp4-zigzag-span2',
+        ),
+        pytest.param(
+            [150, 260, 300, 314],
+            4,
+            'zigzag',
+            True,
+            True,
+            [(False, False), (False, True), (True, False), (False, True)],
+            id='cp4-zigzag-mixed-parts',
+        ),
+    ],
+)
+def test_get_cp_cu_seqlens_pruning_flags(
+    lengths: list[int],
+    world_size: int,
+    layout: str,
+    expected_comm: bool,
+    expected_any_m: bool,
+    expected_needs_m: list,
+):
+    cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.long)
+    for rank in range(world_size):
+        ctx = get_cp_cu_seqlens(cu_seqlens, world_size=world_size, rank=rank, layout=layout)
+        assert ctx.needs_comm is expected_comm
+        assert ctx.any_needs_m is expected_any_m
+        if layout == 'contiguous':
+            assert ctx.needs_m is expected_needs_m[rank]
+            assert ctx.needs_m_by_part is None
+        else:
+            assert ctx.needs_m is None
+            assert ctx.needs_m_by_part == expected_needs_m[rank]
+
+
+def test_cp_context_manual_init_defaults():
+    ctx_default = context.FLACPContext(group=object())
+    assert ctx_default.needs_comm is True
+    assert ctx_default.any_needs_m is True
+    assert ctx_default.needs_m is True
+
+    ctx_single = context.FLACPContext(
+        group=object(),
+        cu_seqlens=torch.tensor([0, 128], dtype=torch.int32),
+        is_first_rank=False,
+        is_last_rank=False,
+    )
+    assert ctx_single.needs_m is True
+
+    ctx_multi = context.FLACPContext(
+        group=object(),
+        cu_seqlens=torch.tensor([0, 64, 128], dtype=torch.int32),
+        is_first_rank=False,
+        is_last_rank=False,
+    )
+    assert ctx_multi.needs_m is False
 
 
 @pytest.mark.parametrize('use_tf32x3', [False, True])

@@ -53,7 +53,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
                 Initial state tensor of shape [N, D, W] or None
         """
         W = weight.shape[-1]  # weight: [D, W]
-        if group is None or W == 1:
+        if group is None or W == 1 or not context.needs_comm:
             return None
 
         D = weight.shape[0]
@@ -126,7 +126,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             cp_context (FLACPContext):
                 CP context
         """
-        if group is None or W == 1:
+        if group is None or W == 1 or not cp_context.needs_comm:
             return
 
         D = dx.shape[-1]
