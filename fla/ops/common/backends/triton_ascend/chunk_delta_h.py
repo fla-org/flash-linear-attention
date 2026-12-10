@@ -490,6 +490,10 @@ def _dhu_peak_bytes(
     # four K slabs keep additional gate temporaries live in the Ascend 950 inline path.
     if (use_gate and partial_kv and n_slabs >= 2) or (is_ascend_950 and gate_inline and n_slabs >= 4):
         peak += 7 * BT * BV * 4
+    elif is_ascend_950 and gate_inline and n_slabs >= 4:
+        # Restrict the measured four-slab correction to Ascend 950.
+        # D256/BV64 varlen needs 285984 B even with ubuf_saving enabled.
+        peak += 7 * BT * BV * 4
     return peak
 
 
