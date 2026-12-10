@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       agent_mode:
-        description: Run the reusable agent-selected A5 workflow instead of tests/utils
+        description: Run the reusable agent-selected A5 workflow instead of the full suite
         required: false
         type: boolean
         default: false
@@ -62,8 +62,7 @@ jobs:
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number: pr.number, per_page: 100,
             });
-            // Pytest currently runs tests/utils. This detector still matches
-            // the wider NPU file set used by A2, so later suite growth can reuse it.
+            // match NPU backend sources and shared dependencies.
             //   pyproject.toml    - pins the [npu] extra (torch_npu / triton-ascend)
             //   fla/backends.py   - shared dispatch machinery
             //   fla/utils/        - IS_NPU / device_platform detection, ascend_ub_manager
@@ -76,7 +75,6 @@ jobs:
             const npuPattern = /^fla\/(.+\/)?backends\/triton_ascend(\/|\.py$)|^\.github\/workflows\/ascend-|^pyproject\.toml$|^fla\/backends\.py$|^fla\/utils\/|^fla\/modules\/|^tests\/modules\/|^tests\/conftest\.py$|^scripts\/find_dependent_tests\.py$/;
             const graphPaths = new Set([
               'tests/ops/kda_graph.py',
-              'tests/ops/test_kda_graph.py',
               'tests/benchmarks/test_graph_benchmark.py',
               'benchmarks/ops/run.py',
               'benchmarks/ops/graph_benchmark.py',
@@ -111,7 +109,7 @@ jobs:
         python:
           - "3.12"
         os:
-          - "linux-aarch64-a5-8"
+          - "linux-amd64-a5-8"
 
     runs-on: ${{ matrix.os }}
 
@@ -163,6 +161,8 @@ jobs:
           # [npu] extra pins torch / torch_npu / torchvision / triton-ascend; osinfra index
           # hosts triton-ascend wheels (see INSTALL.md).
           python -m pip install ".[npu,test]" \
+            "torch==2.10.0+cpu" "torchvision==0.25.0+cpu" \
+            --extra-index-url=https://download.pytorch.org/whl/cpu \
             --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
 
       - name: Verify environment
@@ -186,7 +186,7 @@ jobs:
           assert IS_NPU, "Expected NPU backend (IS_NPU=True)"
           PY
 
-      - name: Run utils tests
+      - name: Run non-CP tests
         id: pytest
         if: github.event_name != 'schedule' || steps.triton-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -194,9 +194,39 @@ jobs:
           FLA_NPU_XDIST: "1"
         run: |
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
-          # Scope is tests/utils until the remaining A5 suites have been verified.
           pytest -s -v --exitfirst -n 8 --dist load \
-            tests/utils
+            tests/utils \
+            tests/benchmarks/test_graph_benchmark.py \
+            tests/modules/residuals/test_attnres.py \
+            tests/modules/residuals/test_standard.py \
+            tests/modules/test_conv.py \
+            tests/modules/test_cross_entropy.py \
+            tests/modules/test_grouplinear.py \
+            tests/modules/test_grpo.py \
+            tests/modules/test_kl_div.py \
+            tests/modules/test_l2norm.py \
+            tests/modules/test_l2warp.py \
+            tests/modules/test_layernorm.py \
+            tests/modules/test_layernorm_gated.py \
+            tests/modules/test_long_conv.py \
+            tests/modules/test_parallel.py \
+            tests/modules/test_rotary.py \
+            tests/modules/test_token_shift.py \
+            tests/ops/test_backends.py \
+            tests/ops/test_cache.py \
+            tests/ops/test_oja.py \
+            tests/ops/test_parallax.py \
+            tests/ops/test_solve_tril.py \
+            tests/ops/test_wall_attn.py \
+            tests/ops/utils/test_csr.py \
+            tests/ops/utils/test_cumsum.py \
+            tests/ops/utils/test_index.py \
+            tests/ops/utils/test_pack.py \
+            tests/ops/utils/test_pooling.py \
+            tests/ops/utils/test_rounding.py \
+            tests/test_dependency_finder.py \
+            tests/test_dispatch.py \
+            tests/test_public_api.py
 
       - name: Save A5 pytest Triton-Ascend kernel cache
         if: |

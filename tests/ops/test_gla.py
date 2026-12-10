@@ -92,6 +92,18 @@ def test_fused_recurrent(
     assert_close('dg', ref_dg, tri_dg, 0.005)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
+    out = torch.empty_like(v)
+    with pytest.raises(NotImplementedError):
+        fused_recurrent_gla(q=q, k=k, v=v, gk=g, initial_state=h0, output_final_state=True, out=out)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_gla(q=q, k=k, v=v, gk=g, initial_state=h0, output_final_state=True, out=out)
+        strided_out = torch.empty(B, T, H, D, 2, dtype=dtype, device=device)[..., 0]
+        with pytest.raises(AssertionError):
+            fused_recurrent_gla(q=q, k=k, v=v, gk=g, initial_state=h0, out=strided_out)
+    assert o_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref, o_out, 0.005)
+    assert_close('ht_out', ref_ht, ht_out, 0.005)
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
