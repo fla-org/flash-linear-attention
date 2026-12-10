@@ -11,8 +11,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from fla.modules.token_shift import token_shift_ref
-from fla.modules.token_shift_cp import token_shift_cp
+from fla.modules.token_shift import token_shift
+from fla.modules.token_shift.naive import naive_token_shift
 from fla.ops.cp import build_cp_context
 from fla.utils import assert_close, device
 from tests.cp.utils import gather_global, shard_tensor
@@ -46,7 +46,7 @@ def _run_token_shift(
 
     if rank == 0:
         x_ref = x_global.clone().detach().requires_grad_(True)
-        y_ref = token_shift_ref(x_ref, cu_seqlens=cu_seqlens_global)
+        y_ref = naive_token_shift(x=x_ref, cu_seqlens=cu_seqlens_global)
         y_ref.backward(dy_global)
         ref_out = y_ref.detach()
         ref_dx = x_ref.grad.detach()
@@ -60,10 +60,9 @@ def _run_token_shift(
 
     dist.barrier()
 
-    y_local = token_shift_cp(
+    y_local = token_shift(
         x=x_local,
         cp_context=context,
-        cu_seqlens=context.cu_seqlens,
     )
 
     y_local.backward(dy_local)
