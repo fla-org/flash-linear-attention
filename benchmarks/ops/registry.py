@@ -1241,8 +1241,8 @@ register_op(OpConfig(
     import_path='fla.ops.decay_max_scan',
     inputs={
         'x': TensorSpec(shape_BTxDH),
-        'decay_v': TensorSpec(lambda B, T, H, D, **kw: (D,)),
-        'decay_b': TensorSpec(lambda B, T, H, D, **kw: (D,)),
+        'decay_v': TensorSpec(shape_D, dtype='float32', transform=lambda t: t * 0.05),
+        'decay_b': TensorSpec(shape_D, dtype='float32', transform=lambda t: t * 0.05),
     },
     category='decay_max_scan',
 ))

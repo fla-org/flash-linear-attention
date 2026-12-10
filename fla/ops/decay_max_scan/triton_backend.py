@@ -5,278 +5,504 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Triton backend for the decay-max scan: chunked forward with block-carry
-composition, and a reverse BPTT backward over coefficients recomputed in torch
-(so no coefficient tensors are saved for backward).
+"""Triton backend of the decay-max scan.
 
-Kernels index tensors through explicit strides; the public layout is
-``[B, T, D, H]`` with per-lane ``[B, D, H]`` state. Decay parameters are stored
-flat as ``[D * H]`` (element ``(d, h)`` at offset ``d * H + h``).
+Dense and packed batches share one code path, a scan over chunks of packed rows: a dense `[B, T, D, H]` batch is `B`
+sequences of equal length, whose layout follows from `T` alone, while a packed batch reads its layout from
+`cu_seqlens`. The lanes `(d, h)` of a row are flattened, so that every load is contiguous.
+
+Each direction is a three-pass scan. The forward computes the carry of each chunk (a chunk-local reverse scan), composes
+the carries into the state entering each chunk (one sequential sweep per sequence), and writes the outputs with one
+program per chunk. The backward mirrors these passes for the reverse recurrence `r_t = ge_t + rho_{t+1} * r_{t+1}`,
+recomputing the per-position coefficients from the saved tensors instead of materializing them.
 """
 
 import torch
 import triton
 import triton.language as tl
 
+from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
+from fla.ops.utils.op import exp, unflatten_program_id
+from fla.ops.utils.softplus import softplus
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+
+BLOCK_DH = 256
+NUM_WARPS = 4
+
 
 @triton.jit
-def _softplus(pre):
-    return tl.where(pre > 0, pre + tl.log(1 + tl.exp(-pre)), tl.log(1 + tl.exp(pre)))
+def decay_max_scan_chunk_range(
+    p_cu_seqlens,
+    p_chunk_indices,
+    i_c,
+    T,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+):
+    """Sequence `i_c` belongs to, the sequence's token range `[i_sb, i_se)` and the chunk's token range `[i_b, i_e)`."""
+    if DENSE:
+        i_nt = tl.cdiv(T, CHUNK).to(tl.int64)
+        i_s = i_c // i_nt
+        i_sb = i_s * T
+        i_se = i_sb + T
+        i_b = i_sb + (i_c % i_nt) * CHUNK
+        i_e = tl.minimum(i_b + CHUNK, i_se)
+    else:
+        i_s = tl.load(p_chunk_indices + i_c * 2).to(tl.int64)
+        i_n = tl.load(p_chunk_indices + i_c * 2 + 1).to(tl.int64)
+        i_sb = tl.load(p_cu_seqlens + i_s).to(tl.int64)
+        i_se = tl.load(p_cu_seqlens + i_s + 1).to(tl.int64)
+        i_b = i_sb + i_n * CHUNK
+        i_e = tl.minimum(i_b + CHUNK, i_se)
+    return i_s, i_sb, i_se, i_b, i_e
 
 
-@triton.jit(do_not_specialize=['S'])
-def decay_max_scan_chunk_local_fwd_kernel(
-        c_ptr, v_ptr, b_ptr, cm_ptr, cg_ptr, ca_ptr, cs_ptr,
-        S, C, DH, H, CHUNK,
-        sc0, sc1, sc2, sc3,
-        USE_DECAY: tl.constexpr,
-        BLOCK_DH: tl.constexpr):
-    """Per-chunk reverse scan producing the carry (decay-weighted chunk max m,
-    suffix decay product g, owner index, owner-to-chunk-end suffix product cs).
-    Read-only over the input; e/idx are written by the carry kernel."""
-    pid = tl.program_id(0)
-    ck = tl.program_id(1)
-    b = pid // H
-    h = pid % H
-    offs = tl.arange(0, BLOCK_DH)
-    lmask = offs < DH
-    pv = tl.load(v_ptr + offs * H + h, mask=lmask, other=0.0).to(tl.float32)
-    pb = tl.load(b_ptr + offs * H + h, mask=lmask, other=0.0).to(tl.float32)
-    P = tl.full([BLOCK_DH], 1.0, tl.float32)     # suffix gamma product
-    M = tl.full([BLOCK_DH], float('-inf'), tl.float32)
-    own = tl.full([BLOCK_DH], -1, tl.int32)
-    cs = tl.full([BLOCK_DH], 1.0, tl.float32)    # owner -> chunk-end gamma product
-    base = ck * CHUNK
-    for jj in range(0, CHUNK):
-        j = base + CHUNK - 1 - jj                # reverse order -> suffix product
-        msk = lmask & (j < S)
-        x = tl.load(c_ptr + b * sc0 + j * sc2 + h * sc3 + offs * sc1,
-                    mask=msk, other=float('-inf')).to(tl.float32)
-        x_s = tl.where(msk, x, 0.0)
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_fwd_kernel_carry(
+    p_x,
+    p_v,
+    p_b,
+    p_cm,
+    p_cg,
+    p_cu_seqlens,
+    p_chunk_indices,
+    T,
+    H: tl.constexpr,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    USE_DECAY: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_c = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    i_s, i_sb, i_se, i_b, i_e = decay_max_scan_chunk_range(p_cu_seqlens, p_chunk_indices, i_c, T, CHUNK, DENSE)
+    if USE_DECAY:
+        b_v = tl.load(p_v + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+        b_b = tl.load(p_b + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+    # [BLOCK_DH]
+    b_m = tl.full([BLOCK_DH], float('-inf'), dtype=tl.float32)
+    b_p = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    for i in range(0, i_e - i_b):
+        i_t = i_e - 1 - i
+        b_x = tl.load(p_x + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
         if USE_DECAY:
-            pre = x_s * pv + pb
-            g = tl.where(msk, tl.exp(-_softplus(pre)), 1.0)
+            # a position's own gate is applied after its contribution, so the carry is relative to the chunk end
+            b_m = tl.maximum(b_m, b_p * b_x)
+            b_p *= exp(-softplus(b_x * b_v + b_b))
         else:
-            g = tl.full([BLOCK_DH], 1.0, tl.float32)
-        cand = P * x                             # prod_{k>j} g_k * x_j (own g excluded!)
-        upd = msk & (cand >= M)                  # descending scan + >= -> tie to earliest
-        own = tl.where(upd, j, own)
-        cs = tl.where(upd, P, cs)
-        M = tl.maximum(M, cand)
-        P = P * g
-    m_off = (b * DH + offs) * (C * H) + ck * H + h
-    tl.store(cm_ptr + m_off, M, mask=lmask)
-    tl.store(cg_ptr + m_off, P, mask=lmask)
-    tl.store(ca_ptr + m_off, own, mask=lmask)
-    tl.store(cs_ptr + m_off, cs, mask=lmask)
+            b_m = tl.maximum(b_m, b_x)
+    tl.store(p_cm + i_c * DH + o_l, b_m, mask=m_l)
+    tl.store(p_cg + i_c * DH + o_l, b_p, mask=m_l)
 
 
-@triton.jit(do_not_specialize=['S'])
-def decay_max_scan_carry_fwd_kernel(
-        c_ptr, v_ptr, b_ptr, cm_ptr, cg_ptr, ca_ptr,
-        e_ptr, idx_ptr, st_ptr,
-        S, C, DH, H, CHUNK,
-        sc0, sc1, sc2, sc3,
-        se0, se1, se2, se3,
-        sst0, sst1, sst2, sst3,
-        HAS_INIT: tl.constexpr,
-        USE_DECAY: tl.constexpr,
-        BLOCK_DH: tl.constexpr):
-    """Carry composition across chunks followed by a single forward sweep that
-    writes the scan output e and the argmax owner chain idx."""
-    pid = tl.program_id(0)
-    ck = tl.program_id(1)
-    b = pid // H
-    h = pid % H
-    offs = tl.arange(0, BLOCK_DH)
-    lmask = offs < DH
-    pv = tl.load(v_ptr + offs * H + h, mask=lmask, other=0.0).to(tl.float32)
-    pb = tl.load(b_ptr + offs * H + h, mask=lmask, other=0.0).to(tl.float32)
-    run = tl.full([BLOCK_DH], float('-inf'), tl.float32)
-    cur = tl.full([BLOCK_DH], -1, tl.int32)
-    if HAS_INIT:
-        run = tl.load(st_ptr + b * sst0 + 0 * sst2 + h * sst3 + offs * sst1,
-                      mask=lmask, other=float('-inf')).to(tl.float32)
-    for cc in range(0, ck):                      # carry composition (C is small)
-        m_off = (b * DH + offs) * (C * H) + cc * H + h
-        Gm = tl.load(cg_ptr + m_off, mask=lmask, other=1.0).to(tl.float32)
-        M = tl.load(cm_ptr + m_off, mask=lmask, other=float('-inf')).to(tl.float32)
-        p = tl.load(ca_ptr + m_off, mask=lmask, other=-1)
-        win = Gm * run < M
-        cur = tl.where(win, p, cur)
-        run = tl.maximum(Gm * run, M)
-    base = ck * CHUNK
-    for j in range(0, CHUNK):
-        pos = base + j
-        msk = lmask & (pos < S)
-        x = tl.load(c_ptr + b * sc0 + pos * sc2 + h * sc3 + offs * sc1,
-                    mask=msk, other=float('-inf')).to(tl.float32)
-        x_s = tl.where(msk, x, 0.0)
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_fwd_kernel_state(
+    p_cm,
+    p_cg,
+    p_h,
+    p_hi,
+    p_cu_seqlens,
+    p_chunk_offsets,
+    T,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_s = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    if DENSE:
+        i_o = i_s * tl.cdiv(T, CHUNK).to(tl.int64)
+        i_b = i_s * T
+        i_e = i_b + T
+    else:
+        i_o = tl.load(p_chunk_offsets + i_s).to(tl.int64)
+        i_b = tl.load(p_cu_seqlens + i_s).to(tl.int64)
+        i_e = tl.load(p_cu_seqlens + i_s + 1).to(tl.int64)
+    if USE_INITIAL_STATE:
+        b_h = tl.load(p_h + i_s * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    else:
+        b_h = tl.full([BLOCK_DH], float('-inf'), dtype=tl.float32)
+    for i in range(0, tl.cdiv(i_e - i_b, CHUNK)):
+        tl.store(p_hi + (i_o + i) * DH + o_l, b_h, mask=m_l)
+        b_m = tl.load(p_cm + (i_o + i) * DH + o_l, mask=m_l, other=float('-inf')).to(tl.float32)
+        b_p = tl.load(p_cg + (i_o + i) * DH + o_l, mask=m_l, other=1.0).to(tl.float32)
+        # a cold start has no state term, and a fully decayed carry must not turn it into 0 * -inf
+        b_h = tl.maximum(tl.where(b_h > float('-inf'), b_p * b_h, float('-inf')), b_m)
+
+
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_fwd_kernel_o(
+    p_x,
+    p_v,
+    p_b,
+    p_hi,
+    p_o,
+    p_out,
+    p_hs,
+    p_cu_seqlens,
+    p_chunk_indices,
+    T,
+    H: tl.constexpr,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    USE_DECAY: tl.constexpr,
+    CAST_OUTPUT: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_c = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    i_s, i_sb, i_se, i_b, i_e = decay_max_scan_chunk_range(p_cu_seqlens, p_chunk_indices, i_c, T, CHUNK, DENSE)
+    if USE_DECAY:
+        b_v = tl.load(p_v + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+        b_b = tl.load(p_b + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+    b_h = tl.load(p_hi + i_c * DH + o_l, mask=m_l, other=float('-inf')).to(tl.float32)
+    for i in range(0, i_e - i_b):
+        i_t = i_b + i
+        b_x = tl.load(p_x + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
         if USE_DECAY:
-            pre = x_s * pv + pb
-            g = tl.exp(-_softplus(pre))
+            # a cold start has no state term, and a zero gate must not turn it into 0 * -inf
+            b_c = tl.where(b_h > float('-inf'), exp(-softplus(b_x * b_v + b_b)) * b_h, float('-inf'))
+            b_h = tl.maximum(b_c, b_x)
         else:
-            g = 1.0
-        cand = g * run
-        win = x > cand                           # tie -> carry/init wins (first-peak semantics)
-        cur = tl.where(msk & win, pos, cur)
-        run = tl.maximum(cand, tl.where(msk, x, float('-inf')))
-        tl.store(e_ptr + b * se0 + pos * se2 + h * se3 + offs * se1,
-                 run.to(e_ptr.dtype.element_ty), mask=msk)
-        tl.store(idx_ptr + (b * DH + offs) * (S * H) + pos * H + h, cur, mask=msk)
+            b_h = tl.maximum(b_h, b_x)
+        tl.store(p_o + i_t * DH + o_l, b_h, mask=m_l)
+        if CAST_OUTPUT:
+            tl.store(p_out + i_t * DH + o_l, b_h.to(p_out.dtype.element_ty), mask=m_l)
+    # the state of a sequence is the output at its last position
+    tl.store(p_hs + i_s * DH + o_l, b_h, mask=m_l & (i_e == i_se))
 
 
-@triton.jit(do_not_specialize=['S'])
-def decay_max_scan_bwd_kernel(
-        ge_ptr, rp_ptr, mx_ptr, rho_ptr, kap_ptr, kapx_ptr, v_ptr, b_ptr,
-        gc_ptr, gd_ptr, gdx_ptr, r0_ptr,
-        S, DH, H,
-        sg0, sg1, sg2, sg3,
-        BLOCK_DH: tl.constexpr):
-    """Reverse BPTT over precomputed per-position coefficients:
-    R_j = ge_j + rho_{j+1} * R_{j+1}; dx_j = mx_j * R_j + dpre_j * v_d,
-    dpre_j = -R_j * rp_j * kap_j; dv accumulates -R_j * rp_j * kapx_j."""
-    pid = tl.program_id(0)
-    b = pid // H
-    h = pid % H
-    offs = tl.arange(0, BLOCK_DH)
-    lmask = offs < DH
-    pv = tl.load(v_ptr + offs * H + h, mask=lmask, other=0.0).to(tl.float32)
-    base = b * sg0 + h * sg3 + offs * sg1
-    R = tl.zeros([BLOCK_DH], tl.float32)
-    rho_c = tl.zeros([BLOCK_DH], tl.float32)   # rho_{j+1} loaded on the previous step
-    for jj in range(0, S):
-        j = S - 1 - jj
-        off_j = base + j * sg2
-        Rj = tl.load(ge_ptr + off_j, mask=lmask, other=0.0).to(tl.float32) \
-            + rho_c * R                          # R_j = ge_j + rho_{j+1} * R_{j+1}
-        mx = tl.load(mx_ptr + off_j, mask=lmask, other=0.0).to(tl.float32)
-        kp = tl.load(kap_ptr + off_j, mask=lmask, other=0.0).to(tl.float32)
-        kpx = tl.load(kapx_ptr + off_j, mask=lmask, other=0.0).to(tl.float32)
-        rp = tl.load(rp_ptr + off_j, mask=lmask, other=0.0).to(tl.float32)
-        dpre = -Rj * rp * kp                     # first step w/o init: rp finite, kap = 0 -> 0
-        tl.store(gc_ptr + off_j, mx * Rj + dpre * pv, mask=lmask)
-        tl.store(gdx_ptr + off_j, -Rj * rp * kpx, mask=lmask)
-        tl.store(gd_ptr + off_j, dpre, mask=lmask)
-        if j == 0:
-            tl.store(r0_ptr + b * (DH * H) + offs * H + h, Rj, mask=lmask)
-        rho_c = tl.load(rho_ptr + off_j, mask=lmask, other=0.0).to(tl.float32)
-        R = Rj
+@triton.jit
+def decay_max_scan_bwd_coeff(
+    b_x,
+    b_rp,
+    m_first,
+    b_v,
+    b_b,
+    USE_DECAY: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+):
+    """Gate, gate sigmoid and input-branch indicator of one position, given the state `b_rp` entering it."""
+    if USE_DECAY:
+        b_pre = b_x * b_v + b_b
+        b_g = exp(-softplus(b_pre))
+        b_sig = tl.sigmoid(b_pre)
+    else:
+        b_g = 1.0
+        b_sig = 0.0
+    # the input branch wins ties, and a sequence without an initial state always takes it at its first position
+    b_xwin = (b_x >= b_g * b_rp).to(tl.float32)
+    if not USE_INITIAL_STATE:
+        b_xwin = tl.where(m_first, 1.0, b_xwin)
+    return b_g, b_sig, b_xwin
 
 
-def _flat_params(v, b, D, H):
-    """Broadcast `[D]` decay parameters to the flat `[D * H]` lane layout."""
-    if v is None:
-        return None, None
-    vf = v.reshape(-1).float()
-    bf = b.reshape(-1).float()
-    if vf.numel() == D:
-        vf = vf.unsqueeze(-1).expand(D, H).reshape(D * H)
-        bf = bf.unsqueeze(-1).expand(D, H).reshape(D * H)
-    return vf.contiguous(), bf.contiguous()
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_bwd_kernel_carry(
+    p_x,
+    p_o,
+    p_h,
+    p_v,
+    p_b,
+    p_ge,
+    p_gs,
+    p_cs,
+    p_cp,
+    p_cf,
+    p_cu_seqlens,
+    p_chunk_indices,
+    T,
+    H: tl.constexpr,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    USE_DECAY: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRAD: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_c = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    i_s, i_sb, i_se, i_b, i_e = decay_max_scan_chunk_range(p_cu_seqlens, p_chunk_indices, i_c, T, CHUNK, DENSE)
+    if USE_DECAY:
+        b_v = tl.load(p_v + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+        b_b = tl.load(p_b + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+    else:
+        b_v = 0.0
+        b_b = 0.0
+    if USE_INITIAL_STATE:
+        b_h = tl.load(p_h + i_s * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    if USE_FINAL_STATE_GRAD:
+        b_gs = tl.load(p_gs + i_s * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    # [BLOCK_DH]
+    b_s = tl.zeros([BLOCK_DH], dtype=tl.float32)
+    b_p = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    # coefficient of the next (more recent) position, which scales everything after the current one
+    b_rn = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    for i in range(0, i_e - i_b):
+        i_t = i_e - 1 - i
+        b_x = tl.load(p_x + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+        m_first = m_l & (i_t == i_sb)
+        b_rp = tl.load(p_o + (i_t - 1) * DH + o_l, mask=m_l & (i_t > i_sb), other=0.0).to(tl.float32)
+        if USE_INITIAL_STATE:
+            b_rp = tl.where(m_first, b_h, b_rp)
+        b_g, b_sig, b_xwin = decay_max_scan_bwd_coeff(b_x, b_rp, m_first, b_v, b_b, USE_DECAY, USE_INITIAL_STATE)
+        b_ge = tl.load(p_ge + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+        if USE_FINAL_STATE_GRAD:
+            # the state of a sequence is the output at its last position
+            b_ge += tl.where(i_t == i_se - 1, b_gs, 0.0)
+        b_s = b_ge + b_rn * b_s
+        b_p = b_rn * b_p
+        b_rn = (1.0 - b_xwin) * b_g
+    tl.store(p_cs + i_c * DH + o_l, b_s, mask=m_l)
+    tl.store(p_cp + i_c * DH + o_l, b_p, mask=m_l)
+    tl.store(p_cf + i_c * DH + o_l, b_rn, mask=m_l)
+
+
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_bwd_kernel_state(
+    p_cs,
+    p_cp,
+    p_cf,
+    p_ci,
+    p_cu_seqlens,
+    p_chunk_offsets,
+    T,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_s = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    if DENSE:
+        i_o = i_s * tl.cdiv(T, CHUNK).to(tl.int64)
+        i_nc = tl.cdiv(T, CHUNK).to(tl.int64)
+    else:
+        i_o = tl.load(p_chunk_offsets + i_s).to(tl.int64)
+        i_nc = tl.cdiv(tl.load(p_cu_seqlens + i_s + 1).to(tl.int64) - tl.load(p_cu_seqlens + i_s).to(tl.int64), CHUNK)
+    # [BLOCK_DH]
+    # gradient at the start, and the coefficient at the first position, of the chunk following the current one
+    b_r = tl.zeros([BLOCK_DH], dtype=tl.float32)
+    b_rf = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    for i in range(0, i_nc):
+        i_c = i_nc - 1 - i
+        # the gradient entering the current chunk is the one at the next chunk's start, scaled by its first coefficient
+        tl.store(p_ci + (i_o + i_c) * DH + o_l, b_rf * b_r, mask=m_l)
+        b_s = tl.load(p_cs + (i_o + i_c) * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+        b_p = tl.load(p_cp + (i_o + i_c) * DH + o_l, mask=m_l, other=1.0).to(tl.float32)
+        b_rf = tl.load(p_cf + (i_o + i_c) * DH + o_l, mask=m_l, other=1.0).to(tl.float32)
+        b_r = b_s + b_p * b_r
+
+
+@triton.jit(do_not_specialize=['T'])
+def decay_max_scan_bwd_kernel_grad(
+    p_x,
+    p_o,
+    p_h,
+    p_v,
+    p_b,
+    p_ge,
+    p_gs,
+    p_ci,
+    p_gx,
+    p_gvx,
+    p_gb,
+    p_r0,
+    p_cu_seqlens,
+    p_chunk_indices,
+    T,
+    H: tl.constexpr,
+    DH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    DENSE: tl.constexpr,
+    USE_DECAY: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRAD: tl.constexpr,
+    BLOCK_DH: tl.constexpr,
+):
+    i_l, i_c = unflatten_program_id(tl.cdiv(DH, BLOCK_DH))
+    o_l = (i_l * BLOCK_DH + tl.arange(0, BLOCK_DH)).to(tl.int64)
+    m_l = o_l < DH
+    i_s, i_sb, i_se, i_b, i_e = decay_max_scan_chunk_range(p_cu_seqlens, p_chunk_indices, i_c, T, CHUNK, DENSE)
+    if USE_DECAY:
+        b_v = tl.load(p_v + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+        b_b = tl.load(p_b + o_l // H, mask=m_l, other=0.0).to(tl.float32)
+    else:
+        b_v = 0.0
+        b_b = 0.0
+    if USE_INITIAL_STATE:
+        b_h = tl.load(p_h + i_s * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    if USE_FINAL_STATE_GRAD:
+        b_gs = tl.load(p_gs + i_s * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    b_j = tl.load(p_ci + i_c * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+    # [BLOCK_DH]
+    b_s = tl.zeros([BLOCK_DH], dtype=tl.float32)
+    b_p = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    b_rn = tl.full([BLOCK_DH], 1.0, dtype=tl.float32)
+    for i in range(0, i_e - i_b):
+        i_t = i_e - 1 - i
+        b_ge = tl.load(p_ge + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+        if USE_FINAL_STATE_GRAD:
+            # the state of a sequence is the output at its last position
+            b_ge += tl.where(i_t == i_se - 1, b_gs, 0.0)
+        b_r = b_ge + b_rn * (b_s + b_p * b_j)
+        b_x = tl.load(p_x + i_t * DH + o_l, mask=m_l, other=0.0).to(tl.float32)
+        m_first = m_l & (i_t == i_sb)
+        b_rp = tl.load(p_o + (i_t - 1) * DH + o_l, mask=m_l & (i_t > i_sb), other=0.0).to(tl.float32)
+        if USE_INITIAL_STATE:
+            b_rp = tl.where(m_first, b_h, b_rp)
+        b_g, b_sig, b_xwin = decay_max_scan_bwd_coeff(b_x, b_rp, m_first, b_v, b_b, USE_DECAY, USE_INITIAL_STATE)
+        # gradient of the gate's pre-activation
+        b_dpre = -b_r * b_rp * (1.0 - b_xwin) * b_g * b_sig
+        tl.store(p_gx + i_t * DH + o_l, (b_xwin * b_r + b_dpre * b_v).to(p_gx.dtype.element_ty), mask=m_l)
+        if USE_DECAY:
+            tl.store(p_gvx + i_t * DH + o_l, b_dpre * b_x, mask=m_l)
+            tl.store(p_gb + i_t * DH + o_l, b_dpre, mask=m_l)
+        # the gradient of the initial state is the one reaching the first position of the sequence through its state
+        tl.store(p_r0 + i_s * DH + o_l, (1.0 - b_xwin) * b_g * b_r, mask=m_first)
+        b_s = b_ge + b_rn * b_s
+        b_p = b_rn * b_p
+        b_rn = (1.0 - b_xwin) * b_g
 
 
 class DecayMaxScanFn(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, state, v, b):
+    @input_guard
+    @autocast_custom_fwd
+    def forward(ctx, x, state, v, b, cu_seqlens, chunk_indices, chunk_offsets, chunk_size):
         B, T, D, H = x.shape
-        vf, bf = _flat_params(v, b, D, H)
-        use_decay = vf is not None
-        CHUNK = 128
-        C = triton.cdiv(T, CHUNK)
-        BDH = triton.next_power_of_2(D)
-        cc = x.contiguous()
-        # stride maps: sc1 multiplies the channel offset, sc2 the position offset
-        sc = (cc.stride(0), cc.stride(2), cc.stride(1), cc.stride(3))
-        e = torch.empty(cc.shape, dtype=torch.float32, device=cc.device)
-        se = (e.stride(0), e.stride(2), e.stride(1), e.stride(3))
-        idx = torch.empty((B, D, T, H), dtype=torch.int32, device=cc.device)
-        cm = torch.empty((B, D, C, H), dtype=torch.float32, device=cc.device)
-        cg = torch.empty((B, D, C, H), dtype=torch.float32, device=cc.device)
-        ca = torch.empty((B, D, C, H), dtype=torch.int32, device=cc.device)
-        cs = torch.empty((B, D, C, H), dtype=torch.float32, device=cc.device)
-        grid = (B * H, C)
-        if state is not None:
-            st = state.float().contiguous()
-            sst = (st.stride(0), st.stride(1), 0, st.stride(2))
-        else:
-            st = cc
-            sst = (0, 0, 0, 0)
-        decay_max_scan_chunk_local_fwd_kernel[grid](
-            cc, vf if use_decay else cc, bf if use_decay else cc,
-            cm, cg, ca, cs, T, C, D, H, CHUNK, *sc,
-            USE_DECAY=use_decay, BLOCK_DH=BDH, num_warps=4)
-        decay_max_scan_carry_fwd_kernel[grid](
-            cc, vf if use_decay else cc, bf if use_decay else cc,
-            cm, cg, ca, e, idx, st,
-            T, C, D, H, CHUNK, *sc, *se, *sst,
-            HAS_INIT=state is not None, USE_DECAY=use_decay,
-            BLOCK_DH=BDH, num_warps=4)
-        # backward coefficients are recomputed in backward from (x, e, state, v, b)
-        ctx.save_for_backward(cc, e, state if state is not None else None, vf, bf)
-        ctx.has_init = state is not None
-        ctx.vw = vf.view(D, H) if use_decay else None
-        ctx.bw = bf.view(D, H) if use_decay else None
-        out = e.to(x.dtype)
-        return out, e[:, -1].to(torch.float32)
+        DH = D * H
+        # a dense batch is a packed batch of `B` sequences of length `T`, whose layout needs no index tensors
+        dense = cu_seqlens is None
+        N, NC = (B, B * triton.cdiv(T, chunk_size)) if dense else (cu_seqlens.numel() - 1, chunk_indices.shape[0])
+        x = x.view(B * T, DH)
+        use_decay, use_state = v is not None, state is not None
+        cast_output = x.dtype != torch.float32
+        # unused optional inputs are passed as unused pointers, which the kernels never read
+        pv, pb = (v, b) if use_decay else (x, x)
+        ph = state if use_state else x
+        p_meta = x if dense else cu_seqlens
+        pi_meta = x if dense else chunk_indices
+        po_meta = x if dense else chunk_offsets
+        n_grid, n_lb = NC * triton.cdiv(DH, BLOCK_DH), triton.cdiv(DH, BLOCK_DH)
+        meta = dict(DH=DH, CHUNK=chunk_size, DENSE=dense, BLOCK_DH=BLOCK_DH, num_warps=NUM_WARPS)
+        o = torch.empty(B * T, DH, dtype=torch.float32, device=x.device)
+        # the float32 outputs are what the backward reads, so only low-precision inputs need a second copy
+        out = torch.empty(B * T, DH, dtype=x.dtype, device=x.device) if cast_output else o
+        hs = torch.empty(N, DH, dtype=torch.float32, device=x.device)
+        cm = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        cg = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        hi = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+
+        decay_max_scan_fwd_kernel_carry[(n_grid,)](
+            x, pv, pb, cm, cg, p_meta, pi_meta, T,
+            H=H, USE_DECAY=use_decay, **meta,
+        )
+        decay_max_scan_fwd_kernel_state[(N * n_lb,)](
+            cm, cg, ph, hi, p_meta, po_meta, T,
+            USE_INITIAL_STATE=use_state, **meta,
+        )
+        decay_max_scan_fwd_kernel_o[(n_grid,)](
+            x, pv, pb, hi, o, out, hs, p_meta, pi_meta, T,
+            H=H, USE_DECAY=use_decay, CAST_OUTPUT=cast_output, **meta,
+        )
+        ctx.save_for_backward(x, o, state, v, b, cu_seqlens, chunk_indices, chunk_offsets)
+        ctx.meta = (B, T, D, H, chunk_size)
+        return out.view(B, T, D, H), hs.view(N, D, H)
 
     @staticmethod
-    def backward(ctx, ge, gs=None):
-        # the returned final state is e[:, -1]; fold its gradient into the last position
-        ge = ge.float()
-        if gs is not None:
-            ge = ge.clone()
-            ge[:, -1] += gs.float()
-        x, e, state, vf, bf = ctx.saved_tensors
-        B, T, D, H = x.shape
-        gef = ge.float().contiguous()
-        xf = x.float()
-        if ctx.vw is not None:
-            pre = xf * ctx.vw.view(1, 1, D, H) + ctx.bw.view(1, 1, D, H)
-            g = torch.exp(-torch.nn.functional.softplus(pre))
-            sig = torch.sigmoid(pre)
-        else:
-            g = torch.ones_like(xf)
-            sig = torch.zeros_like(xf)
-        # -1e30 (not -inf): keeps the coefficient products finite
-        rp0 = torch.full((B, 1, D, H), -1e30, dtype=torch.float32, device=x.device) \
-            if state is None else state.float().view(B, 1, D, H)
-        rp = torch.cat([rp0, e.float()[:, :T - 1]], dim=1)
-        xwin = (xf > g * rp).float()
-        if state is None:
-            xwin[:, 0] = 1.0
-        rho = ((1.0 - xwin) * g).contiguous()
-        kap = (rho * sig).contiguous()
-        kapx = (kap * xf).contiguous()
+    @input_guard
+    @autocast_custom_bwd
+    def backward(ctx, ge, gs):
+        x, o, state, v, b, cu_seqlens, chunk_indices, chunk_offsets = ctx.saved_tensors
+        B, T, D, H, chunk_size = ctx.meta
+        TT, DH = x.shape
+        dense = cu_seqlens is None
+        N, NC = (B, B * triton.cdiv(T, chunk_size)) if dense else (cu_seqlens.numel() - 1, chunk_indices.shape[0])
+        use_decay, use_state, use_state_grad = v is not None, state is not None, gs is not None
+        # unused optional inputs are passed as unused pointers, which the kernels never read
+        pv, pb = (v, b) if use_decay else (x, x)
+        ph = state if use_state else x
+        pg = gs.float() if use_state_grad else x
+        p_meta = x if dense else cu_seqlens
+        pi_meta = x if dense else chunk_indices
+        po_meta = x if dense else chunk_offsets
+        n_grid, n_lb = NC * triton.cdiv(DH, BLOCK_DH), triton.cdiv(DH, BLOCK_DH)
+        meta = dict(DH=DH, CHUNK=chunk_size, DENSE=dense, BLOCK_DH=BLOCK_DH, num_warps=NUM_WARPS)
+        flags = dict(
+            USE_DECAY=use_decay,
+            USE_INITIAL_STATE=use_state,
+            USE_FINAL_STATE_GRAD=use_state_grad,
+        )
+        gx = torch.empty(TT, DH, dtype=x.dtype, device=x.device)
+        r0 = torch.empty(N, DH, dtype=torch.float32, device=x.device)
+        cs = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        cp = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        cf = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        ci = torch.empty(NC, DH, dtype=torch.float32, device=x.device)
+        # per-position sums for the gradients of `decay_v` and `decay_b`, reduced over time and heads below
+        gpar = torch.empty(2, TT, D, H, dtype=torch.float32, device=x.device) if use_decay else None
+        pgvx, pgb = (gpar[0], gpar[1]) if use_decay else (x, x)
 
-        def tl_layout(t):
-            return t.permute(0, 2, 1, 3).contiguous()   # [B, D, T, H]
+        decay_max_scan_bwd_kernel_carry[(n_grid,)](
+            x, o, ph, pv, pb, ge, pg, cs, cp, cf, p_meta, pi_meta, T,
+            H=H, **flags, **meta,
+        )
+        decay_max_scan_bwd_kernel_state[(N * n_lb,)](
+            cs, cp, cf, ci, p_meta, po_meta, T,
+            **meta,
+        )
+        decay_max_scan_bwd_kernel_grad[(n_grid,)](
+            x, o, ph, pv, pb, ge, pg, ci, gx, pgvx, pgb, r0, p_meta, pi_meta, T,
+            H=H, **flags, **meta,
+        )
 
-        rp, mx, rho, kap, kapx = map(tl_layout, (rp, xwin.contiguous(), rho, kap, kapx))
-        ef = tl_layout(e.float())
-        gc = torch.empty(B, D, T, H, dtype=torch.float32, device=x.device)
-        gd = torch.empty_like(gc)
-        gdx = torch.empty_like(gc)
-        r0 = torch.empty(B * D * H, dtype=torch.float32, device=x.device)
-        BDH = triton.next_power_of_2(D)
-        decay_max_scan_bwd_kernel[(B * H,)](
-            tl_layout(gef), rp, mx, rho, kap, kapx, vf, bf,
-            gc, gd, gdx, r0, T, D, H, *ef.stride(),
-            BLOCK_DH=BDH, num_warps=4)
-        gv = gdx.sum(dim=(0, 2)).reshape(-1) if ctx.needs_input_grad[2] else None
-        gb = gd.sum(dim=(0, 2)).reshape(-1) if ctx.needs_input_grad[3] else None
-        gx = gc.transpose(1, 2).contiguous().to(x.dtype) if ctx.needs_input_grad[0] else None
-        gs = None
-        if ctx.has_init and ctx.needs_input_grad[1]:
-            gs = (tl_layout(rho)[:, :, 0, :] * r0.view(B, D, H)).to(x.dtype)
-        return gx, gs, gv, gb
+        gh = r0.view(state.shape).to(state.dtype) if use_state else None
+        gv, gb = gpar.sum((1, 3)) if use_decay else (None, None)
+        return (
+            gx.view(B, T, D, H) if ctx.needs_input_grad[0] else None,
+            gh if use_state and ctx.needs_input_grad[1] else None,
+            gv if ctx.needs_input_grad[2] else None,
+            gb if ctx.needs_input_grad[3] else None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-TRITON_AVAILABLE = True
-
-
-def triton_decay_max_scan(x, decay_v, decay_b, initial_state):
-    B, T, D, H = x.shape
-    vf, bf = _flat_params(decay_v, decay_b, D, H)
-    return DecayMaxScanFn.apply(x, initial_state, vf, bf)
+def triton_decay_max_scan(
+    x: torch.Tensor,
+    decay_v: torch.Tensor | None,
+    decay_b: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_size: int,
+):
+    if cu_seqlens is None:
+        chunk_indices = chunk_offsets = None
+    else:
+        cu_seqlens = cu_seqlens.contiguous()
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
+    return DecayMaxScanFn.apply(
+        x,
+        initial_state,
+        None if decay_v is None else decay_v.float(),
+        None if decay_b is None else decay_b.float(),
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        chunk_size,
+    )

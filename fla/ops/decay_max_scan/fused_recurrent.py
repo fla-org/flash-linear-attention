@@ -8,6 +8,7 @@
 import torch
 import torch.nn.functional as F
 
+from fla.ops.decay_max_scan.chunk import validate_decay_max_scan_inputs
 from fla.utils import input_guard
 
 
@@ -24,26 +25,29 @@ def fused_recurrent_decay_max_scan(
         x (torch.Tensor):
             Current-token inputs `[B, 1, D, H]`.
         decay_v (torch.Tensor, Optional):
-            Per-channel decay slope `[D]`. Default: `None`.
+            Per-channel decay slope `[D]`, provided together with `decay_b`. `None` disables the decay (pure running max).
+            Default: `None`.
         decay_b (torch.Tensor, Optional):
-            Per-channel decay bias `[D]`. Default: `None`.
+            Per-channel decay bias `[D]`, provided together with `decay_v`. Default: `None`.
         initial_state (torch.Tensor, Optional):
-            Running state `[B, D, H]`; zeros channel treated as cold start if `None`. Default: `None`.
+            Running states `[B, D, H]`; each sequence starts from its input if `None`. Default: `None`.
 
     Returns:
         e (torch.Tensor):
-            Updated outputs `[B, 1, D, H]`.
+            Updated outputs `[B, 1, D, H]` in `x.dtype`.
         final_state (torch.Tensor):
-            Updated running state `[B, D, H]`.
+            Updated running states `[B, D, H]` in float32.
     """
-    D = x.shape[2]
-    xf = x.float()
+    B, T, D, H = x.shape
+    if T != 1:
+        raise ValueError(f"The sequence length is expected to be 1 rather than {T} for the single-step update.")
+    validate_decay_max_scan_inputs(x, decay_v, decay_b, initial_state, None)
+    xf = x.float()[:, 0]
     if decay_v is not None:
-        pre = xf * decay_v.float().view(1, 1, D, 1) + decay_b.float().view(1, 1, D, 1)
-        g = torch.exp(-F.softplus(pre))
+        g = torch.exp(-F.softplus(xf * decay_v.float().view(D, 1) + decay_b.float().view(D, 1)))
     else:
         g = torch.ones_like(xf)
-    s = torch.full((x.shape[0], D, x.shape[3]), float('-inf'), dtype=torch.float32, device=x.device) \
-        if initial_state is None else initial_state.float()
-    s = torch.maximum(xf[:, 0], g[:, 0] * s)
-    return s.unsqueeze(1), s
+    h = None if initial_state is None else g * initial_state.float()
+    # a cold start carries no state term, and the input branch wins ties
+    s = xf if h is None else torch.where(xf >= h, xf, h)
+    return s.unsqueeze(1).to(x.dtype), s

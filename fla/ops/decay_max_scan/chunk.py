@@ -5,41 +5,148 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+"""Chunked decay-max scan: `e_t = max(x_t, g_t * e_{t-1})` with `g_t = exp(-softplus(x_t * v_d + b_d))`.
+
+`e_t` is the decay-weighted running maximum `max_{s<=t} x_s * prod_{r=s+1..t} g_r`, a scan under the associative
+semiring `(max, *)` with `combine((m_l, d_l), (m_r, d_r)) = (max(m_r, d_r * m_l), d_r * d_l)`.
+A Hillis-Steele doubling scan evaluates each chunk in `log2(CHUNK)` vectorized steps with no division,
+so a fully decayed history term underflows harmlessly to zero instead of being amplified by `x / prefix`.
+
+NVIDIA CUDA tensors, dense or packed, run the Triton backend. Everything else runs the vectorized torch scan below.
+"""
+
 import torch
 import torch.nn.functional as F
 
-from fla.utils import input_guard
+from fla.utils import IS_NVIDIA, input_guard
 
 try:
-    from .triton_backend import triton_decay_max_scan
+    from fla.ops.decay_max_scan.triton_backend import triton_decay_max_scan
+    # ImportError or triton compile issues on unsupported stacks
     TRITON_BACKEND = True
-except Exception:        # ImportError or triton compile issues on unsupported stacks
+except ImportError:
     TRITON_BACKEND = False
 
 CHUNK = 128
 
 
-def _scan_chunk(xc, gc, s):
-    """Hillis-Steele scan over one chunk under the (max, *) semiring.
+def validate_decay_max_scan_inputs(
+    x: torch.Tensor,
+    decay_v: torch.Tensor | None,
+    decay_b: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.LongTensor | None,
+):
+    """Validate the arguments shared by every entry point of the decay-max scan and return the number of input sequences."""
+    B, T, D, H = x.shape
+    if (decay_v is None) != (decay_b is None):
+        raise ValueError("`decay_v` and `decay_b` must be either both provided or both `None`.")
+    if decay_v is not None and (decay_v.shape != (D,) or decay_b.shape != (D,)):
+        raise ValueError(
+            f"`decay_v` and `decay_b` are expected to be of shape ({D},) rather than {tuple(decay_v.shape)} "
+            f"and {tuple(decay_b.shape)}."
+        )
+    N = B
+    if cu_seqlens is not None:
+        if cu_seqlens.dim() != 1 or cu_seqlens.numel() < 2:
+            raise ValueError("`cu_seqlens` is expected to be a 1D tensor with at least two elements.")
+        if B != 1:
+            raise ValueError(
+                f"The batch size is expected to be 1 rather than {B} when using `cu_seqlens`. "
+                f"Please flatten variable-length inputs before processing.",
+            )
+        # one host synchronization for all three offset checks
+        valid = (cu_seqlens[0] == 0) & (cu_seqlens[-1] == T) & torch.all(cu_seqlens[1:] > cu_seqlens[:-1])
+        if not bool(valid):
+            raise ValueError(f"`cu_seqlens` is expected to start at zero, to be strictly increasing and to end at {T}.")
+        N = cu_seqlens.numel() - 1
+    if initial_state is not None and initial_state.shape != (N, D, H):
+        raise ValueError(
+            f"`initial_state` is expected to be of shape ({N}, {D}, {H}), i.e. one state per input sequence, "
+            f"rather than {tuple(initial_state.shape)}.",
+        )
+    return N
 
-    Per-position pairs (m, d) init to (x_t, g_t); combine((m_l, d_l), (m_r, d_r))
-    = (max(m_r, d_r * m_l), d_r * d_l) is associative, so after log2(C) doubling
-    steps ``m_t = max_{s<=t} x_s * prod_{r=s+1..t} g_r`` and ``d_t = prod_{r<=t} g_r``.
-    The decay product is clamped at 1e-30: once the chunk-cumulative decay is
-    below that, the history term is negligible for any bounded input magnitude.
-    """
-    m = xc.clone()
-    d = gc.clone()
+
+def _scan_chunk(xc: torch.Tensor, gc: torch.Tensor):
+    """Hillis-Steele doubling scan along the second-to-last axis, giving the chunk-local maxima `m` and decay products `d`."""
+    m = xc
+    d = gc
     off = 1
-    while off < m.shape[1]:
-        mp = m[:, :-off]
-        dp = d[:, :-off]
-        m = torch.cat([m[:, :off], torch.maximum(m[:, off:], d[:, off:] * mp)], dim=1)
-        d = torch.cat([d[:, :off], d[:, off:] * dp], dim=1)
-        d = d.clamp_min(1e-30)
+    while off < xc.shape[-2]:
+        # the right-hand (more recent) element wins ties
+        left = d[..., off:, :] * m[..., :-off, :]
+        m = torch.cat([m[..., :off, :], torch.where(m[..., off:, :] >= left, m[..., off:, :], left)], dim=-2)
+        d = torch.cat([d[..., :off, :], d[..., off:, :] * d[..., :-off, :]], dim=-2)
         off *= 2
-    e = torch.maximum(m, d * s.unsqueeze(1))
-    return e, e[:, -1]
+    return m, d
+
+
+def _merge_state(m: torch.Tensor, d: torch.Tensor, s: torch.Tensor | None):
+    """Combine the chunk-local maxima `m` and decay products `d` with the state `s` entering the chunk."""
+    # a cold start carries no state term, and the chunk-local maximum (more recent) wins ties
+    return m if s is None else torch.where(m >= d * s, m, d * s)
+
+
+def torch_decay_max_scan(
+    x: torch.Tensor,
+    decay_v: torch.Tensor | None = None,
+    decay_b: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized torch evaluation of the decay-max scan, the fallback of `chunk_decay_max_scan`.
+
+    Args:
+        x (torch.Tensor):
+            Scan inputs `[B, T, D, H]`.
+        decay_v (torch.Tensor, Optional):
+            Per-channel decay slope `[D]`, provided together with `decay_b`. Default: `None`.
+        decay_b (torch.Tensor, Optional):
+            Per-channel decay bias `[D]`. Default: `None`.
+        initial_state (torch.Tensor, Optional):
+            Running states, one `[D, H]` state per input sequence. Default: `None`.
+        cu_seqlens (torch.LongTensor, Optional):
+            Cumulative sequence offsets of a packed batch. Default: `None`.
+
+    Returns:
+        e (torch.Tensor):
+            Scan outputs `[B, T, D, H]` in `x.dtype`.
+        final_state (torch.Tensor):
+            Final running states, one `[D, H]` state per input sequence, in float32.
+    """
+    B, T, D, H = x.shape
+    N = validate_decay_max_scan_inputs(x, decay_v, decay_b, initial_state, cu_seqlens)
+    xf = x.float().reshape(B * T, D * H)
+    if decay_v is not None:
+        pre = xf * decay_v.float().repeat_interleave(H) + decay_b.float().repeat_interleave(H)
+        g = torch.exp(-F.softplus(pre))
+    else:
+        g = torch.ones_like(xf)
+    outs = []
+    if cu_seqlens is None:
+        # every sequence has the same chunks, so they are all scanned at once and chained per chunk index
+        xc, gc = xf.view(B, T, D * H), g.view(B, T, D * H)
+        s = initial_state.float().reshape(B, D * H) if initial_state is not None else None
+        for ck in range(0, T, CHUNK):
+            m, d = _scan_chunk(xc[:, ck:ck + CHUNK], gc[:, ck:ck + CHUNK])
+            out = _merge_state(m, d, None if s is None else s[:, None])
+            outs.append(out)
+            s = out[:, -1]
+        e, states = torch.cat(outs, dim=1), s
+    else:
+        bounds = cu_seqlens.tolist()
+        states = []
+        for i in range(N):
+            s = initial_state[i].float().reshape(-1) if initial_state is not None else None
+            for ck in range(bounds[i], bounds[i + 1], CHUNK):
+                m, d = _scan_chunk(xf[ck:ck + CHUNK], g[ck:ck + CHUNK])
+                out = _merge_state(m, d, s)
+                outs.append(out)
+                s = out[-1]
+            states.append(s)
+        e, states = torch.cat(outs), torch.stack(states)
+    return e.view(B, T, D, H).to(x.dtype), states.view(N, D, H)
 
 
 @input_guard
@@ -50,52 +157,29 @@ def chunk_decay_max_scan(
     initial_state: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked decay-max scan: ``e_t = max(x_t, g_t * e_{t-1})`` with
-    ``g_t = exp(-softplus(x_t * v_d + b_d))``, evaluated with an associative
-    (max, *) semiring doubling scan per chunk — vectorized, no cumprod division,
-    no underflow-sensitive path.
-
-    Supports varlen packing via ``cu_seqlens`` (state resets at each boundary).
+    """Chunked decay-max scan: `e_t = max(x_t, g_t * e_{t-1})` with `g_t = exp(-softplus(x_t * v_d + b_d))`.
 
     Args:
         x (torch.Tensor):
-            Scan inputs `[B, T, D, H]`.
+            Scan inputs `[B, T, D, H]`. A packed batch is expected to have a batch size of 1 together with `cu_seqlens`.
         decay_v (torch.Tensor, Optional):
-            Per-channel decay slope `[D]`. Default: `None`.
+            Per-channel decay slope `[D]`, provided together with `decay_b`. `None` disables the decay (pure running max).
+            Default: `None`.
         decay_b (torch.Tensor, Optional):
-            Per-channel decay bias `[D]`. Default: `None`.
+            Per-channel decay bias `[D]`, provided together with `decay_v`. Default: `None`.
         initial_state (torch.Tensor, Optional):
-            Running state `[B, D, H]`. Default: `None`.
+            Running states, one `[D, H]` state per input sequence. Default: `None`.
         cu_seqlens (torch.LongTensor, Optional):
-            Cumulative sequence offsets. Default: `None`.
+            Cumulative sequence offsets of a packed batch, e.g. `[0, 2048, 4096, 6144, 8192]` for four sequences.
+            The state resets at each boundary. Default: `None`.
 
     Returns:
         e (torch.Tensor):
-            Scan outputs `[B, T, D, H]` in float32.
+            Scan outputs `[B, T, D, H]` in `x.dtype`.
         final_state (torch.Tensor):
-            Final running state `[B, D, H]`.
+            Final running states, one `[D, H]` state per input sequence, in float32.
     """
-    B, T, D, H = x.shape
-    # dense CUDA batches take the Triton backend; varlen packing and non-CUDA
-    # tensors run the vectorized torch scan below
-    if cu_seqlens is None and TRITON_BACKEND and x.is_cuda:
-        return triton_decay_max_scan(x, decay_v, decay_b, initial_state)
-    xf = x.float()
-    if decay_v is not None:
-        pre = xf * decay_v.float().view(1, 1, D, 1) + decay_b.float().view(1, 1, D, 1)
-        g = torch.exp(-F.softplus(pre))
-    else:
-        g = torch.ones_like(xf)
-    bounds = cu_seqlens.tolist() if cu_seqlens is not None else [0, T]
-    e = torch.empty(B, T, D, H, dtype=torch.float32, device=x.device)
-    # -1e30 (not -inf): keeps d * state gradients finite on the cold-start branch
-    s = torch.full((B, D, H), -1e30, dtype=torch.float32, device=x.device) \
-        if initial_state is None else initial_state.float().clone()
-    for i in range(len(bounds) - 1):
-        lo, hi = bounds[i], bounds[i + 1]
-        if i > 0:
-            s = torch.full_like(s, -1e30)
-        for ck in range(lo, hi, CHUNK):
-            hi2 = min(ck + CHUNK, hi)
-            e[:, ck:hi2], s = _scan_chunk(xf[:, ck:hi2], g[:, ck:hi2], s)
-    return e, s
+    validate_decay_max_scan_inputs(x, decay_v, decay_b, initial_state, cu_seqlens)
+    if TRITON_BACKEND and IS_NVIDIA and x.is_cuda:
+        return triton_decay_max_scan(x, decay_v, decay_b, initial_state, cu_seqlens, CHUNK)
+    return torch_decay_max_scan(x, decay_v, decay_b, initial_state, cu_seqlens)
