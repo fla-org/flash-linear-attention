@@ -19,6 +19,7 @@ These switches control registered implementations. Unavailable backends and unsu
 | `FLA_DISABLE_BACKEND_DISPATCH` | `0`               | `0` / `1` | Bypass all backend dispatch. Takes precedence over every backend switch below.                      |
 | `FLA_TILELANG`                 | Backend-dependent | `0` / `1` | Enable TileLang implementations when installed. Default enablement depends on the operator and GPU. |
 | `FLA_FLASH_KDA`                | `1`               | `0` / `1` | Enable [FlashKDA](https://github.com/MoonshotAI/FlashKDA) for KDA inference when installed.         |
+| `FLA_FLASH_QLA`                | `1`               | `0` / `1` | Enable [FlashQLA](https://github.com/QwenLM/FlashQLA) for Gated DeltaNet when installed.            |
 
 ### Gluon
 
@@ -48,10 +49,10 @@ Gluon switches apply to the `triton` path. They do not select the convolution ba
 
 ## Numerical precision
 
-| Variable             | Default | Options                    | Description                                                                    |
-| -------------------- | ------- | -------------------------- | ------------------------------------------------------------------------------ |
-| `FLA_TRIL_PRECISION` | `ieee`  | `ieee` / `tf32` / `tf32x3` | FP32 dot-product precision in `solve_tril`. TF32 modes require NVIDIA support. |
-| `FLA_USE_FAST_OPS`   | `0`     | `0` / `1`                  | Enable faster, less accurate math intrinsics in shared operator helpers.       |
+| Variable             | Default | Options                               | Description                                                                                                                         |
+| -------------------- | ------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `FLA_TRIL_PRECISION` | `ieee`  | `ieee` / `tf32` / `tf32x3` / `bf16x3` | FP32 dot-product precision in `solve_tril`; non-`ieee` modes also enable recursive doubling. Unsupported modes fall back to `ieee`. |
+| `FLA_USE_FAST_OPS`   | `0`     | `0` / `1`                             | Enable faster, less accurate math intrinsics in shared operator helpers.                                                            |
 
 ## Hardware acceleration
 

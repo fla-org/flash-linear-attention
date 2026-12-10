@@ -22,7 +22,7 @@ from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import GroupNorm
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.ops.wall_attn import build_wall_kv_cache, parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import build_wall_kv_cache, parallel_wall_attn, parallel_wall_attn_decoding
 
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
@@ -267,7 +267,7 @@ class WallAttention(nn.Module):
 
         r_cache = p_all[:, ::C].contiguous()           # anchors R_c = P[chunk_start]
         p_curr = p_all[:, -q_len:].contiguous()
-        o, _ = parallel_wall_attn_decode(
+        o, _ = parallel_wall_attn_decoding(
             q, v_all, p_curr, k_tilde, r_cache,
             sink_bias=None,
             scale=scale,
@@ -280,15 +280,19 @@ class WallAttention(nn.Module):
     def _rescale_new_keys(k, p_new, prior_p, prior_len, C, G):
         """``k_tilde[i] = k[i] * exp2(R_{c(i)} - P[i])`` for the new tokens only."""
         q_len = k.shape[1]
-        abs_idx = torch.arange(prior_len, prior_len + q_len, device=k.device)
-        chunk_start = (abs_idx // C) * C
-        # Anchors live in the prior cache (open chunk) or in p_new (a chunk opened this step).
-        in_prior = chunk_start < prior_len
-        idx_prior = chunk_start.clamp(max=prior_len - 1)
-        idx_new = (chunk_start - prior_len).clamp(min=0)
-        r_prior = prior_p.index_select(1, idx_prior).float()
-        r_new = p_new.index_select(1, idx_new).float()
-        r = torch.where(in_prior[None, :, None, None], r_prior, r_new)  # [B, q_len, HQ, K]
+        if q_len == 1 and not torch.is_grad_enabled():
+            chunk_start = prior_len - prior_len % C
+            r = (p_new if chunk_start == prior_len else prior_p[:, chunk_start:chunk_start + 1]).float()
+        else:
+            abs_idx = torch.arange(prior_len, prior_len + q_len, device=k.device)
+            chunk_start = (abs_idx // C) * C
+            # Anchors live in the prior cache (open chunk) or in p_new (a chunk opened this step).
+            in_prior = chunk_start < prior_len
+            idx_prior = chunk_start.clamp(max=prior_len - 1)
+            idx_new = (chunk_start - prior_len).clamp(min=0)
+            r_prior = prior_p.index_select(1, idx_prior).float()
+            r_new = p_new.index_select(1, idx_new).float()
+            r = torch.where(in_prior[None, :, None, None], r_prior, r_new)  # [B, q_len, HQ, K]
         k_q = k.repeat_interleave(G, dim=2).float()
         return (k_q * torch.exp2(r - p_new)).to(torch.bfloat16)
 
@@ -300,7 +304,7 @@ class WallAttention(nn.Module):
         k_tilde, r_cache = build_wall_kv_cache(k=k, g_cumsum=p, chunk_size=WALL_DECODE_CHUNK, out_dtype=torch.bfloat16)
         p_curr = p[:, -q.shape[1]:].contiguous()
         gs_cumsum = chunk_global_cumsum(gs, scale=RCP_LN2) if gs is not None else None
-        o, _ = parallel_wall_attn_decode(
+        o, _ = parallel_wall_attn_decoding(
             q=q,
             v=v,
             p_curr=p_curr,

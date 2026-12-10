@@ -7,10 +7,12 @@
 #
 # reference: Tan et al., https://github.com/shawntan/stickbreaking-attention
 
+from .decoding import parallel_stickbreaking_attn_decoding
 from .naive import naive_stickbreaking_attn
 from .parallel import parallel_stickbreaking_attn
 
 __all__ = [
     'naive_stickbreaking_attn',
     'parallel_stickbreaking_attn',
+    'parallel_stickbreaking_attn_decoding',
 ]

@@ -14,11 +14,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
-from fla.ops.gdn2.chunk_intra import chunk_gdn2_fwd_intra
+from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
-from fla.ops.kda.gate import kda_gate_chunk_cumsum
-from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 
 if TYPE_CHECKING:
@@ -53,8 +52,7 @@ def chunk_gdn2_fwd(
 
     The pipeline is:
       1. Compute the base-2 log-decay cumsum within each chunk
-         (``kda_gate_chunk_cumsum`` if ``use_gate_in_kernel`` else
-         ``chunk_local_cumsum``).
+         via ``chunk_gate_cumsum_fwd`` (with ``use_gate=use_gate_in_kernel``).
       2. Build the intra-chunk score matrices (Aqk, Akk_inv) and the WY
          auxiliaries (w_wy, u_wy, qg, kg) via ``chunk_gdn2_fwd_intra``.
       3. Run the inter-chunk state recurrence (shared with KDA / GDN v1).
@@ -63,25 +61,17 @@ def chunk_gdn2_fwd(
     Returns ``(o, final_state, g_cumsum, Aqk, Akk, w_wy, u_wy, qg, kg, v_new,
     h, initial_state)``.
     """
-    if use_gate_in_kernel:
-        g = kda_gate_chunk_cumsum(
-            g=g,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            lower_bound=lower_bound,
-        )
-    else:
-        g = chunk_local_cumsum(
-            g=g,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
+    g = chunk_gate_cumsum_fwd(
+        g=g,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        scale=RCP_LN2,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
+    )
 
     w_wy, u_wy, qg, kg, Aqk, Akk = chunk_gdn2_fwd_intra(
         q=q,
@@ -118,11 +108,11 @@ def chunk_gdn2_fwd(
         gk=g,
         initial_state=initial_state,
         output_final_state=output_final_state,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu,
-        chunk_indices=chunk_indices,
         chunk_size=chunk_size,
-        state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     if cp_context is not None:
@@ -139,10 +129,10 @@ def chunk_gdn2_fwd(
         A=Aqk,
         h=h,
         scale=scale,
+        state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
     )
 
     if disable_recompute is False:

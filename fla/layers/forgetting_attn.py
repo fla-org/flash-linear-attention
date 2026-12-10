@@ -133,9 +133,18 @@ class ForgettingAttention(nn.Module):
                 o = attn_decoding_one_step(q, k, v, f, cu_seqlens=cu_seqlens)
             else:
                 o = parallel_forgetting_attn(q, k, v, f, cu_seqlens=cu_seqlens)
-        else:
-            assert q.shape[1] == k.shape[1], "only support q_len == kv_len when attention_mask is None"
+        elif q.shape[1] == k.shape[1]:
             o = parallel_forgetting_attn(q, k, v, f, cu_seqlens=cu_seqlens)
+        else:
+            assert q.shape[1] == 1, "only support q_len == 1 for decoding"
+            kv_len = k.shape[1]
+            cu_seqlens = torch.arange(0, (batch_size + 1) * kv_len, kv_len, dtype=torch.int32, device=q.device)
+            q = rearrange(q, 'b t h d -> t b h d')
+            k = rearrange(k, 'b t h d -> 1 (b t) h d')
+            v = rearrange(v, 'b t h d -> 1 (b t) h d')
+            f = rearrange(f, 'b t h -> 1 (b t) h')
+            o = attn_decoding_one_step(q, k, v, f, cu_seqlens=cu_seqlens)
+            o = rearrange(o, 't b h d -> b t h d')
         if indices_q is not None:
             o = pad_input(o.squeeze(0), indices_q, batch_size, q_len)
         o = rearrange(o, '... h d -> ... (h d)')
