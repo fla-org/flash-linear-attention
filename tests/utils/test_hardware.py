@@ -5,7 +5,12 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import sys
+from types import SimpleNamespace
+
 import pytest
+
+from fla.utils import hardware
 
 # simulates triton failing to detect a backend (device falls back to 'cpu'),
 # on a host where torch reports the given accelerators as available.
@@ -23,6 +28,23 @@ torch.xpu.is_available = lambda: {xpu}
 
 from fla.utils import custom_device_ctx, device, device_torch_lib
 """
+
+
+@pytest.mark.parametrize('supported, init, requested, disabled', [
+    pytest.param(True, True, True, True, id='supported-opt-out'),
+    pytest.param(True, True, False, False, id='default-unchanged'),
+    pytest.param(False, False, True, False, id='missing-field'),
+    pytest.param(True, False, True, False, id='non-launch-field'),
+])
+def test_ascend_dynamic_cv_option(supported, init, requested, disabled, monkeypatch):
+    fields = {'enable_dynamic_cv_pipeline': SimpleNamespace(init=init)} if supported else {}
+    compiler = SimpleNamespace(NPUOptions=SimpleNamespace(__dataclass_fields__=fields))
+    monkeypatch.setitem(sys.modules, 'triton.backends.ascend.compiler', compiler)
+    monkeypatch.setattr(hardware, 'IS_NPU', True)
+    expected = {'multibuffer': False}
+    if disabled:
+        expected['enable_dynamic_cv_pipeline'] = False
+    assert hardware.ascend_compile_kwargs(disable_dynamic_cv=requested) == expected
 
 
 def test_cpu_fallback_does_not_remap_to_cuda_without_cuda(run_python):

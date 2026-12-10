@@ -26,6 +26,16 @@ logger = logging.getLogger(__name__)
 FLA_CI_ENV = os.getenv("FLA_CI_ENV") == "1"
 FLA_CACHE_RESULTS = os.getenv('FLA_CACHE_RESULTS', '1') == '1'
 
+try:
+    _TRITON_ASCEND_VERSION = package_version.parse(importlib.metadata.version('triton-ascend'))
+except importlib.metadata.PackageNotFoundError:
+    _TRITON_ASCEND_VERSION = None
+TRITON_ASCEND_LEGACY_DYNAMIC_CV = (
+    _TRITON_ASCEND_VERSION is not None
+    and package_version.parse('3.2.2') <= _TRITON_ASCEND_VERSION <= package_version.parse('3.2.2.post2')
+)
+
+
 FLA_DISABLE_TENSOR_CACHE = os.getenv('FLA_DISABLE_TENSOR_CACHE', '0') == '1'
 try:
     FLA_TENSOR_CACHE_SIZE = int(os.getenv('FLA_TENSOR_CACHE_SIZE', "4"))

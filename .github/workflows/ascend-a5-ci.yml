@@ -225,9 +225,23 @@ jobs:
             tests/test_dispatch.py \
             tests/test_public_api.py
 
+      - name: Run GSA and shared Ascend regressions
+        id: pytest-gsa
+        shell: bash
+        env:
+          FLA_CI_ENV: "0"
+          FLA_NPU_XDIST: "1"
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          pytest -s -v --exitfirst -n 8 --dist load \
+            tests/ops/test_gsa.py \
+            tests/ops/test_gla.py \
+            tests/ops/common/test_chunk_h.py
+
       - name: Save A5 pytest Triton-Ascend kernel cache
         if: |
           steps.pytest.outcome == 'success' &&
+          steps.pytest-gsa.outcome == 'success' &&
           steps.triton-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
