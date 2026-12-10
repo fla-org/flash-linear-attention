@@ -45,6 +45,42 @@ def validate_platform(catalog: dict, suite_name: str, platform: str) -> None:
         raise AgentCIError(f"Suite {suite_name} is not supported on {platform}")
 
 
+def normalize_target(target: str) -> str:
+    path, separator, node = target.partition("::")
+    return f"{PurePosixPath(path)}{separator}{node}"
+
+
+def covers_target(parent: str, child: str) -> bool:
+    if parent == child:
+        return True
+    if "::" in parent:
+        return "[" not in parent and child.startswith((parent + "::", parent + "["))
+    separator = "::" if parent.endswith(".py") else "/"
+    return child.startswith(parent + separator)
+
+
+def select_a5_targets(workflow: Path, raw_targets: str) -> list[str]:
+    import yaml
+
+    config = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    configured = config.get("env", {}).get("A5_TEST_TARGETS")
+    if not isinstance(configured, str) or not configured.strip():
+        raise AgentCIError(f"Missing or empty A5_TEST_TARGETS in {workflow}")
+
+    supported = [normalize_target(target) for target in configured.split()]
+    selected = []
+    for target in raw_targets.split():
+        target = normalize_target(target)
+        if any(covers_target(entry, target) for entry in supported):
+            selected.append(target)
+        else:
+            selected.extend(entry for entry in supported if covers_target(target, entry))
+    return [
+        target for target in dict.fromkeys(selected)
+        if not any(other != target and covers_target(other, target) for other in selected)
+    ]
+
+
 def validate_targets(catalog: dict, suite_name: str, raw_targets: str, repo: Path) -> list[str]:
     if suite_name not in catalog["suites"]:
         raise AgentCIError(f"Unknown test suite: {suite_name}")
@@ -137,6 +173,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--a5-workflow", type=Path, help="Trusted workflow containing A5_TEST_TARGETS")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--suite", required=True)
     parser.add_argument("--targets", required=True)
@@ -145,11 +182,18 @@ def main() -> int:
     parser.add_argument("--metadata", type=Path)
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
+    if args.a5_workflow is not None and args.platform != "ascend-a5":
+        parser.error("--a5-workflow requires --platform ascend-a5")
 
     repo = args.repo.resolve()
     catalog_path = args.catalog or repo / ".github/agent-tests/catalog.json"
     catalog = load_catalog(catalog_path)
-    targets = validate_targets(catalog, args.suite, args.targets, repo)
+    raw_targets = args.targets
+    if args.a5_workflow is not None and raw_targets.strip():
+        raw_targets = " ".join(select_a5_targets(args.a5_workflow, raw_targets))
+        if not raw_targets:
+            raise AgentCIError("No requested test targets are listed in A5_TEST_TARGETS")
+    targets = validate_targets(catalog, args.suite, raw_targets, repo)
     validate_platform(catalog, args.suite, args.platform)
     validate_dispatch(catalog, args.suite, args.dispatch)
     if args.validate_only:
