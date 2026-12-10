@@ -13,23 +13,29 @@ import torch.nn.functional as F
 
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.utils.solve_tril import solve_tril
-from fla.utils import IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
+from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device, device_platform
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'chunk_size', 'dot_precision', 'method'),
+    ('B', 'T', 'H', 'chunk_size', 'dot_precision', 'method', 'output_dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-chunk_size{}-dot_precision{}-method{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-chunk_size{}-dot_precision{}-method{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 16, None, None),
-            (2, 500, 4, 32, None, None),
-            (2, 1000, 5, 64, None, None),
-            (4, 2048, 8, 64, None, None),
-            (1, 63, 2, 16, 'ieee', 'recursive_doubling'),
-            (2, 500, 4, 32, 'tf32x3', None),
-            (2, 1000, 4, 64, 'tf32x3', None),
-            (2, 1000, 4, 64, 'bf16x3', None),
-            (2, 500, 4, 64, 'tf32', None),
+            (1, 63, 1, 16, None, None, torch.float32),
+            (2, 500, 4, 32, None, None, torch.float32),
+            (2, 1000, 5, 64, None, None, torch.float32),
+            (4, 2048, 8, 64, None, None, torch.float32),
+            (1, 63, 2, 16, 'ieee', 'recursive_doubling', torch.float32),
+            (2, 500, 4, 32, 'tf32x3', None, torch.float32),
+            (2, 1000, 4, 64, 'tf32x3', None, torch.float32),
+            (2, 1000, 4, 64, 'bf16x3', None, torch.float32),
+            (2, 500, 4, 64, 'tf32', None, torch.float32),
+            (1, 384, 24, 64, None, None, torch.bfloat16),
+            (1, 49152, 64, 64, None, None, torch.bfloat16),
+            (1, 1025, 4, 16, None, None, torch.float32),
+            (1, 1025, 8, 64, None, None, torch.bfloat16),
+            (2, 65, 3, 64, None, None, torch.float32),
+            (2, 4097, 5, 64, None, None, torch.float32),
         ]
     ],
 )
@@ -44,6 +50,7 @@ def test_solve_tril(
     chunk_size: int,
     dot_precision: str | None,
     method: str | None,
+    output_dtype: torch.dtype,
 ):
     torch.manual_seed(42)
     # do not randomly initialize A otherwise the inverse is not stable
@@ -58,12 +65,14 @@ def test_solve_tril(
 
     tri = solve_tril(
         A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2),
+        output_dtype=output_dtype,
         dot_precision=dot_precision,
         method=method,
     ).transpose(1, 2)
 
+    assert tri.dtype == output_dtype
     tol = 0.002 if dot_precision == 'tf32' else 0.0001
-    assert_close('solve_tril', ref, tri, tol)
+    assert_close('solve_tril', ref.to(output_dtype), tri, tol)
 
 
 @pytest.mark.parametrize(
@@ -77,6 +86,9 @@ def test_solve_tril(
             (4, 64, 16, [0, 1, 100, 300, 1200, 2048], 'ieee', 'recursive_doubling'),
             (4, 128, 32, [0, 200, 512, 1200, 2048], 'bf16x3', None),
             (4, 100, 64, [0, 15, 100, 300, 1200, 2000], 'tf32x3', None),
+            (1, 64, 64, [0, 63, 129], None, None),
+            (4, 64, 64, [i * 129 for i in range(17)], None, None),
+            (17, 64, 64, [0, 2049, 4098], None, None),
         ]
     ],
 )
@@ -121,7 +133,7 @@ def test_solve_tril_varlen(
 @pytest.mark.parametrize(
     ('case', 'dot_precision', 'method'),
     [
-        pytest.param(*test, id="{}-dot_precision{}-method{}".format(*test))
+        pytest.param(*test)
         for test in [
             ('rank1_beta2', 'tf32x3', 'recursive_doubling'),
             ('lowrank_beta2', 'ieee', 'recursive_doubling'),
@@ -154,8 +166,11 @@ def test_solve_tril_ill_conditioned(
         A = torch.zeros((B, H, NT, chunk_size, chunk_size), dtype=torch.float32, device=device)
         A[..., idx[1:], idx[:-1]] = 1.15
 
-    eye = torch.eye(chunk_size, dtype=torch.float64, device=device)
-    ref = torch.inverse(A.double() + eye).float().reshape(B, H, -1, chunk_size)[:, :, :T, :]
+    # aclnnEye rejects FP64 output on Ascend.
+    A_ref = A.cpu() if IS_NPU else A
+    eye = torch.eye(chunk_size, dtype=torch.float64, device=A_ref.device)
+    ref = torch.inverse(A_ref.double() + eye).float().reshape(B, H, -1, chunk_size)
+    ref = ref[:, :, :T, :].to(A.device)
     tri = solve_tril(
         A.reshape(B, H, -1, chunk_size)[:, :, :T, :].transpose(1, 2),
         dot_precision=dot_precision,
