@@ -25,7 +25,14 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
-from fla.utils import IS_NPU, ascend_compile_kwargs, autotune_cache_kwargs, get_device_arch, input_guard
+from fla.utils import (
+    IS_NPU,
+    ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
+    autotune_cache_kwargs,
+    get_device_arch,
+    input_guard,
+)
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
@@ -480,6 +487,7 @@ def chunk_fwd_o_npu(
 
 
 def _launch_bwd_3d_kernel(kernel, *, nk: int, nt: int, bh_total: int, kernel_kwargs: dict) -> None:
+    kernel_kwargs.update(ascend_disable_dynamiccv())
     # keep chunk_indices unsliced so NT_OFFSET addresses both chunk_indices and packed h/dh rows
     for k_idx in range(nk):
         kernel_kwargs['K_OFFSET'] = k_idx
@@ -1724,7 +1732,7 @@ def chunk_bwd_dqkwg_npu(
 
     use_dw = w is not None
     # ungated full-BT fails on a Cube-to-Cube tl.trans copy; gated paths flush ds through vector exp2.
-    use_portable_lowering = _use_portable_lowering()
+    use_portable_lowering = g is None and g_gamma is not None and _use_portable_lowering()
     masked_launch = time_axis_needs_mask(T, BT, cu_seqlens)
     full_tiles = None if use_portable_lowering else _get_dqkwg_full_tiles(BT=BT, K=K, V=V, use_dw=use_dw)
     if not use_portable_lowering and masked_launch and max(K, V) > 64 and full_tiles is not None:
@@ -2053,7 +2061,7 @@ def chunk_bwd_dv_npu(
 
     dv = torch.empty_like(do)
     grid = (NV * NT, B * HV)
-    materialize_score = _use_portable_lowering()
+    materialize_score = g is None and g_gamma is not None and _use_portable_lowering()
     score_sink = torch.empty(B * HV * grid[0], dtype=torch.float32, device=do.device) if materialize_score else dv
     dv_kwargs = dict(
         q=q,

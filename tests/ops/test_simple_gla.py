@@ -477,7 +477,7 @@ def test_chunk_with_chunk_size(
 def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, g_gamma_value, portable, cu_seqlens):
     """Run the public SimpleGLA chunk path with each guarded dot lowering enabled."""
     torch.manual_seed(42)
-    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
     monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
 

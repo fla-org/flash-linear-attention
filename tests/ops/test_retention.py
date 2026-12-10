@@ -507,7 +507,7 @@ def test_triton_ascend_chunk_h_portable_tile_selection(monkeypatch, K, V, T, exp
 @pytest.mark.parametrize(
     ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens'),
     [
-        pytest.param(64, 64, 64, 64, False, None, id='native'),
+        pytest.param(64, 64, 64, 64, None, None, id='default'),
         pytest.param(16, 64, 64, 16, True, None, id='manual-dot'),
         pytest.param(256, 64, 128, 64, True, None, id='safe-dot'),
         pytest.param(256, 64, 128, 64, True, [0, 128, 256], id='safe-dot-varlen'),
@@ -516,9 +516,10 @@ def test_triton_ascend_chunk_h_portable_tile_selection(monkeypatch, K, V, T, exp
 def test_chunk_dot_paths(monkeypatch, T, K, V, chunk_size, portable, cu_seqlens):
     """Run the public chunk path with each guarded dot lowering enabled."""
     torch.manual_seed(42)
-    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
-    monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+    if portable is not None:
+        monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
+        monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
 
     B, H = 1, 1
     N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
