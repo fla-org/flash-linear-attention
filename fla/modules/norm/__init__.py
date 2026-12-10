@@ -51,4 +51,4 @@ __all__ = [
 
 
 if TritonAscendBackend.is_available():
-    from fla.modules.norm.triton_ascend import fused_norm_gate, l2norm, layernorm  # noqa: F401
+    from fla.modules.norm import triton_ascend  # noqa: F401
