@@ -109,7 +109,7 @@ jobs:
         python:
           - "3.12"
         os:
-          - "linux-aarch64-a5-8"
+          - "linux-amd64-a5-8"
 
     runs-on: ${{ matrix.os }}
 
@@ -161,6 +161,8 @@ jobs:
           # [npu] extra pins torch / torch_npu / torchvision / triton-ascend; osinfra index
           # hosts triton-ascend wheels (see INSTALL.md).
           python -m pip install ".[npu,test]" \
+            "torch==2.10.0+cpu" "torchvision==0.25.0+cpu" \
+            --extra-index-url=https://download.pytorch.org/whl/cpu \
             --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
 
       - name: Verify environment
@@ -207,6 +209,7 @@ jobs:
             tests/modules/test_l2norm.py \
             tests/modules/test_l2warp.py \
             tests/modules/test_layernorm.py \
+            tests/modules/test_layernorm_gated.py \
             tests/modules/test_long_conv.py \
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \

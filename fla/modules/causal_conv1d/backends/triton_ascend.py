@@ -24,7 +24,7 @@ from fla.modules.causal_conv1d.ops import (
     compute_dh0_triton,
 )
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import get_device_arch, get_multiprocessor_count, input_guard
+from fla.utils import get_multiprocessor_count, input_guard, is_ascend_950
 
 # triton-ascend exposes extract_slice/insert_slice via cann.extension on some versions.
 try:
@@ -47,12 +47,8 @@ _DEFAULT_TILE_CONFIG = _Conv1dTileConfig()
 _ASCEND_950_TILE_CONFIG = _Conv1dTileConfig(fp32_fwd_bd=128, dx_tile_budget=8192)
 
 
-def _is_ascend_950() -> bool:
-    return get_device_arch().lower().startswith(('ascend950', 'ascend910_95'))
-
-
 def _get_conv1d_tile_config() -> _Conv1dTileConfig:
-    return _ASCEND_950_TILE_CONFIG if _is_ascend_950() else _DEFAULT_TILE_CONFIG
+    return _ASCEND_950_TILE_CONFIG if is_ascend_950 else _DEFAULT_TILE_CONFIG
 
 
 def _select_coregrid_bd(D: int, preferred: int) -> int | None:
@@ -924,11 +920,10 @@ def causal_conv1d_bwd_dx_kernel(
 
     if USE_FINAL_STATE:
         if tl.cast(i_t, tl.int64) * BT + BT >= T - W:
-            start_tok = T - (W - 1)
+            start_tok = max(0, T - W)
             offset = o_t
-            tok_idx = offset - start_tok
             mask = (offset >= start_tok) & (offset < T)
-            w_idx = 1 + tok_idx
+            w_idx = offset + (W - T)
             dht_off = tl.cast(i_n, tl.int64) * D * W + o_d[None, :] * W + w_idx[:, None]
             b_dht = tl.load(dht + dht_off, mask=mask[:, None] & m_d[None, :], other=0.).to(tl.float32)
             b_dx += b_dht
@@ -1294,9 +1289,10 @@ def causal_conv1d_states_fwd_kernel(
         seq_len = T
         p_x = x + i_n * stride_x_n
 
-    o_w = W - BW + tl.arange(0, BW)
-    m_w = o_w >= 0
-    o_t = tl.cast(seq_len, tl.int64) - BW + tl.arange(0, BW)
+    # Avoid a leading masked lane in Ascend stores: https://github.com/triton-lang/triton-ascend/issues/2457.
+    o_w = tl.arange(0, BW)
+    m_w = o_w < W
+    o_t = tl.cast(seq_len, tl.int64) - W + o_w
     m_t = (o_t >= 0) & (o_t < seq_len)
 
     b_x = tl.load(
@@ -1306,8 +1302,8 @@ def causal_conv1d_states_fwd_kernel(
     ).to(tl.float32)
 
     if USE_INITIAL_STATE:
-        if seq_len < BW:
-            o_c = W - (BW - seq_len) + tl.arange(0, BW)
+        if seq_len < W:
+            o_c = seq_len + o_w
             m_c = (o_c >= 0) & (o_c < W)
             b_cache = tl.load(
                 initial_state + i_n * D * W + o_d[None, :] * W + o_c[:, None],

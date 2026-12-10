@@ -465,6 +465,7 @@ def test_fused_recurrent_varlen(
     state_pool = h0.transpose(-1, -2).contiguous() if state_v_first else h0.clone()
     cu_seqlens_t = torch.tensor(cu_seqlens, device=device, dtype=torch.int32)
     if inplace_final_state:
+        out = torch.empty_like(v)
         output, state = fused_recurrent_gated_delta_rule_fwd(
             q=q,
             k=k,
@@ -480,7 +481,9 @@ def test_fused_recurrent_varlen(
             use_qk_l2norm_in_kernel=True,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens_t,
+            out=out,
         )
+        assert output.data_ptr() == out.data_ptr()
         assert state.data_ptr() == state_pool.data_ptr()
     else:
         output, state = fused_recurrent_gated_delta_rule(
@@ -1528,3 +1531,17 @@ def test_backend_verifier_and_registration():
         chunk_gated_delta_rule_bwd_wy_dqkg,
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
+
+
+def test_fused_recurrent_public_rejects_out_kwarg():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 1, 4, 64
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(v)
+
+    with pytest.raises(TypeError, match="Unexpected keyword argument"):
+        fused_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, out=out)
