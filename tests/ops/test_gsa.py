@@ -12,8 +12,13 @@ import torch
 import torch.nn.functional as F
 
 from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
+from fla.ops.gsa.chunk_bwd import chunk_gsa_bwd_k
+from fla.ops.gsa.chunk_fwd import chunk_gsa_fwd_k
+from fla.ops.gsa.gate import fused_additive_gate
 from fla.ops.gsa.naive import naive_recurrent_gsa
-from fla.utils import assert_close, check_shared_mem, device, device_platform
+from fla.ops.utils import chunk_local_cumsum
+from fla.ops.utils.constant import RCP_LN2
+from fla.utils import IS_NPU, assert_close, check_shared_mem, device, device_platform
 
 
 @pytest.mark.parametrize(
@@ -603,3 +608,124 @@ def test_fused_recurrent_inference(
         if output_final_state:
             assert ht[0].data_ptr() != hk0.data_ptr()
             assert ht[1].data_ptr() != hv0.data_ptr()
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend GSA forward accumulator regression')
+@pytest.mark.parametrize(
+    ('T', 'K', 'V', 'dtype', 'state_v_first', 'chunk_size', 'offsets'),
+    [
+        pytest.param(63, 64, 32, torch.float16, True, 64, None, id='dense-fp16-tail-vfirst'),
+        pytest.param(65, 33, 48, torch.float32, False, 64, None, id='dense-fp32-odd-key'),
+        pytest.param(65, 33, 48, torch.float16, True, 32, [0, 1, 17, 65], id='packed-fp16-subchunks'),
+        pytest.param(17, 32, 32, torch.float32, True, 16, None, id='dense-fp32-one-token-tail'),
+        pytest.param(129, 60, 64, torch.float16, True, 64, None, id='dense-fp16-multi-chunk-tail'),
+    ],
+)
+def test_chunk_stages(T, K, V, dtype, state_v_first, chunk_size, offsets):
+    torch.manual_seed(42)
+    B, H = (2 if offsets is None else 1), 2
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device)
+    gates = F.logsigmoid(torch.randn_like(v)).float()
+    segments = [(b, 0, T) for b in range(B)] if offsets is None else [
+        (0, bos, eos) for bos, eos in zip(offsets[:-1], offsets[1:])
+    ]
+    h0 = torch.randn(len(segments), H, K, V, device=device)
+    q_cpu, k_cpu, v_cpu, g_cpu = (x.float().cpu().requires_grad_() for x in (q, k, v, gates))
+    cpu_h0 = h0.cpu().requires_grad_()
+    ref = torch.zeros_like(v_cpu)
+    states = []
+    for n, (b, bos, eos) in enumerate(segments):
+        state = cpu_h0[n]
+        for t in range(bos, eos):
+            state = state * g_cpu[b, t].exp().unsqueeze(-2) + k_cpu[b, t].unsqueeze(-1) * v_cpu[b, t].unsqueeze(-2)
+            ref[b, t] = (state * q_cpu[b, t].unsqueeze(-1)).sum(-2) * K**-0.5
+        states.append(state)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+    ref_grads = torch.autograd.grad(
+        (ref * do.float().cpu()).sum() + (torch.stack(states) * dht.cpu()).sum(),
+        (q_cpu, k_cpu, v_cpu, g_cpu, cpu_h0),
+    )
+    cu_seqlens = torch.tensor(offsets, device=device, dtype=torch.int32) if offsets is not None else None
+    cumulative = chunk_local_cumsum(gates, chunk_size=chunk_size, scale=RCP_LN2, cu_seqlens=cu_seqlens)
+    initial = h0.transpose(-1, -2).contiguous() if state_v_first else h0
+    inputs = (q, k, v, cumulative, initial)
+    saved = tuple(x.clone() for x in inputs)
+    h, ht, out = chunk_gsa_fwd_k(
+        q=q, k=k, v=v, g=cumulative, scale=K**-0.5, h0=initial,
+        output_final_state=True, state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens, chunk_size=chunk_size,
+    )
+    actual_grads = chunk_gsa_bwd_k(
+        q=q, k=k, v=v, g=cumulative, h=h, h0=initial, o=out, do=do,
+        dht=dht.transpose(-1, -2).contiguous() if state_v_first else dht,
+        dg=torch.zeros_like(cumulative), scale=K**-0.5,
+        state_v_first=state_v_first, cu_seqlens=cu_seqlens, chunk_size=chunk_size,
+    )
+    if state_v_first:
+        actual_grads = (*actual_grads[:-1], actual_grads[-1].transpose(-1, -2))
+    for name, expected, actual in zip(('dq', 'dk', 'dv', 'dg', 'dh0'), ref_grads, actual_grads):
+        assert torch.isfinite(actual).all(), f"nonfinite {name}"
+        assert_close(name, expected, actual.float().cpu(), 0.005)
+    ht = ht.transpose(-1, -2) if state_v_first else ht
+    assert_close('o', ref, out.float().cpu(), 0.005)
+    assert_close('ht', torch.stack(states), ht.cpu(), 0.005)
+    assert torch.isfinite(out).all() and torch.isfinite(ht).all()
+    for expected, actual in zip(saved, inputs):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend additive-gate compilation and gradient regression')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'dtype', 'has_state', 'offsets', 'amplitude'),
+    [
+        pytest.param(2, 65, 2, 32, torch.float32, False, None, 1., id='dense-fp32-tail'),
+        pytest.param(2, 65, 3, 35, torch.float16, True, None, 20., id='dense-fp16-carry-wide-logits'),
+        pytest.param(1, 33, 1, 48, torch.bfloat16, False, None, 1., id='dense-bf16-tail'),
+        pytest.param(1, 65, 2, 32, torch.float32, True, [0, 0, 1, 17, 65], 1., id='packed-fp32-empty-carry'),
+        pytest.param(1, 65, 2, 33, torch.float16, True, [0, 0, 1, 17, 65], 20., id='packed-fp16-wide-logits'),
+    ],
+)
+def test_additive_gate_state_and_gradients(B, T, H, K, dtype, has_state, offsets, amplitude):
+    torch.manual_seed(42)
+    x = (torch.randn(B, T, H, K, device=device, dtype=dtype) * amplitude).requires_grad_()
+    segments = [(i, 0, T) for i in range(B)] if offsets is None else [(0, a, b) for a, b in zip(offsets[:-1], offsets[1:])]
+    state = torch.randn(len(segments), 1, H, K, device=device, requires_grad=True) if has_state else None
+    cpu_x = x.detach().float().cpu().requires_grad_()
+    cpu_state = state.detach().cpu().requires_grad_() if state is not None else None
+    normalized, gates, finals = [], [], []
+    for n, (batch, bos, eos) in enumerate(segments):
+        values = cpu_x[batch:batch + 1, bos:eos]
+        if cpu_state is None:
+            z = values.logcumsumexp(1)
+            previous = torch.cat((z[:, :1], z[:, :-1]), dim=1)
+        else:
+            prefix = cpu_state[n:n + 1]
+            z = torch.cat((prefix, values), dim=1).logcumsumexp(1)[:, 1:]
+            previous = torch.cat((prefix, z), dim=1)[:, :eos - bos]
+        normalized.append((values - z).exp().to(dtype))
+        gates.append((previous - z).to(dtype))
+        finals.append(z[:, -1:] if eos > bos else cpu_state[n:n + 1])
+    axis = 0 if offsets is None else 1
+    expected = (torch.cat(normalized, dim=axis), torch.cat(gates, dim=axis), torch.cat(finals, dim=0))
+    upstream = tuple(torch.randn_like(value) for value in expected)
+    cpu_inputs = (cpu_x, cpu_state) if cpu_state is not None else (cpu_x,)
+    ref_grads = torch.autograd.grad(sum((value * grad).sum() for value, grad in zip(expected, upstream)), cpu_inputs)
+    saved = tuple(value.detach().clone() for value in ((x, state) if state is not None else (x,)))
+    actual = fused_additive_gate(
+        x, initial_state=state,
+        cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device=device) if offsets is not None else None,
+    )
+    inputs = (x, state) if state is not None else (x,)
+    actual_grads = torch.autograd.grad(
+        sum((value * grad.to(device)).sum() for value, grad in zip(actual, upstream)), inputs,
+    )
+    for name, ref, tri in zip(('normalized', 'gates', 'final_state'), expected, actual):
+        assert torch.isfinite(tri).all()
+        assert_close(name, ref, tri.cpu(), 0.005)
+    for name, ref, tri in zip(('dx', 'dinitial_state'), ref_grads, actual_grads):
+        assert torch.isfinite(tri).all()
+        assert_close(name, ref, tri.float().cpu(), 0.005)
+    for before, after in zip(saved, inputs):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)

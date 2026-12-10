@@ -50,7 +50,7 @@ def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool) -> tuple[int,
         return 16, 16
     if K > 128 or V > 128:
         return 32, 32
-    return _BK, _BV
+    return max(16, min(_BK, triton.next_power_of_2(K))), max(16, min(_BV, triton.next_power_of_2(V)))
 
 
 @triton.heuristics({
