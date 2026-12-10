@@ -26,6 +26,7 @@ from fla.ops.gla import chunk_gla, fused_chunk_gla, fused_recurrent_gla
 from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
 from fla.ops.hc import fused_hc_post, fused_hc_pre
 from fla.ops.hgrn import fused_recurrent_hgrn
+from fla.ops.iso_kdn import chunk_iso_kdn, fused_recurrent_iso_kdn
 from fla.ops.kda import chunk_kda, fused_recurrent_kda
 from fla.ops.lightning_attn import chunk_lightning_attn, fused_recurrent_lightning_attn
 from fla.ops.linear_attn import chunk_linear_attn, fused_chunk_linear_attn, fused_recurrent_linear_attn
@@ -45,7 +46,7 @@ from fla.ops.rwkv6 import chunk_rwkv6, fused_recurrent_rwkv6
 from fla.ops.rwkv7 import chunk_rwkv7, fused_recurrent_rwkv7
 from fla.ops.simple_gla import chunk_simple_gla, fused_chunk_simple_gla, fused_recurrent_simple_gla, parallel_simple_gla
 from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding
-from fla.ops.triadic_gdn import chunk_triadic_gdn
+from fla.ops.triadic_gdn import chunk_triadic_gdn, fused_recurrent_triadic_gdn
 from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decoding
 
 __all__ = [
@@ -61,6 +62,7 @@ __all__ = [
     'chunk_gla',
     'chunk_gsa',
     'chunk_iplr_delta_rule',
+    'chunk_iso_kdn',
     'chunk_kda',
     'chunk_lightning_attn',
     'chunk_linear_attn',
@@ -95,6 +97,7 @@ __all__ = [
     'fused_recurrent_gsa',
     'fused_recurrent_hgrn',
     'fused_recurrent_iplr_delta_rule',
+    'fused_recurrent_iso_kdn',
     'fused_recurrent_kda',
     'fused_recurrent_lightning_attn',
     'fused_recurrent_linear_attn',
@@ -105,6 +108,7 @@ __all__ = [
     'fused_recurrent_rwkv6',
     'fused_recurrent_rwkv7',
     'fused_recurrent_simple_gla',
+    'fused_recurrent_triadic_gdn',
     'parallel_attn',
     'parallel_based',
     'parallel_forgetting_attn',
