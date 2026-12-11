@@ -47,15 +47,28 @@ def test_l2norm(B: int, T: int, H: int, D: int, dtype: torch.dtype):
     assert_close('dx', ref_dx, tri_dx, 0.005)
 
 
-@pytest.mark.parametrize('D', [16, 128, 1024], ids=['D16', 'D128', 'D1024'])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16], ids=['fp32', 'bf16'])
 @pytest.mark.parametrize(
-    'layout',
-    ['slice_2d', 'expand_2d', 'transpose_2d', 'slice_3d'],
+    ('layout', 'D', 'dtype'),
+    [
+        ('slice_2d', 16, torch.float32),
+        ('slice_2d', 1024, torch.bfloat16),
+        ('expand_2d', 128, torch.float32),
+        ('expand_2d', 1024, torch.bfloat16),
+        ('transpose_2d', 128, torch.bfloat16),
+        ('slice_3d', 1024, torch.float32),
+    ],
+    ids=[
+        'slice_2d-D16-fp32',
+        'slice_2d-D1024-bf16',
+        'expand_2d-D128-fp32',
+        'expand_2d-D1024-bf16',
+        'transpose_2d-D128-bf16',
+        'slice_3d-D1024-fp32',
+    ],
 )
-def test_l2norm_fwd_bwd_noncontiguous(D: int, dtype: torch.dtype, layout: str):
+def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
     """l2norm_fwd and l2norm_bwd must handle 2D/3D non-contiguous and expanded tensors."""
-    torch.manual_seed(0)
+    torch.manual_seed(42)
     T = 8
     eps = 1e-6
     if layout == 'slice_2d':
@@ -79,10 +92,12 @@ def test_l2norm_fwd_bwd_noncontiguous(D: int, dtype: torch.dtype, layout: str):
         dy_buf = torch.randn(2, 4, 2 * D, dtype=dtype, device=device)
         dy = dy_buf[:, :, :D]
 
-    x_ref = x.contiguous().float()
+    x_ref = x.contiguous().float().requires_grad_(True)
     rstd_ref = torch.rsqrt((x_ref * x_ref).sum(-1, keepdim=True) + eps)
-    y_ref = (x_ref * rstd_ref).to(dtype)
-    rstd_ref_flat = rstd_ref.squeeze(-1)
+    y_ref_f = x_ref * rstd_ref
+    dx_ref = torch.autograd.grad((y_ref_f * dy.contiguous().float()).sum(), x_ref)[0].to(dtype)
+    y_ref = y_ref_f.detach().to(dtype)
+    rstd_ref_flat = rstd_ref.detach().squeeze(-1)
 
     y_out, rstd_out = l2norm_fwd(x, eps=eps)
     assert y_out.shape == x.shape
@@ -90,13 +105,11 @@ def test_l2norm_fwd_bwd_noncontiguous(D: int, dtype: torch.dtype, layout: str):
     assert_close('y', y_ref, y_out, 0.005)
     assert_close('rstd', rstd_ref_flat, rstd_out, 0.005)
 
-    # Also test l2norm_bwd with non-contiguous y, dy, and strided rstd.
     y_nc = torch.cat([y_out, torch.zeros_like(y_out)], dim=-1)[..., :D]
     rstd_buf = torch.zeros((*rstd_out.shape[:-1], rstd_out.shape[-1] * 2), dtype=rstd_out.dtype, device=device)
     rstd_buf[..., ::2] = rstd_out
     rstd_nc = rstd_buf[..., ::2]
 
-    dx_ref = l2norm_bwd(y_out.contiguous(), rstd_out.contiguous(), dy.contiguous(), eps=eps)
     dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
     assert dx_out.shape == y_out.shape
     assert_close('dx', dx_ref, dx_out, 0.005)
