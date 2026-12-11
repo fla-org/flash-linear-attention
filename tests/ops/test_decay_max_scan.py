@@ -78,9 +78,10 @@ def test_chunk(
 
 
 @pytest.mark.parametrize(
-    ('cu', 'D', 'H', 'has_state'),
+    ('scan', 'cu', 'D', 'H', 'has_state'),
     [
-        pytest.param(*test, id="cu{}-D{}-H{}-state{}".format(*test))
+        pytest.param(scan, *test, id="{}-cu{}-D{}-H{}-state{}".format(scan.__name__.replace('_decay_max_scan', ''), *test))
+        for scan in (chunk_decay_max_scan, torch_decay_max_scan)
         for test in [
             ([0, 40, 63], 32, 2, False),
             ([0, 128, 129, 377, 500], 64, 4, False),
@@ -89,11 +90,14 @@ def test_chunk(
     ],
 )
 def test_chunk_varlen(
+    scan,
     cu: list[int],
     D: int,
     H: int,
     has_state: bool,
 ):
+    # `chunk_decay_max_scan` takes the Triton route on NVIDIA and the fallback elsewhere; the fallback is also called directly,
+    # so every runner checks the packed path of `torch_decay_max_scan` (its last chunk of a sequence must stop at the sequence end)
     torch.manual_seed(42)
     N = len(cu) - 1
     T = cu[-1]
@@ -115,8 +119,8 @@ def test_chunk_varlen(
     if has_state:
         ref_dh0, h0.grad = h0.grad.clone(), None
 
-    tri, tri_s = chunk_decay_max_scan(x=x, decay_v=v, decay_b=b, initial_state=h0, cu_seqlens=cu_seqlens)
-    assert tri_s.shape == (N, D, H)
+    tri, tri_s = scan(x=x, decay_v=v, decay_b=b, initial_state=h0, cu_seqlens=cu_seqlens)
+    assert tri.shape == (1, T, D, H) and tri_s.shape == (N, D, H)
     ((tri * do).sum() + (tri_s * dh).sum() if has_state else (tri * do).sum()).backward()
 
     assert_close('o', ref, tri, 0.006)

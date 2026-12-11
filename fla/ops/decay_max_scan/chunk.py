@@ -140,7 +140,9 @@ def torch_decay_max_scan(
         for i in range(N):
             s = initial_state[i].float().reshape(-1) if initial_state is not None else None
             for ck in range(bounds[i], bounds[i + 1], CHUNK):
-                m, d = _scan_chunk(xf[ck:ck + CHUNK], g[ck:ck + CHUNK])
+                # the last chunk of a sequence stops at its end instead of running into the next one
+                end = min(ck + CHUNK, bounds[i + 1])
+                m, d = _scan_chunk(xf[ck:end], g[ck:end])
                 out = _merge_state(m, d, s)
                 outs.append(out)
                 s = out[-1]
