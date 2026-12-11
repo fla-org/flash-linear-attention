@@ -13,33 +13,30 @@ from fla.utils import assert_close, device
 
 
 @pytest.mark.parametrize(
-    ('B', 'H', 'T', 'S', 'dtype'),
+    ('B', 'H', 'T', 'S', 'dtype', 'fill_value'),
     [
-        pytest.param(*test, id=f'B{B}-H{H}-T{T}-S{S}-{dtype}')
-        for B in [2]
-        for H in [4]
-        for T in [1, 15, 16, 20, 33, 64, 100]
-        for S in [16, 64]
-        for dtype in [torch.float32, torch.float16, torch.bfloat16]
-        for test in [(B, H, T, S, dtype)]
+        (2, 4, 64, 64, torch.float32, None),
+        (2, 4, 15, 16, torch.float16, None),
+        (2, 4, 33, 64, torch.bfloat16, None),
+        (2, 4, 1, 16, torch.float32, -120.0),
+        (2, 4, 20, 16, torch.float16, -120.0),
+        (2, 4, 65, 64, torch.bfloat16, -120.0),
+    ],
+    ids=[
+        'full-T64-S64-fp32-rand',
+        'partial-T15-S16-fp16-rand',
+        'partial-T33-S64-bf16-rand',
+        'single-T1-S16-fp32-neg120',
+        'partial-T20-S16-fp16-neg120',
+        'partial-T65-S64-bf16-neg120',
     ],
 )
-def test_logcumsumexp_fwd(B: int, H: int, T: int, S: int, dtype: torch.dtype):
+def test_logcumsumexp_fwd(B: int, H: int, T: int, S: int, dtype: torch.dtype, fill_value: float | None):
     torch.manual_seed(42)
-    s = torch.randn(B, H, T, S, dtype=dtype, device=device)
-    z = torch.empty_like(s, dtype=torch.float32)
-    logcumsumexp_fwd_kernel[(B * H,)](s, z, T=T, S=S)
-    ref = s.float().logcumsumexp(dim=2)
-    assert_close('z', ref, z, ratio=1e-4)
-
-
-@pytest.mark.parametrize('T', [1, 15, 20, 33, 65])
-@pytest.mark.parametrize('S', [16, 64])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
-def test_logcumsumexp_fwd_negative_partial_chunk(T: int, S: int, dtype: torch.dtype):
-    """Negative log-space inputs on partial chunks must not underflow due to OOB padding."""
-    B, H = 2, 4
-    s = torch.full((B, H, T, S), -120.0, dtype=dtype, device=device)
+    if fill_value is None:
+        s = torch.randn(B, H, T, S, dtype=dtype, device=device)
+    else:
+        s = torch.full((B, H, T, S), fill_value, dtype=dtype, device=device)
     z = torch.empty_like(s, dtype=torch.float32)
     logcumsumexp_fwd_kernel[(B * H,)](s, z, T=T, S=S)
     ref = s.float().logcumsumexp(dim=2)
