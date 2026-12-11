@@ -346,6 +346,7 @@ def chunk_gsa_bwd_kernel_intra_dvg(
     p_g = g + (bos + i_t * BT + i_i * BC) * H*V + i_h * V + o_v
     p_A = A + (bos + i_t*BT + i_i*BC) * H*BT + i_h * BT + i_i * BC + o_i
     p_do = do + (bos + i_t*BT + i_i*BC) * H*V + i_h * V + o_v
+    b_dv_d = tl.zeros_like(b_dv)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_A = tl.load(p_A)
@@ -354,11 +355,12 @@ def chunk_gsa_bwd_kernel_intra_dvg(
         b_do = tl.load(p_do, mask=m_v, other=0)
         # [BC, BV]
         m_i = o_i[:, None] <= j
-        b_dv += tl.where(m_i, exp2(b_g[None, :] - b_gv) * b_A[:, None] * b_do[None, :], 0.)
+        b_dv_d += tl.where(m_i, exp2(b_g[None, :] - b_gv) * b_A[:, None] * b_do[None, :], 0.)
 
         p_g += H * V
         p_A += H * BT
         p_do += H * V
+    b_dv += b_dv_d
     p_o = o + (bos*H+i_h)*V + o_c[:, None] * (H*V) + o_v[None, :]
     p_v = v + (bos*H+i_h)*V + o_c[:, None] * (H*V) + o_v[None, :]
     p_do = do + (bos*H+i_h)*V + o_c[:, None] * (H*V) + o_v[None, :]

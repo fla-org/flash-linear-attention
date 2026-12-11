@@ -169,6 +169,8 @@ def chunk_gdn2_bwd_kernel_intra(
         b_dq2 += tl.dot(b_dAqk_diag_qk, b_k_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
         b_dk2 += tl.dot(b_dAkk_diag_qk, b_k_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
     else:
+        b_dq2_d = tl.zeros_like(b_dq2)
+        b_dk2_d = tl.zeros_like(b_dk2)
         for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
             b_dAqk = tl.load(dAqk + o_dA + j, mask=m_dA, other=0)
             b_dAkk = tl.load(dAkk + o_dA + j, mask=m_dA, other=0)
@@ -176,11 +178,13 @@ def chunk_gdn2_bwd_kernel_intra(
             b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
             m_i = o_i[:, None] >= j
             b_gqk = exp2(b_g - b_gkj[None, :])
-            b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
-            b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+            b_dq2_d += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+            b_dk2_d += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
 
             p_kj += H * K
             p_gkj += H * K
+        b_dq2 += b_dq2_d
+        b_dk2 += b_dk2_d
 
     # db gets the elementwise b * k contribution from dk2 (before b is folded
     # back into dk2 itself); then dk2 is rescaled by the channel-wise gate.
@@ -265,6 +269,7 @@ def chunk_gdn2_bwd_kernel_intra(
         b_dkt += tl.dot(b_dAqk_diag_kk, b_q_exp, input_precision=SAFE_GATE_DOT_PRECISION) * exp_neg_b_g_diag_kk
         b_dkt += tl.dot(b_dAkk_diag_kk, b_kb_exp, input_precision=SAFE_GATE_DOT_PRECISION) * exp_neg_b_g_diag_kk
     else:
+        b_dkt_d = tl.zeros_like(b_dkt)
         for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
             b_dAqk = tl.load(dAqk + o_dA + j * H * BT)
             b_dAkk = tl.load(dAkk + o_dA + j * H * BT)
@@ -275,13 +280,14 @@ def chunk_gdn2_bwd_kernel_intra(
             b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
             m_i = o_i[:, None] <= j
             b_gkq = exp2(b_gkj[None, :] - b_g)
-            b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
-            b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
+            b_dkt_d += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
+            b_dkt_d += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
 
             p_qj += H * K
             p_kj += H * K
             p_gkj += H * K
             p_bj_ptr += H * K
+        b_dkt += b_dkt_d
 
     p_dk = dk + o_c[:, None] * (H * K) + o_k[None, :]
     p_dk2 = dk2 + o_c[:, None] * (H * K) + o_k[None, :]
