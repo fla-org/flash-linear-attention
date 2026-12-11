@@ -34,15 +34,6 @@ def extract_dependencies():
     return list(project.get('dependencies', [])), dict(project.get('optional-dependencies', {}))
 
 
-def extract_license():
-    """Read the license expression and license files from pyproject.toml."""
-    pyproject = Path(__file__).parent.parent / 'pyproject.toml'
-
-    with open(pyproject, 'rb') as f:
-        project = tomllib.load(f)['project']
-    return project['license'], project['license-files']
-
-
 def categorize_dependencies(deps):
     """Split base deps: core runtime deps travel with fla-core, everything else with layers/models."""
     core_deps = []
@@ -57,9 +48,7 @@ def categorize_dependencies(deps):
     return core_deps, ext_deps
 
 
-def create_pyproject_toml(
-    package_dir, name, version, dependencies, extras=None, license_expression='MIT', license_files=('LICENSE',)
-):
+def create_pyproject_toml(package_dir, name, version, dependencies, extras=None, license_files=('LICENSE',)):
     """Create pyproject.toml for a package."""
     if extras is None:
         extras = {}
@@ -93,7 +82,7 @@ authors = [
     {{ name = "Songlin Yang", email = "yangsl66@mit.edu" }},
     {{ name = "Yu Zhang", email = "yzhang.cs@outlook.com" }},
 ]
-license = "{license_expression}"
+license = "MIT"
 license-files = [{license_files_content}]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -140,7 +129,6 @@ def build_split_packages(output_dir: str | Path | None = None):
 
     # extract dependencies
     all_deps, extras = extract_dependencies()
-    license_expression, license_files = extract_license()
     core_deps, ext_deps = categorize_dependencies(all_deps)
     core_extras = {k: v for k, v in extras.items() if k in BACKEND_EXTRAS}
     # extension forwards backend extras to fla-core so flash-linear-attention[<extra>]
@@ -184,12 +172,9 @@ def build_split_packages(output_dir: str | Path | None = None):
         if src.exists():
             shutil.copy(src, core_dir / fname)
 
-    # create fla-core configs; fla/ops includes the vendored Apache-2.0 kernels, so fla-core
-    # carries every license of the source package while the extension stays MIT
-    create_pyproject_toml(
-        core_dir, 'fla-core', version, core_deps, core_extras,
-        license_expression=license_expression, license_files=license_files,
-    )
+    # create fla-core configs
+    create_pyproject_toml(core_dir, 'fla-core', version, core_deps, core_extras,
+                          license_files=('LICENSE', 'fla/ops/mamba2/third_party/mamba_ssm/LICENSE'))
 
     # create flash-linear-attention package
     ext_dir = output_dir / 'flash-linear-attention'
