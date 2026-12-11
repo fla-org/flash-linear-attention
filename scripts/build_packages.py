@@ -80,6 +80,7 @@ readme = "README.md"
 authors = [
     {{ name = "Songlin Yang", email = "yangsl66@mit.edu" }},
     {{ name = "Yu Zhang", email = "yzhang.cs@outlook.com" }},
+    {{ name = "Zhiyuan Li", email = "lizhiyuan@moonshot.cn" }},
 ]
 license = "MIT"
 license-files = ["LICENSE"]
