@@ -55,6 +55,8 @@ They are licensed under the Apache License 2.0 in [LICENSE](LICENSE).
 
 The only modification is that `from mamba_ssm...` imports are rewritten to `from {package}...`, \
 and the package `__init__.py` files are empty.
+Only the entry points that `fla.ops.mamba2` exposes are supported: other functions here, \
+such as `ssd_selective_scan`, may import upstream modules that are not vendored.
 Do not edit these files by hand; run the script against a newer upstream release instead.
 """
 
