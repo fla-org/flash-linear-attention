@@ -39,6 +39,7 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    local_transition: torch.Tensor | None = None,
 ):
     # w, v_new, and h are the forward intermediates saved when `disable_recompute=True`
     if h is None:
@@ -94,6 +95,7 @@ def chunk_gated_delta_rule_bwd(
             initial_state=initial_state,
             context=cp_context,
             chunk_size=chunk_size,
+            local_transition=local_transition,
         )
 
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(

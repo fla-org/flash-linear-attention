@@ -60,6 +60,7 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     output_dtype: torch.dtype | None = None,
+    local_transition: torch.Tensor | None = None,
     **kwargs,
 ):
     B, T, H, K = q.shape
@@ -232,6 +233,7 @@ def chunk_kda_bwd(
                 context=cp_context,
                 chunk_size=chunk_size,
                 use_graph=use_graph,
+                local_transition=local_transition,
             )
 
         dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(

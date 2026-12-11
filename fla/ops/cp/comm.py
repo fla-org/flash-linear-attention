@@ -17,6 +17,8 @@ from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
+    from fla.ops.cp.context import FLACPContext
+
 
 def all_gather_into_tensor(
     inp: torch.Tensor,
@@ -41,6 +43,37 @@ def all_gather_into_tensor(
         out = torch.empty(world_size, *inp.shape, device=inp.device, dtype=inp.dtype)
     handle = dist.all_gather_into_tensor(out, inp, group=group, async_op=async_op)
     return out, handle
+
+
+def exchange_cp_summaries(
+    inp: torch.Tensor,
+    context: FLACPContext,
+    forward: bool,
+) -> tuple[torch.Tensor, int]:
+    """Exchange ordered summaries and return the relative rank for merging.
+
+    Backward reverses the forward routes. Zero-split ranks still participate
+    unless no document crosses a rank boundary anywhere in the group.
+    """
+    if context.summary_exchange == 'all_gather':
+        gathered, _ = all_gather_into_tensor(inp=inp, group=context.group)
+        return gathered, dist.get_rank(group=context.group)
+
+    plan = context.summary_exchange_plan
+    send_counts, recv_counts = (plan.send_counts, plan.recv_counts) if forward else (plan.recv_counts, plan.send_counts)
+    num_send, num_recv = sum(send_counts), sum(recv_counts)
+    received = inp.new_empty((num_recv, *inp.shape))
+    if plan.active:
+        outgoing = inp.unsqueeze(0).expand(num_send, *inp.shape).contiguous()
+        dist.all_to_all_single(
+            output=received,
+            input=outgoing,
+            output_split_sizes=list(recv_counts),
+            input_split_sizes=list(send_counts),
+            group=context.group,
+        )
+    # Forward uses the received prefix; backward visits successors in reverse.
+    return received, num_recv if forward else -1
 
 
 def send_recv_fwd(
