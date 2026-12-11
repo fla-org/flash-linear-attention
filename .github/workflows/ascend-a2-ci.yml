@@ -81,6 +81,8 @@ jobs:
             const npuPattern = /^fla\/(.+\/)?backends\/triton_ascend(\/|\.py$)|^\.github\/workflows\/ascend-|^pyproject\.toml$|^fla\/backends\.py$|^fla\/utils\/|^fla\/modules\/|^tests\/modules\/|^tests\/conftest\.py$|^scripts\/find_dependent_tests\.py$/;
             const graphPaths = new Set([
               'tests/ops/kda_graph.py',
+              'tests/ops/test_gdn_graph.py',
+              'tests/ops/test_gdn_graph_launch.py',
               'tests/benchmarks/test_graph_benchmark.py',
               'benchmarks/ops/run.py',
               'benchmarks/ops/graph_benchmark.py',
@@ -223,6 +225,8 @@ jobs:
             tests/ops/utils \
             tests/ops/test_gdn.py \
             tests/ops/test_gdn2.py \
+            tests/ops/test_gdn_graph.py \
+            tests/ops/test_gdn_graph_launch.py \
             tests/ops/test_kda.py \
             tests/ops/test_gla.py \
             tests/ops/test_oja.py \

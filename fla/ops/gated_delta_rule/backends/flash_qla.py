@@ -74,6 +74,12 @@ class FlashQLABackend(BaseBackend):
         max_num_seqs: int | None = None,
         **kwargs,
     ) -> tuple[bool, str | None]:
+        if use_graph:
+            return False, (
+                "use_graph=True selects FLA's NPU-specific graph execution path; skipping FlashQLA. "
+                "For GPU execution, omit use_graph or set it to False. "
+                "CUDA Graph capture is controlled separately by the caller."
+            )
         if not (IS_NVIDIA_HOPPER or IS_NVIDIA_SM100 or IS_NVIDIA_SM120):
             return False, 'FlashQLA requires NVIDIA SM90, SM100/SM103 or SM120'
         if IS_NVIDIA_SM120 and needs_backward(q, k, v, g, beta, initial_state):
@@ -106,8 +112,6 @@ class FlashQLABackend(BaseBackend):
             return False, 'FlashQLA does not support return_intermediate_states'
         if disable_recompute:
             return False, 'FlashQLA does not support disable_recompute'
-        if use_graph:
-            return False, 'FlashQLA does not support use_graph'
         return True, None
 
     def chunk_gated_delta_rule(

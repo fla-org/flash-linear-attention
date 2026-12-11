@@ -39,10 +39,37 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    use_graph: bool = False,
+    chunk_offsets: torch.LongTensor | None = None,
 ):
+    recompute_w_u = chunk_gated_delta_rule_fwd_wy
+    recompute_h = chunk_gated_delta_rule_fwd_h
+    bwd_dv = chunk_bwd_dv_local
+    bwd_dhu = chunk_gated_delta_rule_bwd_dhu
+    if use_graph:
+        from functools import partial
+
+        from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
+            chunk_gated_delta_rule_bwd_dhu_npu,
+            chunk_gated_delta_rule_fwd_h_npu,
+        )
+        from fla.ops.common.backends.triton_ascend.chunk_o import chunk_bwd_dqkwg_npu, chunk_bwd_dv_local_npu
+        from fla.ops.gated_delta_rule.backends.triton_ascend.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_npu
+        from fla.ops.gated_delta_rule.backends.triton_ascend.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy_npu
+        from fla.ops.utils.triton_ascend.cumsum import chunk_local_cumsum_npu
+
+        if cu_seqlens is None or chunk_indices is None or chunk_offsets is None:
+            raise ValueError("graph backward requires saved fixed-capacity indices and offsets")
+        recompute_w_u = partial(chunk_gated_delta_rule_fwd_wy_npu, use_graph=True)
+        recompute_h = partial(chunk_gated_delta_rule_fwd_h_npu, chunk_offsets=chunk_offsets, use_graph=True)
+        bwd_dv = partial(chunk_bwd_dv_local_npu, use_graph=True)
+        bwd_dhu = partial(chunk_gated_delta_rule_bwd_dhu_npu, chunk_offsets=chunk_offsets, use_graph=True)
+        if do is None:
+            do = torch.zeros_like(v)
+
     # w, v_new, and h are the forward intermediates saved when `disable_recompute=True`
     if h is None:
-        w, u = chunk_gated_delta_rule_fwd_wy(
+        w, u = recompute_w_u(
             k=k,
             v=v,
             beta=beta,
@@ -56,7 +83,7 @@ def chunk_gated_delta_rule_bwd(
         initial_state = expand_h0(initial_state, context=cp_context)
 
     if h is None:
-        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+        h, v_new, _ = recompute_h(
             k=k,
             w=w,
             u=u,
@@ -68,7 +95,7 @@ def chunk_gated_delta_rule_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-    dv = chunk_bwd_dv_local(
+    dv = bwd_dv(
         q=q,
         k=k,
         do=do,
@@ -96,7 +123,7 @@ def chunk_gated_delta_rule_bwd(
             chunk_size=chunk_size,
         )
 
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+    dh, dh0, dv = bwd_dhu(
         q=q,
         k=k,
         w=w,
@@ -111,6 +138,49 @@ def chunk_gated_delta_rule_bwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    if use_graph:
+        dq, dk, dw, dg = chunk_bwd_dqkwg_npu(
+            q=q,
+            k=k,
+            v=v_new,
+            w=w,
+            g=g,
+            h=h,
+            dv=dv,
+            do=do,
+            dh=dh,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            use_graph=True,
+        )
+        dk2, dv, db, dg2 = chunk_gated_delta_rule_bwd_wy_npu(
+            k=k,
+            v=v,
+            beta=beta,
+            g=g,
+            A=A,
+            dw=dw,
+            du=dv,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_graph=True,
+        )
+        dk.add_(dk2)
+        if dg is not None:
+            dg.add_(dg2)
+        dg = chunk_local_cumsum_npu(
+            dg,
+            chunk_size=chunk_size,
+            reverse=True,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_graph=True,
+        )
+        return dq, dk, dv, db, dg, dh0, None, None
+
     dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
         q=q,
         k=k,
