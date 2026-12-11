@@ -1075,11 +1075,18 @@ def _dense_chunk_store(base, row_base, lanes, cols, values, T, STRIDE: tl.conste
         tl.store((base + row_base * STRIDE) + lanes * STRIDE + cols, values)
 
 
-def _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens):
+def _dense_single_slab_tail(K, V, BT, state_v_first, g, gk, cu_seqlens):
     if cu_seqlens is not None or state_v_first or g is not None:
         return False
     BK, BV = _select_fwd_h_tiles(K, V, False)
-    return K == BK and V % BV == 0
+    if K != BK or V % BV != 0:
+        return False
+    if is_ascend_950 and gk is None:
+        # On 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
+        if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
+            return True
+        return _fwd_h_peak_bytes(BK, BV, 1, BT) <= get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
+    return True
 
 
 @triton.heuristics(
@@ -1295,7 +1302,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
 
     # blockdim64 keeps T/K/V masks (and inline exp2 when T % BT != 0).
     masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
-    dense_tail = T % BT != 0 and _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens)
+    dense_tail = T % BT != 0 and _dense_single_slab_tail(K, V, BT, state_v_first, g, gk, cu_seqlens)
     BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked and not dense_tail)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
@@ -2033,6 +2040,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         masked=masked,
         use_gate=g is not None,
     )
+    # On 950DT with CANN 9.1, masked FP16 Delta Rule tails can overflow at BV=128.
+    if (
+        is_ascend_950 and masked and not state_v_first and gk is None
+        and g is None and cu_seqlens is None and q.dtype == torch.float16
+    ):
+        BV = min(BV, 64)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
