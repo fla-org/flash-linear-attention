@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.utils import autotune_cache_kwargs
 
-# Below this input size, an eager backward step is usually bound by CPU launch time rather than by the GPU,
+# below this input size, an eager backward step is usually bound by CPU launch time rather than by the GPU,
 # and launching the Triton kernel costs more CPU time than `.sum(3)`.
 # Measured on GH200, whose Grace CPU is slower per core than typical x86 hosts, so the crossover is likely lower elsewhere.
 MIN_TRITON_BYTES = 64 * 1024 * 1024
