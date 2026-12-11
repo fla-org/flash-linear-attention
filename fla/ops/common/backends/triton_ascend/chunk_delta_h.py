@@ -1094,7 +1094,16 @@ def _select_dense_single_slab_tail_tiles(
     if K != BK or V % BV != 0:
         return None
 
-    if gk is None or not is_ascend_950 or BT != _FWD_H_BT:
+    if gk is None:
+        if not is_ascend_950:
+            return BK, BV
+        # on 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
+        if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
+            return BK, BV
+        cap = get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
+        return (BK, BV) if _fwd_h_peak_bytes(BK, BV, 1, BT) <= cap else None
+
+    if not is_ascend_950 or BT != _FWD_H_BT:
         return BK, BV
 
     # Small single-slab tails with 16-bit WY inputs fit the 950 UB at BV <= 64.
@@ -2083,7 +2092,13 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             elif not state_v_first and gk is None and (BV <= 64 or (K == BK and BV <= 128)):
                 bv_cap = BV
         BV = min(BV, bv_cap)
-        mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
+    # on 950DT with CANN 9.1, masked FP16 Delta Rule tails can overflow at BV=128.
+    if (
+        is_ascend_950 and masked and not state_v_first and gk is None
+        and g is None and cu_seqlens is None and q.dtype == torch.float16
+    ):
+        BV = min(BV, 64)
+    mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
