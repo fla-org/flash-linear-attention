@@ -135,7 +135,7 @@
 
 ## Installation
 
-[![nvidia-h100-ci](https://img.shields.io/github/actions/workflow/status/fla-org/flash-linear-attention/nvidia-h100.yml?branch=main&event=push&label=nvidia-h100-ci&style=flat-square)](https://github.com/fla-org/flash-linear-attention/actions/workflows/nvidia-h100.yml) [![software health](https://img.shields.io/endpoint?url=https%3A%2F%2Finspect.software%2Fbadge%2Fv1%2Ffla-org%2Fflash-linear-attention.json&style=flat-square)](https://inspect.software/software/fla-org/flash-linear-attention)
+[![software health](https://img.shields.io/endpoint?url=https%3A%2F%2Finspect.software%2Fbadge%2Fv1%2Ffla-org%2Fflash-linear-attention.json&style=flat-square)](https://inspect.software/software/fla-org/flash-linear-attention)
 
 `torch` lives in a backend extra (`[cuda]` / `[rocm]` / `[xpu]` / `[npu]` / `[cpu]`). CUDA is one command; other backends are two so `torch` (and the right `triton` flavor that `torch` pulls transitively) come from the PyTorch wheel index instead of PyPI:
 
