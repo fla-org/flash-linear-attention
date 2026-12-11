@@ -120,6 +120,47 @@ def test_compact_state_matches_dense_backward(state_v_first, disable_recompute, 
         _assert_bitwise(compact, dense)
 
 
+def test_compact_backward_decays_with_the_chunk_tail(monkeypatch, triton_route):
+    """A fused dhu/dv backward damps each chunk with the decay of its last token.
+
+    That row is a token position of the document, so it cannot be read off the relocated compact
+    state slot. Every document here starts at or after one chunk and spans several chunks, which
+    is the case where the two positions differ.
+    """
+    import fla.ops.kda.chunk_bwd as chunk_bwd
+
+    q, k, v, _, beta = _make_inputs(total=256)
+    # mild decay that still differs between tokens: a wrong row shifts the gradients without
+    # letting them vanish, and a constant decay would hide the mix-up entirely
+    g = -0.05 * torch.rand_like(q).abs().clamp_min(0.5)
+    cu_seqlens = torch.tensor([0, 64, 256], dtype=torch.long, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn(len(cu_seqlens) - 1, 1, q.shape[-1], v.shape[-1], device=device)
+
+    fused_calls = 0
+    original_fused = chunk_bwd.chunk_kda_bwd_dhu_dv
+
+    def counted_fused(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return original_fused(*args, **kwargs)
+
+    monkeypatch.setattr(chunk_bwd, "chunk_kda_bwd_dhu_dv", counted_fused)
+
+    results = []
+    for compact_h in (False, True):
+        inputs = tuple(x.detach().clone().requires_grad_() for x in (q, k, v, g, beta))
+        monkeypatch.setenv("FLA_KDA_COMPACT_H", str(int(compact_h)))
+        output, final_state = chunk_kda(*inputs, output_final_state=True, cu_seqlens=cu_seqlens)
+        monkeypatch.setenv("FLA_KDA_COMPACT_H", str(int(not compact_h)))
+        gradients = torch.autograd.grad((output, final_state), inputs, (do, dht))
+        results.append((output, final_state, *gradients))
+
+    assert fused_calls == 2, "the fused dhu/dv backward must run for both layouts"
+    for compact, dense in zip(results[1], results[0], strict=True):
+        _assert_bitwise(compact, dense)
+
+
 def test_compact_state_preserves_public_layouts(monkeypatch, triton_route):
     monkeypatch.setenv("FLA_KDA_COMPACT_H", "1")
     q, k, v, g, beta = _make_inputs()

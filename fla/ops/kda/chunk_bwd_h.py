@@ -154,7 +154,8 @@ def chunk_kda_bwd_kernel_dhu_dv(
                 p_dh2 = dh + i_t_int64 * HV * K * V + o_k2[:, None] * V + o_v[None, :]
                 tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=(m_k2[:, None] & m_v[None, :]) & store_dh)
 
-        last_idx = min((i_t_int64 + 1) * BT, T) - 1
+        # the decay row is a token position: `i_t_int64` holds the compact slot under COMPACT_DH
+        last_idx = min((i_t + 1) * BT, T) - 1
         p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
 
