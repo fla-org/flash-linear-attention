@@ -87,7 +87,7 @@ class ChunkKDAFunction(torch.autograd.Function):
 
         g_input = g
 
-        (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state) = chunk_kda_fwd(
+        (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state, local_transition) = chunk_kda_fwd(
             q=q,
             k=k,
             v=v,
@@ -140,6 +140,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             cu_seqlens,
             chunk_indices,
             chunk_offsets,
+            local_transition,
         )
         ctx.use_graph = use_graph
         ctx.chunk_size = chunk_size
@@ -161,7 +162,7 @@ class ChunkKDAFunction(torch.autograd.Function):
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
         (q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
          w, u, qg, kg, v_new, h,
-         initial_state, cu_seqlens, chunk_indices, chunk_offsets) = (
+         initial_state, cu_seqlens, chunk_indices, chunk_offsets, local_transition) = (
             ctx.saved_tensors
         )
 
@@ -200,6 +201,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             cp_context=ctx.cp_context,
             use_graph=ctx.use_graph,
             output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
+            local_transition=local_transition,
         )
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
