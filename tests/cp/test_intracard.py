@@ -175,6 +175,26 @@ def test_backend_default():
     assert IntraCardCPBackend.default_enable is False
 
 
+def test_backend_verifier_names_compact_arguments():
+    """The intra-card route splits a sequence into subsequences, so it decides about the compact
+    layout itself instead of letting a signature error hide behind dispatch."""
+    verifier = IntraCardCPBackend().chunk_gated_delta_rule_fwd_h_verifier
+    k = torch.zeros(1, 64, 1, 64, device=device)
+    kwargs = dict(k=k, w=k, u=k, cu_seqlens=torch.zeros(2, dtype=torch.long, device=device))
+
+    with torch.inference_mode():
+        assert verifier(**kwargs) == (True, None)
+        assert verifier(**kwargs, compact_h=True) == (True, None)
+
+        accepted, reason = verifier(**kwargs, use_first_initial_state=True)
+        assert not accepted
+        assert "singleton" in reason, reason
+
+        accepted, reason = verifier(**kwargs, compact_h=True, initial_state=k)
+        assert not accepted
+        assert "compact" in reason.lower(), reason
+
+
 @pytest.mark.parametrize('enabled', [False, True], ids=['disabled', 'enabled'])
 def test_backend_enabled(monkeypatch, enabled: bool):
     """The environment switch overrides the backend's disabled default."""
