@@ -152,6 +152,8 @@ def chunk_kda_bwd_kernel_intra(
     o_dAt = i_ti * HV * BT + i_i * BC + o_i
     p_qj = q + i_ti * H * K + o_k
     p_bj = beta + i_ti * HV
+    b_dq_d = tl.zeros_like(b_dq)
+    b_dk_d = tl.zeros_like(b_dk)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         m_i = (o_i >= j) & m_dA
         m_it = (o_i <= j) & m_dA
@@ -167,8 +169,8 @@ def chunk_kda_bwd_kernel_intra(
         b_bj = tl.load(p_bj).to(tl.float32)
         # [BC, BK]
         b_gqk = tl.where(m_i[:, None], exp2(tl.where(m_i[:, None], b_g - b_gkj[None, :], 0.0)), 0.0)
-        b_dq += b_dAqk[:, None] * b_kj[None, :] * b_gqk
-        b_dk += b_dAkk[:, None] * b_kj[None, :] * b_gqk
+        b_dq_d += b_dAqk[:, None] * b_kj[None, :] * b_gqk
+        b_dk_d += b_dAkk[:, None] * b_kj[None, :] * b_gqk
         b_gkq = tl.where(m_it[:, None], exp2(tl.where(m_it[:, None], b_gkj[None, :] - b_g, 0.0)), 0.0)
         b_dkt += (b_dAqkt[:, None] * b_qj[None, :] + b_dAkkt[:, None] * (b_kj * b_bj)[None, :]) * b_gkq
 
@@ -176,6 +178,8 @@ def chunk_kda_bwd_kernel_intra(
         p_kj += H * K
         p_gkj += HV * K
         p_bj += HV
+    b_dq += b_dq_d
+    b_dk += b_dk_d
 
     b_db = tl.sum(b_dk * b_k, 1)
     b_dk *= b_b[:, None]

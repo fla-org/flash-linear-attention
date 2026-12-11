@@ -183,6 +183,7 @@ def chunk_gsa_fwd_kernel_intra(
 
     o_A = (bos + i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BT + i_h * BT + i_i * BC
     m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
+    b_o_d = tl.zeros_like(b_o)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         p_v = v + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
         p_gv = g + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
@@ -194,7 +195,8 @@ def chunk_gsa_fwd_kernel_intra(
         # [BC, BV]
         b_vg = b_v[None, :] * exp2(b_g - b_gv[None, :])
         # mask noncausal products before accumulating to avoid 0 * inf = NaN
-        b_o += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
+        b_o_d += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
+    b_o += b_o_d
     p_o = o + (bos*H + i_h) * V + o_c[:, None] * (H*V) + o_v[None, :]
     b_o += tl.load(p_o, mask=m_cv, other=0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_cv)
