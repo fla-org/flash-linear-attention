@@ -26,7 +26,7 @@ from fla.ops.utils.triton_ascend.addressing import (
     mload,
     mstore,
 )
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, get_multiprocessor_count, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -40,12 +40,13 @@ def _cached_cu_seqlens_cpu(cu_seqlens, version):
 
 
 def _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu):
+    if cu_seqlens is not None and cu_seqlens.device.type != 'cpu' and torch.npu.is_current_stream_capturing():
+        # CPU hints cannot prove that future replay lengths remain aligned.
+        return None
     if cu_seqlens_cpu is not None or cu_seqlens is None:
         return cu_seqlens_cpu
     if cu_seqlens.device.type == 'cpu':
         return cu_seqlens
-    if torch.npu.is_current_stream_capturing():
-        return None
     # include the version so eager in-place length updates cannot reuse stale bounds.
     if cu_seqlens.is_inference():
         return cu_seqlens.cpu()
@@ -279,7 +280,7 @@ def _zero_padded_view(x: torch.Tensor, width: int) -> torch.Tensor:
     return view
 
 
-def _pad_head_dim(x: torch.Tensor, width: int) -> torch.Tensor:
+def _get_zero_padded_storage(x: torch.Tensor, width: int) -> torch.Tensor | None:
     metadata = getattr(x, "_fla_ascend_zero_pad", None)
     if metadata is not None and not torch.is_inference_mode_enabled():
         padded, view_version, padded_version = metadata
@@ -288,7 +289,118 @@ def _pad_head_dim(x: torch.Tensor, width: int) -> torch.Tensor:
                 and x.dtype == padded.dtype and x.device == padded.device
                 and x.data_ptr() == padded.data_ptr() and x.stride() == padded.stride()):
             return padded
-    return torch.nn.functional.pad(x, (0, width - x.shape[-1]))
+    return None
+
+
+def _pad_head_dim(x: torch.Tensor, width: int) -> torch.Tensor:
+    return _pad_recurrence_features((x, None, width))[0]
+
+
+@triton.jit
+def _pad_recurrence_feature_tiles(
+    x, y, groups, task_offset, in_rows: tl.constexpr, out_rows: tl.constexpr,
+    in_width: tl.constexpr, out_width: tl.constexpr, BC: tl.constexpr, BR: tl.constexpr,
+):
+    COL_TILES: tl.constexpr = tl.cdiv(out_width, BC)
+    total_rows = tl.cast(groups, tl.int64) * out_rows
+    num_tiles = tl.cdiv(total_rows, BR) * COL_TILES
+    num_programs = tl.num_programs(0)
+    first_tile = (tl.program_id(0) + num_programs - task_offset % num_programs) % num_programs
+    for tile in range(first_tile, num_tiles, num_programs):
+        base = tl.cast(tile // COL_TILES, tl.int64) * BR
+        lanes = tl.arange(0, BR)
+        rows = base + lanes
+        if in_rows == out_rows:
+            source_rows = rows
+            valid = rows < total_rows
+        elif out_rows % BR == 0:
+            # Every tile starts and ends within a single state matrix.
+            local = (base % out_rows).to(tl.int32) + lanes
+            source_rows = (base // out_rows) * in_rows + local
+            valid = (rows < total_rows) & (local < in_rows)
+        else:
+            local = rows % out_rows
+            source_rows = (rows // out_rows) * in_rows + local
+            valid = (rows < total_rows) & (local < in_rows)
+        cols = (tile % COL_TILES).to(tl.int32) * BC + tl.arange(0, BC)
+        values = tl.load(x + source_rows[:, None] * in_width + cols[None, :],
+                         valid[:, None] & (cols[None, :] < in_width), other=0)
+        tl.store(y + rows[:, None] * out_width + cols[None, :],
+                 values, (rows[:, None] < total_rows) & (cols[None, :] < out_width))
+    return task_offset + num_tiles
+
+
+@triton.jit(do_not_specialize=["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7"])
+def _pad_recurrence_features_kernel(
+    x0, x1, x2, x3, x4, x5, x6, x7,
+    y0, y1, y2, y3, y4, y5, y6, y7,
+    n0, n1, n2, n3, n4, n5, n6, n7,
+    SHAPES: tl.constexpr, BR: tl.constexpr,
+):
+    sources = (x0, x1, x2, x3, x4, x5, x6, x7)
+    outputs = (y0, y1, y2, y3, y4, y5, y6, y7)
+    groups = (n0, n1, n2, n3, n4, n5, n6, n7)
+    # Share vector cores across operands even when each tensor has only a few tiles.
+    task_offset = tl.full((), 0, tl.int64)
+    for operand in tl.static_range(len(SHAPES)):
+        task_offset = _pad_recurrence_feature_tiles(
+            sources[operand], outputs[operand], groups[operand], task_offset,
+            SHAPES[operand][0], SHAPES[operand][1], SHAPES[operand][2], SHAPES[operand][3], SHAPES[operand][4], BR,
+        )
+
+
+_FEATURE_PACK_ROWS = 16
+
+
+@lru_cache(maxsize=128)
+def _recurrence_feature_pack_config(device_index, shapes, group_counts):
+    # Eager training repeats the same launch geometry with fresh tensor addresses.
+    tile_count = sum(
+        triton.cdiv(groups * out_rows, _FEATURE_PACK_ROWS) * triton.cdiv(out_width, cols)
+        for (_, out_rows, _, out_width, cols), groups in zip(shapes, group_counts)
+    )
+    grid = min(get_multiprocessor_count(device_index), tile_count)
+    return (grid,), ascend_compile_kwargs()
+
+
+def _pad_recurrence_features(*operands):
+    """Reuse aligned producer storage and pack remaining inputs in one launch."""
+    results, sources, outputs, group_counts, shapes = [], [], [], [], []
+    for x, rows, width in operands:
+        if x is None:
+            results.append(None)
+            continue
+        in_width = x.size(-1)
+        if in_width == width and (rows is None or x.size(-2) == rows):
+            results.append(x)
+            continue
+        if rows is None:
+            padded = _get_zero_padded_storage(x, width)
+            if padded is not None:
+                results.append(padded)
+                continue
+        x = x.contiguous()
+        in_rows, out_rows = (1, 1) if rows is None else (x.shape[-2], rows)
+        shape = (*x.shape[:-1], width) if rows is None else (*x.shape[:-2], rows, width)
+        groups = x.numel() // (in_width * in_rows)
+        result = x.new_empty(shape)
+        if groups:
+            sources.append(x)
+            outputs.append(result)
+            group_counts.append(groups)
+            shapes.append((in_rows, out_rows, in_width, width, min(256, triton.next_power_of_2(width))))
+        results.append(result)
+    if sources:
+        shapes = tuple(shapes)
+        grid, compile_kwargs = _recurrence_feature_pack_config(sources[0].device.index, shapes, tuple(group_counts))
+        # Ascend's launcher expects a flat argument list. The recurrence has at most eight operands.
+        unused = 8 - len(sources)
+        _pad_recurrence_features_kernel[grid](
+            *sources, *([None] * unused), *outputs, *([None] * unused), *group_counts, *([0] * unused),
+            SHAPES=shapes, BR=_FEATURE_PACK_ROWS,
+            **compile_kwargs,
+        )
+    return results
 
 
 def _varlen_has_tail_chunk(
@@ -471,10 +583,11 @@ def _dhu_peak_bytes(
     partial_kv: bool = False,
     row_select: bool = False,
     use_gate: bool = False,
+    state_v_first: bool = False,
     gate_inline: bool = False,
 ) -> int:
     # dh slabs stay live. Non-v-first keeps dv, do, and the dot acc as [BT, BV] fp32.
-    # The extra do/dv copies are v-first only (lhs clobber), so they are not charged here.
+    # V-first transpose copies are charged separately below when DMA is masked.
     # +512 B is the address tile. D256 / BV=128 / 4 slabs is ~230 KiB and relies on ubuf_saving.
     # Ragged K/V keeps one more [BK, BV] fp32 tile. D100 / 2 slabs / BV=128 asks for
     # 197120 B, 512 B over 192 KiB, and ubuf_saving does not reclaim it.
@@ -493,6 +606,10 @@ def _dhu_peak_bytes(
         # Restrict the measured four-slab correction to Ascend 950.
         # D256/BV64 varlen needs 285984 B even with ubuf_saving enabled.
         peak += 7 * BT * BV * 4
+    if partial_kv or (state_v_first and row_select):
+        # Partial features retain the DMA operand images alongside the state
+        # slabs. V-first time masking also keeps a transposed state copy.
+        peak += n_slabs * BK * BV * 4 + BT * BV * 4
     return peak
 
 
@@ -506,6 +623,7 @@ def _select_bwd_dhu_tiles(
     V: int,
     state_v_first: bool,
     *,
+    chunk_size: int = _DHU_BT,
     min_nv: int = 1,
     gate_inline: bool = False,
     masked: bool = False,
@@ -519,11 +637,23 @@ def _select_bwd_dhu_tiles(
     Ragged K/V tiles are scored against raw UB: the extra tile is not packed.
     """
     if state_v_first:
-        bv = _get_bv(K=K, V=V)
+        bk, bv = 64, _get_bv(K=K, V=V)
         if masked and (K % 64 or V % bv):
             # partial state tiles and inline gates exceed UB at D100/BV64
             bv = min(bv, 32)
-        return 64, bv
+        ub = get_ub_manager().ub_capacity_bytes
+        # A smaller BV can remove the V tail, so recompute the DMA live set
+        # for each candidate. Inline scalar gates need their own UB headroom.
+        while bv > 16:
+            partial = need_kv_dma_mask(K, bk, V, bv)
+            cap = int(ub * _DHU_UB_GATE_INLINE) if gate_inline and partial else ub
+            if _dhu_peak_bytes(
+                bk, bv, triton.cdiv(K, bk), BT=chunk_size, partial_kv=partial,
+                row_select=masked or partial, use_gate=use_gate, state_v_first=True,
+            ) <= cap:
+                break
+            bv //= 2
+        return bk, bv
 
     ub = get_ub_manager().ub_capacity_bytes
     inline_cap = int(ub * _DHU_UB_GATE_INLINE)
@@ -1300,26 +1430,17 @@ def chunk_gated_delta_rule_fwd_h_npu(
     BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked and not dense_tail)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
-    # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
-    # at the same block size.
+    # 192 KiB. Zero-pad features onto the selected tile so only sequence tails
+    # require masked DMA (Direct Memory Access).
     K_orig, V_orig = K, V
     k_pad = triton.cdiv(K, BK) * BK
     v_pad = triton.cdiv(V, BV) * BV
-    if (
-        not state_v_first
-        and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
-        and k_pad <= 256
-        and (k_pad != K or v_pad != V)
-    ):
-        if k_pad != K:
-            k = _pad_head_dim(k, k_pad)
-            w = _pad_head_dim(w, k_pad)
-            if gk is not None:
-                gk = torch.nn.functional.pad(gk, (0, k_pad - K))
-        if v_pad != V:
-            u = _pad_head_dim(u, v_pad)
-        if initial_state is not None:
-            initial_state = torch.nn.functional.pad(initial_state, (0, v_pad - V, 0, k_pad - K))
+    if k_pad <= 256 and (k_pad != K or v_pad != V):
+        state_rows, state_width = (v_pad, k_pad) if state_v_first else (k_pad, v_pad)
+        k, w, u, gk, initial_state = _pad_recurrence_features(
+            (k, None, k_pad), (w, None, k_pad), (u, None, v_pad), (gk, None, k_pad),
+            (initial_state, state_rows, state_width),
+        )
         K, V = k_pad, v_pad
 
     k, w, u = k.contiguous(), w.contiguous(), u.contiguous()
@@ -1386,11 +1507,12 @@ def chunk_gated_delta_rule_fwd_h_npu(
             **ascend_compile_kwargs(),
         )
     if K_orig != K or V_orig != V:
-        h = h[..., :K_orig, :V_orig].contiguous()
+        h = h[..., :V_orig, :K_orig].contiguous() if state_v_first else h[..., :K_orig, :V_orig].contiguous()
         if v_new is not None:
             v_new = v_new[..., :V_orig].contiguous()
         if final_state is not None:
-            final_state = final_state[..., :K_orig, :V_orig].contiguous()
+            final_state = (final_state[..., :V_orig, :K_orig] if state_v_first else
+                           final_state[..., :K_orig, :V_orig]).contiguous()
     return h, v_new, final_state
 
 
@@ -1962,7 +2084,7 @@ def _prepare_dhu_gate_tensors(
 
 
 @register(chunk_gated_delta_rule_bwd_dhu, backend=TritonAscendBackend)
-@input_guard
+@input_guard(no_guard_contiguous=["q", "k", "w"])
 def chunk_gated_delta_rule_bwd_dhu_npu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1998,32 +2120,20 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # Ragged K/V forces a partial slab. The selector then caps BV, and the
     # masked image still overflows (D=100 / two slabs). Pad onto the power-of-two
     # tile the aligned kernel already compiles and slice the gradients back.
+    masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     K_orig, V_orig = K, V
-    if not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
-        k_pad = triton.next_power_of_2(K)
-        v_pad = triton.next_power_of_2(V)
-        if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            if k_pad != K:
-                q = torch.nn.functional.pad(q, (0, k_pad - K))
-                k = torch.nn.functional.pad(k, (0, k_pad - K))
-                w = torch.nn.functional.pad(w, (0, k_pad - K))
-                if gk is not None and gk.shape[-1] == K:
-                    gk = torch.nn.functional.pad(gk, (0, k_pad - K))
-            if v_pad != V:
-                do = torch.nn.functional.pad(do, (0, v_pad - V))
-                dv = torch.nn.functional.pad(dv, (0, v_pad - V))
-            if h0 is not None:
-                if state_v_first:
-                    h0 = torch.nn.functional.pad(h0, (0, k_pad - K, 0, v_pad - V))
-                else:
-                    h0 = torch.nn.functional.pad(h0, (0, v_pad - V, 0, k_pad - K))
-            if dht is not None:
-                if state_v_first:
-                    dht = torch.nn.functional.pad(dht, (0, k_pad - K, 0, v_pad - V))
-                else:
-                    dht = torch.nn.functional.pad(dht, (0, v_pad - V, 0, k_pad - K))
-            K, V = k_pad, v_pad
+    k_pad = triton.next_power_of_2(K)
+    v_pad = triton.next_power_of_2(V)
+    if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
+        state_rows, state_width = (v_pad, k_pad) if state_v_first else (k_pad, v_pad)
+        gk_width = k_pad if gk is None or gk.shape[-1] == K else gk.shape[-1]
+        q, k, w, gk, do, dv, h0, dht = _pad_recurrence_features(
+            (q, None, k_pad), (k, None, k_pad), (w, None, k_pad), (gk, None, gk_width),
+            (do, None, v_pad), (dv, None, v_pad), (h0, state_rows, state_width), (dht, state_rows, state_width),
+        )
+        K, V = k_pad, v_pad
 
+    q, k, w = q.contiguous(), k.contiguous(), w.contiguous()
     if state_v_first:
         dh = q.new_empty(B, NT, HV, V, K)
     else:
@@ -2040,12 +2150,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         cu_seqlens=cu_seqlens,
     )
     gate_inline = g is not None and not use_g_precomp
-    masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     min_nv = triton.cdiv(get_npu_properties()["num_aicore"], N * HV)
     BK, BV = _select_bwd_dhu_tiles(
         K=K,
         V=V,
         state_v_first=state_v_first,
+        chunk_size=BT,
         min_nv=min_nv,
         gate_inline=gate_inline,
         masked=masked,

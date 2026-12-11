@@ -10,12 +10,12 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
+    _pad_recurrence_features,
     _pad_recurrence_tokens,
     _restore_gate_gradient,
     _varlen_padding,
@@ -257,8 +257,9 @@ def chunk_kda_bwd_dAv_npu(
     BT = chunk_size
     if not use_graph and cu_seqlens is not None and T >= 1024 and V < triton.next_power_of_2(V) <= 128:
         width = triton.next_power_of_2(V)
+        v, do = _pad_recurrence_features((v, None, width), (do, None, width))
         dA, dv = chunk_kda_bwd_dAv_npu(
-            q=q, k=k, v=F.pad(v, (0, width - V)), do=F.pad(do, (0, width - V)), A=A, scale=scale,
+            q=q, k=k, v=v, do=do, A=A, scale=scale,
             cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, chunk_size=BT,
             chunk_indices=chunk_indices, _full_chunks=_full_chunks,
         )
@@ -268,8 +269,7 @@ def chunk_kda_bwd_dAv_npu(
         v_pad = triton.next_power_of_2(V)
         if v_pad != V and v_pad <= 256:
             # Padding once avoids masked DMA on every V slab of every chunk.
-            v = F.pad(v, (0, v_pad - V))
-            do = F.pad(do, (0, v_pad - V))
+            v, do = _pad_recurrence_features((v, None, v_pad), (do, None, v_pad))
             V = v_pad
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -1200,18 +1200,16 @@ def chunk_kda_bwd_wy_dqkg_npu(
     if not use_graph and ((cu_seqlens is not None and T >= 1024) or (cu_seqlens is None and T % BT == 0)):
         k_pad, v_pad = triton.next_power_of_2(K), triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
-            def pad_k(x):
-                return F.pad(x, (0, k_pad - K)) if k_pad != K else x
-
-            def pad_v(x):
-                return F.pad(x, (0, v_pad - V)) if v_pad != V else x
-
-            state_pad = (0, k_pad - K, 0, v_pad - V) if state_v_first else (0, v_pad - V, 0, k_pad - K)
+            state_rows, state_width = (v_pad, k_pad) if state_v_first else (k_pad, v_pad)
+            q, k, v_new, g, h, do, dh = _pad_recurrence_features(
+                (q, None, k_pad), (k, None, k_pad), (v_new, None, v_pad), (g, None, k_pad),
+                (h, state_rows, state_width), (do, None, v_pad), (dh, state_rows, state_width),
+            )
             # The padded lanes contribute zero to all state and token products.
             dq, dk, dv2, db, dg, dA = chunk_kda_bwd_wy_dqkg_npu(
-                q=pad_k(q), k=pad_k(k), v=pack_head_first(v, width=v_pad), v_new=pad_v(v_new),
-                g=pad_k(g), beta=beta, A=A, h=F.pad(h, state_pad),
-                do=pad_v(do), dh=F.pad(dh, state_pad), dv=pack_head_first(dv, width=v_pad),
+                q=q, k=k, v=pack_head_first(v, width=v_pad), v_new=v_new,
+                g=g, beta=beta, A=A, h=h,
+                do=do, dh=dh, dv=pack_head_first(dv, width=v_pad),
                 scale=scale, state_v_first=state_v_first, chunk_size=BT,
                 chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
                 cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, _full_chunks=_full_chunks,
