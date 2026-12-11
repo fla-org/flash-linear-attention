@@ -25,6 +25,7 @@ def use_vendored_kernels(monkeypatch):
     monkeypatch.setenv('FLA_MAMBA_SSM', '0')
 
 
+@pytest.mark.skipif(device != 'cuda', reason='Mamba2 SSD kernels require CUDA')
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'G', 'P', 'N', 'chunk_size', 'D_has_hdim', 'use_z', 'use_initial_state', 'dtype'),
     [
@@ -83,6 +84,7 @@ def test_mamba_chunk_scan_combined(
         assert_close(f'd{name}', ref_grads[name], tensor.grad, 0.005)
 
 
+@pytest.mark.skipif(device != 'cuda', reason='Mamba2 SSD kernels require CUDA')
 @pytest.mark.parametrize(
     ('B', 'H', 'G', 'P', 'N', 'tie_hdim', 'use_z', 'dtype'),
     [
