@@ -393,6 +393,38 @@ def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_win
     assert cache.get_seq_length(0) == P + q_len + 1
 
 
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
+@pytest.mark.parametrize(
+    ('make_layer', 'layer_kwargs', 'q_len'),
+    [
+        pytest.param(make_mla, dict(window_size=4), 3, id='mla-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_mla, dict(window_size=4), 4, id='mla-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, dict(window_size=4), 3, id='moba-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, dict(window_size=4), 4, id='moba-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_nsa, {}, 3, id='nsa-chunk', marks=REQUIRES_FLASH_ATTN),
+    ],
+)
+@torch.no_grad()
+def test_masked_chunked_continuation_rejected(make_layer, layer_kwargs, q_len):
+    B, P, H, D = 1, 6, 2, 64
+    torch.manual_seed(42)
+    layer = make_layer(hidden_size=H * D, layer_idx=0, **layer_kwargs).to(device=device, dtype=torch.float16).eval()
+    hidden_states = torch.randn(B, P + q_len, H * D, device=device, dtype=torch.float16)
+    attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device)
+
+    cache = Cache()
+    layer(hidden_states=hidden_states[:, :P], attention_mask=None, past_key_values=cache, use_cache=True)
+    cached_k, cached_v = (state.clone() for state in cache[0]['attn_state'])
+
+    with pytest.raises(NotImplementedError, match="q_len == k_len"):
+        layer(hidden_states=hidden_states[:, P:], attention_mask=attention_mask, past_key_values=cache, use_cache=True)
+
+    assert cache.get_seq_length(0) == P
+    actual_k, actual_v = cache[0]['attn_state']
+    assert torch.equal(cached_k, actual_k)
+    assert torch.equal(cached_v, actual_v)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     ('make_layer', 'cache_class', 'q_len'),

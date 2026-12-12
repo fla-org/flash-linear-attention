@@ -196,6 +196,8 @@ class MoBA(nn.Module):
                 "cu_seqlens should not be provided when past_key_values has content"
             last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
             cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 attn_state=(k.flatten(-2, -1), v.flatten(-2, -1)),
                 layer_idx=self.layer_idx,
