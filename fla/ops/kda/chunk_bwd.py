@@ -20,7 +20,7 @@ from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg, chunk_kda_bwd_wy_dqk
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
-from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
+from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
@@ -60,11 +60,40 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     output_dtype: torch.dtype | None = None,
+    compact_h: bool = False,
     **kwargs,
 ):
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[-1]
     G = HV // H
+    assert not compact_h or cp_context is None or cp_context.layout == 'contiguous', (
+        "compact_h requires contiguous CP layout"
+    )
+    use_singleton_cp_state = (
+        IS_NVIDIA
+        and cp_context is not None
+        and cp_context.group is not None
+        and cp_context.layout == 'contiguous'
+        and cu_seqlens is not None
+    )
+    # Resolved on device: host values are frozen at capture time, so a captured call must derive
+    # the last non-empty sequence from the live cu_seqlens.
+    last_sequence_idx = None
+    if use_singleton_cp_state:
+        last_sequence_idx = torch.searchsorted(cu_seqlens, cu_seqlens[-1]) - 1
+    compact_forward_kwargs = {}
+    compact_backward_kwargs = {}
+    compact_fused_kwargs = {}
+    if compact_h or use_singleton_cp_state:
+        compact_forward_kwargs = {
+            'use_first_initial_state': use_singleton_cp_state,
+            'compact_h': compact_h,
+        }
+        compact_backward_kwargs = {
+            'last_sequence_idx': last_sequence_idx,
+            'use_first_initial_state': use_singleton_cp_state,
+            'compact_dh': compact_h,
+        }
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
     NT = (
         triton.cdiv(T, chunk_size)
@@ -100,7 +129,7 @@ def chunk_kda_bwd(
     )
     fuse_l2norm = fuse_wy_intra_safe and use_qk_l2norm and HV == H
 
-    if cp_context is not None:
+    if cp_context is not None and not use_singleton_cp_state:
         # Restore the full initial_state tensor from the compressed version.
         # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
         initial_state = expand_h0(initial_state, context=cp_context)
@@ -142,6 +171,7 @@ def chunk_kda_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            **compact_forward_kwargs,
         )
 
     if fuse_dhu_dv:
@@ -161,6 +191,7 @@ def chunk_kda_bwd(
             chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
             use_graph=use_graph,
+            compact_dh=compact_h,
         )
         if fuse_wy_intra_safe:
             dq, dk, dv, db, dg, dA, dbias = chunk_kda_bwd_wy_dqkg_intra_safe(
@@ -188,6 +219,7 @@ def chunk_kda_bwd(
                 chunk_size=chunk_size,
                 use_graph=use_graph,
                 output_dtype=q.dtype if fuse_l2norm else output_dtype,
+                **({'compact_h': True, 'compact_dh': True, 'dht': dht} if compact_h else {}),
             )
             if use_qk_l2norm and not fuse_l2norm:
                 dq = l2norm_bwd(q, q_rstd, dq)
@@ -232,6 +264,7 @@ def chunk_kda_bwd(
                 context=cp_context,
                 chunk_size=chunk_size,
                 use_graph=use_graph,
+                **({"use_singleton_state": True} if use_singleton_cp_state else {}),
             )
 
         dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
@@ -250,7 +283,17 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             use_graph=use_graph,
+            **compact_backward_kwargs,
         )
+
+    if compact_h:
+        # dht is only resolved after the CP pre-process, so build this after it.
+        compact_fused_kwargs = {
+            'compact_h': True,
+            'compact_dh': True,
+            'dht': dht,
+            'last_sequence_idx': last_sequence_idx,
+        }
 
     dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
         q=q,
@@ -272,6 +315,7 @@ def chunk_kda_bwd(
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
         use_graph=use_graph,
+        **compact_fused_kwargs,
     )
 
     dq, dk, db, dg = chunk_kda_bwd_intra(

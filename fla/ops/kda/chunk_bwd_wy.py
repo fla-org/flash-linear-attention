@@ -12,6 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.chunk_state import compact_chunk_state_gradient_index, compact_chunk_state_index
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp, exp2, unflatten_program_id
@@ -44,6 +45,8 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
 
 @triton.heuristics({
     'STORE_DAQK': lambda args: args['dAqk'] is not None,
+    'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
+    'USE_LAST_FINAL_STATE_GRADIENT': lambda args: args['last_sequence_idx'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -84,6 +87,8 @@ def chunk_kda_bwd_kernel_wy_dqkg(
     dAqk,
     cu_seqlens,
     chunk_indices,
+    dht,
+    last_sequence_idx,
     scale,
     T,
     H: tl.constexpr,
@@ -97,6 +102,12 @@ def chunk_kda_bwd_kernel_wy_dqkg(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    COMPACT_H: tl.constexpr = False,
+    H_CHUNKS: tl.constexpr = 0,
+    HAS_INITIAL_STATE: tl.constexpr = False,
+    COMPACT_DH: tl.constexpr = False,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr = False,
+    USE_LAST_FINAL_STATE_GRADIENT: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -127,9 +138,25 @@ def chunk_kda_bwd_kernel_wy_dqkg(
     g += (bos * HV + i_hv) * K
     beta += bos * HV + i_hv
     A += (bos * HV + i_hv) * BT
-    h += (i_tg * HV + i_hv) * K*V
+    i_hg = i_tg
+    if COMPACT_H:
+        i_hg = compact_chunk_state_index(bos, i_t, i_n, H_CHUNKS, BT, HAS_INITIAL_STATE)
+    h += (tl.maximum(i_hg, 0) * HV + i_hv).to(tl.int64) * K*V
     do += (bos * HV + i_hv) * V
-    dh += (i_tg * HV + i_hv) * K*V
+    load_dh = True
+    if COMPACT_DH:
+        i_dhg = compact_chunk_state_gradient_index(bos, eos, i_t, BT)
+        load_dh = i_dhg >= 0
+        dh += (tl.maximum(i_dhg, 0) * HV + i_hv).to(tl.int64) * K*V
+        if USE_FINAL_STATE_GRADIENT:
+            read_dht = i_t == NT - 1
+            if USE_LAST_FINAL_STATE_GRADIENT:
+                dht += i_hv.to(tl.int64) * K*V
+                read_dht = read_dht & (i_n == tl.load(last_sequence_idx))
+            else:
+                dht += (i_n.to(tl.int64) * HV + i_hv) * K*V
+    else:
+        dh += (i_tg * HV + i_hv) * K*V
     dq += (bos * HV + i_hv) * K
     dk += (bos * HV + i_hv) * K
     dv += (bos * HV + i_hv) * V
@@ -223,8 +250,14 @@ def chunk_kda_bwd_kernel_wy_dqkg(
                 p_h = h + o_v[:, None] * K + o_k[None, :]
                 p_dh = dh + o_v[:, None] * K + o_k[None, :]
                 # [BV, BK]
-                b_h = tl.load(p_h, mask=m_h, other=0.0)
-                b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                    p_dht = dht + o_v[:, None] * K + o_k[None, :]
+                    b_dht_last = tl.full([BV, BK], 0, tl.float32)
+                    b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                    # Preserve the rounding of the original dh checkpoint.
+                    b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                 b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
                 b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
                 b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
@@ -234,8 +267,14 @@ def chunk_kda_bwd_kernel_wy_dqkg(
                 p_h = h + o_k[:, None] * V + o_v[None, :]
                 p_dh = dh + o_k[:, None] * V + o_v[None, :]
                 # [BK, BV] -> [BV, BK]
-                b_h = tl.load(p_h, mask=m_h, other=0.0)
-                b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                    p_dht = dht + o_k[:, None] * V + o_v[None, :]
+                    b_dht_last = tl.full([BK, BV], 0, tl.float32)
+                    b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                    # Preserve the rounding of the original dh checkpoint.
+                    b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                 b_ht = tl.trans(b_h)
                 b_dht = tl.trans(b_dh)
                 b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
@@ -264,8 +303,14 @@ def chunk_kda_bwd_kernel_wy_dqkg(
                     p_h = h + o_v[:, None] * K + o_k[None, :]
                     p_dh = dh + o_v[:, None] * K + o_k[None, :]
                     # [BV, BK]
-                    b_h = tl.load(p_h, mask=m_h, other=0.0)
-                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                    if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                        p_dht = dht + o_v[:, None] * K + o_k[None, :]
+                        b_dht_last = tl.full([BV, BK], 0, tl.float32)
+                        b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                        # Preserve the rounding of the original dh checkpoint.
+                        b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                     b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
                     b_dw = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw)
                     b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
@@ -274,8 +319,14 @@ def chunk_kda_bwd_kernel_wy_dqkg(
                     p_h = h + o_k[:, None] * V + o_v[None, :]
                     p_dh = dh + o_k[:, None] * V + o_v[None, :]
                     # [BK, BV] -> [BV, BK]
-                    b_h = tl.load(p_h, mask=m_h, other=0.0)
-                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                    if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                        p_dht = dht + o_k[:, None] * V + o_v[None, :]
+                        b_dht_last = tl.full([BK, BV], 0, tl.float32)
+                        b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                        # Preserve the rounding of the original dh checkpoint.
+                        b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                     b_ht = tl.trans(b_h)
                     b_dht = tl.trans(b_dh)
                     b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
@@ -291,15 +342,27 @@ def chunk_kda_bwd_kernel_wy_dqkg(
                     m_h = m_v[:, None] & m_k[None, :]
                     p_h = h + o_v[:, None] * K + o_k[None, :]
                     p_dh = dh + o_v[:, None] * K + o_k[None, :]
-                    b_h = tl.load(p_h, mask=m_h, other=0.0)
-                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                    if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                        p_dht = dht + o_v[:, None] * K + o_k[None, :]
+                        b_dht_last = tl.full([BV, BK], 0, tl.float32)
+                        b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                        # Preserve the rounding of the original dh checkpoint.
+                        b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                     b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
                 else:
                     m_h = m_k[:, None] & m_v[None, :]
                     p_h = h + o_k[:, None] * V + o_v[None, :]
                     p_dh = dh + o_k[:, None] * V + o_v[None, :]
-                    b_h = tl.load(p_h, mask=m_h, other=0.0)
-                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_h = tl.load(p_h, mask=m_h & (i_hg >= 0), other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h & load_dh, other=0.0)
+                    if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+                        p_dht = dht + o_k[:, None] * V + o_v[None, :]
+                        b_dht_last = tl.full([BK, BV], 0, tl.float32)
+                        b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+                        # Preserve the rounding of the original dh checkpoint.
+                        b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
                     b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
@@ -341,6 +404,7 @@ def chunk_kda_bwd_kernel_wy_dqkg(
     'USE_GATE': lambda args: args['g_org'] is not None,
     'USE_A': lambda args: args['A_log'] is not None,
     'USE_BIAS': lambda args: args['dt_bias'] is not None,
+    'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -380,6 +444,7 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     lower_bound,
     cu_seqlens,
     chunk_indices,
+    dht,
     T,
     B: tl.constexpr,
     H: tl.constexpr,
@@ -395,6 +460,11 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    COMPACT_H: tl.constexpr = False,
+    H_CHUNKS: tl.constexpr = 0,
+    HAS_INITIAL_STATE: tl.constexpr = False,
+    COMPACT_DH: tl.constexpr = False,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr = False,
 ):
     """Fuse WY ``dq/dk/dv/dg/db``, safe-gate ``bwd_intra``, reverse gate cumsum, and optional ``l2norm_bwd``."""
     i_bh, i_t = unflatten_program_id(B * HV)
@@ -454,9 +524,21 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     g += (bos * HV + i_hv) * K
     beta += bos * HV + i_hv
     A += (bos * HV + i_hv) * BT
-    h += (i_tg * HV + i_hv) * K*V
+    i_hg = i_tg
+    if COMPACT_H:
+        i_hg = compact_chunk_state_index(bos, i_t, i_n, H_CHUNKS, BT, HAS_INITIAL_STATE)
+    h += (tl.maximum(i_hg, 0) * HV + i_hv).to(tl.int64) * K*V
     do += (bos * HV + i_hv) * V
-    dh += (i_tg * HV + i_hv) * K*V
+    load_dh = True
+    if COMPACT_DH:
+        i_dhg = compact_chunk_state_gradient_index(bos, eos, i_t, BT)
+        load_dh = i_dhg >= 0
+        dh += (tl.maximum(i_dhg, 0) * HV + i_hv).to(tl.int64) * K*V
+        if USE_FINAL_STATE_GRADIENT:
+            read_dht = i_t == tl.cdiv(T, BT) - 1
+            dht += (i_n.to(tl.int64) * HV + i_hv) * K*V
+    else:
+        dh += (i_tg * HV + i_hv) * K*V
     dv += (bos * HV + i_hv) * V
     dv2 += (bos * HV + i_hv) * V
     dq += (bos * HV + i_hv) * K
@@ -538,8 +620,14 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
     m_ck23 = m_tc23[:, None] & m_k[None, :]
     if STATE_V_FIRST:
         m_h = m_v[:, None] & m_k[None, :]
-        b_h = tl.load(h + o_v[:, None] * K + o_k[None, :], mask=m_h, other=0.0)
-        b_dh = tl.load(dh + o_v[:, None] * K + o_k[None, :], mask=m_h, other=0.0)
+        b_h = tl.load(h + o_v[:, None] * K + o_k[None, :], mask=m_h & (i_hg >= 0), other=0.0)
+        b_dh = tl.load(dh + o_v[:, None] * K + o_k[None, :], mask=m_h & load_dh, other=0.0)
+        if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+            p_dht = dht + o_v[:, None] * K + o_k[None, :]
+            b_dht_last = tl.full([BV, BK], 0, tl.float32)
+            b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+            # Preserve the rounding of the original dh checkpoint.
+            b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
         b_dq01 = tl.dot(b_do01, b_h.to(b_do01.dtype))
         b_dkgb01 = tl.dot(b_dvb01, b_h.to(b_v_new01.dtype))
         b_dk01 = tl.dot(b_v_new01, b_dh.to(b_v_new01.dtype))
@@ -549,8 +637,14 @@ def chunk_kda_bwd_kernel_wy_dqkg_intra_safe(
         b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
     else:
         m_h = m_k[:, None] & m_v[None, :]
-        b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_h, other=0.0)
-        b_dh = tl.load(dh + o_k[:, None] * V + o_v[None, :], mask=m_h, other=0.0)
+        b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_h & (i_hg >= 0), other=0.0)
+        b_dh = tl.load(dh + o_k[:, None] * V + o_v[None, :], mask=m_h & load_dh, other=0.0)
+        if COMPACT_DH and USE_FINAL_STATE_GRADIENT:
+            p_dht = dht + o_k[:, None] * V + o_v[None, :]
+            b_dht_last = tl.full([BK, BV], 0, tl.float32)
+            b_dht_last += tl.load(p_dht, mask=m_h & read_dht, other=0.0)
+            # Preserve the rounding of the original dh checkpoint.
+            b_dh = tl.where(load_dh, b_dh, b_dht_last.to(dh.dtype.element_ty))
         b_ht = tl.trans(b_h)
         b_dht = tl.trans(b_dh)
         b_dq01 = tl.dot(b_do01, b_ht.to(b_do01.dtype))
@@ -899,9 +993,16 @@ def chunk_kda_bwd_wy_dqkg(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
+    compact_h: bool = False,
+    compact_dh: bool = False,
+    dht: torch.Tensor | None = None,
+    last_sequence_idx: torch.Tensor | None = None,
 ):
     B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
+
+    if compact_h or compact_dh:
+        assert cu_seqlens is not None
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -945,6 +1046,8 @@ def chunk_kda_bwd_wy_dqkg(
         dAqk=dAqk,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        dht=dht,
+        last_sequence_idx=last_sequence_idx,
         scale=scale,
         T=T,
         H=H,
@@ -954,6 +1057,12 @@ def chunk_kda_bwd_wy_dqkg(
         BT=BT,
         STATE_V_FIRST=state_v_first,
         USE_GRAPH=use_graph,
+        COMPACT_H=compact_h,
+        H_CHUNKS=T // BT if compact_h else 0,
+        HAS_INITIAL_STATE=compact_h and h.shape[1] > T // BT,
+        COMPACT_DH=compact_dh,
+        USE_FINAL_STATE_GRADIENT=compact_dh and dht is not None,
+        USE_LAST_FINAL_STATE_GRADIENT=compact_dh and last_sequence_idx is not None,
     )
     return dq, dk, dv2, db, dg, dA
 
@@ -983,6 +1092,9 @@ def chunk_kda_bwd_wy_dqkg_intra_safe(
     chunk_size: int = 64,
     use_graph: bool = False,
     output_dtype: torch.dtype | None = None,
+    compact_h: bool = False,
+    compact_dh: bool = False,
+    dht: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -997,6 +1109,8 @@ def chunk_kda_bwd_wy_dqkg_intra_safe(
     BT = chunk_size
     assert BT == 64 and K <= 64 and V <= 64
     assert g_org is None or lower_bound is not None
+    if compact_h or compact_dh:
+        assert cu_seqlens is not None
     if scale is None:
         scale = K ** -0.5
     if chunk_indices is None and cu_seqlens is not None:
@@ -1049,6 +1163,7 @@ def chunk_kda_bwd_wy_dqkg_intra_safe(
             lower_bound=lower_bound,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            dht=dht,
             T=T,
             B=B,
             H=H,
@@ -1059,6 +1174,11 @@ def chunk_kda_bwd_wy_dqkg_intra_safe(
             GATE_SHIFT=2.0 * RCP_LN2,
             STATE_V_FIRST=state_v_first,
             USE_GRAPH=use_graph,
+            COMPACT_H=compact_h,
+            H_CHUNKS=T // BT if compact_h else 0,
+            HAS_INITIAL_STATE=compact_h and h.shape[1] > T // BT,
+            COMPACT_DH=compact_dh,
+            USE_FINAL_STATE_GRADIENT=compact_dh and dht is not None,
         )
         if dA is not None:
             dA = dA.sum(0).view_as(A_log).type_as(A_log)

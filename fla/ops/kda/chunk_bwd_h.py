@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.chunk_state import compact_chunk_state_gradient_index
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, check_shared_mem
@@ -68,6 +69,7 @@ def chunk_kda_bwd_kernel_dhu_dv(
     USE_FINAL_STATE_GRADIENT: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    COMPACT_DH: tl.constexpr = False,
 ):
     """Fuse local intra-chunk ``dv = Aqk^T @ do`` into reverse inter-chunk state recurrence."""
     i_v, i_nh = unflatten_program_id(tl.cdiv(V, BV))
@@ -95,7 +97,10 @@ def chunk_kda_bwd_kernel_dhu_dv(
     Aqk += (bos * HV + i_h) * BT
     do += (bos * HV + i_h) * V
     dv += (bos * HV + i_h) * V
-    dh += (boh * HV + i_h) * K * V
+    if COMPACT_DH:
+        dh += i_h.to(tl.int64) * K * V
+    else:
+        dh += (boh * HV + i_h) * K * V
     if USE_INITIAL_STATE:
         dh0 += i_nh * K * V
     if USE_FINAL_STATE_GRADIENT:
@@ -127,24 +132,30 @@ def chunk_kda_bwd_kernel_dhu_dv(
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
         o_t = i_t_int64 * BT + o_i
+        store_dh = True
+        if COMPACT_DH:
+            i_t_int64 = compact_chunk_state_gradient_index(bos, eos, i_t, BT)
+            store_dh = i_t_int64 >= 0
+            i_t_int64 = tl.maximum(i_t_int64, 0)
         m_t = o_t < T
         m_tv = m_t[:, None] & m_v[None, :]
 
         if STATE_V_FIRST:
             p_dh1 = dh + i_t_int64 * HV * K * V + o_v[:, None] * K + o_k1[None, :]
-            tl.store(p_dh1, tl.trans(b_dh1.to(p_dh1.dtype.element_ty)), mask=m_v[:, None] & m_k1[None, :])
+            tl.store(p_dh1, tl.trans(b_dh1.to(p_dh1.dtype.element_ty)), mask=(m_v[:, None] & m_k1[None, :]) & store_dh)
         else:
             p_dh1 = dh + i_t_int64 * HV * K * V + o_k1[:, None] * V + o_v[None, :]
-            tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+            tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=(m_k1[:, None] & m_v[None, :]) & store_dh)
         if K > 64:
             if STATE_V_FIRST:
                 p_dh2 = dh + i_t_int64 * HV * K * V + o_v[:, None] * K + o_k2[None, :]
-                tl.store(p_dh2, tl.trans(b_dh2.to(p_dh2.dtype.element_ty)), mask=m_v[:, None] & m_k2[None, :])
+                tl.store(p_dh2, tl.trans(b_dh2.to(p_dh2.dtype.element_ty)), mask=(m_v[:, None] & m_k2[None, :]) & store_dh)
             else:
                 p_dh2 = dh + i_t_int64 * HV * K * V + o_k2[:, None] * V + o_v[None, :]
-                tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=m_k2[:, None] & m_v[None, :])
+                tl.store(p_dh2, b_dh2.to(p_dh2.dtype.element_ty), mask=(m_k2[:, None] & m_v[None, :]) & store_dh)
 
-        last_idx = min((i_t_int64 + 1) * BT, T) - 1
+        # the decay row is a token position: `i_t_int64` holds the compact slot under COMPACT_DH
+        last_idx = min((i_t + 1) * BT, T) - 1
         p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
 
@@ -214,9 +225,12 @@ def chunk_kda_bwd_dhu_dv(
     chunk_offsets: torch.LongTensor | None = None,
     chunk_size: int = 64,
     use_graph: bool = False,
+    compact_dh: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     B, T, HV, K = q.shape
     assert K <= 128, f"chunk_kda_bwd_dhu_dv only supports K <= 128, got {K}"
+    if compact_dh:
+        assert cu_seqlens is not None
     V = do.shape[-1]
     BT = chunk_size
     if scale is None:
@@ -230,7 +244,8 @@ def chunk_kda_bwd_dhu_dv(
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
 
-    dh_shape = (B, NT, HV, V, K) if state_v_first else (B, NT, HV, K, V)
+    dh_chunks = T // BT if compact_dh else NT
+    dh_shape = (B, dh_chunks, HV, V, K) if state_v_first else (B, dh_chunks, HV, K, V)
     if use_graph:
         dh_name = "dhu_dv_dh_vf" if state_v_first else "dhu_dv_dh"
         dh = get_static_buffer(dh_name, dh_shape, q.dtype, q.device)
@@ -264,5 +279,6 @@ def chunk_kda_bwd_dhu_dv(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        COMPACT_DH=compact_dh,
     )
     return dh, dh0, dv
