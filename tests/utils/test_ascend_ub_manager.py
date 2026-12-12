@@ -296,7 +296,7 @@ class TestAscendNPUIntegration:
         assert torch.npu.is_available()
 
     def test_ub_manager_detects_soc_ub_size(self):
-        from tbe.common.platform import get_soc_spec, set_current_compile_soc_info
+        from asc_op_compile_base.common.platform import get_soc_spec, set_current_compile_soc_info
 
         soc_info = torch.npu.get_device_name(torch.npu.current_device())
         set_current_compile_soc_info(soc_info)
@@ -314,7 +314,7 @@ class TestAscendNPUIntegration:
         assert manager.npu_model != 'unknown'
 
     def test_get_ub_manager_singleton_uses_detected_capacity(self):
-        from tbe.common.platform import get_soc_spec, set_current_compile_soc_info
+        from asc_op_compile_base.common.platform import get_soc_spec, set_current_compile_soc_info
 
         soc_info = torch.npu.get_device_name(torch.npu.current_device())
         set_current_compile_soc_info(soc_info)
