@@ -77,8 +77,10 @@ class FlashKDABackend(BaseBackend):
             return False, f"FlashKDA requires K=128, got {q.shape[-1]}"
         if v.shape[-1] != 128:
             return False, f"FlashKDA requires V=128, got {v.shape[-1]}"
-        if v.shape[2] != q.shape[2]:
-            return False, f"FlashKDA does not support GVA (HV={v.shape[2]} != H={q.shape[2]})"
+        if q.shape[2] != k.shape[2]:
+            return False, f"FlashKDA requires q and k to have the same number of heads, got {q.shape[2]} and {k.shape[2]}"
+        if q.shape[2] <= 0 or v.shape[2] != q.shape[2]:
+            return False, f"FlashKDA does not support GVA or non-positive heads (HV={v.shape[2]}, H={q.shape[2]})"
         if not use_gate_in_kernel:
             return False, "FlashKDA requires use_gate_in_kernel=True"
         if not use_qk_l2norm_in_kernel:

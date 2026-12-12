@@ -88,6 +88,13 @@ class FlashQLABackend(BaseBackend):
             return False, "FlashQLA's SM120 forward kernel does not compile for float16"
         if beta.shape != v.shape[:3]:
             return False, 'FlashQLA requires a headwise beta of shape [B, T, HV]'
+        if q.shape[2] != k.shape[2]:
+            return False, f"FlashQLA requires q and k to have the same number of heads, got {q.shape[2]} and {k.shape[2]}"
+        if q.shape[2] <= 0 or v.shape[2] < q.shape[2] or v.shape[2] % q.shape[2] != 0:
+            return (
+                False,
+                f"FlashQLA requires HV >= H > 0 and HV % H == 0, got H={q.shape[2]} and HV={v.shape[2]}",
+            )
         if q.shape[-1] != 128:
             return False, f"FlashQLA requires K=128, got {q.shape[-1]}"
         if v.shape[-1] != 128:
