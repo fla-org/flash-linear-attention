@@ -23,6 +23,9 @@ from fla.utils import assert_close, device
             # T not a multiple of the chunk size, so the last chunk is partial
             (2, 100, 2, 32, 32, torch.float32),
             (2, 130, 2, 64, 64, torch.float16),
+            # Non-power-of-two slot dimensions
+            (2, 64, 2, 32, 24, torch.float32),
+            (2, 64, 2, 32, 48, torch.float16),
         ]
     ],
 )
