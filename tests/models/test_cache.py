@@ -52,7 +52,8 @@ def make_mla(num_heads=2, **kwargs):
 
 
 def make_moba(num_heads=2, **kwargs):
-    return MoBA(num_heads=num_heads, moba_chunk_size=4, moba_topk=2, **kwargs)
+    # keep prefill within one chunk on flash_attn_varlen_func; multi-chunk MoBA kernels are tested in tests/ops/test_moba.py
+    return MoBA(num_heads=num_heads, moba_chunk_size=8, moba_topk=2, **kwargs)
 
 
 def make_nsa(**kwargs):
