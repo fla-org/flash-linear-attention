@@ -188,10 +188,15 @@ def test_sliding_window_cached_continuation(layer_class, continuation_length):
 
     with torch.no_grad():
         expected_cache = Cache()
-        expected = layer(hidden_states=hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+        expected = layer(hidden_states=hidden_states, attention_mask=None, past_key_values=expected_cache, use_cache=True)[0]
         cache = Cache()
-        actual_prefill = layer(hidden_states=hidden_states[:, :P], past_key_values=cache, use_cache=True)[0]
-        actual = layer(hidden_states=hidden_states[:, P:], past_key_values=cache, use_cache=True)[0]
+        actual_prefill = layer(
+            hidden_states=hidden_states[:, :P],
+            attention_mask=None,
+            past_key_values=cache,
+            use_cache=True,
+        )[0]
+        actual = layer(hidden_states=hidden_states[:, P:], attention_mask=None, past_key_values=cache, use_cache=True)[0]
 
     assert_close('prefill', expected[:, :P], actual_prefill, 0.005)
     assert_close('continuation', expected[:, P:], actual, 0.005)
@@ -214,9 +219,9 @@ def test_mla_sliding_window_masked_decode(cache_class):
     attention_mask = torch.ones(B, P + 1, dtype=torch.long, device=device)
 
     expected_cache = Cache()
-    expected = layer(hidden_states=hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    expected = layer(hidden_states=hidden_states, attention_mask=None, past_key_values=expected_cache, use_cache=True)[0]
     cache = cache_class()
-    layer(hidden_states=hidden_states[:, :P], past_key_values=cache, use_cache=True)
+    layer(hidden_states=hidden_states[:, :P], attention_mask=None, past_key_values=cache, use_cache=True)
     actual = layer(
         hidden_states=hidden_states[:, P:], attention_mask=attention_mask, past_key_values=cache, use_cache=True,
     )[0]
@@ -358,7 +363,7 @@ def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_win
         next_attention_mask = torch.cat([attention_mask, attention_mask.new_ones(B, 1)], dim=1)
 
     expected_cache = Cache()
-    expected = layer(hidden_states=hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    expected = layer(hidden_states=hidden_states, attention_mask=None, past_key_values=expected_cache, use_cache=True)[0]
     output = layer(hidden_states=hidden_states, attention_mask=attention_mask, past_key_values=cache, use_cache=True)[0]
 
     assert_close('continuation', expected, output, 0.005)
@@ -374,7 +379,12 @@ def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_win
     assert cache.get_seq_length(0) == P + q_len
 
     # cached_k is rotated at the legacy seen_tokens offset, so validate it through a 1-token decode
-    expected_next = layer(hidden_states=next_hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    expected_next = layer(
+        hidden_states=next_hidden_states,
+        attention_mask=None,
+        past_key_values=expected_cache,
+        use_cache=True,
+    )[0]
     actual_next = layer(
         hidden_states=next_hidden_states, attention_mask=next_attention_mask, past_key_values=cache, use_cache=True,
     )[0]
