@@ -2055,6 +2055,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
     compile_opts = dict(_DHU_COMPILE)
+    # Template-SIMT loads for partial GVA chunks can exceed UB on Ascend 950.
+    if (
+        is_ascend_950 and not use_graph and cu_seqlens is not None and masked
+        and gate_inline and gk is None and H != HV and K == V == 128 and BT == 64 and q.dtype == torch.bfloat16
+    ):
+        compile_opts["compile_mode"] = "simd"
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
     _launch_core_grid(
