@@ -14,7 +14,7 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import RotaryEmbedding
 from fla.ops.nsa.parallel import parallel_nsa
 from fla.ops.utils.index import prepare_lens_from_mask
@@ -112,17 +112,20 @@ class NativeSparseAttention(nn.Module):
             cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
             assert cu_seqlens is None or not cache_has_content, \
                 "cu_seqlens should not be provided when past_key_values has content"
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
                 attn_state=(k.flatten(-2, -1), v.flatten(-2, -1)),
                 layer_idx=self.layer_idx,
                 offset=q_len,
             )['attn_state']
-            if cache_has_content:
+            if cached_attn_state is not None:
                 k, v = k_cached, v_cached
                 k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
 
         if cu_seqlens is None and attention_mask is not None:
+            attention_mask = attention_mask[:, -k.shape[1]:]
             (q, g), (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(
                 (q, g), (k, v), attention_mask, q_len, keepdim=True)
             g_cmp, g_slc, g_swa = g.sigmoid().unbind(-1)

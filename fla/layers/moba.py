@@ -14,7 +14,7 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import FusedRMSNormGated, RMSNorm, RotaryEmbedding
 from fla.ops.moba import parallel_moba
 from fla.ops.utils.index import prepare_lens_from_mask
@@ -194,16 +194,23 @@ class MoBA(nn.Module):
             cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
             assert cu_seqlens is None or not cache_has_content, \
                 "cu_seqlens should not be provided when past_key_values has content"
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
                 attn_state=(k.flatten(-2, -1), v.flatten(-2, -1)),
                 layer_idx=self.layer_idx,
                 offset=q_len,
                 cache_kwargs=dict(window_size=self.window_size)
             )['attn_state']
-            if cache_has_content:
-                k, v = k_cached, v_cached
-                k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
-                v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
+            if self.window_size is not None and q_len > 1 and attention_mask is None and cached_attn_state is not None:
+                k_cached, v_cached = cached_attn_state
+                k = torch.cat([rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim), k], dim=1)
+                v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
+                k = k[:, -(self.window_size + q_len - 1):]
+                v = v[:, -(self.window_size + q_len - 1):]
+            elif cached_attn_state is not None:
+                k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
+                v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
         # During decoding, fall back to dense full attention as prescribed by
         # the MoBA paper (https://arxiv.org/abs/2502.13189, Sec. 3.3), which
@@ -222,7 +229,7 @@ class MoBA(nn.Module):
             )
 
             # Align the padding mask to the actual cached KV span before unpadding.
-            if q_len == 1 and attention_mask.shape[-1] != k.shape[1]:
+            if attention_mask.shape[-1] != k.shape[1]:
                 attention_mask = attention_mask[:, -k.shape[1]:]
 
             # q, k, v are (B, S, H, D). unpad_input turns them into (Total, H, D)

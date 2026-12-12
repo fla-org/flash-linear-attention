@@ -15,12 +15,21 @@ from fla.layers.bitattn import BitAttention
 from fla.layers.gated_deltanet import GatedDeltaNet
 from fla.layers.kda import KimiDeltaAttention
 from fla.layers.memory_attn import MemoryAttention
+from fla.layers.mla import MultiheadLatentAttention
+from fla.layers.moba import MoBA
+from fla.layers.nsa import NativeSparseAttention
 from fla.layers.parallax import Parallax
 from fla.layers.rodimus import SlidingWindowSharedKeyAttention
 from fla.layers.rwkv6 import RWKV6Attention
+from fla.layers.stickbreaking_attn import StickBreakingAttention
 from fla.models.cache_utils import Cache, FLACache, FLALayer, LegacyFLACache
 from fla.ops.log_linear_attn.chunk import LogLinearAttentionState
-from fla.utils import assert_close, device, device_name
+from fla.utils import IS_AMD, IS_INTEL, IS_NVIDIA, assert_close, device, device_name, find_spec_cached
+
+REQUIRES_FLASH_ATTN = pytest.mark.skipif(find_spec_cached('flash_attn') is None, reason='requires flash-attn')
+REQUIRES_STICKBREAKING_GPU = pytest.mark.skipif(
+    not (IS_NVIDIA or IS_AMD or IS_INTEL), reason='Stick-breaking attention requires a CUDA/HIP or Intel GPU',
+)
 
 
 @pytest.fixture(params=[FLACache, LegacyFLACache], ids=['layered', 'legacy'])
@@ -33,6 +42,23 @@ def make_attention_state(length: int, offset: int = 0):
     positions = torch.arange(offset, offset + length, dtype=torch.float32, device=device_name).view(1, length, 1, 1)
     keys = positions.expand(2, length, 2, 3).contiguous()
     return keys, keys + 1000
+
+
+def make_mla(num_heads=2, **kwargs):
+    return MultiheadLatentAttention(
+        num_heads=num_heads, q_lora_rank=None, qk_rope_head_dim=32, kv_lora_rank=64, v_head_dim=64, qk_nope_head_dim=64,
+        **kwargs,
+    )
+
+
+def make_moba(num_heads=2, **kwargs):
+    return MoBA(num_heads=num_heads, moba_chunk_size=4, moba_topk=2, **kwargs)
+
+
+def make_nsa(**kwargs):
+    return NativeSparseAttention(
+        num_heads=16, num_kv_heads=1, head_dim=64, block_size=16, block_counts=2, window_size=4, **kwargs,
+    )
 
 
 @pytest.mark.parametrize('layer_idx', [0, 5, None], ids=['first', 'missing', 'default'])
@@ -147,6 +173,7 @@ def test_update_attention(cache, with_recurrent_state, prefill_length, update_le
     [
         pytest.param(Attention, id='attention'),
         pytest.param(BitAttention, id='bitattention'),
+        pytest.param(make_mla, id='mla', marks=REQUIRES_FLASH_ATTN),
         pytest.param(Parallax, id='parallax'),
         pytest.param(SlidingWindowSharedKeyAttention, id='rodimus-shared-key'),
     ],
@@ -172,6 +199,35 @@ def test_sliding_window_cached_continuation(layer_class, continuation_length):
     assert cached_k.shape[:2] == cached_v.shape[:2] == (B, W)
     torch.testing.assert_close(cache[0]['attn_state'], expected_cache[0]['attn_state'])
     assert cache.get_seq_length(0) == P + continuation_length
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize('cache_class', [Cache, LegacyFLACache], ids=['layered', 'legacy'])
+@REQUIRES_FLASH_ATTN
+@torch.no_grad()
+def test_mla_sliding_window_masked_decode(cache_class):
+    B, P, H, D, W = 2, 5, 2, 64, 4
+    torch.manual_seed(42)
+    layer = make_mla(hidden_size=H * D, num_heads=H, window_size=W, layer_idx=0)
+    layer = layer.to(device=device, dtype=torch.float16).eval()
+    hidden_states = torch.randn(B, P + 1, H * D, device=device, dtype=torch.float16)
+    attention_mask = torch.ones(B, P + 1, dtype=torch.long, device=device)
+
+    expected_cache = Cache()
+    expected = layer(hidden_states=hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    cache = cache_class()
+    layer(hidden_states=hidden_states[:, :P], past_key_values=cache, use_cache=True)
+    actual = layer(
+        hidden_states=hidden_states[:, P:], attention_mask=attention_mask, past_key_values=cache, use_cache=True,
+    )[0]
+
+    assert_close('decode', expected[:, P:], actual, 0.005)
+    cached_k, cached_v = cache[0]['attn_state']
+    expected_k, expected_v = expected_cache[0]['attn_state']
+    assert cached_k.shape[:2] == cached_v.shape[:2] == (B, W)
+    torch.testing.assert_close(cached_k, expected_k)
+    torch.testing.assert_close(cached_v, expected_v)
+    assert cache.get_seq_length(0) == P + 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -251,6 +307,77 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
             past_key_values=cache,
             use_cache=True,
         )[0]
+
+    assert_close('decode', expected_next, actual_next, 0.005)
+    assert cache.get_seq_length(0) == P + q_len + 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ('make_layer', 'cache_class', 'cache_window', 'with_states', 'q_len', 'mask'),
+    [
+        pytest.param(make_mla, Cache, 4, False, 3, 'left-padded', id='mla-none-chunk-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_mla, LegacyFLACache, 4, True, 1, 'ones', id='mla-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, Cache, 4, False, 3, 'left-padded', id='moba-none-chunk-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, LegacyFLACache, 4, True, 1, 'ones', id='moba-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, Cache, 4, False, 6, None, id='moba-none-oversized', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_nsa, Cache, None, False, 3, 'left-padded', id='nsa-none-chunk-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_nsa, LegacyFLACache, None, True, 1, 'ones', id='nsa-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(
+            lambda **kw: StickBreakingAttention(num_heads=2, **kw), Cache, None, False, 3, 'left-padded',
+            id='stickbreaking-none-chunk-masked', marks=REQUIRES_STICKBREAKING_GPU,
+        ),
+        pytest.param(
+            lambda **kw: StickBreakingAttention(num_heads=2, **kw), LegacyFLACache, None, True, 1, 'ones',
+            id='stickbreaking-states-decode-masked', marks=REQUIRES_STICKBREAKING_GPU,
+        ),
+    ],
+)
+@torch.no_grad()
+def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_window, with_states, q_len, mask):
+    B, P, H, D = 2, 5, 2, 64
+    torch.manual_seed(42)
+    layer_kwargs = dict(window_size=cache_window) if cache_window is not None else {}
+    layer = make_layer(hidden_size=H * D, layer_idx=0, **layer_kwargs)
+    layer = layer.to(device=device, dtype=torch.float16).eval()
+    hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
+    next_hidden_states = torch.randn(B, 1, H * D, device=device, dtype=torch.float16)
+    recurrent_state = torch.zeros(1, device=device) if with_states else None
+    conv_state = torch.zeros(1, device=device) if with_states else None
+    legacy_state = None if not with_states else dict(
+        recurrent_state=recurrent_state, attn_state=None, conv_state=conv_state, ffn_state=None,
+    )
+    cache = cache_class.from_legacy_cache(past_key_values=[legacy_state], seen_tokens=P)
+    attention_mask = None
+    if mask is not None:
+        attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device)
+        if mask == 'left-padded':
+            attention_mask[1, :2] = 0
+    next_attention_mask = None
+    if attention_mask is not None:
+        next_attention_mask = torch.cat([attention_mask, attention_mask.new_ones(B, 1)], dim=1)
+
+    expected_cache = Cache()
+    expected = layer(hidden_states=hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    output = layer(hidden_states=hidden_states, attention_mask=attention_mask, past_key_values=cache, use_cache=True)[0]
+
+    assert_close('continuation', expected, output, 0.005)
+    cached_k, cached_v = cache[0]['attn_state']
+    expected_k, expected_v = expected_cache[0]['attn_state']
+    expected_len = q_len if cache_window is None else min(q_len, cache_window)
+    assert cached_k.shape == expected_k.shape
+    assert cached_v.shape == expected_v.shape
+    assert cached_k.shape[:2] == cached_v.shape[:2] == (B, expected_len)
+    torch.testing.assert_close(cached_v, expected_v)
+    assert cache[0]['recurrent_state'] is recurrent_state
+    assert cache[0]['conv_state'] is conv_state
+    assert cache.get_seq_length(0) == P + q_len
+
+    # cached_k is rotated at the legacy seen_tokens offset, so validate it through a 1-token decode
+    expected_next = layer(hidden_states=next_hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    actual_next = layer(
+        hidden_states=next_hidden_states, attention_mask=next_attention_mask, past_key_values=cache, use_cache=True,
+    )[0]
 
     assert_close('decode', expected_next, actual_next, 0.005)
     assert cache.get_seq_length(0) == P + q_len + 1
