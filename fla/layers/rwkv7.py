@@ -198,8 +198,15 @@ class RWKV7Attention(nn.Module):
 
             # v0 initialization - ones (for non-first layers)
             if self.layer_idx != 0:
+                if self.value_dim == self.hidden_size:
+                    v_linear = linear
+                else:
+                    v_linear = torch.zeros(self.value_dim, device=self.x_r.device)
+                    for n in range(self.value_dim):
+                        v_linear[n] = n / max(self.value_dim - 1, 1) - 0.5
                 self.v_lora._initialize_weights(self.v_lora)
-                self.v_lora.set_bias_value(0.73 - linear*0.4)
+                self.v_lora.set_bias_value(0.73 - v_linear*0.4)
+                del v_linear
 
             # Initialize GroupNorm
             self.g_norm.weight.data[:] = ((self.layer_idx + 1) / self.num_hidden_layers) ** 0.7

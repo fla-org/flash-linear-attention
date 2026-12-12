@@ -12,26 +12,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from fla.ops.cp import conv_cp_send_recv_bwd, conv_cp_send_recv_fwd
+from fla.ops.cp.comm import send_recv
 from fla.ops.utils import prepare_sequence_ids
 
 if TYPE_CHECKING:
-    from torch.distributed import ProcessGroup
-
     from fla.ops.cp import FLACPContext
-
-
-class ConvBoundaryExchangeFunction(torch.autograd.Function):
-    """Exchange convolution history and return its gradients to the sending rank."""
-
-    @staticmethod
-    def forward(ctx, tails: torch.Tensor, group: ProcessGroup) -> torch.Tensor:
-        ctx.group = group
-        return conv_cp_send_recv_fwd(tails=tails, group=group)
-
-    @staticmethod
-    def backward(ctx, dheads: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return conv_cp_send_recv_bwd(d_initial_state=dheads.contiguous(), group=ctx.group), None
 
 
 def causal_conv1d_cuda_cp(
@@ -67,12 +52,12 @@ def causal_conv1d_cuda_cp(
 
     initial_state = None
     if cp_context.group is not None:
-        tails = x[0, -(width - 1):].contiguous()
-        heads = ConvBoundaryExchangeFunction.apply(tails, cp_context.group)
-        valid_len = min(width - 1, cp_context.pre_num_conv_tokens or 0)
+        x, recv = send_recv(x=x, group=cp_context.group, length=width - 1)
+        valid_len = 0 if cp_context.is_first_rank else min(width - 1, cp_context.pre_num_conv_tokens or 0)
         # history must not cross the first local document's global start
-        mask = torch.arange(width - 1, device=x.device) >= width - 1 - valid_len
-        initial_state = heads.masked_fill(~mask[:, None], 0).unsqueeze(0)
+        if valid_len > 0:
+            pad_len = width - 1 - valid_len
+            initial_state = F.pad(recv[:, pad_len:], (0, 0, pad_len, 0)) if pad_len > 0 else recv
 
     channels = x.shape[-1]
     # the CUDA channel-last kernels require strides divisible by eight
