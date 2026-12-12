@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.phba.plans import (
+    OWNER_TAPE_CAP_BYTES,
     OwnerBranchTapePlan,
     OwnerTapePlan,
     owner_tape_index32_safe,
@@ -998,6 +999,14 @@ def build_group_metadata(route, meta, workspace, plan: OwnerTapePlan, *, head_st
     )
 
 
+def _producer_task_order(workspace, groups, tiles):
+    # Sort independent CTAs only for large grids with a bounded sort and spare workspace.
+    # Each CTA keeps its canonical row order, including when its group is empty.
+    if groups * tiles < 256 or groups > 2048 or workspace.nbytes + 1024**2 > OWNER_TAPE_CAP_BYTES:
+        return None
+    return torch.argsort(workspace.count[:groups], descending=True, stable=True)
+
+
 def run_tape_group(
     q,
     k,
@@ -1035,20 +1044,8 @@ def run_tape_group(
     prefix_strides = k.stride()[:3] if branch else (0, 0, 0)
     gradient_strides = dk.stride()[:3] if branch else (0, 0, 0)
     nc = meta.count.numel() // h
-    # reorder only independent CTAs for the validated 8K geometry
-    # retain empty CTAs and each CTA's canonical row traversal
-    ordered = (
-        t == 8192
-        and h == 16
-        and d == 128
-        and num_slots == 128
-        and bq == 16
-        and bc == 32
-        and chunk_size in (64, 128, 256, 512)
-        and nc * plan.group_size <= 2048
-        and workspace.nbytes <= 255 * 1024**2
-    )
-    task_order = torch.argsort(workspace.count[: nc * plan.group_size], descending=True, stable=True) if ordered else None
+    task_order = _producer_task_order(workspace, nc * plan.group_size, triton.cdiv(extent, bc))
+    ordered = task_order is not None
     producer_grid = (
         (triton.cdiv(extent, bc), nc * plan.group_size, 1) if ordered else (nc * plan.group_size, triton.cdiv(extent, bc), 1)
     )

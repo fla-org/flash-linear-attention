@@ -86,7 +86,7 @@ The operator accepts CUDA FP16 or BF16 activation tensors and accumulates prefix
 
 Dense inputs, packed variable-length inputs, nonempty padded sequences, first-order gradients, and non-reentrant gradient checkpointing are supported. `elementwise_affine=False` removes learnable scale parameters from all PHBA normalization layers. Packed operator inputs use `[1, total_tokens, heads, width]` and int32 cumulative sequence lengths. `SequenceLengthPlan.from_host` can supply known sequence lengths without a device-to-host length read. Dense `[B,T,...]` inputs with `B>1` require exactly `B` sequences of length `T`; packed inputs require `B=1`. When both a plan and `cu_seqlens` are supplied, their boundaries must agree. Passing `plan.cu_seqlens` itself, or a fresh, unmodified source used by `from_device`, avoids a device comparison. Other separate tensors require a value comparison and can synchronize. Model calls may pass `phba_length_plan` alone for packed sequences, and rotary positions use its boundaries. Padding masks and explicit packed `cu_seqlens` are mutually exclusive.
 
-For language-model loss, mask padding and the first label of each packed or padded sequence with the criterion's ignore index (default `-100`) so shifted targets do not cross sequence boundaries. The model tests apply this caller-side label policy.
+For packed language-model training, pass ordinary labels with `cu_seqlens` or `phba_length_plan`. Before the causal shift, `PHBAForCausalLM` masks internal sequence starts with the criterion's ignore index (default `-100`) without modifying the caller's labels. When using `num_items_in_batch`, count valid next-token targets after masking. For padded inputs, mask padding and the first valid label of each left-padded sequence.
 
 The model supports cache-free training, prefill and greedy generation with `use_cache=False`. `output_attentions=True`, persistent KV/prefix caching, an additional sliding window, and unequal query/key/value head counts are not implemented by this deterministic path. Final prefix states returned by the operator are FP32 and nondifferentiable. Context parallelism, tensor parallelism and full-graph compilation are outside the current validation scope.
 
@@ -94,7 +94,7 @@ The model supports cache-free training, prefill and greedy generation with `use_
 
 ```bash
 FLA_CI_ENV=0 pytest tests/ops/test_phba.py tests/models/test_modeling_phba.py \
-  tests/layers/test_phba_linear.py
+  tests/layers/test_phba_layer.py
 
 python -m benchmarks.ops.run --op chunk_phba --no-base
 ```

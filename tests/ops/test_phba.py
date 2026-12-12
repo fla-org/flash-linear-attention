@@ -134,6 +134,65 @@ def test_prefix_final_state(dtype):
         assert_close(name, reference, actual, 0.006)
 
 
+def test_chunk_fp64_reference():
+    from fla.ops.phba.naive import naive_phba
+
+    torch.manual_seed(42)
+    lengths = (99, 35)
+    plan = SequenceLengthPlan.from_host(lengths, device)
+    inputs = [
+        torch.randn(1, sum(lengths), 2, 32, dtype=torch.bfloat16, device=device, requires_grad=True)
+        for _ in range(6)
+    ]
+    refs = [x.detach().double().requires_grad_() for x in inputs]
+    _, rtok, rstate = build_routes(
+        q_rope=inputs[3].detach().squeeze(0), k_rope=inputs[4].detach().squeeze(0),
+        length_plan=plan, chunk_size=32, topk=2,
+    )
+    actual, _ = chunk_phba(*inputs, chunk_size=32, topk=2, gate_logit_normalizer=4.0, length_plan=plan)
+    expected = naive_phba(
+        *refs, lengths=lengths, token_routes=rtok, state_routes=rstate, chunk_size=32, tau=4.0,
+    )
+    dout = torch.randn_like(actual)
+    grads = torch.autograd.grad(actual, inputs, dout)
+    ref_grads = torch.autograd.grad(expected, refs, dout.double())
+    assert_close("output", expected.float(), actual.float(), 0.03)
+    for name, ref, grad in zip(("dq", "dk", "dv", "dq_rope", "dk_rope", "dgate"), ref_grads, grads, strict=True):
+        assert torch.isfinite(grad).all() and ref.abs().max() > 0
+        assert_close(name, ref.float(), grad.float(), 0.06)
+        assert (ref - grad.double()).abs().max() < 0.06 * ref.abs().max()
+
+
+@pytest.mark.parametrize(("T", "H", "D"), [(8192, 16, 128), (4097, 4, 64)])
+def test_ordered_backward(T, H, D, monkeypatch):
+    from fla.ops.phba import chunk_bwd
+
+    torch.manual_seed(42)
+    inputs = [
+        torch.randn(1, T, H, width, dtype=torch.bfloat16, device=device, requires_grad=True)
+        for width in (D, D, D, D, D, 128)
+    ]
+    dout = torch.randn_like(inputs[0])
+    launches = set()
+    run = chunk_bwd._sparse_bwd_tape_kernel.run
+
+    def record_launch(*args, **kwargs):
+        launches.add((kwargs["BRANCH"], kwargs["ORDERED"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(chunk_bwd._sparse_bwd_tape_kernel, "run", record_launch)
+    output, _ = chunk_phba(*inputs, chunk_size=128, topk=8)
+    ordered = torch.autograd.grad(output, inputs, dout, retain_graph=True)
+    assert launches == {(0, True), (1, True)}
+    launches.clear()
+    monkeypatch.setattr(chunk_bwd, "_producer_task_order", lambda *args: None)
+    canonical = torch.autograd.grad(output, inputs, dout)
+    assert launches == {(0, False), (1, False)}
+    for ref, grad in zip(canonical, ordered, strict=True):
+        assert torch.isfinite(grad).all()
+        assert torch.equal(ref.contiguous().view(torch.uint8), grad.contiguous().view(torch.uint8))
+
+
 def test_naive_formula_gradients():
     from fla.ops.phba.naive import naive_phba
 

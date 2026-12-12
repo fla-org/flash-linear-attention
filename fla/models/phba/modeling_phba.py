@@ -10,6 +10,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.utils.deprecation import deprecate_kwarg
 
 from fla.layers.phba import PHBA
 from fla.models.generation_utils import FLAUnsupportedCacheGenerationMixin
@@ -35,6 +36,7 @@ class PHBABlock(GradientCheckpointingLayer):
             num_kv_heads=config.num_kv_heads,
             qkv_bias=config.qkv_bias,
             qk_norm=config.qk_norm,
+            norm_eps=config.norm_eps,
             window_size=config.window_size,
             max_position_embeddings=config.max_position_embeddings,
             rope_theta=config.rope_theta,
@@ -42,7 +44,6 @@ class PHBABlock(GradientCheckpointingLayer):
             moba_chunk_size=config.moba_chunk_size,
             moba_topk=config.moba_topk,
             use_output_gate=config.use_output_gate,
-            use_phba=config.use_phba,
             gsa_num_slots=config.gsa_num_slots,
             gate_logit_normalizer=config.gate_logit_normalizer,
             elementwise_affine=config.elementwise_affine,
@@ -147,3 +148,50 @@ class PHBAForCausalLM(PHBAPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGe
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.criterion = None
         self.post_init()
+
+    @deprecate_kwarg('num_logits_to_keep', version='4.50', new_name='logits_to_keep')
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        inputs_embeds=None,
+        past_key_values=None,
+        labels=None,
+        use_cache=None,
+        output_attentions=None,
+        output_hidden_states=None,
+        return_dict=None,
+        logits_to_keep=0,
+        num_items_in_batch=None,
+        **kwargs,
+    ):
+        inputs = input_ids if input_ids is not None else inputs_embeds
+        cu_seqlens = kwargs.get('cu_seqlens')
+        plan = kwargs.get('phba_length_plan')
+        if (
+            labels is not None and attention_mask is None and inputs is not None
+            and (cu_seqlens is not None or plan is not None)
+        ):
+            batch, tokens = inputs.shape[:2]
+            plan = _resolve_length_plan(batch, tokens, inputs.device, cu_seqlens, plan)
+            kwargs['phba_length_plan'] = plan
+            if batch == 1 and len(plan.lengths) > 1:
+                if labels.shape != (batch, tokens):
+                    raise ValueError('Packed PHBA labels must match the input shape [1, total_tokens]')
+                # The shared causal shift pairs each internal sequence start with the preceding sequence's last token.
+                starts = plan.cu_seqlens[1:-1].to(device=labels.device, dtype=torch.long)
+                labels = labels.index_fill(1, starts, getattr(self.criterion, 'ignore_index', -100))
+        return super().forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            past_key_values=past_key_values,
+            labels=labels,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            logits_to_keep=logits_to_keep,
+            num_items_in_batch=num_items_in_batch,
+            **kwargs,
+        )

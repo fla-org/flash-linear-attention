@@ -34,14 +34,12 @@ class PHBA(nn.Module):
         moba_chunk_size: int = 128,
         moba_topk: int = 8,
         use_output_gate: bool = True,
-        use_phba: bool = True,
         gsa_num_slots: int = 128,
         gate_logit_normalizer: float = 8.0,
         elementwise_affine: bool = True,
+        norm_eps: float = 1e-6,
     ):
         super().__init__()
-        if not use_phba:
-            raise ValueError("PHBA requires use_phba=True")
         if hidden_size <= 0 or num_heads <= 0 or hidden_size % num_heads or num_kv_heads not in (None, num_heads):
             raise ValueError("PHBA requires equal query/key/value head counts dividing hidden_size")
         if window_size is not None:
@@ -66,8 +64,8 @@ class PHBA(nn.Module):
         self.v_proj = nn.Linear(hidden_size, hidden_size, bias=qkv_bias)
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.gsa_gate_proj = nn.Linear(hidden_size, num_heads * gsa_num_slots, bias=False)
-        self.q_norm = RMSNorm(self.head_dim, eps=1e-6, elementwise_affine=elementwise_affine) if qk_norm else nn.Identity()
-        self.k_norm = RMSNorm(self.head_dim, eps=1e-6, elementwise_affine=elementwise_affine) if qk_norm else nn.Identity()
+        self.q_norm = RMSNorm(self.head_dim, eps=norm_eps, elementwise_affine=elementwise_affine) if qk_norm else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim, eps=norm_eps, elementwise_affine=elementwise_affine) if qk_norm else nn.Identity()
         self.rotary = RotaryEmbedding(dim=self.head_dim, base=rope_theta)
         if use_output_gate:
             self.g_proj = nn.Sequential(
@@ -77,11 +75,11 @@ class PHBA(nn.Module):
             self.o_norm = FusedRMSNormGated(
                 self.head_dim,
                 activation="sigmoid",
-                eps=1e-06,
+                eps=norm_eps,
                 elementwise_affine=elementwise_affine,
             )
         else:
-            self.o_norm = RMSNorm(self.head_dim, eps=1e-6, elementwise_affine=elementwise_affine)
+            self.o_norm = RMSNorm(self.head_dim, eps=norm_eps, elementwise_affine=elementwise_affine)
 
     def forward(
         self,
@@ -166,6 +164,3 @@ class PHBA(nn.Module):
         else:
             output = self.o_norm(output)
         return self.o_proj(rearrange(output, "... h d -> ... (h d)")), None, None
-
-
-PhbaAttention = PHBA

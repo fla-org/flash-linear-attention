@@ -47,7 +47,6 @@ class PHBAConfig(PreTrainedConfig):
         moba_chunk_size: int = 128,
         moba_topk: int = 8,
         use_output_gate: bool = True,
-        use_phba: bool = True,
         gsa_num_slots: int = 128,
         gate_logit_normalizer: float = 8,
         **kwargs,
@@ -84,7 +83,6 @@ class PHBAConfig(PreTrainedConfig):
         self.moba_chunk_size = moba_chunk_size
         self.moba_topk = moba_topk
         self.use_output_gate = use_output_gate
-        self.use_phba = use_phba
         self.gsa_num_slots = gsa_num_slots
         self.gate_logit_normalizer = gate_logit_normalizer
 
@@ -98,8 +96,6 @@ class PHBAConfig(PreTrainedConfig):
             raise ValueError("PHBA moba_topk and gsa_num_slots must be positive")
         if not math.isfinite(gate_logit_normalizer) or gate_logit_normalizer <= 0:
             raise ValueError("PHBA gate_logit_normalizer must be finite and positive")
-        if not use_phba:
-            raise ValueError("PHBAConfig requires use_phba=True")
         if kwargs.pop("attn_type", "phba") != "phba":
             raise ValueError("PHBAConfig does not select other attention types")
         if kwargs.pop("attnres_block_size", None) is not None:

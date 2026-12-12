@@ -35,6 +35,42 @@ def make_config(**kwargs):
     return PHBAConfig(**options)
 
 
+@pytest.mark.parametrize('boundaries', ['cu', 'plan', 'both'])
+@pytest.mark.parametrize('num_items', [None, 7])
+def test_packed_loss_isolates_sequences(boundaries, num_items):
+    from fla.ops import SequenceLengthPlan
+
+    torch.manual_seed(42)
+    model = PHBAForCausalLM(make_config(num_hidden_layers=0, fuse_norm=False))
+    model.criterion = nn.CrossEntropyLoss(ignore_index=-7)
+    tokens = torch.randint(1, 128, (1, 10))
+    labels = tokens.clone()
+    labels[:, 2] = -7
+    original = labels.clone()
+    lengths = (4, 1, 5)
+    plan = SequenceLengthPlan.from_host(lengths, tokens.device)
+    kwargs = {}
+    if boundaries != 'cu':
+        kwargs['phba_length_plan'] = plan
+    if boundaries != 'plan':
+        kwargs['cu_seqlens'] = plan.cu_seqlens
+    actual = model(input_ids=tokens, labels=labels, num_items_in_batch=num_items, **kwargs).loss
+    assert torch.equal(labels, original)
+    logits = [model(input_ids=part).logits[:, :-1] for part in tokens.split(lengths, dim=1)]
+    targets = [part[:, 1:] for part in labels.split(lengths, dim=1)]
+    expected = F.cross_entropy(
+        torch.cat(logits, dim=1).squeeze(0), torch.cat(targets, dim=1).squeeze(0),
+        ignore_index=-7, reduction='mean' if num_items is None else 'sum',
+    )
+    if num_items is not None:
+        expected = expected / num_items
+    torch.testing.assert_close(actual, expected)
+    actual_grads = torch.autograd.grad(actual, tuple(model.parameters()))
+    expected_grads = torch.autograd.grad(expected, tuple(model.parameters()))
+    for grad, ref in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(grad, ref)
+
+
 def test_registration_and_checkpoint(tmp_path):
     torch.manual_seed(42)
     config = make_config()
@@ -145,6 +181,14 @@ def test_cache_free_generation(padded):
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize('gated', [False, True])
+def test_attention_norm_eps(gated):
+    config = make_config(norm_eps=1e-5, qk_norm=True, use_output_gate=gated)
+    model = PHBAForCausalLM(config)
+    for layer in model.model.layers:
+        assert layer.attn.q_norm.eps == layer.attn.k_norm.eps == layer.attn.o_norm.eps == config.norm_eps
+
+
 @pytest.mark.parametrize('fuse_norm', [False, True], ids=['native-norm', 'fused-norm'])
 def test_affine_configuration(fuse_norm):
     model = PHBAForCausalLM(make_config(elementwise_affine=False, fuse_norm=fuse_norm, qk_norm=True, use_output_gate=True))
@@ -224,10 +268,9 @@ def test_dense_packed_equivalence(lengths, side, dtype):
     first = torch.zeros_like(sizes) if side == 'right' else tokens.shape[1] - sizes
     labels[torch.arange(len(lengths), device=device), first] = -100
     flat_tokens = tokens[mask].unsqueeze(0)
-    flat_labels = labels[mask].unsqueeze(0)
     cu = torch.cat((sizes.new_zeros(1), sizes.cumsum(0))).to(torch.int32)
     with highest_precision(), torch.autocast('cuda', dtype=dtype):
-        actual = packed(input_ids=flat_tokens, labels=flat_labels, cu_seqlens=cu, output_hidden_states=True)
+        actual = packed(input_ids=flat_tokens, labels=flat_tokens, cu_seqlens=cu, output_hidden_states=True)
         expected = dense(
             input_ids=tokens,
             labels=labels,
@@ -390,13 +433,14 @@ def test_loss_fusions(fuse_norm, fuse_swiglu, loss_kind, use_l2warp, num_items, 
     tokens = torch.randint(0, 128, (1 if packed else 2, 67), device=device)
     labels = tokens.clone()
     labels[:, 7] = -100
+    reference_labels = labels.clone()
     kwargs = {}
     if packed:
         kwargs['cu_seqlens'] = torch.tensor([0, 33, 67], dtype=torch.int32, device=device)
-        labels[:, 33] = -100
+        reference_labels[:, 33] = -100
     original_labels = labels.clone()
     with highest_precision(), torch.autocast('cuda', dtype=dtype):
-        expected = reference(input_ids=tokens, labels=labels, num_items_in_batch=num_items, **kwargs)
+        expected = reference(input_ids=tokens, labels=reference_labels, num_items_in_batch=num_items, **kwargs)
         actual = candidate(input_ids=tokens, labels=labels, num_items_in_batch=num_items, **kwargs)
     assert torch.equal(labels, original_labels)
     assert (actual.logits is None) == (loss_kind == 'linear')

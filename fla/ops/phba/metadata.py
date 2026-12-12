@@ -56,16 +56,14 @@ def _unpack_rho_kernel(
         tl.store(slots + (i), (source % K).to(tl.uint8), i < CAPACITY)
 
 
-@triton.jit
-def _sorted_bounds_kernel(
-    keys, count, offset, CAP: tl.constexpr, ROW: tl.constexpr, NE: tl.constexpr, B: tl.constexpr, STEPS: tl.constexpr
-):
+@triton.jit(do_not_specialize=["CAP", "ROW", "NE"])
+def _sorted_bounds_kernel(keys, count, offset, CAP, ROW, NE, B: tl.constexpr, STEPS: tl.constexpr):
     SENTINEL: tl.constexpr = 2147483647 if keys.dtype.element_ty == tl.int32 else 9223372036854775807
     e = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
     lo = tl.full((B,), 0, tl.int64)
-    hi = tl.full((B,), CAP, tl.int64)
+    hi = tl.zeros((B,), tl.int64) + CAP
     lo2 = tl.full((B,), 0, tl.int64)
-    hi2 = tl.full((B,), CAP, tl.int64)
+    hi2 = tl.zeros((B,), tl.int64) + CAP
     target = e * ROW
     target2 = (e + 1) * ROW
     for _ in range(STEPS):
