@@ -138,7 +138,6 @@ def check_schema(forward_fn: Callable[..., Any] | None = None, backward_fn: Call
             raise fail(
                 "fa_layout_probe_failed",
                 f"Unsupported FA varlen {name} schema: extra {sorted(actual - expected)}, missing {sorted(expected - actual)}",
-                op=name,
             )
 
 
@@ -308,17 +307,6 @@ def local_backward(dout, q, k, v, joint_out, joint_lse, block_ptr, batches, *, d
     return grads
 
 
-__all__ = [
-    "BACKWARD_PARAMS",
-    "FORWARD_PARAMS",
-    "check_device",
-    "check_schema",
-    "ensure_ready",
-    "varlen_backward",
-    "varlen_forward",
-]
-
-
 def local_attention(
     q_rope,
     k_rope,
@@ -355,3 +343,16 @@ def local_attention(
         oloc[b.t0: b.t1] = o_b
         lloc[:, b.t0: b.t1] = l_b
     return oloc, lloc
+
+
+__all__ = [
+    "BACKWARD_PARAMS",
+    "FORWARD_PARAMS",
+    "check_device",
+    "check_schema",
+    "ensure_ready",
+    "local_attention",
+    "local_backward",
+    "varlen_backward",
+    "varlen_forward",
+]

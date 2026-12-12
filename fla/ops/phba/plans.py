@@ -72,7 +72,7 @@ def prefix_backward_plan(nc: int, h: int, m: int, d: int) -> PrefixBackwardPlan:
 def owner_tape_producer_stages(plan: OwnerTapePlan, bc: int) -> int:
     """Read the single-stage wide-tile compatibility choice from the saved forward policy."""
     if bc != plan.geometry[7] or bc not in (16, 32, 64):
-        raise fail("invalid_config", "owner producer tile differs from forward plan", bc=bc)
+        raise fail("invalid_config", f"Owner producer tile {bc} differs from the forward plan")
     try:
         entries = dict(plan.policy)["producer_stages_by_bc"]
         stages = dict(entries)
@@ -210,7 +210,7 @@ def owner_branch_tape_plan(
     """Freeze independent head groups under the actual shared allocation bound."""
     geometry = (t, h, nc, c, m, kh, ks, bc, storage_bytes)
     if min(h, c, m, bc, storage_bytes) <= 0 or min(t, nc, kh, ks) < 0 or ks > MAX_KH + 1:
-        raise fail("invalid_config", "invalid branch owner tape geometry", geometry=geometry)
+        raise fail("invalid_config", f"Invalid branch owner tape geometry {geometry}")
     if not 1 <= token_group_limit <= 8 or not 1 <= state_group_limit <= 16:
         raise fail("invalid_config", "owner branch limits exceed the frozen policy")
     policy = owner_branch_tape_policy_signature()
@@ -251,7 +251,7 @@ def _require_int(name: str, value: Any, *, minimum: int = 1) -> int:
 
 def _check_int32(reason_detail: str, value: int) -> None:
     if value > INT32_MAX:
-        raise fail("int32_overflow", f"{reason_detail} = {value} exceeds int32", quantity=reason_detail, value=value)
+        raise fail("int32_overflow", f"{reason_detail} = {value} exceeds int32")
 
 
 def _validate_cu_seqlens_host(cu: Sequence[int]) -> tuple[int, ...]:
@@ -268,7 +268,6 @@ def _validate_cu_seqlens_host(cu: Sequence[int]) -> tuple[int, ...]:
             raise fail(
                 "invalid_cu_seqlens",
                 f"cu_seqlens_host must be strictly increasing; empty sequence at index {i}: {values[i]} -> {values[i + 1]}",
-                index=i,
             )
     _check_int32("T (cu_seqlens[-1])", values[-1])
     return values

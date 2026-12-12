@@ -14,7 +14,7 @@ from fla.utils import IS_NVIDIA, assert_close, device, find_spec_cached
 
 
 @pytest.mark.skipif(not IS_NVIDIA or find_spec_cached('flash_attn') is None, reason='PHBA CUDA integration')
-@pytest.mark.parametrize('gated', [False, True])
+@pytest.mark.parametrize('gated', [False, True], ids=['ungated', 'gated'])
 def test_phba_layer_packed(gated):
     torch.manual_seed(42)
     layer = PHBA(

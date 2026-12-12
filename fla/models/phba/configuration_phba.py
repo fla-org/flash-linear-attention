@@ -90,8 +90,6 @@ class PHBAConfig(PreTrainedConfig):
             raise ValueError("PHBA hidden_size must be positive and divisible by num_heads")
         if num_kv_heads not in (None, num_heads):
             raise ValueError("PHBA requires num_kv_heads == num_heads")
-        if moba_chunk_size < 16 or (moba_chunk_size & (moba_chunk_size - 1)):
-            raise ValueError("PHBA moba_chunk_size must be a power of two >= 16")
         if moba_topk < 1 or gsa_num_slots < 1:
             raise ValueError("PHBA moba_topk and gsa_num_slots must be positive")
         if not math.isfinite(gate_logit_normalizer) or gate_logit_normalizer <= 0:
@@ -103,8 +101,10 @@ class PHBAConfig(PreTrainedConfig):
 
         if not 16 <= hidden_size // num_heads <= 128 or (hidden_size // num_heads) % 8:
             raise ValueError("PHBA head dimensions must be multiples of 8 from 16 through 128")
-        if moba_chunk_size not in (32, 64, 128, 256, 512) or moba_topk > 16 or gsa_num_slots > 128:
-            raise ValueError("PHBA supports chunks32-512, topk1-16 and slots1-128")
+        if not isinstance(moba_chunk_size, int) or moba_chunk_size not in (32, 64, 128, 256, 512):
+            raise ValueError("PHBA moba_chunk_size must be one of 32, 64, 128, 256 or 512")
+        if moba_topk > 16 or gsa_num_slots > 128:
+            raise ValueError("PHBA supports at most 16 routes and 128 slots")
         if use_cache:
             raise ValueError("The deterministic PHBA model requires use_cache=False")
         if window_size is not None:

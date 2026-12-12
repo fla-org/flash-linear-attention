@@ -163,7 +163,11 @@ def test_chunk_fp64_reference():
         assert (ref - grad.double()).abs().max() < 0.06 * ref.abs().max()
 
 
-@pytest.mark.parametrize(("T", "H", "D"), [(8192, 16, 128), (4097, 4, 64)])
+@pytest.mark.parametrize(
+    ("T", "H", "D"),
+    [(8192, 16, 128), (4097, 4, 64)],
+    ids=["8k-h16-d128", "4k-tail-h4-d64"],
+)
 def test_ordered_backward(T, H, D, monkeypatch):
     from fla.ops.phba import chunk_bwd
 

@@ -35,19 +35,27 @@ def make_config(**kwargs):
     return PHBAConfig(**options)
 
 
-@pytest.mark.parametrize('boundaries', ['cu', 'plan', 'both'])
-@pytest.mark.parametrize('num_items', [None, 7])
-def test_packed_loss_isolates_sequences(boundaries, num_items):
+@pytest.mark.parametrize(
+    ('boundaries', 'num_items', 'lengths'),
+    [
+        pytest.param('cu', None, (4, 1, 5), id='cu-middle-singleton'),
+        pytest.param('plan', None, (1, 4, 5), id='plan-leading-singleton'),
+        pytest.param('both', None, (5, 4, 1), id='both-trailing-singleton'),
+        pytest.param('cu', 7, (4, 1, 1, 4), id='cu-scaled-adjacent-singletons'),
+        pytest.param('plan', 7, (3, 7), id='plan-scaled-two-sequences'),
+        pytest.param('both', 7, (4, 1, 5), id='both-scaled-middle-singleton'),
+    ],
+)
+def test_packed_loss_isolates_sequences(boundaries, num_items, lengths):
     from fla.ops import SequenceLengthPlan
 
     torch.manual_seed(42)
     model = PHBAForCausalLM(make_config(num_hidden_layers=0, fuse_norm=False))
     model.criterion = nn.CrossEntropyLoss(ignore_index=-7)
-    tokens = torch.randint(1, 128, (1, 10))
+    tokens = torch.randint(1, 128, (1, sum(lengths)))
     labels = tokens.clone()
     labels[:, 2] = -7
     original = labels.clone()
-    lengths = (4, 1, 5)
     plan = SequenceLengthPlan.from_host(lengths, tokens.device)
     kwargs = {}
     if boundaries != 'cu':
@@ -181,7 +189,7 @@ def test_cache_free_generation(padded):
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize('gated', [False, True])
+@pytest.mark.parametrize('gated', [False, True], ids=['ungated', 'gated'])
 def test_attention_norm_eps(gated):
     config = make_config(norm_eps=1e-5, qk_norm=True, use_output_gate=gated)
     model = PHBAForCausalLM(config)
@@ -202,6 +210,16 @@ def test_affine_configuration(fuse_norm):
 def test_configuration_head_dimensions(width):
     with pytest.raises(ValueError, match='head dimensions'):
         make_config(hidden_size=width * 2)
+
+
+@pytest.mark.parametrize(
+    'moba_chunk_size',
+    [16, 48, 1024, 32.0],
+    ids=['below-minimum', 'non-power-of-two', 'above-maximum', 'float'],
+)
+def test_configuration_chunk_size(moba_chunk_size):
+    with pytest.raises(ValueError, match='moba_chunk_size'):
+        make_config(moba_chunk_size=moba_chunk_size)
 
 
 def test_central_model_exports():
