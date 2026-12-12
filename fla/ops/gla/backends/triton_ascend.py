@@ -24,12 +24,19 @@ from fla.ops.gla.chunk import (
 )
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
+from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
+from fla.utils import (
+    IS_ASCEND_950PR,
+    ascend_compile_kwargs,
+    autotune_cache_kwargs,
+    input_guard,
+)
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
     launch_grid_chunked,
 )
+from fla.utils.env import TRITON_ASCEND_LEGACY_DYNAMIC_CV
 
 MAX_HEAD_DIM = 512
 SUB_CHUNK_SIZE = 16
@@ -40,6 +47,11 @@ SAFETY_MARGIN = 0.80
 
 # disable auto-multi-buffer on inter and K>256 intra-A split/merge launches
 GLA_COMPILE_KWARGS = ascend_compile_kwargs()
+# legacy DynamicCV compilation stalls on 950PR; newer builds retain compiler defaults.
+# https://github.com/triton-lang/triton-ascend/issues/3809
+GLA_DQK_INTRA_COMPILE_KWARGS = ascend_compile_kwargs(
+    disable_dynamic_cv=IS_ASCEND_950PR and TRITON_ASCEND_LEGACY_DYNAMIC_CV,
+)
 
 
 def _prune_fwd_o_configs(configs, nargs, **kwargs):
@@ -144,10 +156,11 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter_npu(
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
         b_q = tl.load(p_q, mask=m_qk, other=0.0).to(tl.float32)
         b_g = tl.load(p_g, mask=m_qk, other=0.0).to(tl.float32)
-        b_qg = b_q * exp2(b_g - b_gn[None, :]) * scale
+        # keep padded feature lanes zero after gate scaling.
+        b_qg = tl.where(m_qk, b_q * exp2(b_g - b_gn[None, :]) * scale, 0.)
         b_k = tl.load(p_k, mask=m_kj, other=0.0).to(tl.float32)
         b_gk = tl.load(p_gk, mask=m_kj, other=0.0).to(tl.float32)
-        b_kg = b_k * exp2(b_gn[:, None] - b_gk)
+        b_kg = tl.where(m_kj, b_k * exp2(b_gn[:, None] - b_gk), 0.)
         b_A = tl.dot(b_qg, b_kg, b_A, allow_tf32=False)
 
     o_jA = i_j * BC + tl.arange(0, BC)
@@ -604,8 +617,9 @@ def chunk_gla_bwd_kernel_dv_npu(
     m_v = o_v < V
     m_A = (o_i[:, None] < BT) & m_t[None, :]
     m_tv = m_t[:, None] & m_v[None, :]
-    b_A = tl.load(A + (bos * H + i_h) * BT + o_i[:, None] + o_t[None, :] * (H * BT), mask=m_A, other=0.0).to(tl.float32)
-    b_do = tl.load(do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
+    o_load_t = clamp_token_rows(o_t, T)
+    b_A = tl.load(A + (bos * H + i_h) * BT + o_i[:, None] + o_load_t[None, :] * (H * BT), mask=m_A, other=0.0).to(tl.float32)
+    b_do = tl.load(do + (bos * H + i_h) * V + o_load_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
     b_A = tl.where(tl.arange(0, BT)[:, None] <= tl.arange(0, BT)[None, :], b_A, 0.)
     b_dv = tl.dot(b_A, b_do, allow_tf32=False)
 
@@ -614,8 +628,10 @@ def chunk_gla_bwd_kernel_dv_npu(
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
         m_kvd = m_k[:, None] & m_v[None, :]
-        b_k = tl.load(k + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-        b_gk = tl.load(g + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+        b_k = tl.load(k + (bos * H + i_h) * K + o_load_t[:, None] * (H * K) +
+                      o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+        b_gk = tl.load(g + (bos * H + i_h) * K + o_load_t[:, None] *
+                       (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
         b_gn = tl.load(g + (bos + min(i_t * BT + BT, T) - 1) * H * K + i_h * K + o_k, mask=m_k, other=0).to(tl.float32)
         if STATE_V_FIRST:
             b_dh = tl.load(
@@ -668,6 +684,7 @@ def chunk_gla_bwd_kernel_inter_npu(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     m_tk = m_t[:, None] & m_k[None, :]
+    o_load_t = clamp_token_rows(o_t, T)
 
     p_q_base = q + (bos * H + i_h) * K
     p_k_base = k + (bos * H + i_h) * K
@@ -682,7 +699,7 @@ def chunk_gla_bwd_kernel_inter_npu(
     p_dk2_base = dk2 + (bos * H + i_h) * K
     p_dg_base = dg + (bos * H + i_h) * K
 
-    b_gk = tl.load(p_g_base + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+    b_gk = tl.load(p_g_base + o_load_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
     b_gn = tl.load(p_g_base + (min(T, i_t * BT + BT) - 1) * H * K + o_k, mask=m_k, other=0).to(tl.float32)
     b_dq = tl.zeros([BT, BK], dtype=tl.float32)
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
@@ -693,15 +710,16 @@ def chunk_gla_bwd_kernel_inter_npu(
         m_v = o_v < V
         m_tv = m_t[:, None] & m_v[None, :]
         m_vk = m_v[:, None] & m_k[None, :]
-        b_v = tl.load(p_v_base + o_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
-        b_do = tl.load(p_do_base + o_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
+        b_v = tl.load(p_v_base + o_load_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
+        b_do = tl.load(p_do_base + o_load_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
         if STATE_V_FIRST:
             b_h = tl.load(p_h_base + o_v[:, None] * K + o_k[None, :], mask=m_vk, other=0.0).to(tl.float32)
             b_dh = tl.load(p_dh_base + o_v[:, None] * K + o_k[None, :], mask=m_vk, other=0.0).to(tl.float32)
         else:
             b_h = tl.load(p_h_base + o_v[:, None] + o_k[None, :] * V, mask=m_vk, other=0.0).to(tl.float32)
             b_dh = tl.load(p_dh_base + o_v[:, None] + o_k[None, :] * V, mask=m_vk, other=0.0).to(tl.float32)
-        b_dgk += tl.sum(b_h * b_dh, axis=0)
+        # Ascend's transposed DMA padding can otherwise enter the gate reduction.
+        b_dgk += tl.sum(tl.where(m_vk, b_h * b_dh, 0.), axis=0)
         b_dq = tl.dot(b_do, b_h, b_dq, allow_tf32=False)
         b_dk = tl.dot(b_v, b_dh, b_dk, allow_tf32=False)
 
@@ -709,12 +727,12 @@ def chunk_gla_bwd_kernel_inter_npu(
     b_dq *= scale
     b_dq = b_dq * exp2(b_gk)
     b_dk = b_dk * exp2(b_gn[None, :] - b_gk)
-    b_q = tl.load(p_q_base + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-    b_k = tl.load(p_k_base + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-    b_dgk += tl.sum(b_dk * b_k, axis=0)
-    b_dq += tl.load(p_dq_base + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-    b_dk += tl.load(p_dk_base + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
-    b_dg = b_q * b_dq - b_k * b_dk
+    b_q = tl.load(p_q_base + o_load_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+    b_k = tl.load(p_k_base + o_load_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+    b_dgk += tl.sum(tl.where(m_tk, b_dk * b_k, 0.), axis=0)
+    b_dq += tl.load(p_dq_base + o_load_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+    b_dk += tl.load(p_dk_base + o_load_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0).to(tl.float32)
+    b_dg = tl.where(m_tk, b_q * b_dq - b_k * b_dk, 0.)
     b_dg = b_dg - tl.cumsum(b_dg, axis=0) + tl.sum(b_dg, axis=0)[None, :] + b_dgk[None, :]
     tl.store(p_dq2_base + o_t[:, None] * (H * K) + o_k[None, :], b_dq.to(dq2.dtype.element_ty), mask=m_tk)
     tl.store(p_dk2_base + o_t[:, None] * (H * K) + o_k[None, :], b_dk.to(dk2.dtype.element_ty), mask=m_tk)
@@ -1025,6 +1043,7 @@ def chunk_gla_bwd_dqk_intra_npu(
         kernel=chunk_gla_bwd_kernel_intra_npu,
         grid=(NK * NC, NT, B * H),
         offset_keys=('A_OFFSET', 'NT_OFFSET', 'BH_OFFSET'),
+        compile_kwargs=GLA_DQK_INTRA_COMPILE_KWARGS,
         kernel_kwargs=dict(
             q=q,
             k=k,

@@ -12,8 +12,9 @@ import torch
 import torch.nn.functional as F
 
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
+from fla.ops.gla.chunk import chunk_gla_bwd_dv
 from fla.ops.gla.naive import naive_recurrent_gla
-from fla.utils import assert_close, device, device_platform
+from fla.utils import IS_NPU, assert_close, device, device_platform
 
 
 @pytest.mark.parametrize(
@@ -103,6 +104,53 @@ def test_fused_recurrent(
     assert o_out.data_ptr() == out.data_ptr()
     assert_close('o_out', ref, o_out, 0.005)
     assert_close('ht_out', ref_ht, ht_out, 0.005)
+
+
+@pytest.mark.skipif(device != 'npu', reason='Ascend asymmetric value-tile regression')
+@pytest.mark.parametrize(('dtype', 'state_v_first', 'K', 'V'), [
+    (torch.float32, False, 32, 48),
+    (torch.float16, True, 32, 48),
+    (torch.float32, True, 48, 35),
+    (torch.float16, False, 48, 35),
+])
+def test_chunk_asymmetric_tail(dtype, state_v_first, K, V):
+    """Check all gradients with a one-token tail and different key/value widths."""
+    torch.manual_seed(42)
+    B, T, H = 2, 65, 2
+    logits = torch.randn(B, T, H, K)
+    z = logits.logcumsumexp(1)
+    normalized = (logits - z).exp()
+    gates = torch.cat((z[:, :1], z[:, :-1]), dim=1) - z
+    if K == 48:
+        normalized = torch.randn_like(logits)
+        gates = F.logsigmoid(torch.randn_like(logits))
+    q = torch.randn(B, T, H, K).softmax(-1).to(device=device, dtype=dtype).requires_grad_()
+    k = normalized.to(device=device, dtype=dtype).requires_grad_()
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype).requires_grad_()
+    g = gates.to(device=device).requires_grad_()
+    h0 = torch.randn(B, H, K, V, device=device, requires_grad=True)
+    inputs = (q, k, v, g, h0)
+    cpu_inputs = tuple(value.detach().float().cpu().requires_grad_() for value in inputs)
+    ref, ref_ht = naive_recurrent_gla(
+        *cpu_inputs[:3], gk=cpu_inputs[3], initial_state=cpu_inputs[4], output_final_state=True,
+    )
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+    ref_grads = torch.autograd.grad((ref * do.float().cpu()).sum() + (ref_ht * dht.cpu()).sum(), cpu_inputs)
+    initial = h0.transpose(-1, -2).contiguous() if state_v_first else h0
+    saved = tuple(value.detach().clone() for value in (*inputs, initial))
+    tri, tri_ht = chunk_gla(
+        q, k, v, g, initial_state=initial, output_final_state=True, state_v_first=state_v_first,
+    )
+    tri_ht = tri_ht.transpose(-1, -2) if state_v_first else tri_ht
+    tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), inputs)
+    assert_close('o', ref, tri.float().cpu(), 0.005)
+    assert_close('ht', ref_ht, tri_ht.cpu(), 0.005)
+    for name, expected, actual in zip(('dq', 'dk', 'dv', 'dg', 'dh0'), ref_grads, tri_grads):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual.float().cpu(), 0.005)
+    for expected, actual in zip(saved, (*inputs, initial)):
+        torch.testing.assert_close(expected, actual, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -267,6 +315,7 @@ def test_fused_recurrent_varlen(
             (1, 128, 4, 256, 1, torch.float16),
             (1, 64, 2, 320, 1, torch.float16),
             (1, 128, 4, 512, 1, torch.bfloat16),
+            (1, 64, 2, 32, 1, torch.float32),
         ]
     ],
 )
@@ -481,3 +530,49 @@ def test_chunk_varlen(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+def padded_tokens(x):
+    storage = torch.full((1, x.shape[1] + 64, *x.shape[2:]), float('nan'), dtype=x.dtype, device=x.device)
+    logical = storage[:, :x.shape[1]]
+    logical.copy_(x)
+    return logical
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend GLA dv tail regression')
+@pytest.mark.parametrize(('dtype', 'state_v_first', 'K', 'V'), [
+    pytest.param(torch.float32, False, 32, 48, id='fp32-key-first'),
+    pytest.param(torch.float16, True, 32, 48, id='fp16-value-first'),
+    pytest.param(torch.float32, True, 48, 35, id='fp32-value-tail'),
+])
+def test_gla_dv_packed_poisoned_tail(dtype, state_v_first, K, V):
+    torch.manual_seed(42)
+    offsets = [0, 1, 17, 65]
+    H, BT = 2, 64
+    k = padded_tokens(torch.randn(1, 65, H, K, device=device, dtype=dtype))
+    do = padded_tokens(torch.randn(1, 65, H, V, device=device, dtype=dtype))
+    A = padded_tokens(torch.zeros(1, 65, H, BT, device=device, dtype=dtype))
+    g = padded_tokens(torch.zeros_like(k, dtype=torch.float32))
+    dh = torch.randn(1, 3, H, K, V, device=device)
+    expected = torch.zeros_like(do)
+    for i, (bos, eos) in enumerate(zip(offsets[:-1], offsets[1:])):
+        length = eos - bos
+        local_A = torch.randn(H, length, length, device=device, dtype=dtype).tril().transpose(0, 1)
+        A[0, bos:eos, :, :length] = local_A
+        local_g = F.logsigmoid(torch.randn(length, H, K, device=device)).cumsum(0) / torch.log(torch.tensor(2., device=device))
+        g[0, bos:eos] = local_g
+        intra = torch.einsum('jht,jhv->thv', local_A.float(), do[0, bos:eos].float())
+        weighted_k = k[0, bos:eos].float() * (local_g[-1:] - local_g).exp2()
+        inter = torch.einsum('thk,hkv->thv', weighted_k, dh[0, i])
+        expected[0, bos:eos] = (intra + inter).to(dtype)
+    dh_input = dh.transpose(-1, -2).contiguous() if state_v_first else dh
+    inputs = (k, g, A, do, dh_input)
+    saved = tuple(x.clone() for x in inputs)
+    actual = chunk_gla_bwd_dv(
+        k=k, g=g, A=A, do=do, dh=dh_input, state_v_first=state_v_first,
+        cu_seqlens=torch.tensor(offsets, device=device, dtype=torch.int32), chunk_size=BT,
+    )
+    assert_close('dv', expected, actual, 0.005)
+    assert torch.isfinite(actual).all()
+    for before, after in zip(saved, inputs):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
