@@ -84,9 +84,7 @@ def prepare_precond_wy_repr_bwd_finalize_k_npu(
             b_k = tl.load(p_k, mask=m_tk, other=0).to(tl.float32)
             b_kp = tl.load(p_kp, mask=m_tk, other=0).to(tl.float32)
             b_kb = b_k * b_b[:, None]
-            # lhs dot consumes its copy; the original dA stays for the rhs dot.
-            b_dA_lhs = b_dA + 0.0
-            b_dkb = tl.dot(b_dA_lhs, b_kp, allow_tf32=False)
+            b_dkb = tl.dot(b_dA, b_kp, allow_tf32=False)
             b_db += tl.sum(b_dkb * b_k, 1)
             b_dk = b_dkb * b_b[:, None]
             b_dk += tl.load(p_dk, mask=m_tk, other=0).to(tl.float32)

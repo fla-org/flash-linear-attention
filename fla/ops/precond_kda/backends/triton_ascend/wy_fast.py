@@ -93,11 +93,6 @@ def recompute_w_u_fwd_kernel(
         b_u = tl.dot(b_A, b_vb, input_precision=DOT_PRECISION)
         tl.store(p_u, b_u.to(u.dtype.element_ty), mask=m_tv)
 
-    # triton-ascend may reuse the left operand's UB storage during tl.dot; the
-    # u-loop consumed b_A as a lhs, so reload the pristine tile before the w-loop
-    # reuses it (a post-hoc `+ 0.0` copy would preserve the corrupted value).
-    b_A = tl.load(p_A, mask=m_t[:, None] & (o_A[None, :] < BT), other=0.0)
-
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K

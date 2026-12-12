@@ -148,9 +148,7 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
                     b_v = tl.where(m_p_v, b_v, 0)
                     b_w = tl.where(m_p_v, b_w, 0)
                     b_dv = tl.where(m_p_v, b_dv, 0)
-                # Ascend tl.dot clobbers its lhs, and A is reused on the next slice.
-                b_A_for_dvb = (b_A + 0.0).to(tl.float32)
-                b_dvb = tl.dot(b_A_for_dvb, b_dv.to(tl.float32), allow_tf32=False)
+                b_dvb = tl.dot(b_A.to(tl.float32), b_dv.to(tl.float32), allow_tf32=False)
 
                 p_dv2 = dv2_ptr + o_t[:, None] * (H * V) + o_v[None, :]
                 p_dw = dw_ptr + o_t[:, None] * (H * V) + o_v[None, :]

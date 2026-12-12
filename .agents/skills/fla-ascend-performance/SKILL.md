@@ -40,7 +40,7 @@ Use the [diagnosis table](references/reference.md#diagnosis) to choose the next 
 - Match the launch to the work: Cube kernels use Cube cores, Vector kernels use Vector cores. Handle the grid limit through the existing helpers or a 1D task loop.
 - Preserve numerical precision, optional inputs, and fixed/variable-length behavior. Verify tail handling and pointer arithmetic before increasing tiles or fusing stages.
 - Omit `num_warps` and `num_stages` from Ascend launches and autotune settings; these are unsupported on this backend.
-- Check [compiler and memory traps](references/TRAPS.md) when changing DMA paths, pointer arithmetic, or reused `tl.dot` operands. Use [contiguous gate loading](references/g-contiguous-loading.md) when gate loads along time are strided.
+- Check [compiler and memory traps](references/TRAPS.md) when changing DMA paths, pointer arithmetic, or launch indexing. Use [contiguous gate loading](references/g-contiguous-loading.md) when gate loads along time are strided.
 
 [Kernel cases](references/cases.md) explain existing convolution, recurrence, and solve implementations. Their tile choices are workload-specific examples.
 

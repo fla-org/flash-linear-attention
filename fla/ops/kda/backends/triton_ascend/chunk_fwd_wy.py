@@ -246,6 +246,7 @@ def chunk_kda_fwd_kernel_wy_npu(
             o_i = tl.arange(0, BT)
             m_p_A = m_t[:, None]
             p_A = add_token_rows(A_ptr, row_base, rows[:, None], HV * BT, not MASK_DMA) + o_i[None, :]
+            b_A = mload(p_A, m_p_A, MASK_DMA)
 
             last_idx = min(tl.cast(i_t, tl.int64) * BT + BT, T) - 1
 
@@ -257,8 +258,6 @@ def chunk_kda_fwd_kernel_wy_npu(
                 p_u = add_token_rows(u_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
                 b_v = mload(p_v, m_p_v, MASK_DMA)
                 b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-                # Ascend tl.dot may clobber the left operand; reload A each V tile.
-                b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_u = tl.dot(b_A, b_vb, allow_tf32=False)
                 mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
 
@@ -292,8 +291,6 @@ def chunk_kda_fwd_kernel_wy_npu(
                     p_kg = add_token_rows(kg_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
                     mstore(p_kg, b_kg.to(p_kg.dtype.element_ty), m_p_k, MASK_DMA)
 
-                # Ascend tl.dot may clobber the left operand; reload A each K tile.
-                b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
                 p_w = add_token_rows(w_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
                 mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)

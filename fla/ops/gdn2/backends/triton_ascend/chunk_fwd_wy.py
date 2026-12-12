@@ -315,6 +315,7 @@ def chunk_gdn2_fwd_kernel_wy_npu(
 
         head_A = (bos * H + i_h64) * BT
         p_A = A + head_A + local_t64[:, None] * (H * BT) + o_A64[None, :]
+        b_A = tl.load(p_A, mask=m_t[:, None], other=0.0)
 
         for i_v in range(tl.cdiv(V, BV)):
             o_v64 = tl.cast(i_v, tl.int64) * BV + tl.cast(tl.arange(0, BV), tl.int64)
@@ -325,8 +326,6 @@ def chunk_gdn2_fwd_kernel_wy_npu(
             b_v = tl.load(p_v, mask=m_v, other=0.0)
             b_wg = tl.load(p_wg, mask=m_v, other=0.0)
             b_vb = (b_v * b_wg).to(b_v.dtype)
-            # reload A for each tile because Ascend tl.dot may clobber the left operand.
-            b_A = tl.load(p_A, mask=m_t[:, None], other=0.0)
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
             p_u = u + head_v + local_t64[:, None] * (H * V) + o_v64[None, :]
             tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
@@ -359,7 +358,6 @@ def chunk_gdn2_fwd_kernel_wy_npu(
             p_kg = kg + head_k + local_t64[:, None] * (H * K) + o_k64[None, :]
             tl.store(p_kg, b_kg.to(p_kg.dtype.element_ty), mask=m_k)
 
-            b_A = tl.load(p_A, mask=m_t[:, None], other=0.0)
             b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
             p_w = w + head_k + local_t64[:, None] * (H * K) + o_k64[None, :]
             tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)

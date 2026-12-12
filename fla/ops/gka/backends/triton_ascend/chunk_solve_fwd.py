@@ -52,12 +52,6 @@ def _h_sub(h_ptr, row_panel, col_panel, K, BS: tl.constexpr):
 
 
 @triton.jit
-def _as_lhs(tile):
-    # tl.dot reuses the left operand's UB storage. A copy keeps the source panel readable.
-    return tile + 0
-
-
-@triton.jit
 def _qk_full(
     ptr, origin, head, stride, n_tokens, K,
     BT: tl.constexpr, BK: tl.constexpr,
@@ -144,9 +138,9 @@ def _gka_fro_kernel(
     b_kk = tl.zeros([BT, BT], dtype=tl.float32)
     for panel in tl.static_range(BK // BS):
         b_kp = _qk_panel(k, origin, head, stride, n_tokens, K, panel, BT, BS).to(tl.float32)
-        b_kk += tl.dot(_as_lhs(b_kp), tl.trans(b_kp))
+        b_kk += tl.dot(b_kp, tl.trans(b_kp))
     b_kk2 = b_kk * b_kk
-    b_fro = tl.sum(tl.dot(_as_lhs(b_m), b_kk2) * b_m, 1)
+    b_fro = tl.sum(tl.dot(b_m, b_kk2) * b_m, 1)
     h_sq = 0.0
     for row_panel in tl.static_range(BK // BS):
         for col_panel in tl.static_range(BK // BS):
@@ -159,7 +153,7 @@ def _gka_fro_kernel(
         for row_panel in tl.static_range(BK // BS):
             b_kr = _qk_panel(k, origin, head, stride, n_tokens, K, row_panel, BT, BS).to(tl.float32)
             sub = _h_sub(h_ptr, row_panel, col_panel, K, BS).to(tl.float32)
-            b_part += tl.dot(_as_lhs(b_kr), sub)
+            b_part += tl.dot(b_kr, sub)
         b_kc = _qk_panel(k, origin, head, stride, n_tokens, K, col_panel, BT, BS).to(tl.float32)
         b_khk += tl.sum(b_kc * b_part, 1)
     b_fro = tl.sqrt(b_fro + 2.0 * b_gh * tl.sum(b_m * b_khk[None, :], 1))
@@ -172,9 +166,8 @@ def _chebyshev_step(
     BT: tl.constexpr, BK: tl.constexpr,
 ):
     b_w = 1.0 / (1.0 - b_rho * b_w)
-    # Copy the left operands before either dot: Ascend may reuse their UB storage.
-    x_state = (x_f * b_gh[:, None]).to(b_h.dtype) + 0.0
-    x_key = x_f.to(b_k.dtype) + 0.0
+    x_state = (x_f * b_gh[:, None]).to(b_h.dtype)
+    x_key = x_f.to(b_k.dtype)
     state = tl.dot(x_state, b_h)
     scores = tl.dot(x_key, tl.trans(b_k)) * b_m
     intra = tl.dot(scores.to(b_k.dtype), b_k)
