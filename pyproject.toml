@@ -9,7 +9,7 @@ authors = [
     { name = "Zhiyuan Li", email = "lizhiyuan@moonshot.ai" },
 ]
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "fla/ops/mamba2/third_party/mamba_ssm/LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
@@ -61,6 +61,8 @@ pythonpath = [
 [tool.ruff]
 target-version = "py310"
 line-length = 127
+# vendored verbatim by scripts/sync_mamba_ssm.py
+extend-exclude = ["fla/ops/mamba2/third_party"]
 
 
 [tool.autopep8]

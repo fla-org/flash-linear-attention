@@ -19,19 +19,22 @@ from transformers.utils import logging
 from fla.layers.utils import get_layer_cache, update_layer_cache
 from fla.modules.activations import ACT2FN
 from fla.modules.norm.layernorm_gated import RMSNormGated
+from fla.ops.mamba2 import (
+    is_split_conv1d_scan_available,
+    mamba_chunk_scan_combined,
+    mamba_split_conv1d_scan_combined,
+    selective_state_update,
+)
 
 with warnings.catch_warnings():
     warnings.simplefilter('ignore')
     try:
-        from mamba_ssm.ops.triton.selective_state_update import selective_state_update
-        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined
-    except ImportError:
-        selective_state_update, mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined = None, None, None
-    try:
         from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
     except ImportError:
         causal_conv1d_update, causal_conv1d_fn = None, None
-    is_fast_path_available = selective_state_update is not None
+
+# the kernels ship with fla, so this only turns `False` when tests force the PyTorch path
+is_fast_path_available = True
 
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
@@ -239,13 +242,6 @@ class Mamba2(nn.Module):
 
         self.layer_idx = layer_idx
 
-        if not is_fast_path_available:
-            logger.warning_once(
-                "The fast path is not available because one of "
-                "`(selective_state_update)` is None. "
-                "Falling back to the naive implementation. "
-                "To install follow https://github.com/state-spaces/mamba/#installation",
-            )
         import os
         backend = os.environ.get('FLA_CONV_BACKEND', backend)
         assert backend in ['cuda', 'triton'], f"Unsupported backend: {backend}"
@@ -375,7 +371,7 @@ class Mamba2(nn.Module):
             dt_limit_kwargs = {} if self.dt_limit == (0.0, float("inf")) else {"dt_limit": self.dt_limit}
 
             # 2-4. Fused kernel for conv1d, SSM, and the final projection
-            if self.training and not use_cache:
+            if self.training and not use_cache and is_split_conv1d_scan_available:
                 out = mamba_split_conv1d_scan_combined(
                     projected_states,
                     self.conv1d.weight.squeeze(1),
