@@ -95,6 +95,7 @@ IS_INTEL_ALCHEMIST = (IS_INTEL and 'Intel(R) Arc(TM) A' in torch.xpu.get_device_
 
 IS_NPU = (device_platform == 'npu')
 IS_ASCEND_950 = (IS_NPU and get_device_arch().lower().startswith(('ascend950', 'ascend910_95')))
+IS_ASCEND_950PR = IS_NPU and torch.npu.get_device_name(0).startswith('Ascend950PR')
 
 IS_NVIDIA = (device_platform == 'cuda')
 IS_NVIDIA_HOPPER = (
