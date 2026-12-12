@@ -481,3 +481,269 @@ def test_chunk_varlen(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'lower_bound', 'state_v_first', 'dtype'),
+    [
+        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-lb{}-vf{}-{}".format(*test))
+        for test in [
+            (1, 15, 2, 64, 64, -5.0, False, torch.bfloat16),
+            (1, 31, 2, 64, 64, -5.0, False, torch.bfloat16),
+            (1, 63, 2, 64, 64, None, False, torch.float16),
+            (2, 70, 4, 60, 64, -5.0, True, torch.bfloat16),
+            (2, 256, 4, 32, 64, -2.0, True, torch.bfloat16),
+            (2, 512, 4, 64, 128, -5.0, False, torch.bfloat16),
+            (2, 1024, 4, 128, 128, -5.0, False, torch.bfloat16),
+            (1, 256, 2, 128, 256, -5.0, False, torch.bfloat16),
+            (1, 128, 2, 320, 320, -5.0, False, torch.float16),
+            (2, 128, 2, 64, 64, -5.0, False, torch.float32),
+        ]
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_safe_gate(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    lower_bound: float | None,
+    state_v_first: bool,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_()
+    lb = lower_bound if lower_bound is not None else -5.0
+    g = F.logsigmoid(torch.randn((B, T, H, K), dtype=dtype, device=device)).clamp_min(lb).requires_grad_()
+    state_shape = (B, H, V, K) if state_v_first else (B, H, K, V)
+    h0 = torch.randn(state_shape, dtype=torch.float32, device=device).requires_grad_()
+    do = torch.randn_like(v)
+    dht = torch.randn(state_shape, dtype=torch.float32, device=device)
+
+    ref, ref_ht = fused_recurrent_gla(
+        q=q,
+        k=k,
+        v=v,
+        gk=g,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=state_v_first,
+    )
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg, g.grad = g.grad.clone(), None
+    ref_dh0, h0.grad = h0.grad.clone(), None
+
+    tri, tri_ht = chunk_gla(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        safe_gate=True,
+        lower_bound=lower_bound,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dg, g.grad = g.grad.clone(), None
+    tri_dh0, h0.grad = h0.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dg', ref_dg, tri_dg, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('H', 'K', 'V', 'cu_seqlens', 'lower_bound', 'state_v_first', 'dtype'),
+    [
+        pytest.param(*test, id="H{}-K{}-V{}-cu_seqlens{}-lb{}-vf{}-{}".format(*test))
+        for test in [
+            (4, 64, 64, [0, 15], -5.0, False, torch.bfloat16),
+            (4, 64, 64, [0, 0, 16], -5.0, False, torch.bfloat16),
+            (4, 64, 128, [0, 1, 63, 128, 257], None, True, torch.bfloat16),
+            (4, 128, 128, [0, 15, 100, 300, 1200], -5.0, False, torch.bfloat16),
+            (4, 100, 100, [0, 200, 512, 1200], -2.0, True, torch.float16),
+        ]
+    ],
+)
+@pytest.mark.skipif(
+    os.getenv('SKIP_TEST_CHUNK_VARLEN') == '1',
+    reason='Skipping test_chunk_varlen because SKIP_TEST_CHUNK_VARLEN is set',
+)
+def test_chunk_safe_gate_varlen(
+    H: int,
+    K: int,
+    V: int,
+    cu_seqlens: list[int],
+    lower_bound: float | None,
+    state_v_first: bool,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+
+    N = len(cu_seqlens) - 1
+    T = cu_seqlens[-1]
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+
+    q = torch.randn((1, T, H, K), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((1, T, H, K), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((1, T, H, V), dtype=dtype, device=device).requires_grad_()
+    lb = lower_bound if lower_bound is not None else -5.0
+    g = F.logsigmoid(torch.randn((1, T, H, K), dtype=dtype, device=device)).clamp_min(lb).requires_grad_()
+    state_shape = (N, H, V, K) if state_v_first else (N, H, K, V)
+    h0 = torch.randn(state_shape, dtype=torch.float32, device=device).requires_grad_()
+    do = torch.randn_like(v)
+    dht = torch.randn(state_shape, dtype=torch.float32, device=device)
+
+    ref, ref_ht = fused_recurrent_gla(
+        q=q,
+        k=k,
+        v=v,
+        gk=g,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens_t,
+    )
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg, g.grad = g.grad.clone(), None
+    ref_dh0, h0.grad = h0.grad.clone(), None
+
+    tri, tri_ht = chunk_gla(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens_t,
+        safe_gate=True,
+        lower_bound=lower_bound,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dg, g.grad = g.grad.clone(), None
+    tri_dh0, h0.grad = h0.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dg', ref_dg, tri_dg, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('T', 'P', 'H', 'D', 'safe_gate', 'lower_bound'),
+    [
+        pytest.param(*test, id='T{}-P{}-H{}-D{}-safe{}-lb{}'.format(*test))
+        for test in [
+            (32, 6, 2, 64, True, None),
+            (70, 6, 2, 64, True, -5.0),
+            (70, 20, 2, 128, True, -5.0),
+            (70, 65, 2, 128, True, None),
+            (70, 6, 2, 64, False, None),
+        ]
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_causality(
+    T: int,
+    P: int,
+    H: int,
+    D: int,
+    safe_gate: bool,
+    lower_bound: float | None,
+):
+    """Future gates must leave prefix outputs and prefix-loss gradients bit-exact."""
+    torch.manual_seed(42)
+    shape = (1, T, H, D)
+    q = F.normalize(torch.randn(shape), dim=-1).bfloat16().to(device).requires_grad_(True)
+    k = F.normalize(torch.randn(shape), dim=-1).bfloat16().to(device).requires_grad_(True)
+    v = (0.5 * torch.randn(shape)).bfloat16().to(device).requires_grad_(True)
+    g = (-0.7 * (0.75 + 0.25 * torch.rand(shape))).bfloat16().to(device)
+    do = torch.randn_like(v[:, :P])
+
+    g_edited = g.clone()
+    g_edited[:, P:] = -4.95
+    assert not torch.equal(g[:, P:], g_edited[:, P:])
+
+    outputs, grads = [], []
+    for g_i in (g, g_edited):
+        g_i = g_i.requires_grad_(True)
+        o, _ = chunk_gla(
+            q=q,
+            k=k,
+            v=v,
+            g=g_i,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+        )
+        loss = (o[:, :P].float() * do.float()).sum()
+        outputs.append(o[:, :P].detach())
+        grads.append(torch.autograd.grad(outputs=loss, inputs=(q, k, v, g_i)))
+
+    ref, tri = outputs
+    assert torch.isfinite(ref).all() and torch.isfinite(tri).all()
+    assert torch.equal(ref, tri), 'future gates changed prefix outputs'
+    for name, ref_grad, tri_grad in zip(('dq', 'dk', 'dv', 'dg'), *grads):
+        assert torch.isfinite(ref_grad).all() and torch.isfinite(tri_grad).all(), name
+        assert torch.equal(ref_grad, tri_grad), f'future gates changed {name} from a prefix-only loss'
+
+
+@pytest.mark.parametrize('safe_gate', [False, True])
+def test_chunk_return_intermediate_states_and_validation(safe_gate: bool):
+    torch.manual_seed(42)
+    B, T, H, K, V = 2, 128, 2, 64, 64
+    q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)).clamp_min(-5.0)
+    h0 = torch.randn(B, H, K, V, dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        o_ref, ht_ref = chunk_gla(q, k, v, g, initial_state=h0, output_final_state=True, safe_gate=safe_gate)
+        o, ht, h = chunk_gla(
+            q, k, v, g,
+            initial_state=h0,
+            output_final_state=True,
+            return_intermediate_states=True,
+            safe_gate=safe_gate,
+        )
+    assert h.shape == (B, T // 64, H, K, V)
+    assert_close('o', o_ref, o, 0.005)
+    assert_close('ht', ht_ref, ht, 0.005)
+    assert_close('h0', h0.to(h.dtype), h[:, 0], 0.005)
+
+    for bad_lb in (0.0, 1.0, -6.0):
+        with pytest.raises(ValueError, match=r'`lower_bound` must be in the safe range'):
+            chunk_gla(q, k, v, g, safe_gate=True, lower_bound=bad_lb)
