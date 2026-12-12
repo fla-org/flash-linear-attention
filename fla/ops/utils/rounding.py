@@ -31,12 +31,14 @@ def fp32_to_bf16_sr_kernel(x, rand, y, seed, T, BT: tl.constexpr):
         b_r = tl.randint(tl.load(seed), o_t)
     else:
         b_r = tl.load(rand + o_t, mask=o_t < T, other=0)
-    b_x = b_x.to(tl.uint32, bitcast=True)
-    b_r = b_r.to(tl.uint32) & 0xFFFF
-    b_y = (b_x >> 16) + (b_r < (b_x & 0xFFFF)).to(tl.uint32)
+    b_x = b_x.to(tl.int32, bitcast=True)
+    b_r = b_r.to(tl.int32) & 0xFFFF
+    b_lo = b_x & 0xFFFF
+    b_hi = (b_x >> 16) & 0xFFFF
+    b_y = b_hi + (b_r < b_lo).to(tl.int32)
     # preserve NaNs whose payload is confined to the discarded bits.
-    b_y = tl.where((b_x & 0x7FFFFFFF) > 0x7F800000, (b_x >> 16) | 0x40, b_y)
-    b_y = b_y.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    b_y = tl.where((b_x & 0x7FFFFFFF) > 0x7F800000, b_hi | 0x40, b_y)
+    b_y = b_y.to(tl.int16).to(tl.bfloat16, bitcast=True)
     tl.store(y + o_t, b_y, mask=o_t < T)
 
 
