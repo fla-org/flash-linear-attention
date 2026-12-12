@@ -1095,13 +1095,14 @@ def _select_dense_single_slab_tail_tiles(
         return None
 
     if gk is None:
-        if not is_ascend_950:
-            return BK, BV
-        # on 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
-        if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
-            return BK, BV
-        cap = get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
-        return (BK, BV) if _fwd_h_peak_bytes(BK, BV, 1, BT) <= cap else None
+        # on 910, the ragged 128x256 slab exceeds the raw UB budget.
+        budget = get_ub_manager().ub_capacity_bytes
+        if is_ascend_950:
+            # on 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
+            if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
+                return BK, BV
+            budget *= _FWD_UB_MASKED
+        return (BK, BV) if _fwd_h_peak_bytes(BK, BV, 1, BT) <= budget else None
 
     if not is_ascend_950 or BT != _FWD_H_BT:
         return BK, BV
