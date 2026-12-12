@@ -89,7 +89,7 @@ def chunk_gated_delta_rule_fwd(
     )
 
     if cp_context is not None:
-        initial_state = compress_h0(initial_state, context=cp_context)
+        initial_state = None if disable_recompute else compress_h0(initial_state, context=cp_context)
 
     o = chunk_fwd_o(
         q=q,

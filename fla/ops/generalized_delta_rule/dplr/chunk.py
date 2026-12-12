@@ -126,7 +126,7 @@ def chunk_dplr_fwd(
     )
 
     if cp_context is not None:
-        initial_state = compress_h0(initial_state, context=cp_context)
+        initial_state = None if disable_recompute else compress_h0(initial_state, context=cp_context)
 
     o = chunk_dplr_fwd_o(
         qg=qg,
@@ -284,11 +284,10 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         scale = ctx.scale
         cp_context = ctx.cp_context
 
-        # restore each part's boundary state to its original local sequence before recomputation
-        if cp_context is not None:
-            initial_state = expand_h0(initial_state, context=cp_context)
-
         if not ctx.disable_recompute:
+            # restore each part's boundary state to its original local sequence before recomputation
+            if cp_context is not None:
+                initial_state = expand_h0(initial_state, context=cp_context)
             # ******* start recomputing everything, otherwise i believe the gpu memory will be exhausted *******
             gi, ge = chunk_rwkv6_fwd_cumsum(
                 gk,
