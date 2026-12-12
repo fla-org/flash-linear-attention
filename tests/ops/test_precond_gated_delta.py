@@ -21,7 +21,44 @@ from fla.ops.precond_gated_delta_rule import (
 )
 from fla.ops.precond_gated_delta_rule.fused_recurrent import fused_recurrent_precond_gated_delta_rule_fwd
 from fla.ops.precond_gated_delta_rule.naive import naive_recurrent_precond_gated_delta_rule
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, get_err_ratio, is_ascend_950
+
+
+@pytest.mark.skipif(not is_ascend_950, reason="Ascend 950 BF16 gradient regression")
+def test_chunk_bf16_aligned_gradients():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 128, 2, 128
+    gate_shape = (B, T, H)
+    tensor_shape = (B, T, H, D)
+    dtype = torch.bfloat16
+    inputs = dict(
+        q=torch.rand(tensor_shape, dtype=dtype, device="cpu"),
+        k=torch.rand(tensor_shape, dtype=dtype, device="cpu"),
+        v=torch.rand(tensor_shape, dtype=dtype, device="cpu"),
+        beta_atk=torch.rand(gate_shape, device="cpu").sigmoid(),
+        beta=torch.rand(gate_shape, device="cpu").sigmoid(),
+        g_atk=F.logsigmoid(torch.rand(gate_shape, device="cpu")) * 0.5,
+        g=F.logsigmoid(torch.rand(gate_shape, device="cpu")) * 0.5,
+        initial_state=torch.zeros(B, H, D, D, dtype=torch.float32, device="cpu"),
+        log_atk_scale=torch.rand(H, dtype=torch.float32, device="cpu") - 1,
+    )
+    inputs = {name: tensor.to(device).requires_grad_() for name, tensor in inputs.items()}
+    do = torch.rand_like(inputs["v"])
+    dht = torch.rand_like(inputs["initial_state"])
+    common = dict(scale=0.1, output_final_state=True, x=1.5)
+
+    def key_and_state_gradients(out, ht):
+        return torch.autograd.grad((out * do).sum() + (ht * dht).sum(), (inputs["k"], inputs["initial_state"]))
+
+    ref, ref_ht, _ = naive_recurrent_precond_gated_delta_rule(**inputs, **common)
+    ref_dk, ref_dh0 = key_and_state_gradients(ref, ref_ht)
+    tri, tri_ht, _ = chunk_precond_gated_delta_rule(**inputs, **common, use_qk_l2norm_in_kernel=True)
+    tri_dk, tri_dh0 = key_and_state_gradients(tri, tri_ht)
+
+    dk_error = get_err_ratio(ref_dk.float(), tri_dk.float())
+    dh0_error = get_err_ratio(ref_dh0, tri_dh0)
+    assert dk_error < 0.008, f"dk relative error: {dk_error:.6f}"
+    assert dh0_error < 0.008, f"dh0 relative error: {dh0_error:.6f}"
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend ATK path requires NPU')
@@ -169,10 +206,10 @@ def test_fused_recurrent(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype', 'V'),
     [
         pytest.param(
-            *test,
+            *test, test[3],
             id="B{}-T{}-H{}-D{}-scale{}-gln{}-mask_p{}-qk_l2norm{}-{}".format(*test),
         )
         for test in [
@@ -188,6 +225,9 @@ def test_fused_recurrent(
             (1, 33, 1, 256, 0.1, 1, 0, False, torch.float16),
             (1, 129, 1, 256, 0.1, 1, 0, False, torch.float16),
         ]
+    ] + [
+        pytest.param(2, 128, 2, 128, 0.1, 1, 0.5, True, torch.bfloat16, 128, id="bf16-atk-scale"),
+        pytest.param(2, 65, 2, 96, 0.1, 1, 0.5, True, torch.float32, 32, id="fp32-rectangular-tail"),
     ],
 )
 def test_chunk(
@@ -200,13 +240,14 @@ def test_chunk(
     mask_p: float,
     use_qk_l2norm_in_kernel: bool,
     dtype: torch.dtype,
+    V: int,
 ):
     torch.manual_seed(42)
     x = 1.5
 
     q = torch.rand(B, T, H, D, dtype=dtype)
     k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
+    v = torch.rand(B, T, H, V, dtype=dtype)
     beta_atk = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     beta = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
@@ -215,7 +256,7 @@ def test_chunk(
     g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
     g = g / gate_logit_normalizer
     g = g * (torch.rand_like(g) > mask_p)
-    h0 = torch.zeros(B, H, D, D, dtype=torch.float32)
+    h0 = torch.zeros(B, H, D, V, dtype=torch.float32)
 
     log_atk_scale = torch.rand(H, dtype=torch.float32) - 1.0
 
@@ -256,8 +297,8 @@ def test_chunk(
     log_atk_scale.grad = None
 
     ref, ref_ht, _ = naive_recurrent_precond_gated_delta_rule(
-        q=F.normalize(q.clone(), p=2, dim=-1),
-        k=F.normalize(k.clone(), p=2, dim=-1),
+        q=q.clone() if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1),
+        k=k.clone() if use_qk_l2norm_in_kernel else F.normalize(k.clone(), p=2, dim=-1),
         v=v.clone(),
         g_atk=g_atk.clone(),
         g=g.clone(),

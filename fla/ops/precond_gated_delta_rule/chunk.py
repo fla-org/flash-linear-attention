@@ -19,7 +19,7 @@ from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precon
 from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 
 
 def chunk_precond_gated_delta_rule_fwd(
@@ -359,12 +359,15 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
          log_atk_scale, chunk_indices) = ctx.saved_tensors
 
         k_read = k
-        k_write = k
+        q_bwd, k_write = q, k
+        if is_ascend_950 and q.dtype == k.dtype == torch.bfloat16 and cu_seqlens is None and q.shape[1] % A.shape[-1] == 0:
+            # matching Q and ATK dtypes keep the merged key gradient in FP32 through the L2 projection.
+            q_bwd, k_write = q.float(), k.float()
 
         (
             dq, dk_read, dk_write, dv, dbeta_atk, dbeta, dg_atk, dg, dh0, dh0_atk, d_log_atk_scale,
         ) = chunk_precond_gated_delta_rule_bwd(
-            q=q,
+            q=q_bwd,
             k_read=k_read,
             k_write=k_write,
             v=v,
@@ -393,7 +396,7 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
 
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
-            dk = l2norm_bwd(k, k_rstd, dk)
+            dk = l2norm_bwd(k_write, k_rstd, dk)
 
         d_log_atk_scale_out = d_log_atk_scale.to(log_atk_scale) if ctx.log_atk_scale_was_tensor else None
         return (

@@ -2057,6 +2057,10 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     compile_opts = dict(_DHU_COMPILE)
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
+    # Inline gates and partial state tiles need 249 KiB at D=100, BV=32.
+    if is_ascend_950 and masked and not state_v_first and gk is None and gate_inline:
+        if K > BK and need_kv_dma_mask(K, BK, V, BV):
+            BV = min(BV, 16)
     _launch_core_grid(
         kernel=chunk_gated_delta_rule_h_bwd_kernel,
         task_num=N * HV * triton.cdiv(V, BV),
