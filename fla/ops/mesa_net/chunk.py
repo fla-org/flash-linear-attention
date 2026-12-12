@@ -371,9 +371,9 @@ def chunk_mesa_net(
         beta (torch.Tensor):
             betas of shape `[B, T, H]`. Recommended input dtype: `torch.float32`.
         lamb (torch.Tensor):
-            lambdas of shape `[B, T, H]`. Recommended input dtype: `torch.float32`.
+            lambdas of shape `[H, K]`. Recommended input dtype: `torch.float32`.
         h_kk_init (Optional[torch.Tensor]):
-            Initial state of shape `[N, H, K, V]` for `N` input sequences.
+            Initial state of shape `[N, H, K, K]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
             Default: `None`.
         h_kv_init (Optional[torch.Tensor]):
