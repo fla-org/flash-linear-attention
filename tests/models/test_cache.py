@@ -327,7 +327,8 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
         pytest.param(make_moba, LegacyFLACache, 4, True, 1, 'ones', id='moba-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
         pytest.param(make_moba, Cache, 4, False, 6, None, id='moba-none-oversized', marks=REQUIRES_FLASH_ATTN),
         pytest.param(make_nsa, Cache, None, False, 3, 'left-padded', id='nsa-none-chunk-masked', marks=REQUIRES_FLASH_ATTN),
-        pytest.param(make_nsa, LegacyFLACache, None, True, 1, 'ones', id='nsa-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_nsa, LegacyFLACache, None, True, 1, 'ones',
+                     id='nsa-states-decode-masked', marks=REQUIRES_FLASH_ATTN),
         pytest.param(
             lambda **kw: StickBreakingAttention(num_heads=2, **kw), Cache, None, False, 3, 'left-padded',
             id='stickbreaking-none-chunk-masked', marks=REQUIRES_STICKBREAKING_GPU,
