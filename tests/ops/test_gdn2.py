@@ -7,6 +7,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -21,9 +22,10 @@ from fla.ops.gdn2 import (
     naive_recurrent_gdn2,
     naive_recurrent_gdn2_checkpointed,
 )
+from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, IS_NVIDIA, assert_close, device, testing
 
 
 @pytest.mark.parametrize(
@@ -535,7 +537,8 @@ def test_chunk_invalid_args():
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
             (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
-            (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
+            # bounded fused activation without safe_gate takes the local-log path
+            (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, -5.0, False, False, True, True, torch.bfloat16),
             (1, 128, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, True, -5.0, True, False, True, True, torch.float32),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, False, True, True, True, True, -0.01, False, False, True, False, torch.float16),
@@ -722,6 +725,288 @@ def test_chunk(
             (tri_dw, w.grad),
         ) + (((tri_dh0, h0.grad),) if h0 is not None else ()):
             assert torch.equal(default_grad, explicit_grad)
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_NPU), reason="CUDA or Ascend required")
+@pytest.mark.parametrize(('dtype', 'K', 'V', 'packed', 'with_q'), [
+    pytest.param(torch.float32, 32, 64, False, True, id='fp32-k32-v64-dense'),
+    pytest.param(torch.float16, 60, 32, True, False, id='fp16-k60-v32-packed-no-q'),
+    pytest.param(torch.bfloat16, 128, 60, True, True, id='bf16-k128-v60-packed'),
+    pytest.param(torch.bfloat16, 256, 128, False, False, id='bf16-k256-v128-dense-no-q'),
+])
+def test_wy_parallel_tiles(dtype, K, V, packed, with_q, monkeypatch):
+    """Dense raw-gate WY uses the parallel CUDA kernel; packed inputs use the fallback."""
+    from fla.ops.gdn2 import chunk_fwd_wy
+
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    if IS_NPU:
+        candidate = backends._function_registries[inspect.unwrap(chunk_gdn2_fwd_wy)]._backends['triton_ascend']
+        native_run = Mock(wraps=candidate.implementation)
+        monkeypatch.setattr(candidate, 'implementation', native_run)
+    else:
+        parallel_run = Mock(wraps=chunk_fwd_wy.chunk_gdn2_fwd_kernel_wy_parallel.run)
+        monkeypatch.setattr(chunk_fwd_wy.chunk_gdn2_fwd_kernel_wy_parallel, 'run', parallel_run)
+
+    torch.manual_seed(42)
+    B, T, H, BT = 1 if packed else 2, 130, 2, 64
+    q, k = [torch.randn(B, T, H, K, device=device, dtype=dtype) for _ in range(2)]
+    b = torch.rand_like(k)
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    wg = torch.rand_like(v)
+    raw = -torch.rand(B, T, H, K, device=device) * 0.1
+    raw[:, [0, 63, 64, 65, 129], :, 0] = -1e8
+    prefix = torch.empty_like(raw)
+    A = torch.zeros(B, T, H, BT, device=device, dtype=dtype)
+    refs = [torch.empty_like(k), torch.empty_like(v), torch.empty_like(q), torch.empty_like(k)]
+    offsets = [0, 65, 130] if packed else [0, T]
+    for start, end in zip(offsets, offsets[1:]):
+        for chunk in range(start, end, BT):
+            stop = min(chunk + BT, end)
+            n = stop - chunk
+            a = torch.tril(torch.randn(B, H, n, n, device=device) * 0.03, diagonal=-1)
+            a = (a + torch.eye(n, device=device)).to(dtype)
+            A[:, chunk:stop, :, :n] = a.transpose(1, 2)
+            prefix[:, chunk:stop] = raw[:, chunk:stop].cumsum(1) * math.log2(math.e)
+            decay = torch.exp2(prefix[:, chunk:stop])
+            kb = (k[:, chunk:stop].float() * b[:, chunk:stop].float() * decay).to(dtype)
+            vb = (v[:, chunk:stop].float() * wg[:, chunk:stop].float()).to(dtype)
+            refs[0][:, chunk:stop] = (a @ kb.transpose(1, 2)).transpose(1, 2)
+            refs[1][:, chunk:stop] = (a @ vb.transpose(1, 2)).transpose(1, 2)
+            refs[2][:, chunk:stop] = q[:, chunk:stop].float() * decay
+            shifted = torch.cat((raw[:, chunk + 1:stop].double(), torch.zeros_like(raw[:, chunk:chunk + 1]).double()), dim=1)
+            suffix = shifted.flip(1).cumsum(1).flip(1)
+            refs[3][:, chunk:stop] = k[:, chunk:stop].double() * suffix.exp()
+    cu = torch.tensor(offsets, device=device, dtype=torch.int64) if packed else None
+    values = chunk_gdn2_fwd_wy(
+        k=k, v=v, b=b, w_gate=wg, A=A, q=q if with_q else None, gk=prefix, g_raw=raw, cu_seqlens=cu,
+    )
+    if IS_NPU:
+        native_run.assert_called_once()
+    else:
+        assert parallel_run.call_count == (0 if packed else 1)
+    for name, expected, actual in zip(('w', 'u', 'qg', 'kg'), refs, values):
+        if name == 'qg' and not with_q:
+            assert actual is None
+        else:
+            assert torch.isfinite(actual).all()
+            assert_close(name, expected.float(), actual.float(), 0.005)
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_NPU), reason="CUDA or Ascend required")
+@pytest.mark.parametrize(('spike', 'write', 'disable_recompute'), [
+    # the write position picks the kernel path that carries the decay to the next token
+    pytest.param(-1e8, 5, False, id='1e8-write5-recompute'),
+    pytest.param(-1e8, 15, True, id='1e8-write15-retain'),
+    pytest.param(-1e30, 31, False, id='1e30-write31-recompute'),
+    pytest.param(-200., 47, True, id='200-write47-retain'),
+    pytest.param(-1e30, 62, True, id='1e30-write62-retain'),
+    pytest.param(-1e8, 63, False, id='1e8-write63-recompute'),
+    pytest.param(-200., 64, False, id='200-write64-recompute'),
+    pytest.param(-1e8, 127, True, id='1e8-write127-retain'),
+])
+def test_chunk_large_decay(spike, write, disable_recompute):
+    """A large decay must not erase a later log increment or decay the same-token write."""
+    torch.manual_seed(42)
+    shape = (1, write + 2, 1, 64)
+    q, k, v, b = [torch.zeros(shape, device=device, dtype=torch.bfloat16) for _ in range(4)]
+    w = torch.ones_like(v)
+    g = torch.full(shape, -1., device=device, dtype=torch.float32)
+    g[0, write, 0, 0] = spike
+    q[0, write + 1, 0, 0] = k[0, write, 0, 0] = v[0, write, 0, 0] = 1
+    inputs = (q, k, v, g, b, w)
+    for x in inputs:
+        x.requires_grad_()
+    o, ht = chunk_gdn2(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        b=b,
+        w=w,
+        scale=1.,
+        output_final_state=True,
+        disable_recompute=disable_recompute,
+    )
+    expected = torch.tensor([(-1.)], device=device).exp()
+    assert_close('o', expected, o[0, write + 1, 0, :1].float(), 0.005)
+    assert_close('ht', expected, ht[0, 0, 0, :1], 0.005)
+    for loss_index, loss in enumerate((o[0, write + 1, 0, 0], ht[0, 0, 0, 0])):
+        grads = torch.autograd.grad(loss, inputs, retain_graph=True)
+        for name, grad in zip(('dq', 'dk', 'dv', 'dg', 'db', 'dw'), grads):
+            assert torch.isfinite(grad).all(), name
+        expected_dq = expected if loss_index == 0 else torch.zeros_like(expected)
+        assert_close('dq', expected_dq, grads[0][0, write + 1, 0, :1].float(), 0.01)
+        for index, t in ((1, write), (2, write), (3, write + 1), (5, write)):
+            assert_close(f'grad{index}', expected, grads[index][0, t, 0, :1].float(), 0.01)
+        assert grads[3][0, write, 0, 0] == 0
+    assert torch.isfinite(o).all() and torch.isfinite(ht).all()
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_NPU), reason="CUDA or Ascend required")
+@pytest.mark.parametrize(('dtype', 'K', 'V', 'gate_dtype', 'spike', 'use_gate_in_kernel', 'varlen'), [
+    # each gate mode meets each layout twice
+    pytest.param(torch.bfloat16, 60, 32, torch.float32, 1e8, False, False, id='bf16-k60-v32-log-gates-dense'),
+    pytest.param(torch.float32, 48, 32, torch.float32, 1e8, True, True, id='fp32-k48-v32-fused-gates-varlen'),
+    pytest.param(torch.float16, 48, 32, torch.float32, 1e8, False, True, id='fp16-k48-v32-log-gates-varlen'),
+    pytest.param(torch.bfloat16, 48, 32, torch.float32, 1e8, True, False, id='bf16-k48-v32-fused-gates-dense'),
+    pytest.param(torch.bfloat16, 128, 64, torch.float32, 1e8, True, True, id='bf16-k128-v64-fused-gates-varlen'),
+    pytest.param(torch.bfloat16, 256, 128, torch.float32, 1e8, False, False, id='bf16-k256-v128-log-gates-dense'),
+    pytest.param(torch.float16, 48, 32, torch.float16, 200., False, True, id='fp16-gates-k48-v32-log-gates-varlen'),
+    pytest.param(torch.bfloat16, 128, 64, torch.bfloat16, 1e8, True, False, id='bf16-gates-k128-v64-fused-gates-dense'),
+])
+def test_chunk_large_decay_recurrence(dtype, K, V, gate_dtype, spike, use_gate_in_kernel, varlen):
+    """Local decays preserve all gradients across partial chunks and carried states."""
+    torch.manual_seed(42)
+    B, T, H = (1, 161, 2) if varlen else (2, 130, 2)
+    q = torch.randn(B, T, H, K, dtype=dtype)
+    k = torch.randn(B, T, H, K, dtype=dtype)
+    v = torch.randn(B, T, H, V, dtype=dtype) * 0.5
+    b = torch.rand(B, T, H, K, dtype=dtype)
+    w = torch.rand(B, T, H, V, dtype=dtype)
+    A_log = torch.log(torch.empty(H, dtype=torch.float32).uniform_(1, 16)) if use_gate_in_kernel else None
+    dt_bias = torch.randn(H * K, dtype=torch.float32) if use_gate_in_kernel else None
+    if use_gate_in_kernel:
+        g = torch.randn(B, T, H, K, dtype=dtype)
+    else:
+        g = torch.empty(B, T, H, K, dtype=torch.float32).uniform_(-5.0, -0.1)
+    q, k = F.normalize(q.float(), dim=-1).to(dtype), F.normalize(k.float(), dim=-1).to(dtype)
+    g = g.to(gate_dtype)
+    g[:, [5, 15, 31, 47, 63, 64, 127], :, ::3] = spike if use_gate_in_kernel else -spike
+    offsets = [0, 17, 82, T] if varlen else [0, T]
+    cu = torch.tensor(offsets, dtype=torch.int32, device=device) if varlen else None
+    h0 = torch.randn(len(offsets) - 1 if varlen else B, H, K, V, device=device)
+    q, k, v, g, b, w = (x.to(device) for x in (q, k, v, g, b, w))
+    if A_log is not None:
+        A_log, dt_bias = A_log.to(device), dt_bias.to(device)
+    leaves = [q, k, v, g, b, w, h0] + ([A_log, dt_bias] if use_gate_in_kernel else [])
+    for x in leaves:
+        x.requires_grad_()
+    g_ref = naive_kda_gate(g=g.float(), A_log=A_log, dt_bias=dt_bias) if use_gate_in_kernel else g
+    refs, states = [], []
+    for n, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        ref, state = naive_recurrent_gdn2(
+            q=q[:, start:end],
+            k=k[:, start:end],
+            v=v[:, start:end],
+            g=g_ref[:, start:end],
+            b=b[:, start:end],
+            w=w[:, start:end],
+            initial_state=h0[n:n + 1] if varlen else h0,
+            output_final_state=True,
+        )
+        refs.append(ref)
+        states.append(state)
+    ref, ref_ht = torch.cat(refs, dim=1), torch.cat(states, dim=0)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+    ref_grads = torch.autograd.grad((ref * do).sum() + (ref_ht * dht).sum(), leaves)
+    modes = [(False, False, None), (True, True, None)]
+    if not varlen:
+        modes.append((False, False, 65))
+    for retain, v_first, split in modes:
+        tri_ht = h0.transpose(-1, -2).contiguous() if v_first else h0
+        outputs = []
+        start = 0
+        for end in ((split, T) if split is not None else (T,)):
+            output, tri_ht = chunk_gdn2(
+                q=q[:, start:end],
+                k=k[:, start:end],
+                v=v[:, start:end],
+                g=g[:, start:end],
+                b=b[:, start:end],
+                w=w[:, start:end],
+                initial_state=tri_ht,
+                output_final_state=True,
+                cu_seqlens=cu,
+                use_gate_in_kernel=use_gate_in_kernel,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                disable_recompute=retain,
+                state_v_first=v_first,
+            )
+            outputs.append(output)
+            start = end
+        tri = torch.cat(outputs, dim=1)
+        if v_first:
+            tri_ht = tri_ht.transpose(-1, -2)
+        tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), leaves)
+        assert_close('o', ref, tri, 0.005)
+        assert_close('ht', ref_ht, tri_ht, 0.005)
+        for name, expected, actual, tolerance in zip(
+            ('dq', 'dk', 'dv', 'dg', 'db', 'dw', 'dh0', 'dA', 'dbias'), ref_grads, tri_grads,
+            (0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.01, 0.02, 0.02),
+        ):
+            assert torch.isfinite(actual).all(), name
+            assert_close(name, expected.float(), actual.float(), tolerance)
+        assert torch.isfinite(tri).all() and torch.isfinite(tri_ht).all()
+
+
+def _large_decay_pattern(pattern, shape):
+    g = torch.full(shape, -0.02, device=device)
+    t = torch.arange(shape[1], device=device)
+    if pattern == 'steady':
+        g[:] = -6.
+    elif pattern == 'two-spikes':
+        g[:, (t % 16 == 3) | (t % 16 == 11), :, ::2] = -150.
+    elif pattern == 'mixed-channels':
+        g[..., 0], g[..., 1] = -1e4, -50.
+    elif pattern == 'all-channels':
+        g[:] = -12.
+    elif pattern == 'alternating':
+        g[:, (t // 32) % 2 == 1] = -12.
+    return g
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_NPU), reason="CUDA or Ascend required")
+@pytest.mark.parametrize(('pattern', 'varlen'), [
+    pytest.param('steady', False, id='steady-dense'),
+    pytest.param('two-spikes', True, id='two-spikes-varlen'),
+    pytest.param('mixed-channels', True, id='mixed-channels-varlen'),
+    pytest.param('all-channels', False, id='all-channels-dense'),
+    pytest.param('alternating', False, id='alternating-dense'),
+])
+def test_chunk_large_decay_patterns(pattern, varlen):
+    """Sustained and repeated steep gates match the token recurrence, including a one-token sequence."""
+    torch.manual_seed(42)
+    dtype, K, V = torch.bfloat16, 64, 32
+    B, T, H = (1, 161, 2) if varlen else (2, 130, 2)
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
+    v = (torch.randn(B, T, H, V, dtype=dtype) * 0.5).to(device)
+    b = torch.rand(B, T, H, K, dtype=dtype, device=device)
+    w = torch.rand(B, T, H, V, dtype=dtype, device=device)
+    g = _large_decay_pattern(pattern, (B, T, H, K))
+    offsets = [0, 17, 82, 83, T] if varlen else [0, T]
+    cu = torch.tensor(offsets, dtype=torch.int32, device=device) if varlen else None
+    h0 = torch.randn(len(offsets) - 1 if varlen else B, H, K, V, device=device)
+    leaves = [q, k, v, g, b, w, h0]
+    for x in leaves:
+        x.requires_grad_()
+    refs, states = [], []
+    for n, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        ref, state = naive_recurrent_gdn2(
+            q=q[:, start:end],
+            k=k[:, start:end],
+            v=v[:, start:end],
+            g=g[:, start:end],
+            b=b[:, start:end],
+            w=w[:, start:end],
+            initial_state=h0[n:n + 1] if varlen else h0,
+            output_final_state=True,
+        )
+        refs.append(ref)
+        states.append(state)
+    ref, ref_ht = torch.cat(refs, dim=1), torch.cat(states, dim=0)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+    ref_grads = torch.autograd.grad((ref * do).sum() + (ref_ht * dht).sum(), leaves)
+    tri, tri_ht = chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, initial_state=h0, output_final_state=True, cu_seqlens=cu)
+    tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), leaves)
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    for name, expected, actual, tolerance in zip(
+        ('dq', 'dk', 'dv', 'dg', 'db', 'dw', 'dh0'), ref_grads, tri_grads, (0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.01),
+    ):
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected.float(), actual.float(), tolerance)
 
 
 @pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels whose anchors are unchanged')
@@ -1123,6 +1408,12 @@ def test_triton_ascend_backend(monkeypatch):
     assert not chunk_gdn2_bwd_wy_dqkg_verifier(
         q=x, k=x, v=x, v_new=x, g=x, b=x, w_gate=x, A=A, h=x, do=x, dh=x, dv=x, chunk_size=32,
     )[0]
+    assert not chunk_gdn2_fwd_intra_verifier(q=x, k=x, v=x, gk=x, b=x, w_gate=x, scale=1.0, g_raw=x_wide)[0]
+    assert not chunk_gdn2_fwd_wy_verifier(k=x, v=x, b=x, w_gate=x, A=A, q=x, gk=x, g_raw=x_wide)[0]
+    assert not chunk_gdn2_bwd_wy_dqkg_verifier(
+        q=x, k=x, v=x, v_new=x, g=x, b=x, w_gate=x, A=A, h=x, do=x, dh=x, dv=x,
+        g_raw=torch.empty(1, 64, 2, 64, dtype=torch.int32),
+    )[0]
     assert not fused_recurrent_gdn2_fwd_verifier(q=x, k=x, v=x, g=x, b=x, w=x)[0]
 
     if IS_NPU:
@@ -1138,8 +1429,8 @@ def test_triton_ascend_backend(monkeypatch):
             backend = backends._function_registries[inspect.unwrap(entry)]._backends['triton_ascend']
             op_name = entry.__name__
             fn = backend.implementation
-            monkeypatch.setattr(backend, 'implementation', lambda *a, fn=fn,
-                                n=op_name, **kw: (calls.append(n), fn(*a, **kw))[1])
+            monkeypatch.setattr(backend, 'implementation', Mock(side_effect=lambda *a, fn=fn,
+                                                                n=op_name, **kw: (calls.append(n), fn(*a, **kw))[1]))
 
         B, T, H, D = 2, 128, 2, 64
         q = torch.rand(B, T, H, D, device=device, requires_grad=True)
@@ -1176,3 +1467,31 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
         } <= set(calls)
+
+        calls.clear()
+        raw_o, raw_ht = chunk_gdn2(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            b=b,
+            w=w,
+            scale=1.0,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            safe_gate=False,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
+        ((raw_o * torch.randn_like(raw_o)).sum() + (raw_ht * torch.randn_like(raw_ht)).sum()).backward()
+        assert {
+            'chunk_gate_cumsum_fwd',
+            'chunk_gdn2_fwd_intra',
+            'chunk_gdn2_fwd_wy',
+            'chunk_gdn2_bwd_wy_dqkg',
+        } <= set(calls)
+        for op in (chunk_gdn2_fwd_intra, chunk_gdn2_fwd_wy, chunk_gdn2_bwd_wy_dqkg):
+            backend = backends._function_registries[inspect.unwrap(op)]._backends['triton_ascend']
+            assert backend.implementation.call_args.kwargs['g_raw'] is not None

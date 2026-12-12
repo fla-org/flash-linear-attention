@@ -9,11 +9,13 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.gdn2.chunk_intra_diagonal import gdn2_bwd_diagonal_precompute
+from fla.ops.gdn2.gate import gdn2_local_log_cumsum, gdn2_local_log_scans
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
-from fla.utils import IS_BF16X3_SUPPORTED, IS_GATHER_SUPPORTED, autotune_cache_kwargs
+from fla.utils import IS_BF16X3_SUPPORTED, IS_GATHER_SUPPORTED, IS_NPU, autotune_cache_kwargs
 
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
@@ -21,6 +23,7 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'iee
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'PRECOMPUTED_SCANS': lambda args: args['g_local_prefix'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -36,6 +39,12 @@ def chunk_gdn2_bwd_kernel_intra(
     q,
     k,
     g,
+    g_raw,
+    g_local_prefix,
+    g_local_suffix,
+    dq_diagonal,
+    dk_diagonal,
+    dkt_diagonal,
     b,
     dAqk,
     dAkk,
@@ -60,6 +69,7 @@ def chunk_gdn2_bwd_kernel_intra(
     SAFE_GATE: tl.constexpr,
     GATE_SHIFT: tl.constexpr,
     USE_GATHER: tl.constexpr,
+    PRECOMPUTED_SCANS: tl.constexpr,
 ):
     i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
     i_bh = tl.program_id(1).to(tl.int64)
@@ -84,6 +94,14 @@ def chunk_gdn2_bwd_kernel_intra(
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
     g += (bos * H + i_h) * K
+    if not SAFE_GATE:
+        g_raw += (bos * H + i_h) * K
+        if PRECOMPUTED_SCANS:
+            g_local_prefix += (bos * H + i_h) * K
+            g_local_suffix += (bos * H + i_h) * K
+            dq_diagonal += (bos * H + i_h) * K
+            dk_diagonal += (bos * H + i_h) * K
+            dkt_diagonal += (bos * H + i_h) * K
     b += (bos * H + i_h) * K
 
     dAqk += (bos * H + i_h) * BT
@@ -112,7 +130,9 @@ def chunk_gdn2_bwd_kernel_intra(
     if i_i > 0:
         p_gn = g + i_ti * H * K + o_k
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
-        for i_j in range(0, i_i):
+        b_gap = tl.zeros([BK], tl.float32)
+        for j in range(i_i):
+            i_j = j if SAFE_GATE else i_i - 1 - j
             o_j = i_t * BT + i_j * BC + o_i
             m_j = o_j < T
             m_jk = m_j[:, None] & m_k[None, :]
@@ -124,18 +144,30 @@ def chunk_gdn2_bwd_kernel_intra(
             b_kj = tl.load(p_k, mask=m_jk, other=0.0)
             b_gk = tl.load(p_gk, mask=m_jk, other=0.0)
             b_kg = b_kj * exp2(b_gn - b_gk)
+            if not SAFE_GATE:
+                if PRECOMPUTED_SCANS:
+                    b_gkj = tl.load(g_local_suffix + o_j[:, None] * H * K + o_k[None, :], mask=m_jk, other=0)
+                else:
+                    b_gkj = gdn2_local_log_cumsum(g_raw, i_t * BT + i_j * BC, i_t * BT + (i_j + 1) * BC, o_k, H, K, BC, True)
+                b_kg = b_kj * exp2(b_gkj + b_gap[None, :])
+                b_raw = tl.load(g_raw + o_j[:, None] * H * K + o_k[None, :], mask=m_jk, other=0).to(tl.float32)
+                b_gap += tl.sum(b_raw, axis=0) * RCP_LN2
             b_dAqk = tl.load(p_dAqk, mask=m_dj, other=0.0)
             b_dAkk = tl.load(p_dAkk, mask=m_dj, other=0.0)
             b_dq2 = tl.dot(b_dAqk, b_kg, b_dq2)
             b_dk2 = tl.dot(b_dAkk, b_kg, b_dk2)
         b_gqn = exp2(b_g - b_gn)
+        if not SAFE_GATE:
+            if PRECOMPUTED_SCANS:
+                b_gp = tl.load(g_local_prefix + o_c[:, None] * H * K + o_k[None, :], mask=m_kc, other=0)
+            else:
+                b_gp = gdn2_local_log_cumsum(g_raw, i_ti, min(i_ti + BC, T), o_k, H, K, BC)
+            b_gqn = exp2(b_gp)
         b_dq2 *= b_gqn
         b_dk2 *= b_gqn
 
     m_dA = (i_ti + o_i) < T
     o_dA = (i_ti + o_i) * H * BT + i_i * BC
-    p_kj = k + i_ti * H * K + o_k
-    p_gkj = g + i_ti * H * K + o_k
 
     p_q = q + o_c[:, None] * (H * K) + o_k[None, :]
     p_k = k + o_c[:, None] * (H * K) + o_k[None, :]
@@ -168,19 +200,22 @@ def chunk_gdn2_bwd_kernel_intra(
         b_k_exp_diag_qk = b_k * exp_neg_b_g_diag_qk
         b_dq2 += tl.dot(b_dAqk_diag_qk, b_k_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
         b_dk2 += tl.dot(b_dAkk_diag_qk, b_k_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
+    elif PRECOMPUTED_SCANS:
+        o_diag = o_c[:, None] * H * K + o_k[None, :]
+        b_dq2 += tl.load(dq_diagonal + o_diag, mask=m_kc, other=0)
+        b_dk2 += tl.load(dk_diagonal + o_diag, mask=m_kc, other=0)
     else:
-        for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
+        b_interval = tl.zeros([BC, BK], tl.float32)
+        for j in range(min(BC, T - i_ti) - 1, -1, -1):
             b_dAqk = tl.load(dAqk + o_dA + j, mask=m_dA, other=0)
             b_dAkk = tl.load(dAkk + o_dA + j, mask=m_dA, other=0)
-            b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
-            b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
+            b_kj = tl.load(k + (i_ti + j) * H * K + o_k, mask=m_k, other=0).to(tl.float32)
+            b_gj = tl.load(g_raw + (i_ti + j) * H * K + o_k, mask=m_k, other=0).to(tl.float32)
             m_i = o_i[:, None] >= j
-            b_gqk = exp2(b_g - b_gkj[None, :])
+            b_gqk = exp2(b_interval * RCP_LN2)
             b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
             b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
-
-            p_kj += H * K
-            p_gkj += H * K
+            b_interval += tl.where(m_i, b_gj[None, :], 0.)
 
     # db gets the elementwise b * k contribution from dk2 (before b is folded
     # back into dk2 itself); then dk2 is rescaled by the channel-wise gate.
@@ -205,6 +240,7 @@ def chunk_gdn2_bwd_kernel_intra(
     if i_i < NC - 1:
         p_gn = g + (min(i_ti + BC, T) - 1) * H * K + o_k
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
+        b_gap = tl.zeros([BK], tl.float32)
         for i_j in range(i_i + 1, NC):
             o_j = i_t * BT + i_j * BC + o_i
             m_j = o_j < T
@@ -223,16 +259,30 @@ def chunk_gdn2_bwd_kernel_intra(
             b_dAqk = tl.load(p_dAqk, mask=m_dj, other=0.0)
             b_dAkk = tl.load(p_dAkk, mask=m_dj, other=0.0)
             b_gkn = exp2(b_gk - b_gn)
+            if not SAFE_GATE:
+                if PRECOMPUTED_SCANS:
+                    b_gqj = tl.load(g_local_prefix + o_j[:, None] * H * K + o_k[None, :], mask=m_jk, other=0)
+                else:
+                    b_gqj = gdn2_local_log_cumsum(g_raw, i_t * BT + i_j * BC, min(i_t * BT + (i_j + 1) * BC, T), o_k, H, K, BC)
+                b_gkn = exp2(b_gqj + b_gap[None, :])
+                b_raw = tl.load(g_raw + o_j[:, None] * H * K + o_k[None, :], mask=m_jk, other=0).to(tl.float32)
+                b_gap += tl.sum(b_raw, axis=0) * RCP_LN2
             b_qg = b_qj * tl.where(m_j[:, None], b_gkn, 0)
             b_kbg = b_kbj * tl.where(m_j[:, None], b_gkn, 0)
             b_dkt = tl.dot(b_dAqk, b_qg, b_dkt)
             b_dkt = tl.dot(b_dAkk, b_kbg, b_dkt)
-        b_dkt *= exp2(b_gn - b_g)
+        if SAFE_GATE:
+            b_dkt *= exp2(b_gn - b_g)
+        else:
+            if PRECOMPUTED_SCANS:
+                b_gs = tl.load(g_local_suffix + o_c[:, None] * H * K + o_k[None, :], mask=m_kc, other=0)
+            else:
+                b_gs = gdn2_local_log_cumsum(g_raw, i_ti, min(i_ti + BC, T), o_k, H, K, BC, True)
+            b_dkt *= exp2(b_gs)
 
     o_dA = i_ti * H * BT + i_i * BC + o_i
     p_qj = q + i_ti * H * K + o_k
     p_kj = k + i_ti * H * K + o_k
-    p_gkj = g + i_ti * H * K + o_k
     p_bj_ptr = b + i_ti * H * K + o_k
 
     if SAFE_GATE:
@@ -264,23 +314,27 @@ def chunk_gdn2_bwd_kernel_intra(
 
         b_dkt += tl.dot(b_dAqk_diag_kk, b_q_exp, input_precision=SAFE_GATE_DOT_PRECISION) * exp_neg_b_g_diag_kk
         b_dkt += tl.dot(b_dAkk_diag_kk, b_kb_exp, input_precision=SAFE_GATE_DOT_PRECISION) * exp_neg_b_g_diag_kk
+    elif PRECOMPUTED_SCANS:
+        o_diag = o_c[:, None] * H * K + o_k[None, :]
+        b_dkt += tl.load(dkt_diagonal + o_diag, mask=m_kc, other=0)
     else:
-        for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
+        b_interval = tl.zeros([BC, BK], tl.float32)
+        for j in range(0, min(BC, T - i_ti)):
             b_dAqk = tl.load(dAqk + o_dA + j * H * BT)
             b_dAkk = tl.load(dAkk + o_dA + j * H * BT)
             b_qj = tl.load(p_qj, mask=m_k, other=0).to(tl.float32)
             b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
             b_bj = tl.load(p_bj_ptr, mask=m_k, other=0).to(tl.float32)
+            b_gj = tl.load(g_raw + (i_ti + j) * H * K + o_k, mask=m_k, other=0).to(tl.float32)
+            b_interval += tl.where(o_i[:, None] < j, b_gj[None, :], 0.)
             b_kbj = b_kj * b_bj
-            b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
             m_i = o_i[:, None] <= j
-            b_gkq = exp2(b_gkj[None, :] - b_g)
+            b_gkq = exp2(b_interval * RCP_LN2)
             b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
             b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
 
             p_qj += H * K
             p_kj += H * K
-            p_gkj += H * K
             p_bj_ptr += H * K
 
     p_dk = dk + o_c[:, None] * (H * K) + o_k[None, :]
@@ -312,6 +366,7 @@ def chunk_gdn2_bwd_intra(
     chunk_size: int = 64,
     safe_gate: bool = False,
     lower_bound: float | None = None,
+    g_raw: torch.Tensor | None = None,
 ):
     """Intra-chunk backward: q, k, g, b contributions from dAqk, dAkk.
 
@@ -321,13 +376,33 @@ def chunk_gdn2_bwd_intra(
     B, T, H, K = k.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(32, triton.next_power_of_2(K))
+    # Keep the raw-log backward key tile consistent with its local scans.
+    max_bk = 16 if IS_NPU and not safe_gate else 32
+    BK = min(max_bk, triton.next_power_of_2(K))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = triton.cdiv(BT, BC)
     NK = triton.cdiv(K, BK)
+
+    g_local_prefix, g_local_suffix = None, None
+    dq_diagonal, dk_diagonal, dkt_diagonal = None, None, None
+    if IS_NPU and not safe_gate:
+        g_local_prefix, g_local_suffix = gdn2_local_log_scans(g_raw, cu_seqlens, chunk_indices, BT, BC, BK)
+        dq_diagonal, dk_diagonal, dkt_diagonal = gdn2_bwd_diagonal_precompute(
+            q=q,
+            k=k,
+            b=b,
+            g_raw=g_raw,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=BT,
+            subchunk_size=BC,
+            key_tile_size=BK,
+        )
 
     dq2 = torch.empty_like(q)
     dk2 = torch.empty_like(k)
@@ -339,6 +414,12 @@ def chunk_gdn2_bwd_intra(
         q=q,
         k=k,
         g=g,
+        g_raw=g_raw,
+        g_local_prefix=g_local_prefix,
+        g_local_suffix=g_local_suffix,
+        dq_diagonal=dq_diagonal,
+        dk_diagonal=dk_diagonal,
+        dkt_diagonal=dkt_diagonal,
         b=b,
         dAqk=dAqk,
         dAkk=dAkk,

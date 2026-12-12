@@ -17,7 +17,9 @@ from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process,
 from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
+from fla.ops.gdn2.gate import gdn2_chunk_gate, gdn2_raw_gate
 from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
+from fla.ops.kda.gate import kda_gate_bwd
 from fla.ops.utils.constant import RCP_LN2
 
 if TYPE_CHECKING:
@@ -62,6 +64,8 @@ def chunk_gdn2_bwd(
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
+    g_raw = gdn2_raw_gate(g_org, A_log, dt_bias, lower_bound, use_gate_in_kernel, safe_gate)
+
     if cp_context is not None:
         # If CP was used, the initial_state is guaranteed to have been populated in the fwd
         # Restore the full initial_state tensor from the compressed version.
@@ -89,6 +93,7 @@ def chunk_gdn2_bwd(
             A=Akk,
             q=q,
             gk=g,
+            g_raw=g_raw,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
@@ -158,6 +163,7 @@ def chunk_gdn2_bwd(
         v=v,
         v_new=v_new,
         g=g,
+        g_raw=g_raw,
         b=b,
         w_gate=w_gate,
         A=Akk,
@@ -176,6 +182,7 @@ def chunk_gdn2_bwd(
         q=q,
         k=k,
         g=g,
+        g_raw=g_raw,
         b=b,
         dAqk=dAqk,
         dAkk=dAkk,
@@ -189,16 +196,28 @@ def chunk_gdn2_bwd(
         safe_gate=safe_gate,
     )
 
-    dg, dA, dbias = chunk_gate_cumsum_bwd(
-        dg=dg,
-        g=g_org,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        chunk_size=chunk_size,
-        lower_bound=lower_bound,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        use_gate=use_gate_in_kernel,
-    )
+    if g_raw is not None:
+        dg = gdn2_chunk_gate(g=g_raw, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_size=chunk_size, dg=dg)
+        dA, dbias = None, None
+        if use_gate_in_kernel:
+            dg, dA, dbias = kda_gate_bwd(
+                g=g_org,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                dyg=dg,
+                lower_bound=lower_bound,
+            )
+    else:
+        dg, dA, dbias = chunk_gate_cumsum_bwd(
+            dg=dg,
+            g=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=chunk_size,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_gate=use_gate_in_kernel,
+        )
 
     return dq, dk, dv, db, dw, dg, dh0, dA, dbias

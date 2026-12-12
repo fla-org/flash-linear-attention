@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
+from fla.ops.gdn2.gate import gdn2_local_log_cumsum
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
@@ -153,6 +154,7 @@ def chunk_gdn2_fwd_kernel_inter_solve(
     q,
     k,
     g,
+    g_raw,
     b,
     Aqk,
     Akkd,
@@ -190,6 +192,8 @@ def chunk_gdn2_fwd_kernel_inter_solve(
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
     g += (bos * H + i_h) * K
+    if not USE_SAFE_GATE:
+        g_raw += (bos * H + i_h) * K
     b += (bos * H + i_h) * K
     Aqk += (bos * H + i_h) * BT
     Akk += (bos * H + i_h) * BT
@@ -225,6 +229,9 @@ def chunk_gdn2_fwd_kernel_inter_solve(
         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & m_k[None, :], other=0.0).to(tl.float32)
         b_g0 = tl.load(p_g0, mask=m_tc0[:, None] & m_k[None, :], other=0.0).to(tl.float32)
 
+        if not USE_SAFE_GATE:
+            b_gs0 = gdn2_local_log_cumsum(g_raw, i_tc0, min(i_tc1, T), o_k, H, K, BC, True)
+
         if i_tc1 < T:
             p_q1 = q + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
             p_k1 = k + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
@@ -234,9 +241,16 @@ def chunk_gdn2_fwd_kernel_inter_solve(
             b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & m_k[None, :], other=0.0).to(tl.float32)
             b_g1 = tl.load(p_g1, mask=m_tc1[:, None] & m_k[None, :], other=0.0).to(tl.float32)
             b_b1 = tl.load(p_b1, mask=m_tc1[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+            if not USE_SAFE_GATE:
+                b_gp1 = gdn2_local_log_cumsum(g_raw, i_tc1, min(i_tc1 + BC, T), o_k, H, K, BC)
+                b_gt1 = tl.sum(tl.where(o_i[:, None] == BC - 1, b_gp1, 0.), axis=0)
             b_gn1 = tl.load(g + i_tc1 * H * K + o_k, mask=m_k, other=0).to(tl.float32)
             b_gqn = tl.where(m_tc1[:, None], exp2(b_g1 - b_gn1[None, :]), 0)
+            if not USE_SAFE_GATE:
+                b_gqn = tl.where(m_tc1[:, None], exp2(b_gp1), 0)
             b_kgt = tl.trans(b_k0 * exp2(b_gn1[None, :] - b_g0))
+            if not USE_SAFE_GATE:
+                b_kgt = tl.trans(b_k0 * exp2(b_gs0))
             b_bk1 = b_b1 * b_k1
             b_Aqk10 = tl.dot(b_q1 * b_gqn, b_kgt, b_Aqk10)
             b_Akk10 = tl.dot(b_bk1 * b_gqn, b_kgt, b_Akk10)
@@ -250,14 +264,24 @@ def chunk_gdn2_fwd_kernel_inter_solve(
                 b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & m_k[None, :], other=0.0).to(tl.float32)
                 b_g2 = tl.load(p_g2, mask=m_tc2[:, None] & m_k[None, :], other=0.0).to(tl.float32)
                 b_b2 = tl.load(p_b2, mask=m_tc2[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+                if not USE_SAFE_GATE:
+                    b_gp2 = gdn2_local_log_cumsum(g_raw, i_tc2, min(i_tc2 + BC, T), o_k, H, K, BC)
+                    b_gt2 = tl.sum(tl.where(o_i[:, None] == BC - 1, b_gp2, 0.), axis=0)
                 b_gn2 = tl.load(g + i_tc2 * H * K + o_k, mask=m_k, other=0).to(tl.float32)
                 b_gqn2 = tl.where(m_tc2[:, None], exp2(b_g2 - b_gn2[None, :]), 0)
+                if not USE_SAFE_GATE:
+                    b_gqn2 = tl.where(m_tc2[:, None], exp2(b_gp2), 0)
                 b_qg2 = b_q2 * b_gqn2
                 b_bkg2 = (b_b2 * b_k2) * b_gqn2
                 b_kgt = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0))
+                if not USE_SAFE_GATE:
+                    b_kgt = tl.trans(b_k0 * exp2(b_gs0 + b_gt1[None, :]))
                 b_Aqk20 = tl.dot(b_qg2, b_kgt, b_Aqk20)
                 b_Akk20 = tl.dot(b_bkg2, b_kgt, b_Akk20)
                 b_kgt = tl.trans(b_k1 * exp2(b_gn2[None, :] - b_g1))
+                if not USE_SAFE_GATE:
+                    b_gs1 = gdn2_local_log_cumsum(g_raw, i_tc1, min(i_tc1 + BC, T), o_k, H, K, BC, True)
+                    b_kgt = tl.trans(b_k1 * exp2(b_gs1))
                 b_Aqk21 = tl.dot(b_qg2, b_kgt, b_Aqk21)
                 b_Akk21 = tl.dot(b_bkg2, b_kgt, b_Akk21)
 
@@ -270,17 +294,28 @@ def chunk_gdn2_fwd_kernel_inter_solve(
                     b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & m_k[None, :], other=0.0).to(tl.float32)
                     b_g3 = tl.load(p_g3, mask=m_tc3[:, None] & m_k[None, :], other=0.0).to(tl.float32)
                     b_b3 = tl.load(p_b3, mask=m_tc3[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+                    if not USE_SAFE_GATE:
+                        b_gp3 = gdn2_local_log_cumsum(g_raw, i_tc3, min(i_tc3 + BC, T), o_k, H, K, BC)
                     b_gn3 = tl.load(g + i_tc3 * H * K + o_k, mask=m_k, other=0).to(tl.float32)
                     b_gqn3 = tl.where(m_tc3[:, None], exp2(b_g3 - b_gn3[None, :]), 0)
+                    if not USE_SAFE_GATE:
+                        b_gqn3 = tl.where(m_tc3[:, None], exp2(b_gp3), 0)
                     b_qg3 = b_q3 * b_gqn3
                     b_bkg3 = (b_b3 * b_k3) * b_gqn3
                     b_kgt = tl.trans(b_k0 * exp2(b_gn3[None, :] - b_g0))
+                    if not USE_SAFE_GATE:
+                        b_kgt = tl.trans(b_k0 * exp2(b_gs0 + b_gt1[None, :] + b_gt2[None, :]))
                     b_Aqk30 = tl.dot(b_qg3, b_kgt, b_Aqk30)
                     b_Akk30 = tl.dot(b_bkg3, b_kgt, b_Akk30)
                     b_kgt = tl.trans(b_k1 * exp2(b_gn3[None, :] - b_g1))
+                    if not USE_SAFE_GATE:
+                        b_kgt = tl.trans(b_k1 * exp2(b_gs1 + b_gt2[None, :]))
                     b_Aqk31 = tl.dot(b_qg3, b_kgt, b_Aqk31)
                     b_Akk31 = tl.dot(b_bkg3, b_kgt, b_Akk31)
                     b_kgt = tl.trans(b_k2 * exp2(b_gn3[None, :] - b_g2))
+                    if not USE_SAFE_GATE:
+                        b_gs2 = gdn2_local_log_cumsum(g_raw, i_tc2, min(i_tc2 + BC, T), o_k, H, K, BC, True)
+                        b_kgt = tl.trans(b_k2 * exp2(b_gs2))
                     b_Aqk32 = tl.dot(b_qg3, b_kgt, b_Aqk32)
                     b_Akk32 = tl.dot(b_bkg3, b_kgt, b_Akk32)
 
@@ -477,24 +512,24 @@ def chunk_gdn2_fwd_kernel_intra_token_parallel(
 
     p_q = q + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
     p_k = k + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
-    p_g = g + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
     p_b = b + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
 
     b_q = tl.load(p_q, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
     b_k = tl.load(p_k, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
-    b_g = tl.load(p_g, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+    b_g = tl.zeros([BH, BK], dtype=tl.float32)
     b_b = tl.load(p_b, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
 
     # Fold channel-wise erase gate into the key tile.
     b_k = b_k * b_b
 
-    for j in range(i_ts, min(i_t + 1, min(T, i_ts + BC))):
+    for j in range(i_t, i_ts - 1, -1):
         p_kj = k + j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
         p_gj = g + j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
         b_kj = tl.load(p_kj, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
         b_gj = tl.load(p_gj, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
 
-        b_kgj = b_kj * exp2(b_g - b_gj)
+        b_kgj = b_kj * exp2(b_g * RCP_LN2)
+        b_g += b_gj
         b_kgj = tl.where(m_k[None, :], b_kgj, 0.0)
         b_Aqk = tl.sum(b_q * b_kgj, axis=1) * scale
         b_Akk = tl.sum(b_k * b_kgj, axis=1) * tl.where(j < i_t, 1.0, 0.0)
@@ -512,7 +547,7 @@ def chunk_gdn2_fwd_kernel_intra_token_parallel(
 def chunk_gdn2_fwd_intra_token_parallel(
     q: torch.Tensor,
     k: torch.Tensor,
-    gk: torch.Tensor,
+    g: torch.Tensor,
     b: torch.Tensor,
     Aqk: torch.Tensor,
     Akk: torch.Tensor,
@@ -534,7 +569,7 @@ def chunk_gdn2_fwd_intra_token_parallel(
     chunk_gdn2_fwd_kernel_intra_token_parallel[grid](
         q=q,
         k=k,
-        g=gk,
+        g=g,
         b=b,
         Aqk=Aqk,
         Akk=Akk,
@@ -566,6 +601,7 @@ def chunk_gdn2_fwd_intra(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     disable_recompute: bool = False,
+    g_raw: torch.Tensor | None = None,
 ):
     """Build Aqk, Akk_inv, and WY auxiliaries with causal safe-gate anchors.
 
@@ -612,7 +648,7 @@ def chunk_gdn2_fwd_intra(
         chunk_gdn2_fwd_intra_token_parallel(
             q=q,
             k=k,
-            gk=gk,
+            g=g_raw,
             b=b,
             Aqk=Aqk,
             Akk=Akkd,
@@ -628,6 +664,7 @@ def chunk_gdn2_fwd_intra(
         q=q,
         k=k,
         g=gk,
+        g_raw=g_raw,
         b=b,
         Aqk=Aqk,
         Akkd=Akkd,
@@ -651,6 +688,7 @@ def chunk_gdn2_fwd_intra(
         A=Akk,
         q=q if disable_recompute else None,
         gk=gk,
+        g_raw=g_raw,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )

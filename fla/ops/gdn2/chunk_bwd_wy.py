@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
+from fla.ops.gdn2.gate import gdn2_local_log_cumsum
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
@@ -19,6 +20,7 @@ NUM_WARPS_WY = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
 
 
 @triton.heuristics({
+    'USE_RAW_G': lambda args: args['g_raw'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -43,6 +45,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
     v,
     v_new,
     g,
+    g_raw,
     b,
     w_gate,
     A,
@@ -69,6 +72,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_RAW_G: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -182,7 +186,8 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
         b_gb = b_gk_exp * b_b
         b_dgk *= exp2(b_gn)
         b_dq = b_dq * b_gk_exp * scale
-        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
+        if not USE_RAW_G:
+            b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
 
         b_kg = b_k * b_gk_exp
 
@@ -194,6 +199,12 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
         p_db = db + o_t[:, None] * (H * K) + o_k[None, :]
         b_db_partial = b_dkgb * b_kg
         tl.store(p_db, b_db_partial.to(p_db.dtype.element_ty), mask=m_kk)
+
+        if USE_RAW_G:
+            b_gs = gdn2_local_log_cumsum(
+                g_raw + (bos * H + i_h) * K, i_t * BT, min(i_t * BT + BT, T), o_k, H, K, BT, True,
+            )
+            b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gs), 0)
 
         p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
         b_q = tl.load(p_q, mask=m_kk, other=0.0)
@@ -237,6 +248,7 @@ def chunk_gdn2_bwd_wy_dqkg(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     state_v_first: bool = False,
+    g_raw: torch.Tensor | None = None,
 ):
     """Fused WY backward producing dq, dk, dv, db (K-dim), dw (V-dim), dg, dA."""
     B, T, H, K, V = *k.shape, v.shape[-1]
@@ -261,6 +273,7 @@ def chunk_gdn2_bwd_wy_dqkg(
         v=v,
         v_new=v_new,
         g=g,
+        g_raw=g_raw,
         b=b,
         w_gate=w_gate,
         A=A,
