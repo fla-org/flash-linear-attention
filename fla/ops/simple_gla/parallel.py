@@ -135,7 +135,7 @@ def parallel_simple_gla_fwd_kernel(
         # [BT, BV]
         if i_s >= 0:
             b_o = tl.dot(b_s.to(b_q.dtype), b_v, b_o)
-        if OUTPUT_ATTENTIONS:
+        if OUTPUT_ATTENTIONS and i_v == 0:
             p_a = attn + o_q[:, None] * T + o_k[None, :]
             tl.store(p_a, b_s.to(p_a.dtype.element_ty), mask=m_q[:, None] & m_k[None, :])
     for i_s in range(i_t * BT - BS, -BS, -BS):
@@ -160,7 +160,7 @@ def parallel_simple_gla_fwd_kernel(
             b_s *= exp2(b_gq[:, None] + (b_gn - b_g)[None, :])
             b_gq += b_gn - b_gp
         b_s = tl.where(m_s, b_s, 0)
-        if OUTPUT_ATTENTIONS:
+        if OUTPUT_ATTENTIONS and i_v == 0:
             p_a = attn + o_q[:, None] * T + o_k[None, :]
             tl.store(p_a, b_s.to(p_a.dtype.element_ty), mask=m_q[:, None] & m_k[None, :])
         if i_s >= 0:

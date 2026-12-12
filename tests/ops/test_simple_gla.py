@@ -847,6 +847,25 @@ def test_parallel_output_attentions_non_differentiable(use_g: bool):
         assert_close('dg', ref_dg, g.grad, 0.005)
 
 
+@pytest.mark.parametrize('T', [64, 200], ids=['T64', 'T200'])
+@pytest.mark.parametrize('use_g', [True, False], ids=['with_g', 'no_g'])
+def test_parallel_output_attentions_multi_v_tiles(T: int, use_g: bool):
+    """V > BV (NV > 1) with output_attentions=True must only store attention from i_v == 0."""
+    torch.manual_seed(0)
+    B, H, K, V = 1, 2, 64, 512
+    q = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=torch.float32, device=device)) if use_g else None
+
+    ref_g = g if use_g else torch.zeros((B, T, H), dtype=torch.float32, device=device)
+    ref_o, ref_attn = naive_parallel_simple_gla(q=q.float(), k=k.float(), v=v.float(), g=ref_g)
+    o, attn = parallel_simple_gla(q=q, k=k, v=v, g=g, output_attentions=True)
+
+    assert_close('o', ref_o, o, 0.02)
+    assert_close('A', ref_attn, attn, 0.02)
+
+
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [

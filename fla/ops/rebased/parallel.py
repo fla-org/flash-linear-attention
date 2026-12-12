@@ -105,9 +105,10 @@ def parallel_rebased_fwd_kernel(
         o_k += BTS
 
     p_o = o + (i_bh + B * H * i_k) * T*V + o_t[:, None] * V + o_vv[None, :]
-    p_z = z + (i_bh + B * H * i_k) * T + i_c*BTL + tl.arange(0, BTL)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
-    tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=((i_c*BTL + tl.arange(0, BTL)) < T))
+    if i_v == 0:
+        p_z = z + (i_bh + B * H * i_k) * T + i_c*BTL + tl.arange(0, BTL)
+        tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=((i_c*BTL + tl.arange(0, BTL)) < T))
 
 
 @triton.jit(do_not_specialize=['T'])
