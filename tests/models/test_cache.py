@@ -47,7 +47,7 @@ def make_attention_state(length: int, offset: int = 0):
 def make_mla(num_heads=2, **kwargs):
     return MultiheadLatentAttention(
         num_heads=num_heads, q_lora_rank=None, qk_rope_head_dim=32, kv_lora_rank=64, v_head_dim=64, qk_nope_head_dim=64,
-        **kwargs,
+        qk_head_dim=None, **kwargs,
     )
 
 
@@ -201,7 +201,7 @@ def test_sliding_window_cached_continuation(layer_class, continuation_length):
     assert cache.get_seq_length(0) == P + continuation_length
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
 @pytest.mark.parametrize('cache_class', [Cache, LegacyFLACache], ids=['layered', 'legacy'])
 @REQUIRES_FLASH_ATTN
 @torch.no_grad()
@@ -312,7 +312,7 @@ def test_cached_continuation_without_attention_state(make_layer, cache_class, wi
     assert cache.get_seq_length(0) == P + q_len + 1
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
 @pytest.mark.parametrize(
     ('make_layer', 'cache_class', 'cache_window', 'with_states', 'q_len', 'mask'),
     [
