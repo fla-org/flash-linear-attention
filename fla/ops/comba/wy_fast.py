@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
+from fla.ops.utils.grouped_heads import sum_grouped_heads
 from fla.ops.utils.op import exp2
 from fla.utils import autotune_cache_kwargs, check_shared_mem
 
@@ -457,6 +458,6 @@ def prepare_wy_repr_bwd(
         BV=BV,
     )
     if H != HV:
-        dk = dk.view(B, T, H, HV // H, K).sum(3)
-        dp = dp.view(B, T, H, HV // H, K).sum(3)
+        dk = sum_grouped_heads(x=dk, H=H)
+        dp = sum_grouped_heads(x=dp, H=H)
     return dk, dv, dp, dbeta, dg0, dg
