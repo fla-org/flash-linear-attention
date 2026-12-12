@@ -53,7 +53,7 @@ permissions:
 jobs:
   test:
     name: Agent A5 / ${{ inputs.suite }} / ${{ inputs.dispatch }}
-    runs-on: linux-aarch64-a5-8
+    runs-on: linux-amd64-a5-8
     timeout-minutes: 180
     container:
       image: ascendai/cann:9.1.0-950-ubuntu22.04-py3.12
@@ -80,11 +80,15 @@ jobs:
             echo "::error::source_ref must be main or the reviewed agent-dispatchable-ci migration branch"
             exit 1
           fi
+          if [[ "$GITHUB_REF" != "refs/heads/$EXPECTED_SOURCE_REF" ]]; then
+            echo "::error::workflow_dispatch ref ($GITHUB_REF) must match refs/heads/$EXPECTED_SOURCE_REF"
+            exit 1
+          fi
 
       - name: Check out trusted workflow sources
         uses: actions/checkout@v7.0.0
         with:
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 

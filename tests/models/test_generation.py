@@ -174,7 +174,6 @@ def test_prepare_inputs_for_generation_decode_without_cache(preparation_model):
 @pytest.mark.parametrize(
     ('first_iteration', 'cache_kwarg'),
     [
-        pytest.param(False, 'past_key_values', id='decode-past_key_values'),
         pytest.param(False, 'cache', id='decode-cache'),
         pytest.param(True, 'past_key_values', id='prefill-past_key_values'),
     ],

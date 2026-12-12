@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from einops import rearrange
+from einops import rearrange, repeat
 from transformers.utils import logging
 
 from fla.modules import RMSNorm, RotaryEmbedding
@@ -35,7 +35,7 @@ class DeltaFormerAttention(nn.Module):
           for typical head dimensions (e.g., 64/128).
         - Padding masks are used to unpad inputs for the variable-length deltaformer computation and
           FlashAttention, and the output is padded back to the original shape.
-        - K/V grouping (GQA) is supported natively by FlashAttention via `num_kv_heads`.
+        - K/V grouping (GQA) repeats K/V heads across `num_kv_groups` to match `num_heads` before attention.
         - Uses K-K similarity in deltaformer computation instead of Q-K similarity for better performance.
 
     Args:
@@ -132,6 +132,9 @@ class DeltaFormerAttention(nn.Module):
             max_seqlen = max(max_seqlen, self.max_position_embeddings)
 
         q, k = self.rotary(q, k, seqlen_offset=0, max_seqlen=max_seqlen, cu_seqlens=cu_seqlens_kw)
+
+        if self.num_kv_groups > 1:
+            k, v = (repeat(x, '... h d -> ... (h g) d', g=self.num_kv_groups) for x in (k, v))
 
         o = deltaformer_attn(
             q=q,

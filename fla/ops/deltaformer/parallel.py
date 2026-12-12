@@ -14,7 +14,7 @@ import triton.language as tl
 
 from fla.ops.deltaformer import invcum
 from fla.ops.utils.padding import pad_input, unpad_input
-from fla.utils import autotune_cache_kwargs
+from fla.utils import autotune_cache_kwargs, input_guard
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -443,6 +443,7 @@ def parallel_deltaformer_bwd_kernel_qk(
 
 class ParallelDeltaformerFunction(torch.autograd.Function):
     @staticmethod
+    @input_guard
     def forward(
         ctx,
         qo: torch.Tensor,
@@ -476,6 +477,7 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         return u
 
     @staticmethod
+    @input_guard
     def backward(
         ctx,
         grad_u: torch.Tensor,
@@ -723,6 +725,7 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         return u_full, ws, lses
 
 
+@input_guard
 def deltaformer_attn(
     q: torch.Tensor,
     k: torch.Tensor,

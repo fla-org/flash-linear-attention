@@ -20,6 +20,27 @@ from fla.ops.rwkv6.fused_recurrent import fused_recurrent_rwkv6
 from fla.utils import assert_close, device, device_platform
 
 
+@pytest.mark.parametrize('is_varlen', [False, True])
+def test_fused_recurrent_reverse_gate_gradient(is_varlen: bool):
+    T = 6 if is_varlen else 3
+    x = torch.ones(1, T, 1, 1, device=device, dtype=torch.float32)
+    w = torch.full_like(x, -torch.log(torch.tensor(2.)).item(), requires_grad=True)
+    cu_seqlens = torch.tensor([0, 3, 6], device=device, dtype=torch.int64) if is_varlen else None
+    o, _ = fused_recurrent_rwkv6(
+        r=x,
+        k=x,
+        v=x,
+        w=w,
+        u=x.new_zeros(1, 1),
+        scale=1.,
+        reverse=True,
+        cu_seqlens=cu_seqlens,
+    )
+    dw, = torch.autograd.grad(o.sum(), w)
+    torch.testing.assert_close(o.flatten(), x.new_tensor([1.5, 1., 0.]).repeat(T // 3), rtol=0, atol=0)
+    torch.testing.assert_close(dw.flatten(), x.new_tensor([0., .5, 0.]).repeat(T // 3), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     device_platform == 'intel',
     reason="Intel Triton Failure",
