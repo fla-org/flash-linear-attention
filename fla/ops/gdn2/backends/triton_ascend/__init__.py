@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.ops.gdn2.backends.triton_ascend import (  # noqa: F401
+    chunk_bwd_intra,
     chunk_bwd_wy,
     chunk_fwd_intra,
     chunk_fwd_wy,
