@@ -14,6 +14,8 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.activations.ops import (
+    _logsigmoid_backward,
+    _logsigmoid_value,
     alloc_output,
     logsigmoid_bwd,
     logsigmoid_fwd,
@@ -164,9 +166,7 @@ def logsigmoid_fwd_kernel(
     y_off = _flat_offset(offs=offs, D=D, stride=stride_y_row, IS_LINEAR=Y_LINEAR)
 
     b_x = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
-    b_m = tl.minimum(0., b_x)
-    b_z = 1. + exp(-tl.abs(b_x))
-    b_y = (b_m - log(b_z)) / temperature
+    b_y = _logsigmoid_value(b_x) / temperature
     tl.store(y + y_off, b_y.to(y.dtype.element_ty), mask=mask)
 
 
@@ -196,8 +196,7 @@ def logsigmoid_bwd_kernel(
 
     b_x = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
     b_dy = tl.load(dy + dy_off, mask=mask, other=0.).to(tl.float32)
-    b_s = tl.sigmoid(b_x)
-    b_dx = b_dy * ((1. - b_s) / temperature)
+    b_dx = _logsigmoid_backward(b_x, b_dy, temperature)
     tl.store(dx + dx_off, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
