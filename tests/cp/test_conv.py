@@ -197,8 +197,8 @@ def test_causal_conv1d(
     layout: str,
     backend: str,
 ) -> None:
-    if device != 'cuda' or device_torch_lib.device_count() < world_size:
-        pytest.skip(f'Requires {world_size} CUDA or ROCm GPUs')
+    if device not in ('cuda', 'npu') or device_torch_lib.device_count() < world_size:
+        pytest.skip(f'Requires {world_size} CUDA, ROCm, or Ascend devices')
     if backend == 'cuda':
         if not IS_NVIDIA:
             pytest.skip('CUDA backend requires an NVIDIA GPU')
@@ -251,3 +251,52 @@ def test_causal_conv1d_cuda_invalid(monkeypatch: pytest.MonkeyPatch, case: str, 
             backend='cuda',
             cp_context=cp_context,
         )
+
+
+def _run_subgroup_p2p(rank: int, world_size: int) -> None:
+    assert world_size == 4
+    # two 2-rank CP subgroups so subgroup [2, 3] exercises local_rank != global_rank
+    sub0 = dist.new_group([0, 1])
+    sub1 = dist.new_group([2, 3])
+    group = sub0 if rank < 2 else sub1
+    local_rank = dist.get_rank(group)
+    sub_size = dist.get_world_size(group)
+
+    for layout in ('contiguous', 'zigzag'):
+        torch.manual_seed(123)
+        T, D, W = 256, 32, 4
+        x = torch.randn(1, T, D, device=device, dtype=torch.float32)
+        dy = torch.randn(1, T, D, device=device, dtype=torch.float32)
+        weight = torch.randn(D, W, device=device, dtype=torch.float32)
+        cu_cpu = torch.tensor([0, 90, 180, 256], dtype=torch.int32)
+        cu = cu_cpu.to(device)
+
+        x_ref = x.clone().requires_grad_()
+        w_ref = weight.clone().requires_grad_()
+        y_ref, _ = causal_conv1d(
+            x=x_ref,
+            weight=w_ref,
+            activation='swish',
+            backend='triton',
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu_cpu,
+        )
+        y_ref.backward(dy)
+
+        cp_ctx = build_cp_context(cu, group=group, conv1d_kernel_size=W, cu_seqlens_cpu=cu_cpu, layout=layout)
+        x_local = shard_tensor(x, rank=local_rank, world_size=sub_size, layout=layout).clone().requires_grad_()
+        w_local = weight.clone().requires_grad_()
+        dy_local = shard_tensor(dy, rank=local_rank, world_size=sub_size, layout=layout).clone()
+        y_local, _ = causal_conv1d(x=x_local, weight=w_local, activation='swish', backend='triton', cp_context=cp_ctx)
+        y_local.backward(dy_local)
+
+        y_ref_local = shard_tensor(y_ref.detach(), rank=local_rank, world_size=sub_size, layout=layout)
+        dx_ref_local = shard_tensor(x_ref.grad.detach(), rank=local_rank, world_size=sub_size, layout=layout)
+        assert_close(f'{layout}-y', y_ref_local, y_local.detach(), ratio=1e-3)
+        assert_close(f'{layout}-dx', dx_ref_local, x_local.grad, ratio=1e-3)
+
+
+def test_causal_conv1d_cp4_subgroup_p2p(run_distributed) -> None:
+    if device not in ('cuda', 'npu') or device_torch_lib.device_count() < 4:
+        pytest.skip('Requires 4 CUDA, ROCm, or Ascend devices')
+    run_distributed(worker=_run_subgroup_p2p, world_size=4)
