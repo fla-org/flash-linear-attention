@@ -689,7 +689,7 @@ def chunk_precond_kda(
         >>> from einops import rearrange
         >>> from fla.ops.precond_kda import chunk_precond_kda
         # inputs with equal lengths
-        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
+        >>> B, T, H, K, V = 4, 2048, 4, 128, 128
         >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device='cuda')
@@ -697,7 +697,7 @@ def chunk_precond_kda(
         >>> beta_atk = torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda')
         >>> g = torch.rand(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda'))
-        >>> h0 = torch.randn(B, H, K, V, dtype=torch.bfloat16, device='cuda')
+        >>> h0 = torch.randn(B, H, K, V, dtype=torch.float32, device='cuda')
         >>> A_log = torch.randn(H, dtype=torch.float32, device='cuda')
         >>> dt_bias = torch.randn(H * K, dtype=torch.float32, device='cuda')
         >>> o, ht, at = chunk_precond_kda(
