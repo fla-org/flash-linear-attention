@@ -107,6 +107,9 @@ def test_split_wheels(split_wheels):
         ext_files = set(zf.namelist())
 
     assert not violations, f"fla-core must not import extension packages: {violations}"
+    prefix = "fla/ops/gated_delta_rule/backends/qla_cute/"
+    assert prefix + "kernel.py" in core_files
+    assert not any(name.startswith(prefix) and name.endswith((".json", ".md")) for name in core_files)
 
     expected_modules = {path.relative_to(ROOT).as_posix() for path in (ROOT / "fla/modules").rglob("*.py")}
     assert expected_modules <= core_files
