@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -13,12 +14,28 @@ import torch
 from fla.ops.decay_max_scan import chunk_decay_max_scan, fused_recurrent_decay_max_scan
 from fla.ops.decay_max_scan.chunk import torch_decay_max_scan
 from fla.ops.decay_max_scan.naive import naive_decay_max_scan
-from fla.utils import IS_NVIDIA, assert_close, device
+from fla.utils import FLA_CI_ENV, IS_NVIDIA, assert_close, device
 
 
 def assert_close_double(prefix, ref, tri, ratio):
-    # gradients of huge inputs overflow the float32 norms used by `assert_close`
-    assert_close(prefix, ref.double(), tri.double(), ratio)
+    # Same contract as `assert_close`, with the RMS ratio taken after both tensors are scaled by the largest reference
+    # magnitude. The gradients of the huge cold start reach ~1e31, whose square overflows float32, and casting to
+    # float64 does not help on devices without float64 compute (Ascend NPU). Scaling leaves the ratio unchanged.
+    ref, tri = ref.detach().double(), tri.detach().double()
+    abs_atol = (ref - tri).abs().max().item()
+    if abs_atol <= 1e-6:
+        return
+    assert not torch.isnan(ref).any(), f"{prefix}: NaN detected in ref"
+    assert not torch.isnan(tri).any(), f"{prefix}: NaN detected in tri"
+    scale = ref.abs().max().clamp(min=1.0)
+    ref, tri = ref / scale, tri / scale
+    error_rate = ((ref - tri).flatten().square().mean().sqrt() / (ref.flatten().square().mean().sqrt() + 1e-8)).item()
+    msg = f"{prefix:>16} diff: {abs_atol:.6f} ratio: {error_rate:.6f}"
+    if FLA_CI_ENV and (error_rate < 0.01 or abs_atol <= 0.3):
+        if error_rate > ratio:
+            warnings.warn(msg)
+    else:
+        assert error_rate < ratio, msg
 
 
 @pytest.mark.parametrize(
