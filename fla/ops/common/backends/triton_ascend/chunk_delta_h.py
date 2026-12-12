@@ -1081,12 +1081,16 @@ def _dense_single_slab_tail(K, V, BT, state_v_first, g, gk, cu_seqlens):
     BK, BV = _select_fwd_h_tiles(K, V, False)
     if K != BK or V % BV != 0:
         return False
-    if is_ascend_950 and gk is None:
+    if gk is not None:
+        return True
+    # A ragged 128x256 slab needs 384 KiB on 910, so disallow the aligned path's UB overcommit.
+    budget = get_ub_manager().ub_capacity_bytes
+    if is_ascend_950:
         # On 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
         if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
             return True
-        return _fwd_h_peak_bytes(BK, BV, 1, BT) <= get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
-    return True
+        budget *= _FWD_UB_MASKED
+    return _fwd_h_peak_bytes(BK, BV, 1, BT) <= budget
 
 
 @triton.heuristics(
