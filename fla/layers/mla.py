@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import RMSNorm, RotaryEmbedding
 from fla.ops.utils.index import prepare_lens_from_mask
 
@@ -178,8 +178,8 @@ class MultiheadLatentAttention(nn.Module):
             cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
             assert cu_seqlens is None or not cache_has_content, \
                 "cu_seqlens should not be provided when past_key_values has content"
-            layer_state = past_key_values[self.layer_idx] if cache_has_content else None
-            cached_attn_state = layer_state.get('attn_state') if layer_state is not None else None
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
                 raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
@@ -203,12 +203,11 @@ class MultiheadLatentAttention(nn.Module):
 
         # Contains at least one padding token in the sequence
         if cu_seqlens is None and attention_mask is not None:
-            if q.shape[1] == 1 and self.window_size is not None:
-                attention_mask = attention_mask[:, -self.window_size:]
-            if attention_mask.shape[-1] != k.shape[1]:
+            if attention_mask.shape[-1] < k.shape[1]:
                 raise ValueError(
-                    f"attention_mask length ({attention_mask.shape[-1]}) must match key length ({k.shape[1]})"
+                    f"attention_mask length ({attention_mask.shape[-1]}) must cover key length ({k.shape[1]})"
                 )
+            attention_mask = attention_mask[:, -k.shape[1]:]
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(q, (k, v), attention_mask, q_len)
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
             max_seqlen_q, max_seqlen_k = max_seq_lens
