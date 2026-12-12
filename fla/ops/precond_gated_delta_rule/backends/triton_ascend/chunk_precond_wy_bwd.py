@@ -14,11 +14,12 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.common.backends.triton_ascend.chunk_delta_h import _pad_dense_tail_tokens, need_dma_mask, time_axis_needs_mask
+from fla.ops.common.backends.triton_ascend.chunk_delta_h import need_kv_dma_mask, time_axis_needs_mask
 from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_bwd_wy, chunk_fwd_wy
 from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precond_wy_repr_bwd
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
+from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
 
 # Extra k_precond / dk_precond tiles vs the symmetric GDN finalize_k.
 PRECOND_BWD_K_MEM_MULT = chunk_bwd_wy.PREPARE_BWD_K_MEM_MULT + 1.0
@@ -35,6 +36,7 @@ def prepare_precond_wy_repr_bwd_finalize_k_npu(
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr,
     BT: tl.constexpr, BK: tl.constexpr, KP: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DB_T_CONTIG: tl.constexpr,
+    SAFE_TAIL: tl.constexpr,
 ):
     T_seq = T
     core_id = tl.program_id(0)
@@ -67,26 +69,33 @@ def prepare_precond_wy_repr_bwd_finalize_k_npu(
         else:
             b_db = tl.load(db + (bos * HV + i_h) + o_t * HV, mask=m_t, other=0).to(tl.float32)
         o_i = tl.arange(0, BT)
-        b_dA = tl.load(
-            dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_t[None, :] * (HV * BT),
-            mask=m_t[None, :],
-            other=0,
+        o_read_t = clamp_token_rows(o_t, T) if SAFE_TAIL else o_t
+        b_dA = chunk_bwd_wy.wy_load(
+            dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_read_t[None, :] * (HV * BT),
+            m_t[None, :], True, SAFE_TAIL,
         ).to(tl.float32)
+        if SAFE_TAIL:
+            b_dA = tl.where(m_t[:, None], b_dA, 0)
         i_key = i_h // (HV // H)
 
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
             m_tk = m_t[:, None] & (o_k[None, :] < K)
-            p_k = k + (bos * H + i_key) * K + o_t[:, None] * (H * K) + o_k[None, :]
-            p_kp = k_precond + (bos * H + i_key) * K + o_t[:, None] * (H * K) + o_k[None, :]
+            o_read_k = tl.minimum(o_k, K - 1) if SAFE_TAIL else o_k
+            p_k = k + (bos * H + i_key) * K + o_read_t[:, None] * (H * K) + o_read_k[None, :]
+            p_kp = k_precond + (bos * H + i_key) * K + o_read_t[:, None] * (H * K) + o_read_k[None, :]
             p_dk = dk + (bos * HV + i_h) * KP + o_t[:, None] * (HV * KP) + o_k[None, :]
             p_dkp = dk_precond + (bos * HV + i_h) * KP + o_t[:, None] * (HV * KP) + o_k[None, :]
-            b_k = tl.load(p_k, mask=m_tk, other=0).to(tl.float32)
-            b_kp = tl.load(p_kp, mask=m_tk, other=0).to(tl.float32)
+            b_k = chunk_bwd_wy.wy_load(p_k, m_tk, True, SAFE_TAIL).to(tl.float32)
+            b_kp = chunk_bwd_wy.wy_load(p_kp, m_tk, True, SAFE_TAIL).to(tl.float32)
             b_kb = b_k * b_b[:, None]
+            if SAFE_TAIL:
+                b_kb = tl.where(m_tk, b_kb, 0)
             # lhs dot consumes its copy; the original dA stays for the rhs dot.
             b_dA_lhs = b_dA + 0.0
             b_dkb = tl.dot(b_dA_lhs, b_kp, allow_tf32=False)
+            if SAFE_TAIL:
+                b_dkb = tl.where(m_tk, b_dkb, 0)
             b_db += tl.sum(b_dkb * b_k, 1)
             b_dk = b_dkb * b_b[:, None]
             b_dk += tl.load(p_dk, mask=m_tk, other=0).to(tl.float32)
@@ -107,6 +116,7 @@ def prepare_precond_wy_repr_bwd_finalize_a2_dg_npu(
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr,
     BT: tl.constexpr, BK: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DG_T_CONTIG: tl.constexpr,
+    SAFE_TAIL: tl.constexpr,
     NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
 ):
     """Fuse A_asymm = (beta * k) @ k_precond^T with dg += row(dA*A) - col(dA*A)."""
@@ -132,21 +142,16 @@ def prepare_precond_wy_repr_bwd_finalize_a2_dg_npu(
     if DG_T_CONTIG:
         dg_ptr = chunk_fwd_wy.get_gate_base(dg, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
     o_i = tl.arange(0, BT)
+    o_read_t = clamp_token_rows(o_t, T) if SAFE_TAIL else o_t
     b_A_asymm = tl.zeros([BT, BT], dtype=tl.float32)
     i_key = i_h // (HV // H)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_tk = m_t[:, None] & (o_k[None, :] < K)
-        b_k = tl.load(
-            k + (bos * H + i_key) * K + o_t[:, None] * (H * K) + o_k[None, :],
-            mask=m_tk,
-            other=0,
-        ).to(tl.float32)
-        b_kp = tl.load(
-            k_precond + (bos * H + i_key) * K + o_t[:, None] * (H * K) + o_k[None, :],
-            mask=m_tk,
-            other=0,
-        ).to(tl.float32)
+        o_read_k = tl.minimum(o_k, K - 1) if SAFE_TAIL else o_k
+        offsets = (bos * H + i_key) * K + o_read_t[:, None] * (H * K) + o_read_k[None, :]
+        b_k = chunk_bwd_wy.wy_load(k + offsets, m_tk, True, SAFE_TAIL).to(tl.float32)
+        b_kp = chunk_bwd_wy.wy_load(k_precond + offsets, m_tk, True, SAFE_TAIL).to(tl.float32)
         b_kb = b_k * b_b[:, None]
         b_A_asymm = tl.dot(b_kb, tl.trans(b_kp), b_A_asymm, allow_tf32=False)
     b_dA = tl.load(
@@ -155,6 +160,8 @@ def prepare_precond_wy_repr_bwd_finalize_a2_dg_npu(
         other=0,
     ).to(tl.float32)
     b_prod = b_dA * b_A_asymm
+    if SAFE_TAIL:
+        b_prod = tl.where(m_t[:, None] & m_t[None, :], b_prod, 0)
     if DG_T_CONTIG:
         b_dg = tl.load(dg_ptr + o_t, mask=m_t, other=0).to(tl.float32)
     else:
@@ -193,53 +200,28 @@ def prepare_precond_wy_repr_bwd_npu(
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]
     BT = A.shape[-1]
-    is_ascend950 = torch.npu.get_device_name(k.device).startswith("Ascend950")
-    if is_ascend950 and T:
-        boundaries = [0, T] if cu_seqlens is None else cu_seqlens.tolist()
-        padded_k, padded_v = triton.next_power_of_2(K), triton.next_power_of_2(V)
-        if K != padded_k or V != padded_v or any((end - start) % BT for start, end in zip(boundaries, boundaries[1:])):
-            # keep the masked time and feature lanes out of the WY backward Cube reductions on 950
-            parts = [[] for _ in range(5)]
-            for start, end in zip(boundaries, boundaries[1:]):
-                length = end - start
-                if not length:
-                    continue
-                padded_t = triton.cdiv(length, BT) * BT
-                tensors = []
-                for tensor, feature_pad in (
-                    (k, padded_k - K), (k_precond, padded_k - K), (v, padded_v - V),
-                    (beta, 0), (A, 0), (dw, padded_k - K), (du, padded_v - V),
-                ):
-                    segment = tensor[:, start:end].contiguous()
-                    if feature_pad:
-                        segment = torch.nn.functional.pad(segment, (0, feature_pad))
-                    tensors.append(_pad_dense_tail_tokens(segment, padded_t))
-                g_segment = None if g is None else _pad_dense_tail_tokens(g[:, start:end], padded_t, repeat_last=True)
-                dk_seg, dkp_seg, dv_seg, db_seg, dg_seg = prepare_precond_wy_repr_bwd_npu(
-                    *tensors[:4], g_segment, *tensors[4:],
-                )
-                for dest, result in zip(parts, (dk_seg[..., :K], dkp_seg[..., :K], dv_seg[..., :V], db_seg)):
-                    dest.append(result[:, :length])
-                if dg_seg is not None:
-                    dg_valid = dg_seg[:, :length].contiguous()
-                    if length != padded_t:
-                        dg_valid[:, -1] += dg_seg[:, length:].sum(1)
-                    parts[4].append(dg_valid)
-            return tuple(torch.cat(group, dim=1) if group else None for group in parts)
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = chunk_fwd_wy.get_wy_block_size(BT, K, chunk_bwd_wy.PREPARE_BWD_KV_MEM_MULT, chunk_bwd_wy.MAX_TILE_BWD_KV)
-    BV = chunk_fwd_wy.get_wy_block_size(BT, V, chunk_bwd_wy.PREPARE_BWD_KV_MEM_MULT, chunk_bwd_wy.MAX_TILE_BWD_KV)
-    BK_FIN = chunk_fwd_wy.get_wy_block_size(BT, K, PRECOND_BWD_K_MEM_MULT, chunk_bwd_wy.MAX_TILE_BWD)
-    use_g = g is not None
     is_varlen = cu_seqlens is not None
-    # Shared WY kernels mask partial chunks, so the unwritten tail stays zero-filled.
-    zero_ws = time_axis_needs_mask(T, BT, cu_seqlens)
+    # packed chunks fill exactly NT * BT rows only when all sequences are aligned.
+    mask_time = NT * BT != T if is_ascend_950 else time_axis_needs_mask(T, BT, cu_seqlens)
+    # clamped tail loads keep extra address and predicate tiles live in UB.
+    small_kv = is_ascend_950 and mask_time and (is_varlen or k.element_size() == 2)
+    max_kv = chunk_bwd_wy.MAX_TILE_BWD_KV
+    if is_ascend_950:
+        max_kv = 32 if small_kv else 64
+    BK = chunk_fwd_wy.get_wy_block_size(BT, K, chunk_bwd_wy.PREPARE_BWD_KV_MEM_MULT, max_kv)
+    BV = chunk_fwd_wy.get_wy_block_size(BT, V, chunk_bwd_wy.PREPARE_BWD_KV_MEM_MULT, max_kv)
+    BK_FIN = chunk_fwd_wy.get_wy_block_size(BT, K, PRECOND_BWD_K_MEM_MULT, 64 if is_ascend_950 else chunk_bwd_wy.MAX_TILE_BWD)
+    safe_tail = is_ascend_950 and (mask_time or K % BK_FIN != 0)
+    use_g = g is not None
     KP = K
-    dk = k.new_zeros(B, T, HV, K) if zero_ws else k.new_empty(B, T, HV, K)
-    dk_precond = k.new_zeros(B, T, HV, K) if zero_ws else k.new_empty(B, T, HV, K)
-    dv = v.new_zeros(B, T, HV, V) if zero_ws else v.new_empty(B, T, HV, V)
+    # the ATK recomputation determines the dtype shared by the two key gradients.
+    alloc_k = k_precond.new_zeros if mask_time else k_precond.new_empty
+    dk = alloc_k(B, T, HV, K)
+    dk_precond = alloc_k(B, T, HV, K)
+    dv = v.new_zeros(B, T, HV, V) if mask_time else v.new_empty(B, T, HV, V)
     db, db_t_contig = chunk_fwd_wy.allocate_time_buffer(B, T, HV, dtype=beta.dtype, device=k.device)
     beta_arg, beta_t_contig = chunk_fwd_wy.prepare_beta_input(beta, HV)
     dg, dg_t_contig = None, False
@@ -250,16 +232,15 @@ def prepare_precond_wy_repr_bwd_npu(
         dg, dg_t_contig = chunk_fwd_wy.allocate_time_buffer(B, T, HV, dtype=g.dtype, device=k.device)
         g_gate, g_t_contig = chunk_fwd_wy.prepare_gate_input(g, HV)
         g_k_arg = g_gate
-        if not is_varlen:
+        if not is_varlen and not is_ascend_950:
             g_k_arg = torch.exp2(g_gate.float()).to(g_gate.dtype)
             g_exp_precomp = True
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
     dA_mid = torch.empty_like(A, dtype=torch.float32)
-    dA_out = torch.empty_like(A)
+    dA_out = torch.empty_like(A, dtype=k_precond.dtype if is_ascend_950 else A.dtype)
 
-    mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
-    mask_time = time_axis_needs_mask(T, BT, cu_seqlens)
+    mask_dma = mask_time or need_kv_dma_mask(K, BK, V, BV)
     base = dict(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -272,6 +253,7 @@ def prepare_precond_wy_repr_bwd_npu(
     chunk_fwd_wy.launch_wy_core_grid(
         chunk_bwd_wy.chunk_gated_delta_rule_bwd_kernel_wy_kv_npu,
         task_num=task_num,
+        disable_dynamic_cv_pipeline=small_kv,
         kernel_kwargs=dict(
             k=k,
             v=v,
@@ -297,9 +279,10 @@ def prepare_precond_wy_repr_bwd_npu(
             DG_T_CONTIG=dg_t_contig,
             DB_T_CONTIG=db_t_contig,
             MASK_DMA=mask_dma,
+            SAFE_DMA=is_ascend_950 and mask_dma,
+            # avoid rounding the gated operands before the ATK scale reduction.
+            DA_FP32=is_ascend_950 and k.dtype == torch.bfloat16,
             G_EXP_PRECOMP=g_exp_precomp,
-            # Rounding the gated operands before dA biases the per-head ATK scale gradient.
-            DA_FP32=is_ascend950 and k.dtype == torch.bfloat16,
             **core_base,
         ),
     )
@@ -359,6 +342,7 @@ def prepare_precond_wy_repr_bwd_npu(
             K=K,
             BK=BK_FIN,
             KP=KP,
+            SAFE_TAIL=safe_tail,
             BETA_T_CONTIG=beta_t_contig,
             DB_T_CONTIG=db_t_contig,
             **core_base,
@@ -379,6 +363,7 @@ def prepare_precond_wy_repr_bwd_npu(
                 HV=HV,
                 K=K,
                 BK=BK_FIN,
+                SAFE_TAIL=safe_tail,
                 BETA_T_CONTIG=beta_t_contig,
                 DG_T_CONTIG=dg_t_contig,
                 **base,

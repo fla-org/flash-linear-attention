@@ -1999,21 +1999,6 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # masked image still overflows (D=100 / two slabs). Pad onto the power-of-two
     # tile the aligned kernel already compiles and slice the gradients back.
     K_orig, V_orig = K, V
-    T_orig = T
-    if (
-        cu_seqlens is None and gk is None and T % BT and K > 64 and K % 64
-        and q.dtype == torch.float32 and q.device.type == "npu"
-        and torch.npu.get_device_name(q.device).startswith("Ascend950")
-    ):
-        # Masking both the time tail and a partial FP32 key slab exceeds the 950 UB.
-        # A repeated cumulative gate preserves the final-state gradient at the true endpoint.
-        T = NT * BT
-        q = _pad_dense_tail_tokens(q, T)
-        k = _pad_dense_tail_tokens(k, T)
-        w = _pad_dense_tail_tokens(w, T)
-        do = _pad_dense_tail_tokens(do, T)
-        dv = _pad_dense_tail_tokens(dv, T)
-        g = _pad_dense_tail_tokens(g, T, repeat_last=True)
     if not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
@@ -2072,6 +2057,10 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     compile_opts = dict(_DHU_COMPILE)
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
+    # Inline gates and partial state tiles need 249 KiB at D=100, BV=32.
+    if is_ascend_950 and masked and not state_v_first and gk is None and gate_inline:
+        if K > BK and need_kv_dma_mask(K, BK, V, BV):
+            BV = min(BV, 16)
     _launch_core_grid(
         kernel=chunk_gated_delta_rule_h_bwd_kernel,
         task_num=N * HV * triton.cdiv(V, BV),
@@ -2124,6 +2113,4 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             if dh0 is not None:
                 dh0 = dh0[..., :K_orig, :V_orig].contiguous()
         dv2 = dv2[..., :V_orig].contiguous()
-    if T_orig != T:
-        dv2 = dv2[:, :T_orig].contiguous()
     return dh, dh0, dv2
