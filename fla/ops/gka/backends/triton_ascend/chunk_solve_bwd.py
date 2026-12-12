@@ -14,6 +14,9 @@ separate: state does not read that Gram, and the scan is serial across chunks. E
 K in panels of 64. A 32-wide panel issued 16 dots per nested pass and left those kernels scalar-bound.
 Signs match `chunk_gka_solve_bwd`: the intra `dk` contributions are negated as they are stored,
 and `dg` / `dh0` are flipped on the host.
+
+Panel loops are bounded by `cdiv(K, BS)` rather than `BK // BS`: fully out-of-bounds panels
+fed to `tl.dot` are miscompiled on Ascend (triton-ascend#3805).
 """
 
 from __future__ import annotations
@@ -158,7 +161,7 @@ def _gka_bwd_gram_lamb_kernel(
     gram_kk = tl.zeros([BT, BT], dtype=tl.float32)
     gram_kx = tl.zeros([BT, BT], dtype=tl.float32)
     gram_kd = tl.zeros([BT, BT], dtype=tl.float32)
-    for _s0 in tl.static_range(BK // BS):
+    for _s0 in tl.static_range((K + BS - 1) // BS):
         cols = _s0 * BS + tl.arange(0, BS)
         # A tl.dot left operand is not safe to reread, so each product reloads its tiles.
         gram_kk += tl.dot(
@@ -179,7 +182,7 @@ def _gka_bwd_gram_lamb_kernel(
         causal = (rows[:, None] <= rows[None, :]) & (rows[:, None] < n_tokens) & (rows[None, :] < n_tokens)
         dm = tl.where(causal, s * gram_kd, 0.0)
         dg_gram = tl.sum(dm, 0) - tl.sum(dm, 1)
-    for _s0 in tl.static_range(BK // BS):
+    for _s0 in tl.static_range((K + BS - 1) // BS):
         cols = _s0 * BS + tl.arange(0, BS)
         acc = tl.dot(s + 0.0, _load_slab(dq, origin, i_h, cols, n_tokens, H, K, BT))
         acc += tl.dot(gram_kd * m, _load_slab(x, origin, i_h, cols, n_tokens, H, K, BT))
@@ -188,7 +191,7 @@ def _gka_bwd_gram_lamb_kernel(
     # kx / kd are dead. kk stays live and feeds the lambda path, so it is not stored.
     b_fro = tl.load(fro + (origin + rows) * H + i_h, mask=rows < n_tokens, other=1.0).to(tl.float32)
     qx = tl.zeros([BT], dtype=tl.float32)
-    for _s0 in tl.static_range(BK // BS):
+    for _s0 in tl.static_range((K + BS - 1) // BS):
         cols = _s0 * BS + tl.arange(0, BS)
         qx += tl.sum(
             _load_slab(dq, origin, i_h, cols, n_tokens, H, K, BT)
@@ -202,11 +205,11 @@ def _gka_bwd_gram_lamb_kernel(
     p_h = h + (i_tg * H + i_h) * K * K
     p_hs = hs + (i_tg * H + i_h) * K * K
     dg_t = tl.zeros([BT], dtype=tl.float32)
-    for _pc in tl.static_range(BK // BS):
+    for _pc in tl.static_range((K + BS - 1) // BS):
         cols = _pc * BS + tl.arange(0, BS)
         k_pc = _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT)
         acc = tl.dot(gram_kk * w2, k_pc)
-        for _pr in tl.static_range(BK // BS):
+        for _pr in tl.static_range((K + BS - 1) // BS):
             rws = _pr * BS + tl.arange(0, BS)
             acc += w1[:, None] * tl.dot(
                 _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT),
@@ -215,9 +218,9 @@ def _gka_bwd_gram_lamb_kernel(
         _add_slab(dk, origin, i_h, cols, n_tokens, -acc, H, K, BT)
         dg_t += tl.sum(acc * k_pc, 1)
     scale = tl.sum(gh * gh * w)
-    for _pr in tl.static_range(BK // BS):
+    for _pr in tl.static_range((K + BS - 1) // BS):
         rws = _pr * BS + tl.arange(0, BS)
-        for _pc in tl.static_range(BK // BS):
+        for _pc in tl.static_range((K + BS - 1) // BS):
             cols = _pc * BS + tl.arange(0, BS)
             # Reload k: the transposed tile is a tl.dot left operand and must not be reused.
             k_pr = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT)
@@ -253,10 +256,10 @@ def _gka_bwd_state_kernel(
     p_h = h + state
     p_dh = dh + state
 
-    for _pc in tl.static_range(BK // BS):
+    for _pc in tl.static_range((K + BS - 1) // BS):
         cols = _pc * BS + tl.arange(0, BS)
         acc = tl.zeros([BT, BS], dtype=tl.float32)
-        for _pr in tl.static_range(BK // BS):
+        for _pr in tl.static_range((K + BS - 1) // BS):
             rws = _pr * BS + tl.arange(0, BS)
             k2 = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT) * gl[:, None]
             acc += tl.dot(k2, _sq_panel(p_dh, rws, cols, K) + tl.trans(_sq_panel(p_dh, cols, rws, K)))
@@ -264,20 +267,20 @@ def _gka_bwd_state_kernel(
 
     if USE_GK:
         dgl = tl.zeros([BT], dtype=tl.float32)
-        for _pc in tl.static_range(BK // BS):
+        for _pc in tl.static_range((K + BS - 1) // BS):
             cols = _pc * BS + tl.arange(0, BS)
             y = tl.zeros([BT, BS], dtype=tl.float32)
-            for _pr in tl.static_range(BK // BS):
+            for _pr in tl.static_range((K + BS - 1) // BS):
                 rws = _pr * BS + tl.arange(0, BS)
                 k2 = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT) * gl[:, None]
                 y += tl.dot(k2, _sq_panel(p_dh, rws, cols, K))
             dgl += tl.sum(y * _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT), 1)
         hx = tl.zeros([BT], dtype=tl.float32)
         fro_dh = 0.0
-        for _pr in tl.static_range(BK // BS):
+        for _pr in tl.static_range((K + BS - 1) // BS):
             rws = _pr * BS + tl.arange(0, BS)
             partial = tl.zeros([BT, BS], dtype=tl.float32)
-            for _pc in tl.static_range(BK // BS):
+            for _pc in tl.static_range((K + BS - 1) // BS):
                 cols = _pc * BS + tl.arange(0, BS)
                 h_block = _sq_panel(p_h, rws, cols, K)
                 fro_dh += tl.sum(h_block * _sq_panel(p_dh, rws, cols, K))
@@ -325,10 +328,10 @@ def _gka_bwd_inter_kernel(
             g_last = 0.0
             gl = tl.where(rows_t < n_tokens, 1.0, 0.0)
         b_dg = tl.zeros([BT], dtype=tl.float32)
-        for _pc in tl.static_range(BK // BS):
+        for _pc in tl.static_range((K + BS - 1) // BS):
             cols = _pc * BS + tl.arange(0, BS)
             acc = tl.zeros([BT, BS], dtype=tl.float32)
-            for _pr in tl.static_range(BK // BS):
+            for _pr in tl.static_range((K + BS - 1) // BS):
                 rws = _pr * BS + tl.arange(0, BS)
                 k2 = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT) * gl[:, None]
                 acc += tl.dot(k2, _sq_panel(p_carry, rws, cols, K))
@@ -343,9 +346,9 @@ def _gka_bwd_inter_kernel(
         else:
             gamma = 1.0
         inner = 0.0
-        for _pr in tl.static_range(BK // BS):
+        for _pr in tl.static_range((K + BS - 1) // BS):
             rws = _pr * BS + tl.arange(0, BS)
-            for _pc in tl.static_range(BK // BS):
+            for _pc in tl.static_range((K + BS - 1) // BS):
                 cols = _pc * BS + tl.arange(0, BS)
                 panel = _sq_panel(p_carry, rws, cols, K) * gamma
                 if USE_GK:
@@ -384,6 +387,10 @@ def chunk_gka_solve_bwd_npu(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # Ascend has one staged implementation; split controls only the stock kernel's launch policy.
     del split
+    # 16-bit loads feeding tl.dot are miscompiled (triton-ascend#3806); run from fp32 copies.
+    out_dtype = k.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        k, x, dq, h, dh = (t.float() for t in (k, x, dq, h, dh))
     B, T, H, K = k.shape
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -434,7 +441,7 @@ def chunk_gka_solve_bwd_npu(
         dg = -dg
     if dh0 is not None:
         dh0 = -0.5 * dh0
-    return dk.to(dtype=k.dtype), dg, dh0
+    return dk.to(dtype=out_dtype), dg, dh0
 
 
 def chunk_gka_solve_bwd_verifier(k, *args, **kwargs):

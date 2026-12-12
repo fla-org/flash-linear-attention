@@ -7,9 +7,9 @@
 
 """GLA state kernels for Ascend NPU.
 
-Ascend requires host-specialized `NT` with `tl.static_range(NT)`;
-a dynamic loop under-iterates when `T` is unspecialized.
-The host wrappers split packed variable-length inputs into individual sequences.
+Both kernels compute `NT = tl.cdiv(T, BT)` in-kernel and iterate a dynamic
+`range(NT)` loop, matching the mainline kernels. The host wrappers split packed
+variable-length inputs into individual sequences.
 """
 
 from __future__ import annotations
@@ -60,7 +60,6 @@ def chunk_h_fwd_kernel(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
     USE_G: tl.constexpr,
     USE_G_GAMMA: tl.constexpr,
     USE_GK: tl.constexpr,
@@ -78,6 +77,7 @@ def chunk_h_fwd_kernel(
     i_n, i_h = i_nh // H, i_nh % H
     bos = tl.cast(i_n, tl.int64) * T
     boh = tl.cast(i_n, tl.int64) * tl.cdiv(T, BS)
+    NT = tl.cdiv(T, BT)
     NTS = BS // BT
 
     if USE_G_GAMMA:
@@ -96,7 +96,7 @@ def chunk_h_fwd_kernel(
             p_h0 = h0 + h0_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_h = tl.load(p_h0, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for i_t in tl.static_range(NT):
+    for i_t in range(NT):
         i_s = i_t // NTS
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
@@ -186,7 +186,6 @@ def chunk_h_bwd_kernel(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
     NG: tl.constexpr,
     USE_G: tl.constexpr,
     USE_G_GAMMA: tl.constexpr,
@@ -206,6 +205,7 @@ def chunk_h_bwd_kernel(
     i_h = i_hq // NG
     bos = tl.cast(i_n, tl.int64) * T
     boh = tl.cast(i_n, tl.int64) * tl.cdiv(T, BS)
+    NT = tl.cdiv(T, BT)
 
     if USE_G_GAMMA:
         b_gamma = tl.load(g_gamma + i_h)
@@ -223,8 +223,7 @@ def chunk_h_bwd_kernel(
             p_dht = dht + dht_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_dh += tl.load(p_dht, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for step in tl.static_range(NT):
-        i_t = NT - 1 - step
+    for i_t in range(NT - 1, -1, -1):
         i_s = i_t // (BS // BT)
         o_dh = ((boh + i_s) * H + i_h) * K * V
         if STATE_V_FIRST:
@@ -338,6 +337,13 @@ def chunk_fwd_h_npu(
     BT = chunk_size
     BS = BT if split_size is None else split_size
     assert BS % BT == 0, f"The `split_size` (got {BS}) must be a multiple of `chunk_size` {BT}"
+    # 16-bit loads are miscompiled on this triton-ascend build (triton-ascend#3807);
+    # run from fp32 copies, preserving the output dtype. Scoped to scalar-gate callers:
+    # per-channel (gk/gv) paths are perturbed by the extra fp32 staging (triton-ascend#3807
+    # variant) and pass without it.
+    in_dtype = k.dtype
+    if in_dtype in (torch.float16, torch.bfloat16) and gk is None and gv is None:
+        k, v = k.float(), v.float()
 
     # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:
@@ -345,7 +351,7 @@ def chunk_fwd_h_npu(
         N, NS, segments = _packed_varlen_split_segments(cu_seqlens, BS)
         state_shape = (V, K) if state_v_first else (K, V)
         # zero-init: kernels may only partially store each tile
-        h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
+        h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
             if eos <= bos or n_i <= 0:
@@ -373,10 +379,9 @@ def chunk_fwd_h_npu(
         return h, ht
 
     N, NS = B, triton.cdiv(T, BS)
-    NT = triton.cdiv(T, BT)
     state_shape = (V, K) if state_v_first else (K, V)
     # zero-init: kernels may only partially store each tile
-    h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
+    h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
     ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
 
     BK, BV = _chunk_h_tile_size(K=K, V=V)
@@ -402,7 +407,6 @@ def chunk_fwd_h_npu(
             BS=BS,
             BK=BK,
             BV=BV,
-            NT=NT,
             USE_G=g is not None,
             USE_G_GAMMA=g_gamma is not None,
             USE_GK=gk is not None,
@@ -449,13 +453,18 @@ def chunk_bwd_dh_npu(
     BT = chunk_size
     BS = BT if split_size is None else split_size
     assert BS % BT == 0, f"The `split_size` (got {BS}) must be a multiple of `chunk_size` {BT}"
+    # 16-bit loads are miscompiled on this triton-ascend build (triton-ascend#3807);
+    # run from fp32 copies. Scoped to scalar-gate callers, matching the forward.
+    in_dtype = k.dtype
+    if in_dtype in (torch.float16, torch.bfloat16) and gk is None and gv is None:
+        q, do = q.float(), do.float()
 
     # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:
         assert B == 1, "NPU varlen chunk_bwd_dh expects packed batch B=1"
         N, NS, segments = _packed_varlen_split_segments(cu_seqlens, BS)
         state_shape = (V, K) if state_v_first else (K, V)
-        dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
+        dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
             if eos <= bos or n_i <= 0:
@@ -487,10 +496,9 @@ def chunk_bwd_dh_npu(
 
     N, NS = B, triton.cdiv(T, BS)
     NG = HQ // H
-    NT = triton.cdiv(T, BT)
 
     state_shape = (V, K) if state_v_first else (K, V)
-    dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype)
+    dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
     dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
 
     BK, BV = _chunk_h_tile_size(K=K, V=V)
@@ -518,7 +526,6 @@ def chunk_bwd_dh_npu(
             BS=BS,
             BK=BK,
             BV=BV,
-            NT=NT,
             NG=NG,
             USE_G=g is not None,
             USE_G_GAMMA=g_gamma is not None,
