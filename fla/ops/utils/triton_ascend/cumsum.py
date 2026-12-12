@@ -104,6 +104,7 @@ def _launch_local_cumsum_vector(
     NT,
     reverse,
     use_graph=False,
+    min_value=None,
 ):
     bh_total = B * H
     ns = triton.cdiv(S, BS)
@@ -111,6 +112,7 @@ def _launch_local_cumsum_vector(
         s=g_org,
         o=g,
         scale=scale,
+        min_value=min_value,
         cu_seqlens=cu_seqlens,
         T=T,
         B=B,
@@ -140,6 +142,7 @@ def _launch_local_cumsum_vector(
 
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
+    'HAS_MIN': lambda args: args['min_value'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.jit(do_not_specialize=['T', 'B', 'task_num', 'num_core'])
@@ -147,6 +150,7 @@ def chunk_local_cumsum_scalar_kernel_npu(
     s,
     o,
     scale,
+    min_value,
     cu_seqlens,
     chunk_indices,
     T,
@@ -157,6 +161,7 @@ def chunk_local_cumsum_scalar_kernel_npu(
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    HAS_MIN: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
@@ -195,6 +200,8 @@ def chunk_local_cumsum_scalar_kernel_npu(
             p_o = o + bos * H + i_h + o_t * H
             # [BT]
             b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
+            if HAS_MIN:
+                b_s = tl.maximum(b_s, min_value)
             b_o = tl.cumsum(b_s, axis=0, reverse=REVERSE)
             if HAS_SCALE:
                 b_o *= scale
@@ -204,6 +211,7 @@ def chunk_local_cumsum_scalar_kernel_npu(
 
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
+    'HAS_MIN': lambda args: args['min_value'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.jit(do_not_specialize=['T'])
@@ -211,6 +219,7 @@ def chunk_local_cumsum_vector_kernel_npu(
     s,
     o,
     scale,
+    min_value,
     cu_seqlens,
     chunk_indices,
     T,
@@ -221,6 +230,7 @@ def chunk_local_cumsum_vector_kernel_npu(
     BS: tl.constexpr,
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    HAS_MIN: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     NT_OFFSET: tl.constexpr,
     BH_OFFSET: tl.constexpr,
@@ -248,6 +258,8 @@ def chunk_local_cumsum_vector_kernel_npu(
     p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     b_s = tl.load(p_s, mask=m_p_s, other=0).to(tl.float32)
+    if HAS_MIN:
+        b_s = tl.maximum(b_s, min_value)
     if REVERSE:
         b_o = tl.cumsum(b_s, axis=0, reverse=True)
     else:
@@ -368,6 +380,7 @@ def chunk_local_cumsum_scalar_npu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -389,6 +402,7 @@ def chunk_local_cumsum_scalar_npu(
         s=g_org,
         o=g,
         scale=scale,
+        min_value=min_value,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
@@ -412,6 +426,7 @@ def chunk_local_cumsum_vector_npu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -449,6 +464,7 @@ def chunk_local_cumsum_vector_npu(
         NT=NT,
         reverse=reverse,
         use_graph=use_graph,
+        min_value=min_value,
     )
     return g
 
@@ -587,6 +603,7 @@ def chunk_local_cumsum_npu(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
+    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -605,6 +622,7 @@ def chunk_local_cumsum_npu(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            min_value=min_value,
         )
     if len(g.shape) == 4:
         return chunk_local_cumsum_vector_npu(
@@ -616,6 +634,7 @@ def chunk_local_cumsum_npu(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            min_value=min_value,
         )
     raise ValueError(
         f"Unsupported input shape {g.shape}, "

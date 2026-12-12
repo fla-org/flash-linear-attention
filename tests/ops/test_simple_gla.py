@@ -1032,3 +1032,47 @@ def test_retention_ascend_registration_import_order(run_python):
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )
+
+
+@pytest.mark.parametrize(
+    ('T', 'resets', 'gate_value'),
+    [
+        pytest.param(*test, id="T{}-resets{}-gate{}".format(*test))
+        for test in [
+            (130, (70,), float('-inf')),
+            (130, (64,), float('-inf')),
+            (256, (3, 10, 11, 63, 64, 200), float('-inf')),
+            (130, (70,), -1e7),
+            (130, (70,), torch.finfo(torch.float32).min),
+        ]
+    ],
+)
+def test_chunk_gate_reset(T: int, resets: tuple[int, ...], gate_value: float):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    B, H, D = 2, 2, 64
+    q = torch.randn((B, T, H, D), device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, D), device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, D), device=device).requires_grad_(True)
+    h0 = torch.randn((B, H, D, D), device=device).requires_grad_(True)
+    g = F.logsigmoid(torch.randn((B, T, H), device=device))
+    # a log gate of -inf zeroes the state (a reset); fused_recurrent handles it exactly
+    g[:, list(resets)] = gate_value
+    g.requires_grad_(True)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+
+    ref, ref_ht = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, initial_state=h0, output_final_state=True)
+    ((ref * do).sum() + (dht * ref_ht).sum()).backward()
+    ref_dq, ref_dk, ref_dv, ref_dh0 = q.grad, k.grad, v.grad, h0.grad
+    q.grad = k.grad = v.grad = h0.grad = g.grad = None
+
+    tri, tri_ht = chunk_simple_gla(q=q, k=k, v=v, g=g, initial_state=h0, output_final_state=True)
+    ((tri * do).sum() + (dht * tri_ht).sum()).backward()
+
+    assert_close('o', ref, tri, 0.004)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, q.grad, 0.005)
+    assert_close('dk', ref_dk, k.grad, 0.005)
+    assert_close('dv', ref_dv, v.grad, 0.005)
+    assert_close('dh0', ref_dh0, h0.grad, 0.005)
+    assert torch.isfinite(g.grad).all()

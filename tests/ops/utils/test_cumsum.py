@@ -253,6 +253,24 @@ def test_local_cumsum(
     assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
 
+@pytest.mark.parametrize('vector', [False, True], ids=['scalar', 'vector'])
+def test_local_cumsum_min_value(vector: bool):
+    torch.manual_seed(42)
+    B, T, H, C, D = 2, 200, 3, 64, 32
+    shape = (B, T, H, D) if vector else (B, T, H)
+    s = torch.nn.functional.logsigmoid(torch.randn(shape)).to(device)
+    s[:, [5, 64, 70, 71, 199]] = float('-inf')
+    s[:, 100] = -1e7
+    clamped = s.clamp_min(-30.0)
+    ref = torch.cat([clamped[:, i:i+C].float().cumsum(1) * 2.0 for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, scale=2.0, min_value=-30.0)
+    assert torch.isfinite(tri).all()
+    assert_close('local_cumsum_min_value', ref, tri, 1e-5)
+    # values at or above the floor are unchanged
+    s = torch.randn(shape).to(device)
+    assert torch.equal(chunk_local_cumsum(s, chunk_size=C), chunk_local_cumsum(s, chunk_size=C, min_value=-1e4))
+
+
 @pytest.mark.parametrize(
     ('H', 'C', 'D', 'cu_seqlens', 'dtype'),
     [
