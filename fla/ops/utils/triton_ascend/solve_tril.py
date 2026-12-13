@@ -266,7 +266,6 @@ def merge_16x16_to_32x32_inverse_kernel_npu(
     m_p_A_21 = m_i_4[:, None] & m_i_3[None, :]
     p_A_21 = A + o_i_4[:, None] * (H * BT) + o_i_3[None, :]
     b_A_21 = tl.load(p_A_21, mask=m_p_A_21, other=0).to(tl.float32)
-    b_Ai_22_c = b_Ai_22 + 0.0
     b_Ai_21 = -tl.dot(
         tl.dot(b_Ai_22, b_A_21, input_precision='ieee'),
         b_Ai_11,
@@ -277,7 +276,7 @@ def merge_16x16_to_32x32_inverse_kernel_npu(
     p_Ai_21 = Ai + o_i_4[:, None] * (H * BT) + o_i_3[None, :]
     p_Ai_22 = Ai + o_i_4[:, None] * (H * BT) + o_i_5[None, :]
     tl.store(p_Ai_11, b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_11)
-    tl.store(p_Ai_22, b_Ai_22_c.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
+    tl.store(p_Ai_22, b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
     tl.store(p_Ai_21, b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_21)
 
 
@@ -443,15 +442,6 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     b_A_42 = tl.load(p_A_42, mask=m_p_A_42, other=0).to(tl.float32)
     b_A_43 = tl.load(p_A_43, mask=m_p_A_43, other=0).to(tl.float32)
 
-    b_Ai_22_c = b_Ai_22 + 0.0
-    b_Ai_33_c = b_Ai_33 + 0.0
-    b_Ai_33_c2 = b_Ai_33 + 0.0
-    b_Ai_44_c = b_Ai_44 + 0.0
-    b_Ai_44_c2 = b_Ai_44 + 0.0
-    b_Ai_44_store = b_Ai_44 + 0.0
-    b_A_42_c = b_A_42 + 0.0
-    b_A_43_c = b_A_43 + 0.0
-
     b_Ai_21 = -tl.dot(
         tl.dot(b_Ai_22, b_A_21, input_precision='ieee'),
         b_Ai_11,
@@ -459,31 +449,31 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     )
     b_Ai_32 = -tl.dot(
         tl.dot(b_Ai_33, b_A_32, input_precision='ieee'),
-        b_Ai_22_c,
+        b_Ai_22,
         input_precision='ieee',
     )
     b_Ai_43 = -tl.dot(
         tl.dot(b_Ai_44, b_A_43, input_precision='ieee'),
-        b_Ai_33_c,
+        b_Ai_33,
         input_precision='ieee',
     )
     b_Ai_31 = -tl.dot(
-        b_Ai_33_c2,
+        b_Ai_33,
         tl.dot(b_A_31, b_Ai_11, input_precision='ieee')
         + tl.dot(b_A_32, b_Ai_21, input_precision='ieee'),
         input_precision='ieee',
     )
     b_Ai_42 = -tl.dot(
-        b_Ai_44_c,
-        tl.dot(b_A_42, b_Ai_22_c, input_precision='ieee')
+        b_Ai_44,
+        tl.dot(b_A_42, b_Ai_22, input_precision='ieee')
         + tl.dot(b_A_43, b_Ai_32, input_precision='ieee'),
         input_precision='ieee',
     )
     b_Ai_41 = -tl.dot(
-        b_Ai_44_c2,
+        b_Ai_44,
         tl.dot(b_A_41, b_Ai_11, input_precision='ieee')
-        + tl.dot(b_A_42_c, b_Ai_21, input_precision='ieee')
-        + tl.dot(b_A_43_c, b_Ai_31, input_precision='ieee'),
+        + tl.dot(b_A_42, b_Ai_21, input_precision='ieee')
+        + tl.dot(b_A_43, b_Ai_31, input_precision='ieee'),
         input_precision='ieee',
     )
 
@@ -498,9 +488,9 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     p_Ai_42 = Ai + o_i_8[:, None] * (H * BT) + o_i_5[None, :]
     p_Ai_43 = Ai + o_i_8[:, None] * (H * BT) + o_i_7[None, :]
     tl.store(p_Ai_11, b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_11)
-    tl.store(p_Ai_22, b_Ai_22_c.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
-    tl.store(p_Ai_33, b_Ai_33_c.to(p_Ai_33.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_33)
-    tl.store(p_Ai_44, b_Ai_44_store.to(p_Ai_44.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_44)
+    tl.store(p_Ai_22, b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
+    tl.store(p_Ai_33, b_Ai_33.to(p_Ai_33.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_33)
+    tl.store(p_Ai_44, b_Ai_44.to(p_Ai_44.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_44)
     tl.store(p_Ai_21, b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_21)
     tl.store(p_Ai_31, b_Ai_31.to(p_Ai_31.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_31)
     tl.store(p_Ai_32, b_Ai_32.to(p_Ai_32.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_32)

@@ -160,17 +160,14 @@ def _gka_bwd_gram_lamb_kernel(
     gram_kd = tl.zeros([BT, BT], dtype=tl.float32)
     for _s0 in tl.static_range(BK // BS):
         cols = _s0 * BS + tl.arange(0, BS)
-        # A tl.dot left operand is not safe to reread, so each product reloads its tiles.
-        gram_kk += tl.dot(
-            _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT),
-            tl.trans(_load_slab(k, origin, i_h, cols, n_tokens, H, K, BT)),
-        )
+        k_slab = _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT)
+        gram_kk += tl.dot(k_slab, tl.trans(k_slab))
         gram_kx += tl.dot(
-            _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT),
+            k_slab,
             tl.trans(_load_slab(x, origin, i_h, cols, n_tokens, H, K, BT)),
         )
         gram_kd += tl.dot(
-            _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT),
+            k_slab,
             tl.trans(_load_slab(dq, origin, i_h, cols, n_tokens, H, K, BT)),
         )
     s = gram_kx * m
@@ -181,7 +178,7 @@ def _gka_bwd_gram_lamb_kernel(
         dg_gram = tl.sum(dm, 0) - tl.sum(dm, 1)
     for _s0 in tl.static_range(BK // BS):
         cols = _s0 * BS + tl.arange(0, BS)
-        acc = tl.dot(s + 0.0, _load_slab(dq, origin, i_h, cols, n_tokens, H, K, BT))
+        acc = tl.dot(s, _load_slab(dq, origin, i_h, cols, n_tokens, H, K, BT))
         acc += tl.dot(gram_kd * m, _load_slab(x, origin, i_h, cols, n_tokens, H, K, BT))
         _add_slab(dk, origin, i_h, cols, n_tokens, -acc, H, K, BT)
 
@@ -198,7 +195,7 @@ def _gka_bwd_gram_lamb_kernel(
     tmp = ridge_ratio * qx
     w = tl.where(rows < n_tokens, 2.0 * tmp / b_fro, 0.0)
     w1 = tl.sum(m * (gh * w)[None, :], 1)
-    w2 = tl.dot(m * w[None, :], tl.trans(m + 0.0))
+    w2 = tl.dot(m * w[None, :], tl.trans(m))
     p_h = h + (i_tg * H + i_h) * K * K
     p_hs = hs + (i_tg * H + i_h) * K * K
     dg_t = tl.zeros([BT], dtype=tl.float32)
@@ -217,10 +214,9 @@ def _gka_bwd_gram_lamb_kernel(
     scale = tl.sum(gh * gh * w)
     for _pr in tl.static_range(BK // BS):
         rws = _pr * BS + tl.arange(0, BS)
+        k_pr = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT)
         for _pc in tl.static_range(BK // BS):
             cols = _pc * BS + tl.arange(0, BS)
-            # Reload k: the transposed tile is a tl.dot left operand and must not be reused.
-            k_pr = _load_slab(k, origin, i_h, rws, n_tokens, H, K, BT)
             block = tl.dot(tl.trans(k_pr * w1[:, None]), _load_slab(k, origin, i_h, cols, n_tokens, H, K, BT))
             block += scale * _sq_panel(p_h, rws, cols, K)
             _store_panel(p_hs, rws, cols, block, K)
@@ -283,7 +279,7 @@ def _gka_bwd_state_kernel(
                 fro_dh += tl.sum(h_block * _sq_panel(p_dh, rws, cols, K))
                 partial += tl.dot(
                     _load_slab(x, origin, i_h, cols, n_tokens, H, K, BT),
-                    tl.trans(h_block + 0.0),
+                    tl.trans(h_block),
                 )
             hx += tl.sum(partial * _load_slab(dq, origin, i_h, rws, n_tokens, H, K, BT), 1)
         dg_vec = hx * gh - dgl

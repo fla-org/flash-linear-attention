@@ -92,7 +92,7 @@ def _get_bc(BT: int, K: int, V: int) -> int:
 
 
 def _dv_full_peak_bytes(BT: int, BK: int, BV: int) -> int:
-    """Peak UB across key/value passes, including copies for tl.dot's destructive inputs."""
+    """Conservative peak UB estimate across key/value passes."""
     kloop = BT * BT * 4 + BT * BK * 2 * 2 + BT * max(BT, BK) * 4
     vloop = BT * BT * 4 * 2 + BT * BV * 2 + BT * BV * 4
     return max(kloop, vloop)
@@ -310,15 +310,13 @@ def chunk_o_fwd_kernel(
             # [BK, BV]
             b_h = mload(p_h, m_p_h, MASK_DMA)
 
-            # ascend tl.dot clobbers lhs; copy before the first dot on b_q.
-            b_q_c = b_q + 0.0
             # [BT, BK] @ [BK, BV] -> [BT, BV]
             if STATE_V_FIRST:
                 b_o = tl.dot(b_q, tl.trans(b_h), b_o)
             else:
                 b_o = tl.dot(b_q, b_h, b_o)
             # [BT, BK] @ [BK, BT] -> [BT, BT]
-            b_A = tl.dot(b_q_c, b_k, b_A)
+            b_A = tl.dot(b_q, b_k, b_A)
 
         if USE_G:
             # g is transposed to [B, HV, T] for contiguous token loads.
@@ -581,7 +579,6 @@ def chunk_dv_local_bwd_kernel_full(
 
         m_A = (rows[:, None] <= rows[None, :]) & (m_rows[:, None] & m_rows)
         b_A = tl.where(m_A, b_A, 0)
-        b_A_pristine = b_A + 0.0
 
         for i_v in range(tl.cdiv(V, BV)):
             o_v = i_v * BV + tl.arange(0, BV)
@@ -590,8 +587,7 @@ def chunk_dv_local_bwd_kernel_full(
             p_do = do_ptr + row_base * stride_v + rows[:, None] * stride_v + o_v[None, :]
             p_dv = dv_ptr + row_base * stride_v + rows[:, None] * stride_v + o_v[None, :]
             b_do = mload(p_do, m_p_do, MASK_DMA)
-            b_A_i = b_A_pristine + 0.0
-            b_dv = tl.dot(b_A_i.to(b_do.dtype), b_do, allow_tf32=False)
+            b_dv = tl.dot(b_A.to(b_do.dtype), b_do, allow_tf32=False)
             mstore(p_dv, b_dv.to(p_dv.dtype.element_ty), m_p_do, MASK_DMA)
 
 
@@ -694,9 +690,8 @@ def chunk_dv_local_bwd_kernel(
                 p_q1 = q + o_k[:, None] + o_t_2[None, :] * (H * K)
                 b_q0 = tl.load(p_q0, mask=m_p_q0, other=0)
                 b_q1 = tl.load(p_q1, mask=m_p_q1, other=0)
-                b_k0_c = b_k0 + 0.0
                 b_A00 += tl.dot(b_k0, b_q0, allow_tf32=False) * scale
-                b_A01 += tl.dot(b_k0_c, b_q1, allow_tf32=False) * scale
+                b_A01 += tl.dot(b_k0, b_q1, allow_tf32=False) * scale
                 b_A11 += tl.dot(b_k1, b_q1, allow_tf32=False) * scale
 
             if USE_G or USE_G_GAMMA:
@@ -1013,12 +1008,11 @@ def chunk_dqkwg_bwd_kernel(
             p_k_c = k + o_t_2[:, None] * (H * K) + o_k[None, :]
             b_k_c = tl.load(p_k_c, mask=m_p_k_c, other=0)
             b_ds = tl.where(m_blk, b_ds, 0).to(b_k_c.dtype)
-            b_ds_c = b_ds + 0.0
             b_dq_r = tl.dot(b_ds, b_k_c, b_dq_r, allow_tf32=False)
 
             p_dk_acc = dk_f32 + o_t_2[:, None] * (HV * K) + o_k[None, :]
             b_dk_acc = tl.load(p_dk_acc, mask=m_p_k_c, other=0)
-            b_ds_dk = tl.dot(tl.trans(b_ds_c), b_q_r, allow_tf32=False)
+            b_ds_dk = tl.dot(tl.trans(b_ds), b_q_r, allow_tf32=False)
             if not USE_G and not USE_G_GAMMA:
                 b_ds_dk = b_ds_dk * scale
             b_dk_acc += b_ds_dk
@@ -1245,8 +1239,6 @@ def chunk_dqkwg_bwd_kernel_full(
             b_q = mload(p_q, m_p_q, MASK_DMA)
             b_k = mload(p_k, m_p_q, MASK_DMA)
 
-            b_ds_lhs = b_ds_keep + 0.0
-            b_ds_rhs = b_ds_keep + 0.0
             if USE_G or USE_G_GAMMA:
                 b_dq = b_dq * exp2(b_g)[:, None] * scale
                 b_dk = b_dk * tl.where(m_rows, exp2(-b_g + b_g_last), 0)[:, None]
@@ -1256,11 +1248,11 @@ def chunk_dqkwg_bwd_kernel_full(
                     b_dk_m = tl.where(m_p_q, b_dk, 0)
                     b_k_m = tl.where(m_p_q, b_k.to(tl.float32), 0)
                     b_dg_last = tl.sum(b_dk_m * b_k_m)
-                b_dq = tl.dot(b_ds_lhs, b_k, b_dq, allow_tf32=False)
-                b_dk = tl.dot(tl.trans(b_ds_rhs), b_q, b_dk, allow_tf32=False)
+                b_dq = tl.dot(b_ds_keep, b_k, b_dq, allow_tf32=False)
+                b_dk = tl.dot(tl.trans(b_ds_keep), b_q, b_dk, allow_tf32=False)
             else:
-                b_dq = b_dq * scale + tl.dot(b_ds_lhs, b_k, allow_tf32=False)
-                b_dk = tl.dot(tl.trans(b_ds_rhs), b_q, b_dk, allow_tf32=False)
+                b_dq = b_dq * scale + tl.dot(b_ds_keep, b_k, allow_tf32=False)
+                b_dk = tl.dot(tl.trans(b_ds_keep), b_q, b_dk, allow_tf32=False)
 
             p_dq = dq_ptr + row_base * stride_hk + rows[:, None] * stride_hk + o_k[None, :]
             p_dk = dk_ptr + row_base * stride_hk + rows[:, None] * stride_hk + o_k[None, :]
@@ -1965,8 +1957,6 @@ def chunk_bwd_kernel_dv_npu(
         p_q = q + row_base * (H * K) + o_k[:, None] + rows[None, :] * (H * K)
         b_q = tl.load(p_q, mask=m_k[:, None] & m_t[None, :], other=0.0)
         b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0)
-        # ascend tl.dot clobbers lhs; copy before the first dot on b_k.
-        b_k_c = b_k + 0.0
         b_A = tl.dot(b_k, b_q, b_A)
         if STATE_V_FIRST:
             p_dh = dh + o_v[:, None] * K + o_k[None, :]
@@ -1974,7 +1964,7 @@ def chunk_bwd_kernel_dv_npu(
         else:
             p_dh = dh + o_k[:, None] * V + o_v[None, :]
             b_dh = tl.load(p_dh, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
-        b_dv = tl.dot(b_k_c, b_dh.to(b_k_c.dtype), b_dv)
+        b_dv = tl.dot(b_k, b_dh.to(b_k.dtype), b_dv)
 
     if USE_G:
         g += bos * HV + i_h
