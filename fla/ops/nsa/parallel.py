@@ -283,8 +283,8 @@ def parallel_nsa_fwd_kernel(
             # [G, BV]
             b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_q.dtype), b_v)
 
-    b_o = b_o / b_acc[:, None]
-    b_m += log(b_acc)
+    b_o = tl.where(b_acc[:, None] > 0, b_o / b_acc[:, None], 0.0)
+    b_m = tl.where(b_acc > 0, b_m + log(b_acc), 0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
     if i_v == 0:
         tl.store(p_lse, b_m.to(p_lse.dtype.element_ty))
