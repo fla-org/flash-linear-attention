@@ -169,7 +169,6 @@ def layer_norm_bwd_kernel(
         if HAS_DRESIDUAL:
             b_dres = tl.load(dres + i_t * D + o_d, mask=m_d, other=0.0).to(tl.float32)
             b_dx += b_dres
-        b_dx = tl.cast(b_dx, dtype=dx.dtype.element_ty, fp_downcast_rounding='rtne')
         if STORE_DRESIDUAL:
             tl.store(dres_in + i_t * D + o_d, b_dx, mask=m_d)
         tl.store(dx + i_t * D + o_d, b_dx, mask=m_d)
