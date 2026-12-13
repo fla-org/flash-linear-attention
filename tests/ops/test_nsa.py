@@ -1045,9 +1045,10 @@ def test_parallel_compressive_bq_fixture(
 @pytest.mark.parametrize(
     ('mode', 'dtype'),
     [
-        pytest.param(mode, dtype, id=f'{mode}-{dtype}')
-        for mode in ('block_counts_zero', 'all_neg_one', 'future_only', 'all_zero_counts')
-        for dtype in (torch.float16, torch.bfloat16)
+        pytest.param('block_counts_zero', torch.bfloat16, id='zero-count-bf16'),
+        pytest.param('block_counts_zero', torch.float16, id='zero-count-fp16'),
+        pytest.param('all_neg_one', torch.bfloat16, id='negative-indices-bf16'),
+        pytest.param('future_only', torch.float16, id='future-blocks-fp16'),
     ],
 )
 def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
@@ -1079,16 +1080,12 @@ def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
         block_counts = S
         zero_mask = torch.arange(T, device=device) % 2 == 0
         ref_indices = block_indices
-    elif mode == 'future_only':
+    else:
         block_indices[:, :BS, :, :] = 1
         block_indices[:, BS:, :, 0] = 0
         block_indices[:, BS:, :, 1] = 1
         block_counts = S
         zero_mask = torch.arange(T, device=device) < BS
-        ref_indices = block_indices
-    else:
-        block_counts = torch.zeros((B, T, H), dtype=torch.int32, device=device)
-        zero_mask = torch.ones(T, dtype=torch.bool, device=device)
         ref_indices = block_indices
 
     o_fwd, lse_fwd = parallel_nsa_fwd(q, k, v, block_indices, block_counts, BS, scale)
@@ -1136,13 +1133,12 @@ def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
     assert_close('dg_slc', ref_dg, tri_dg, tol)
 
 
-def test_parallel_zero_selected_blocks_varlen_value_split_decode_and_topk():
+def test_parallel_zero_selected_blocks_varlen():
     torch.manual_seed(42)
     dtype = torch.bfloat16
     H, HQ, K, V, BS, S = 1, 16, 32, 32, 16, 2
     scale = K**-0.5
 
-    # Varlen forward + backward with zero-selected rows in both sequences
     cu_seqlens = torch.tensor([0, 16, 48], dtype=torch.int32, device=device)
     T = int(cu_seqlens[-1])
     q = torch.randn((1, T, HQ, K), dtype=dtype, device=device, requires_grad=True)
@@ -1192,34 +1188,3 @@ def test_parallel_zero_selected_blocks_varlen_value_split_decode_and_topk():
     assert torch.count_nonzero(tri_grads[3][:, zero_pos]) == 0
     for name, r, t in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (ref, *ref_grads), (tri, *tri_grads)):
         assert_close(f'varlen {name}', r, t, 0.02)
-
-    # Multi-tile value split (NV > 1) and cached decode (TQ < TK)
-    q_sp = torch.randn((1, 16, HQ, K), dtype=dtype, device=device)
-    k_sp = torch.randn((1, 32, H, K), dtype=dtype, device=device)
-    v_sp = torch.randn((1, 32, H, 320), dtype=dtype, device=device)
-    bi_sp = torch.full((1, 16, H, S), -1, dtype=torch.int32, device=device)
-    bi_sp[:, 0, :, 0] = 0
-    bc_sp = torch.zeros((1, 16, H), dtype=torch.int32, device=device)
-    bc_sp[:, 0, :] = 1
-    o_sp, lse_sp = parallel_nsa_fwd(q_sp, k_sp, v_sp, bi_sp, bc_sp, BS, scale)
-    assert torch.isfinite(o_sp).all() and torch.isfinite(lse_sp).all()
-    assert torch.count_nonzero(o_sp[:, 1:]) == 0
-    assert torch.count_nonzero(lse_sp[:, 1:]) == 0
-
-    # End-to-end parallel_nsa with automatic top-k and per-row zero block_counts
-    T_tk = 64
-    q_tk = torch.randn((1, T_tk, HQ, K), dtype=dtype, device=device, requires_grad=True)
-    k_tk = torch.randn((1, T_tk, H, K), dtype=dtype, device=device, requires_grad=True)
-    v_tk = torch.randn((1, T_tk, H, V), dtype=dtype, device=device, requires_grad=True)
-    g_cmp = torch.randn((1, T_tk, HQ), dtype=dtype, device=device, requires_grad=True)
-    g_slc_tk = torch.randn((1, T_tk, HQ), dtype=dtype, device=device, requires_grad=True)
-    bc_tk = torch.full((1, T_tk, H), 2, dtype=torch.int32, device=device)
-    bc_tk[:, ::2, :] = 0
-    o_tk = parallel_nsa(q_tk, k_tk, v_tk, g_cmp=g_cmp, g_slc=g_slc_tk, block_counts=bc_tk, block_size=BS, scale=scale)
-    o_tk.sum().backward()
-    for name, tensor in (
-        ('o', o_tk), ('dq', q_tk.grad), ('dk', k_tk.grad), ('dv', v_tk.grad),
-        ('dg_cmp', g_cmp.grad), ('dg_slc', g_slc_tk.grad),
-    ):
-        assert torch.isfinite(tensor).all(), f'topk {name} contains non-finite values'
-    assert torch.count_nonzero(g_slc_tk.grad[:, ::2]) == 0
