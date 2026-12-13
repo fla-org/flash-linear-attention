@@ -25,7 +25,7 @@ from fla.ops.gated_delta_rule import (
     naive_recurrent_gated_delta_rule,
 )
 from fla.ops.gated_delta_rule.backends.flash_qla import FlashQLABackend
-from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy
+from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy, chunk_gated_delta_rule_bwd_wy_dqkg
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.gated_delta_rule.fused_recurrent import fused_recurrent_gated_delta_rule_fwd
 from fla.utils import (
@@ -1334,6 +1334,62 @@ def test_chunk_bwd_wy_no_g(B: int, T: int, H: int, HV: int, D: int):
     assert_close('dk', dk_zero_g, dk_no_g, 1e-4)
     assert_close('dv', dv_zero_g, dv_no_g, 1e-4)
     assert_close('db', db_zero_g, db_no_g, 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('H', 'HV', 'output', 'dtype'),
+    [
+        pytest.param(*test, id="H{}-HV{}-{}-{}".format(*test))
+        for test in [
+            (2, 4, 'dq', torch.float16),
+            (2, 4, 'dq', torch.bfloat16),
+            (2, 4, 'dk', torch.float16),
+            (2, 4, 'dk', torch.bfloat16),
+            (2, 4, 'wy_dk', torch.float16),
+            (2, 4, 'wy_dk', torch.bfloat16),
+            (2, 2, 'dq', torch.float16),
+            (2, 2, 'dk', torch.bfloat16),
+            (2, 2, 'wy_dk', torch.bfloat16),
+        ]
+    ],
+)
+def test_grouped_dqk_round_once_after_head_sum(H: int, HV: int, output: str, dtype: torch.dtype):
+    B, T, D, BT = 2, 128, 64, 64
+    # the shares round in 16 bits, but their cancellation leaves an exactly representable sum
+    c = torch.tensor([1.015625, -1.0], dtype=dtype, device=device).repeat(HV // 2)
+    w = torch.tensor([1.015625, 1.0], dtype=dtype, device=device).repeat(HV // 2)
+    expected = (c.double() * w.double()).view(H, HV // H).sum(1)
+    k = torch.zeros(B, T, H, D, dtype=dtype, device=device)
+    v = c.view(1, 1, HV, 1).expand(B, T, HV, D).contiguous()
+    zeros = torch.zeros_like(v)
+    beta = torch.ones(B, T, HV, dtype=dtype, device=device)
+    eye = torch.eye(BT, dtype=dtype, device=device).repeat(T // BT, 1).view(1, T, 1, BT)
+    if output == 'wy_dk':
+        A = (eye * w.view(1, 1, HV, 1)).expand(B, T, HV, BT).contiguous()
+        actual, _, _, _ = chunk_gated_delta_rule_bwd_wy(k=k, v=zeros, beta=beta, A=A, dw=v, du=zeros)
+    else:
+        h = w.view(1, 1, HV, 1, 1).expand(B, T // BT, HV, D, D).contiguous()
+        g = torch.zeros(B, T, HV, device=device)
+        dq, dk, _, _ = chunk_bwd_dqkwg(q=k, k=k, v=v, do=v, h=h, dh=h, g=g, scale=1.0)
+        expected *= D
+        ref = expected.to(dtype).view(1, 1, H, 1).expand_as(dq)
+        torch.testing.assert_close(dq if output == 'dq' else dk, ref, rtol=0, atol=0)
+        dq, dk, _, _, _ = chunk_gated_delta_rule_bwd_wy_dqkg(
+            q=k,
+            k=k,
+            v=zeros,
+            v_new=v,
+            g=g,
+            beta=beta,
+            A=eye.expand(B, T, HV, BT).contiguous(),
+            h=h,
+            do=v,
+            dh=h,
+            dv=zeros,
+            scale=1.0,
+        )
+        actual = dq if output == 'dq' else dk
+    torch.testing.assert_close(actual, expected.to(dtype).view(1, 1, H, 1).expand_as(actual), rtol=0, atol=0)
 
 
 @SKIP_FLASH_QLA

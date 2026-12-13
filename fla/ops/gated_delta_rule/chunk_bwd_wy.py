@@ -364,8 +364,9 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    dq = q.new_empty(B, T, HV, K)
-    dk = k.new_empty(B, T, HV, K)
+    # grouped value heads: fp32 per-head shares, rounded once after the head sum below
+    dq = q.new_empty(B, T, HV, K, dtype=q.dtype if H == HV else torch.float32)
+    dk = k.new_empty(B, T, HV, K, dtype=k.dtype if H == HV else torch.float32)
     dv2 = torch.empty_like(v)
     db = torch.empty_like(beta)
     dg = torch.empty_like(g, dtype=torch.float32) if g is not None else None
@@ -399,8 +400,8 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
         STATE_V_FIRST=state_v_first,
     )
     if H != HV:
-        dq = dq.view(B, T, H, HV // H, K).sum(3)
-        dk = dk.view(B, T, H, HV // H, K).sum(3)
+        dq = dq.view(B, T, H, HV // H, K).sum(3).to(q.dtype)
+        dk = dk.view(B, T, H, HV // H, K).sum(3).to(k.dtype)
     return dq, dk, dv2, db, dg
 
 
@@ -576,7 +577,8 @@ def chunk_gated_delta_rule_bwd_wy(
     BK = min(max(triton.next_power_of_2(K), 16), CONST_TILING)
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
 
-    dk = k.new_empty(B, T, HV, K)
+    # grouped value heads: fp32 per-head shares, rounded once after the head sum below
+    dk = k.new_empty(B, T, HV, K, dtype=k.dtype if H == HV else torch.float32)
     dv = torch.empty_like(v)
     dg = torch.empty_like(g) if g is not None else None
     db = torch.empty_like(beta)
@@ -604,5 +606,5 @@ def chunk_gated_delta_rule_bwd_wy(
         BV=BV,
     )
     if H != HV:
-        dk = dk.view(B, T, H, HV // H, K).sum(3)
+        dk = dk.view(B, T, H, HV // H, K).sum(3).to(k.dtype)
     return dk, dv, db, dg
