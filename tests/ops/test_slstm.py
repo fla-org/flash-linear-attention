@@ -201,3 +201,28 @@ def test_official_reference():
     x, recurrent_weight, _ = make_inputs(2, 40, 2, 16, torch.float, False)
     with torch.no_grad():
         assert_close('y', official_slstm(x, recurrent_weight), fused_recurrent_slstm(x, recurrent_weight)[0], 1e-5)
+
+
+def test_saturated_gate_grads():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 4, 2, 16
+    x = torch.randn(B, T, 4, H, D, device=device, dtype=torch.float32)
+    with torch.no_grad():
+        x[:, :, 1].add_(18.0)
+        x[:, :, 3].add_(18.0)
+    x.requires_grad_()
+    recurrent_weight = (torch.randn(H, 4, D, D, device=device, dtype=torch.float32) / D ** 0.5).requires_grad_()
+    dy = torch.randn(B, T, H, D, device=device, dtype=torch.float32)
+
+    y = fused_recurrent_slstm(x, recurrent_weight)[0]
+    y.backward(dy)
+
+    ref_x = x.detach().double().requires_grad_()
+    ref_rw = recurrent_weight.detach().double().requires_grad_()
+    ref_dx, ref_drw = torch.autograd.grad(official_slstm(ref_x, ref_rw), (ref_x, ref_rw), dy.double())
+
+    assert (x.grad[:, :, 3] != 0).all()
+    assert (x.grad[:, 1:, 1] != 0).all()
+    torch.testing.assert_close(x.grad[:, :, 3], ref_dx[:, :, 3].float(), rtol=1e-4, atol=0)
+    torch.testing.assert_close(x.grad[:, 1:, 1], ref_dx[:, 1:, 1].float(), rtol=1e-4, atol=0)
+    torch.testing.assert_close(recurrent_weight.grad, ref_drw.float(), rtol=1e-4, atol=1e-12)

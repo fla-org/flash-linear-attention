@@ -107,11 +107,19 @@ def softplus2_triton(x):
     return tl.where(x < 15.0, tl.math.log2(1 + tl.math.exp2(x)), x)
 
 
+@triton.jit
+def _softplus_log1p(x):
+    e = tl.exp(x)
+    d = 1.0 + e
+    # d - 1.0 is exact for 0 <= e <= 1 (Sterbenz's lemma), recovering bits rounded away by 1 + e
+    return tl.log(d) + (e - (d - 1.0)) / d
+
+
 # named wrappers preserve the symbols referenced by kernels in Inductor's generated source
 if IS_NVIDIA:
     @triton.jit
     def softplus(x):
-        return softplus_nv(x)
+        return tl.where(x < 0.0, _softplus_log1p(x), softplus_nv(x))
 
     @triton.jit
     def softplus2(x):
@@ -119,7 +127,7 @@ if IS_NVIDIA:
 else:
     @triton.jit
     def softplus(x):
-        return softplus_triton(x)
+        return tl.where(x < 0.0, _softplus_log1p(x), softplus_triton(x))
 
     @triton.jit
     def softplus2(x):
