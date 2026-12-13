@@ -18,6 +18,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import mload, mstore, n
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
+from fla.ops.utils.triton_ascend.addressing import load_chunk_indices
 from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
@@ -81,12 +82,14 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         i_bh = task_id.to(tl.int64) % bh
         i_b, i_h = i_bh // HV, i_bh % HV
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+                is_valid = i_n >= 0
+            else:
+                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         if is_valid:
             if IS_VARLEN:
-                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
                 T = eos - bos
             else:

@@ -16,6 +16,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.solve_tril import TRIL_METHODS, TRIL_PRECISIONS, solve_tril
+from fla.ops.utils.triton_ascend.addressing import load_chunk_indices
 from fla.utils import input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, max_grid_axis_chunks
 from fla.utils.hardware import get_multiprocessor_count
@@ -64,9 +65,7 @@ def _launch_solve_tril_kernel(kernel, *, NT: int, bh_total: int, kernel_kwargs: 
     cu_seqlens = kernel_kwargs.get('cu_seqlens')
     for nt_off in range(0, NT, max_nt):
         nt_len = min(max_nt, NT - nt_off)
-        if kernel_kwargs.get('USE_GRAPH', False):
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        elif cu_seqlens is not None and chunk_indices is not None:
+        if cu_seqlens is not None and chunk_indices is not None and not kernel_kwargs.get('USE_GRAPH', False):
             kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
             kernel_kwargs['NT_OFFSET'] = 0
         else:
@@ -91,16 +90,12 @@ def solve_tril_16x16_kernel_npu(
     IS_VARLEN: tl.constexpr,
     NT_OFFSET,
     BH_OFFSET,
-    USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -164,10 +159,12 @@ def solve_tril_16x16_kernel_simt_npu(
     i_h = (i_group % tl.cdiv(H, BLOCK_H)) * BLOCK_H + tl.arange(0, BLOCK_H)
     m_h = i_h < H
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -225,16 +222,12 @@ def merge_16x16_to_32x32_inverse_kernel_npu(
     IS_VARLEN: tl.constexpr,
     NT_OFFSET,
     BH_OFFSET,
-    USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -329,7 +322,6 @@ def merge_16x16_to_64x64_inverse_kernel_persistent_npu(
     NT_OFFSET,
     BH_OFFSET,
     TASKS: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
 ):
     # amortize mixed Cube/Vector program scheduling over independent chunk-head tasks
     tasks_per_core = tl.cdiv(TASKS, tl.num_programs(0))
@@ -337,7 +329,7 @@ def merge_16x16_to_64x64_inverse_kernel_persistent_npu(
     for task in range(first_task, tl.minimum(first_task + tasks_per_core, TASKS)):
         _merge_16x16_to_64x64_inverse_tile_npu(
             A=A, Ai=Ai, Ad=Ad, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, T=T, H=H, BT=BT, IS_VARLEN=IS_VARLEN,
-            i_t=task // H, i_bh=task % H, USE_GRAPH=USE_GRAPH,
+            i_t=task // H, i_bh=task % H,
         )
 
 
@@ -358,10 +350,12 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
 ):
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -530,8 +524,6 @@ def solve_tril_npu(
     method: str | None = None,
     use_graph: bool = False,
 ) -> torch.Tensor:
-    if use_graph and A.shape[-1] != 64:
-        raise ValueError("NPU graph solve_tril supports only 64x64 chunks")
     assert A.shape[-1] in [16, 32, 64]
     if dot_precision is not None and dot_precision not in TRIL_PRECISIONS:
         raise ValueError(f"dot_precision must be one of {TRIL_PRECISIONS}, got {dot_precision!r}")
@@ -562,13 +554,14 @@ def solve_tril_npu(
         'IS_VARLEN': cu_seqlens is not None,
         'NT_OFFSET': 0,
         'BH_OFFSET': 0,
-        'USE_GRAPH': use_graph,
     }
     if BT == 16:
         merge_fn = solve_tril_16x16_kernel_npu
     elif BT == 32:
         merge_fn = merge_16x16_to_32x32_inverse_kernel_npu
     else:
+        if use_graph and cu_seqlens is not None:
+            kernel_kwargs['USE_GRAPH'] = True
         Ad = None
         # Fused avoids a temporary and an eager launch; graph replay benefits from split row updates.
         if use_split:

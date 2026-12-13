@@ -17,6 +17,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     _pad_dense_tail_tokens,
     need_dma_mask,
+    need_kv_dma_mask,
     time_axis_needs_mask,
 )
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_bwd_dv_local, chunk_fwd_o
@@ -24,7 +25,7 @@ from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
+from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, load_chunk_indices, mload, mstore
 from fla.utils import (
     ascend_compile_kwargs,
     ascend_disable_dynamiccv,
@@ -284,14 +285,16 @@ def chunk_o_fwd_kernel(
         T_cur = T
 
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(global_t, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
-        if is_valid:
-            if IS_VARLEN:
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, global_t)
+                is_valid = i_n >= 0
+            else:
                 i_n, i_t = tl.load(chunk_indices + global_t * 2).to(tl.int32), tl.load(
                     chunk_indices + global_t * 2 + 1,
                 ).to(tl.int32)
+        if is_valid:
+            if IS_VARLEN:
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
                 T_cur = (eos - bos).to(tl.int32)
                 # graph states retain the original slots, including sentinel holes.
@@ -338,8 +341,12 @@ def chunk_o_fwd_kernel(
                     p_h = h_base + o_k[:, None] * V + o_v[None, :]
                 # [BT, BK]
                 b_q = mload(p_q, m_p_q, MASK_DMA)
-                # [BK, BT]
-                b_k = mload(p_k, m_p_k, MASK_DMA)
+                # keep the feature axis contiguous for masked graph loads.
+                if USE_GRAPH:
+                    p_kt = k_ptr + row_base * stride_qk + rows[:, None] * stride_qk + o_k[None, :]
+                    b_k = tl.trans(mload(p_kt, m_p_q, MASK_DMA))
+                else:
+                    b_k = mload(p_k, m_p_k, MASK_DMA)
                 # [BK, BV]
                 b_h = mload(p_h, m_p_h, MASK_DMA)
 
@@ -362,9 +369,7 @@ def chunk_o_fwd_kernel(
 
                 b_o = b_o * exp2(b_g)[:, None]
                 if USE_GRAPH:
-                    valid = (rows[:, None] >= rows[None, :]) & (m_rows[:, None] & m_rows)
-                    diff = tl.where(valid, b_g[:, None] - b_g[None, :], 0)
-                    b_A = b_A * exp2(diff)
+                    diff = b_g[:, None] - b_g[None, :]
                 else:
                     b_A = b_A * exp2(b_g[:, None] - b_g[None, :])
             if USE_G_GAMMA:
@@ -374,6 +379,8 @@ def chunk_o_fwd_kernel(
                 b_A = b_A * exp2(b_g[:, None] - b_g[None, :])
 
             m_A = (rows[:, None] >= rows[None, :]) & (m_rows[:, None] & m_rows)
+            if USE_GRAPH and USE_G:
+                b_A = b_A * exp2(tl.where(m_A, diff, 0.0))
             b_A = tl.where(m_A, b_A, 0)
 
             o_v = i_v * BV + tl.arange(0, BV)
@@ -403,7 +410,6 @@ def chunk_fwd_o_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
 ) -> torch.Tensor:
     B, T, H, K, V, HV = *q.shape, v.shape[-1], v.shape[2]
@@ -448,8 +454,7 @@ def chunk_fwd_o_npu(
 
     o = (torch.zeros_like if use_graph else torch.empty_like)(v)
     if use_graph:
-        if cu_seqlens is None or chunk_indices is None or chunk_offsets is None:
-            raise ValueError("graph output requires fixed-capacity indices and device offsets")
+        chunk_offsets = None
         N, total_chunks = len(cu_seqlens) - 1, len(chunk_indices)
         passes = [(chunk_indices, True)]
     elif cu_seqlens is None:
@@ -577,12 +582,14 @@ def chunk_dv_local_bwd_kernel_full(
         T_cur = T
 
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+                is_valid = i_n >= 0
+            else:
+                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         if is_valid:
             if IS_VARLEN:
-                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
                 T_cur = (eos - bos).to(tl.int32)
             else:
@@ -593,11 +600,11 @@ def chunk_dv_local_bwd_kernel_full(
             do_ptr = do + (bos * HV + i_h) * V
             dv_ptr = dv + (bos * HV + i_h) * V
 
-            # Masked tiles keep one int64 offset. The int32 64x64 mask does not
-            # fit in UB next to the DMA predicates. Aligned tiles stay int32.
-            if not MASK_DMA:
+            # use in-chunk lanes for the causal comparison and keep the token DMA affine.
+            if not MASK_DMA or USE_GRAPH:
                 row_base, rows, m_rows = chunk_token_rows(i_t, T_cur, BT)
             else:
+                # on masked eager tiles, a 64x64 int32 mask can exceed UB alongside the DMA predicates.
                 row_base, rows_local, m_rows = chunk_token_rows(i_t, T_cur, BT)
                 rows = clamp_token_rows(row_base + rows_local, T_cur)
                 row_base = tl.cast(0, tl.int64)
@@ -623,12 +630,18 @@ def chunk_dv_local_bwd_kernel_full(
                 m_p_q = m_k[:, None] & m_rows[None, :]
                 p_q = q_ptr + row_base * stride_qk + o_k[:, None] + rows[None, :] * stride_qk
                 b_k = mload(p_k, m_p_k, MASK_DMA)
-                b_q = mload(p_q, m_p_q, MASK_DMA)
+                if USE_GRAPH:
+                    p_qt = q_ptr + row_base * stride_qk + rows[:, None] * stride_qk + o_k[None, :]
+                    b_q = tl.trans(mload(p_qt, m_p_k, MASK_DMA))
+                else:
+                    b_q = mload(p_q, m_p_q, MASK_DMA)
                 b_A += tl.dot(b_k, b_q, allow_tf32=False) * scale
-            if USE_G or USE_G_GAMMA:
+            if not USE_GRAPH and (USE_G or USE_G_GAMMA):
                 b_A *= exp2(b_g[None, :] - b_g[:, None])
 
             m_A = (rows[:, None] <= rows[None, :]) & (m_rows[:, None] & m_rows)
+            if USE_GRAPH and (USE_G or USE_G_GAMMA):
+                b_A *= exp2(tl.where(m_A, b_g[None, :] - b_g[:, None], 0.0))
             b_A = tl.where(m_A, b_A, 0)
 
             for i_v in range(tl.cdiv(V, BV)):
@@ -668,7 +681,6 @@ def chunk_dv_local_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     NT_OFFSET: tl.constexpr,
     BH_OFFSET: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
@@ -677,8 +689,6 @@ def chunk_dv_local_bwd_kernel(
 
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -883,7 +893,6 @@ def chunk_dqkwg_bwd_kernel(
     K_OFFSET: tl.constexpr,
     NT_OFFSET: tl.constexpr,
     BH_OFFSET: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
 ):
     """BC-tiled dq/dk/dw with fused ds: each (r,c) block computes do@v.T once for both grads."""
     i_k = tl.program_id(0) + K_OFFSET
@@ -895,8 +904,6 @@ def chunk_dqkwg_bwd_kernel(
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -1168,6 +1175,7 @@ def chunk_dqkwg_bwd_kernel_full(
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    SPLIT_GRAPH: tl.constexpr = False,
 ):
     """CUDA-style full-BT dq/dk/dw[/dg row-sums], 1D Cube core-grid.
 
@@ -1186,17 +1194,26 @@ def chunk_dqkwg_bwd_kernel_full(
         T_cur = T
 
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
-        if is_valid:
-            i_tg = i_t
-            if IS_VARLEN:
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_tg = tl.cast(i_t, tl.int64)
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+                is_valid = i_n >= 0
+                if SPLIT_GRAPH:
+                    # both passes keep the original state slot and select work from the live sequence length.
+                    bos = tl.load(cu_seqlens + i_n, mask=is_valid, other=0).to(tl.int64)
+                    eos = tl.load(cu_seqlens + i_n + 1, mask=is_valid, other=0).to(tl.int64)
+                    is_tail = (tl.cast(i_t, tl.int64) + 1) * BT > eos - bos
+                    is_valid = is_valid & (is_tail == MASK_DMA)
+            else:
                 i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        if is_valid:
+            if IS_VARLEN:
                 # eager full/tail passes renumber chunks; graph slots retain state addresses.
                 if not USE_GRAPH:
                     i_tg = tl.load(chunk_offsets + i_n).to(tl.int64) + tl.cast(i_t, tl.int64)
-                bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+                if not SPLIT_GRAPH:
+                    bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
                 T_cur = (eos - bos).to(tl.int32)
             else:
                 NT = tl.cdiv(T_seq, BT)
@@ -1249,7 +1266,11 @@ def chunk_dqkwg_bwd_kernel_full(
                 b_ds = tl.dot(b_do, tl.trans(b_v), b_ds, allow_tf32=False)
 
             if USE_G or USE_G_GAMMA:
-                b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
+                if USE_GRAPH:
+                    diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0.0)
+                    b_ds = tl.where(m_A, b_ds * exp2(diff), 0) * scale
+                else:
+                    b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
             else:
                 b_ds = b_ds * m_A.to(tl.float32) * scale
             b_ds_keep = b_ds.to(q.dtype.element_ty)
@@ -1372,13 +1393,15 @@ def chunk_dg_bwd_kernel_hdh(
         T_cur = T
 
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
+        if IS_VARLEN:
+            i_tg = i_t
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+                is_valid = i_n >= 0
+            else:
+                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         if is_valid:
             if IS_VARLEN:
-                i_tg = i_t
-                i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
                 T_cur = (eos - bos).to(tl.int32)
             else:
@@ -1461,7 +1484,6 @@ def chunk_dg_bwd_kernel(
     K_OFFSET: tl.constexpr,
     NT_OFFSET: tl.constexpr,
     BH_OFFSET: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
 ):
     """dg kernel: b_dg_last + sum(dq*q) - sum(dk*k) from fp32 scratch."""
     i_k = tl.program_id(0) + K_OFFSET
@@ -1474,8 +1496,6 @@ def chunk_dg_bwd_kernel(
     if IS_VARLEN:
         i_tg = i_t
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -1618,8 +1638,6 @@ def chunk_bwd_dv_local_npu(
 ) -> torch.Tensor:
     B, T, H, K, V, HV = *k.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
-    if use_graph and (cu_seqlens is None or chunk_indices is None):
-        raise ValueError("GDN graph backward requires fixed chunk indices and cu_seqlens.")
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -1666,6 +1684,8 @@ def chunk_bwd_dv_local_npu(
         BK, BV = full_tiles
         bwd_kernel = chunk_dv_local_bwd_kernel_full
     else:
+        if use_graph:
+            raise RuntimeError("GDN graph replay requires full-BT dv tiles")
         BC = _get_bc(BT=BT, K=K, V=V)
         BK = _get_bk(K=K, BC=BC)
         BV = _get_bv(V=V, BC=BC)
@@ -1703,9 +1723,9 @@ def chunk_bwd_dv_local_npu(
         'USE_G_GAMMA': use_g_gamma,
         'G_T_CONTIG': g_t_contig,
         'IS_VARLEN': cu_seqlens is not None,
-        'USE_GRAPH': use_graph,
     }
     if use_full:
+        kernel_kwargs['USE_GRAPH'] = use_graph
         num_core = get_npu_properties()["num_aicore"]
         if cu_seqlens is not None and not use_graph and not torch.npu.is_current_stream_capturing():
             passes = _varlen_chunk_passes(cu_seqlens, chunk_indices, BT)
@@ -1740,6 +1760,35 @@ def chunk_bwd_dv_local_npu(
     return dv
 
 
+@triton.jit(do_not_specialize=['n_elements'])
+def chunk_grad_bwd_kernel_sum(x, y, out, n_elements, N: tl.constexpr, BLOCK: tl.constexpr):
+    stride = tl.cast(n_elements, tl.int64)
+    for i in tl.range(tl.program_id(0), tl.cdiv(stride, BLOCK), tl.num_programs(0)):
+        o = tl.cast(i, tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        m = o < n_elements
+        b_grad = tl.load(x + o, mask=m, other=0).to(tl.float32)
+        for j in tl.static_range(1, N):
+            b_grad += tl.load(x + j * stride + o, mask=m, other=0).to(tl.float32)
+        if y is not None:
+            b_grad += tl.load(y + o, mask=m, other=0).to(tl.float32)
+        tl.store(out + o, b_grad.to(out.dtype.element_ty), mask=m)
+
+
+def sum_chunk_gradients(x: torch.Tensor, y: torch.Tensor | None = None) -> torch.Tensor:
+    """Reduce contiguous K-split gradients, or add a matching WY contribution in place."""
+    if y is None:
+        if x.shape[0] == 1:
+            return x[0]
+        N, out = x.shape[0], torch.empty_like(x[0])
+    else:
+        N, out = 1, x
+    n = out.numel()
+    block = 1024
+    grid = (min(triton.cdiv(n, block), get_npu_properties()['num_vectorcore']),)
+    chunk_grad_bwd_kernel_sum[grid](x=x, y=y, out=out, n_elements=n, N=N, BLOCK=block)
+    return out
+
+
 @register(chunk_bwd_dqkwg, backend=TritonAscendBackend)
 @input_guard
 def chunk_bwd_dqkwg_npu(
@@ -1762,8 +1811,6 @@ def chunk_bwd_dqkwg_npu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
     BT = chunk_size
-    if use_graph and (cu_seqlens is None or chunk_indices is None):
-        raise ValueError("GDN graph backward requires fixed chunk indices and cu_seqlens.")
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -1824,14 +1871,16 @@ def chunk_bwd_dqkwg_npu(
             BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel_full
     else:
+        if use_graph:
+            raise RuntimeError("GDN graph replay requires full-BT dqkwg tiles")
         BC = _get_bc(BT=BT, K=K, V=V)
         BK = _get_bk(K=K, BC=BC)
         BV = _get_bv(V=V, BC=BC)
         if use_portable_lowering:
             BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel
-        dq_f32 = (torch.zeros if use_graph else torch.empty)(B, T, HV, K, dtype=torch.float32, device=q.device)
-        dk_f32 = (torch.zeros if use_graph else torch.empty)(B, T, HV, K, dtype=torch.float32, device=q.device)
+        dq_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
+        dk_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
     NK = triton.cdiv(K, BK)
     if g is not None:
         g_arg, g_t_contig = _g_npu_arg(g=g, HV=HV)
@@ -1878,15 +1927,19 @@ def chunk_bwd_dqkwg_npu(
         'G_T_CONTIG': g_t_contig,
         'STATE_V_FIRST': state_v_first,
         'IS_VARLEN': cu_seqlens is not None,
-        'USE_GRAPH': use_graph,
     }
     if use_full:
+        dqkwg_kwargs['USE_GRAPH'] = use_graph
         dqkwg_kwargs['dg'] = dg if dg is not None else dq
         dqkwg_kwargs['B'] = B
         num_core = get_npu_properties()["num_aicore"]
         if cu_seqlens is not None:
             dqkwg_kwargs['chunk_offsets'] = None if use_graph else prepare_chunk_offsets(cu_seqlens, BT)
-            if not use_graph and not torch.npu.is_current_stream_capturing():
+            # amortize the second launch only when full chunks can occupy more than one wave of Cube cores.
+            if use_graph and num_core < T // BT * B * HV and not need_kv_dma_mask(K, BK, V, BV):
+                dqkwg_kwargs['SPLIT_GRAPH'] = True
+                passes = [(chunk_indices, False), (chunk_indices, True)]
+            elif not use_graph and not torch.npu.is_current_stream_capturing():
                 passes = _varlen_chunk_passes(cu_seqlens, chunk_indices, BT)
             else:
                 passes = [(chunk_indices, True)]
@@ -1947,7 +2000,6 @@ def chunk_bwd_dqkwg_npu(
                 'G_T_CONTIG': g_t_contig,
                 'STATE_V_FIRST': state_v_first,
                 'IS_VARLEN': cu_seqlens is not None,
-                'USE_GRAPH': use_graph,
                 'K_OFFSET': 0,
                 'NT_OFFSET': 0,
                 'BH_OFFSET': 0,
@@ -1958,7 +2010,7 @@ def chunk_bwd_dqkwg_npu(
         dq = dq.view(B, T, H, HV // H, K).sum(3)
         dk = dk.view(B, T, H, HV // H, K).sum(3)
     if dg is not None:
-        dg = dg.sum(0)
+        dg = sum_chunk_gradients(dg) if use_graph else dg.sum(0)
         if use_full:
             hdh_bk, hdh_bv = _get_hdh_tiles(K=K, V=V)
             num_vec = get_npu_properties()["num_vectorcore"]

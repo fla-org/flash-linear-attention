@@ -25,6 +25,7 @@ from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
+from fla.ops.utils.triton_ascend.addressing import load_chunk_indices
 from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
@@ -99,9 +100,7 @@ def launch_wy_kernel(
     launch_opts = compile_kwargs or {}
     for nt_off in range(0, NT, max_nt):
         nt_len = min(max_nt, NT - nt_off)
-        if kernel_kwargs.get('USE_GRAPH', False):
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        elif cu_seqlens is not None and chunk_indices is not None:
+        if cu_seqlens is not None and chunk_indices is not None and not kernel_kwargs.get('USE_GRAPH', False):
             kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
             kernel_kwargs['NT_OFFSET'] = 0
         else:
@@ -232,14 +231,16 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
         i_bh = task_id % (B * HV)
         i_b, i_h = i_bh // HV, i_bh % HV
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t_o, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
-        if is_valid:
-            if IS_VARLEN:
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t_o)
+                is_valid = i_n >= 0
+            else:
                 i_n, i_t = tl.load(chunk_indices + i_t_o * 2).to(tl.int32), tl.load(
                     chunk_indices + i_t_o * 2 + 1
                 ).to(tl.int32)
+        if is_valid:
+            if IS_VARLEN:
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
                     cu_seqlens + i_n + 1
                 ).to(tl.int64)
