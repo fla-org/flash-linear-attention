@@ -225,4 +225,4 @@ def test_saturated_gate_grads():
     assert (x.grad[:, 1:, 1] != 0).all()
     torch.testing.assert_close(x.grad[:, :, 3], ref_dx[:, :, 3].float(), rtol=1e-4, atol=0)
     torch.testing.assert_close(x.grad[:, 1:, 1], ref_dx[:, 1:, 1].float(), rtol=1e-4, atol=0)
-    torch.testing.assert_close(recurrent_weight.grad, ref_drw.float(), rtol=1e-4, atol=1e-12)
+    assert_close('d_recurrent_weight', ref_drw, recurrent_weight.grad, 1e-4)
