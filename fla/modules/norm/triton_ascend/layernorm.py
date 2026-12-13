@@ -98,6 +98,7 @@ def layer_norm_fwd_kernel(
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_bwd_kernel(
     x,
+    residual,
     w,
     b,
     y,
@@ -138,6 +139,8 @@ def layer_norm_bwd_kernel(
 
     for i_t in range(i_sg * BS * G + i_g, min((i_sg * BS + BS) * G + i_g, T), G):
         b_x = tl.load(x + i_t * D + o_d, mask=m_d, other=0.0).to(tl.float32)
+        if residual is not None:
+            b_x += tl.load(residual + i_t * D + o_d, mask=m_d, other=0.0).to(tl.float32)
         b_dy = tl.load(dy + i_t * D + o_d, mask=m_d, other=0.0).to(tl.float32)
 
         if not IS_RMS_NORM:
@@ -253,10 +256,13 @@ def layer_norm_bwd_npu(
     x_dtype: torch.dtype | None = None,
     recompute_output: bool = False,
     num_groups: int = 1,
+    residual: torch.Tensor | None = None,
 ):
     T, D, G = *x.shape, num_groups
     assert G <= ASCEND_MAX_GRID_DIM, f"num_groups ({G}) exceeds Ascend grid limit ({ASCEND_MAX_GRID_DIM})."
     assert dy.shape == (T, D)
+    if residual is not None:
+        assert residual.shape == (T, D)
     if dres is not None:
         assert dres.shape == (T, D)
     if weight is not None:
@@ -265,7 +271,8 @@ def layer_norm_bwd_npu(
         assert bias.shape == (G * D,)
 
     dx = torch.empty_like(x) if x_dtype is None else torch.empty((T, D), dtype=x_dtype, device=x.device)
-    dres_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
+    res = residual if residual is not None else x
+    dres_in = torch.empty_like(res) if has_residual and dx.dtype != res.dtype else None
     y = torch.empty((T, D), dtype=dy.dtype, device=dy.device) if recompute_output else None
     BD = _get_layer_norm_bd(D=D, is_forward=False)
 
@@ -278,6 +285,7 @@ def layer_norm_bwd_npu(
 
     layer_norm_bwd_kernel[(NS,)](
         x=x,
+        residual=residual,
         w=weight,
         b=bias,
         y=y,
@@ -303,6 +311,6 @@ def layer_norm_bwd_npu(
     )
     dw = dw.view(G, -1, D).sum(1).to(weight).view_as(weight) if weight is not None else None
     db = db.view(G, -1, D).sum(1).to(bias).view_as(bias) if bias is not None else None
-    if has_residual and dx.dtype == x.dtype:
+    if has_residual and dres_in is None:
         dres_in = dx
     return (dx, dw, db, dres_in) if not recompute_output else (dx, dw, db, dres_in, y)

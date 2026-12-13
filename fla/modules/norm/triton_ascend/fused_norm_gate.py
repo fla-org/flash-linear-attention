@@ -235,6 +235,7 @@ def layer_norm_gated_fwd_kernel(
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_gated_bwd_kernel(
     x,
+    residual,
     g,
     w,
     b,
@@ -284,6 +285,8 @@ def layer_norm_gated_bwd_kernel(
         row_off = rows[:, None] * D + cols[None, :]
 
         b_x = tl.load(x + row_off, mask=mask, other=0.0).to(tl.float32)
+        if residual is not None:
+            b_x += tl.load(residual + row_off, mask=mask, other=0.0).to(tl.float32)
         if not IS_RMS_NORM:
             b_mean = tl.load(mean + rows, mask=row_mask, other=0.0)
         b_rstd = tl.load(rstd + rows, mask=row_mask, other=0.0)
@@ -413,9 +416,12 @@ def layer_norm_gated_bwd_npu(
     is_rms_norm: bool = False,
     x_dtype: torch.dtype | None = None,
     recompute_output: bool = False,
+    residual: torch.Tensor | None = None,
 ):
     T, D = x.shape
     assert dy.shape == (T, D)
+    if residual is not None:
+        assert residual.shape == (T, D)
     if dresidual is not None:
         assert dresidual.shape == (T, D)
     if weight is not None:
@@ -425,7 +431,8 @@ def layer_norm_gated_bwd_npu(
 
     dx = torch.empty_like(x) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
     dg = torch.empty_like(g)
-    dresidual_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
+    res = residual if residual is not None else x
+    dresidual_in = torch.empty_like(res) if has_residual and dx.dtype != res.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 
     BD, BT, NS = _launch_config(
@@ -443,6 +450,7 @@ def layer_norm_gated_bwd_npu(
     act_id = _activation_id(activation=activation)
     layer_norm_gated_bwd_kernel[(NS,)](
         x=x,
+        residual=residual,
         g=g,
         w=weight,
         b=bias,
@@ -471,6 +479,6 @@ def layer_norm_gated_bwd_npu(
     )
     dw = dw.sum(0).to(weight.dtype) if weight is not None else None
     db = db.sum(0).to(bias.dtype) if bias is not None else None
-    if has_residual and dx.dtype == x.dtype:
+    if has_residual and dresidual_in is None:
         dresidual_in = dx
     return (dx, dg, dw, db, dresidual_in) if not recompute_output else (dx, dg, dw, db, dresidual_in, y)

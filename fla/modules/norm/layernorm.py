@@ -192,6 +192,7 @@ def layer_norm_fwd_kernel_row(
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_bwd_kernel(
     x,
+    residual,
     w,
     b,
     y,
@@ -243,6 +244,9 @@ def layer_norm_bwd_kernel(
         p_dx = dx + i_g * D + o_t[:, None] * (G*D) + o_d[None, :]
         # [BT, BD]
         b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+        if residual is not None:
+            p_res = residual + i_g * D + o_t[:, None] * (G*D) + o_d[None, :]
+            b_x += tl.load(p_res, mask=m_x, other=0.0).to(tl.float32)
         b_dy = tl.load(p_dy, mask=m_x, other=0.0).to(tl.float32)
 
         if not IS_RMS_NORM:
@@ -304,6 +308,7 @@ def layer_norm_bwd_kernel(
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_bwd_kernel_row(
     x,
+    residual,
     w,
     b,
     y,
@@ -344,6 +349,8 @@ def layer_norm_bwd_kernel_row(
 
     for i_t in range(i_sg * BS * G + i_g, min((i_sg * BS + BS) * G + i_g, T), G):
         b_x = tl.load(x + i_t * D + o_d, mask=mask, other=0).to(tl.float32)
+        if residual is not None:
+            b_x += tl.load(residual + i_t * D + o_d, mask=mask, other=0).to(tl.float32)
         b_dy = tl.load(dy + i_t * D + o_d, mask=mask, other=0).to(tl.float32)
 
         if not IS_RMS_NORM:
@@ -485,9 +492,12 @@ def layer_norm_bwd(
     x_dtype: torch.dtype | None = None,
     recompute_output: bool = False,
     num_groups: int = 1,
+    residual: torch.Tensor | None = None,
 ):
     T, D, G = *x.shape, num_groups
     assert dy.shape == (T, D)
+    if residual is not None:
+        assert residual.shape == (T, D)
     if dres is not None:
         assert dres.shape == (T, D)
     if weight is not None:
@@ -496,7 +506,8 @@ def layer_norm_bwd(
         assert bias.shape == (G * D,)
 
     dx = torch.empty_like(x) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
-    dres_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
+    res = residual if residual is not None else x
+    dres_in = torch.empty_like(res) if has_residual and dx.dtype != res.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -517,6 +528,7 @@ def layer_norm_bwd(
         NB = triton.next_power_of_2(triton.cdiv(T, 2048))
         layer_norm_bwd_kernel[grid](
             x=x,
+            residual=residual,
             w=weight,
             b=bias,
             y=y,
@@ -544,6 +556,7 @@ def layer_norm_bwd(
     else:
         layer_norm_bwd_kernel_row[grid](
             x=x,
+            residual=residual,
             w=weight,
             b=bias,
             y=y,
@@ -570,9 +583,16 @@ def layer_norm_bwd(
     dw = dw.view(G, -1, D).sum(1).to(weight).view_as(weight) if weight is not None else None
     db = db.view(G, -1, D).sum(1).to(bias).view_as(bias) if bias is not None else None
     # reuse dx when the residual gradient has the same dtype.
-    if has_residual and dx.dtype == x.dtype:
+    if has_residual and dres_in is None:
         dres_in = dx
     return (dx, dw, db, dres_in) if not recompute_output else (dx, dw, db, dres_in, y)
+
+
+def _norm_bwd_inputs(x, residual, residual_out):
+    # The statistics use the FP32 sum, which a low-precision residual output cannot recover.
+    if residual is not None and residual.dtype in (torch.float16, torch.bfloat16):
+        return x, residual
+    return residual_out, None
 
 
 class LayerNormFunction(torch.autograd.Function):
@@ -611,7 +631,8 @@ class LayerNormFunction(torch.autograd.Function):
             is_rms_norm=is_rms_norm,
             num_groups=num_groups,
         )
-        ctx.save_for_backward(res_out, weight, bias, mean, rstd)
+        inputs = _norm_bwd_inputs(x, residual, res_out)
+        ctx.save_for_backward(*inputs, weight, bias, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.eps = eps
         ctx.is_rms_norm = is_rms_norm
@@ -625,7 +646,7 @@ class LayerNormFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, dy, *args):
-        x, weight, bias, mean, rstd = ctx.saved_tensors
+        x, residual, weight, bias, mean, rstd = ctx.saved_tensors
         dy = dy.reshape(-1, dy.shape[-1] // ctx.num_groups)
         assert dy.shape == x.shape
         if ctx.prenorm:
@@ -637,6 +658,7 @@ class LayerNormFunction(torch.autograd.Function):
         dx, dw, db, dresidual_in = layer_norm_bwd(
             dy=dy,
             x=x,
+            residual=residual,
             weight=weight,
             bias=bias,
             mean=mean,
@@ -825,7 +847,8 @@ class LayerNormLinearFunction(torch.autograd.Function):
         linear_bias = linear_bias.to(dtype) if linear_bias is not None else None
         out = F.linear(y.to(linear_weight.dtype), linear_weight, linear_bias)
         # recompute y in backward to save memory.
-        ctx.save_for_backward(res_out, norm_weight, norm_bias, linear_weight, mean, rstd)
+        inputs = _norm_bwd_inputs(x, residual, res_out)
+        ctx.save_for_backward(*inputs, norm_weight, norm_bias, linear_weight, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.eps = eps
         ctx.is_rms_norm = is_rms_norm
@@ -839,7 +862,7 @@ class LayerNormLinearFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, dout, *args):
-        x, norm_weight, norm_bias, linear_weight, mean, rstd = ctx.saved_tensors
+        x, residual, norm_weight, norm_bias, linear_weight, mean, rstd = ctx.saved_tensors
         dout = dout.reshape(-1, dout.shape[-1])
         dy = F.linear(dout, linear_weight.t())
         dy = dy.reshape(-1, dy.shape[-1] // ctx.num_groups)
@@ -854,6 +877,7 @@ class LayerNormLinearFunction(torch.autograd.Function):
         dx, dnorm_weight, dnorm_bias, dresidual_in, y = layer_norm_bwd(
             dy=dy,
             x=x,
+            residual=residual,
             weight=norm_weight,
             bias=norm_bias,
             mean=mean,
