@@ -12,6 +12,7 @@ import torch
 
 from fla.layers.attn import Attention
 from fla.layers.bitattn import BitAttention
+from fla.layers.forgetting_attn import ForgettingAttention
 from fla.layers.gated_deltanet import GatedDeltaNet
 from fla.layers.kda import KimiDeltaAttention
 from fla.layers.memory_attn import MemoryAttention
@@ -22,6 +23,7 @@ from fla.layers.parallax import Parallax
 from fla.layers.rodimus import SlidingWindowSharedKeyAttention
 from fla.layers.rwkv6 import RWKV6Attention
 from fla.layers.stickbreaking_attn import StickBreakingAttention
+from fla.layers.wall_attn import WallAttention
 from fla.models.cache_utils import Cache, FLACache, FLALayer, LegacyFLACache
 from fla.ops.log_linear_attn.chunk import LogLinearAttentionState
 from fla.utils import IS_AMD, IS_INTEL, IS_NVIDIA, assert_close, device, device_name, find_spec_cached
@@ -397,6 +399,54 @@ def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_win
 
     assert_close('decode', expected_next, actual_next, 0.005)
     assert cache.get_seq_length(0) == P + q_len + 1
+
+
+@pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
+@pytest.mark.parametrize(
+    ('make_layer', 'cache_class', 'cache_window', 'legacy_none', 'use_mask', 'q_len'),
+    [
+        pytest.param(ForgettingAttention, Cache, 4, True, False, 6, id='forgetting-windowed-layered-none'),
+        pytest.param(ForgettingAttention, LegacyFLACache, None, False, True, 3, id='forgetting-full-legacy-states-masked'),
+        pytest.param(WallAttention, Cache, None, True, True, 3, id='wall-full-layered-none-masked'),
+        pytest.param(WallAttention, LegacyFLACache, 4, False, True, 6, id='wall-windowed-legacy-states-masked'),
+    ],
+)
+@torch.no_grad()
+def test_prefill_without_cached_attention_state(
+    make_layer, cache_class, cache_window, legacy_none, use_mask, q_len,
+):
+    B, P, H, D = 2, 5, 2, 64
+    torch.manual_seed(42)
+    layer = make_layer(hidden_size=H * D, num_heads=H, window_size=cache_window, layer_idx=0)
+    layer = layer.to(device=device, dtype=torch.float16).eval()
+    hidden_states = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
+    attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device) if use_mask else None
+    recurrent_state = None if legacy_none else torch.ones(1, device=device)
+    conv_state = None if legacy_none else torch.ones(1, device=device)
+    legacy_state = None if legacy_none else dict(
+        recurrent_state=recurrent_state, attn_state=None, conv_state=conv_state, ffn_state=None,
+    )
+    cache = cache_class.from_legacy_cache(past_key_values=[legacy_state], seen_tokens=P)
+    expected_cache = Cache()
+
+    expected = layer(hidden_states, past_key_values=expected_cache, use_cache=True)[0]
+    actual = layer(hidden_states, attention_mask=attention_mask, past_key_values=cache, use_cache=True)[0]
+
+    assert_close('prefill', expected, actual, 0.005)
+    assert cache[0]['attn_state'] is not None
+    for state, ref_state in zip(cache[0]['attn_state'], expected_cache[0]['attn_state'], strict=True):
+        torch.testing.assert_close(state, ref_state)
+    assert cache[0]['recurrent_state'] is recurrent_state
+    assert cache[0]['conv_state'] is conv_state
+    assert cache.get_seq_length(0) == P + q_len
+
+    if make_layer is ForgettingAttention:
+        with pytest.raises(AssertionError, match="only support q_len == 1 for decoding"):
+            layer(hidden_states, past_key_values=cache, use_cache=True)
+    else:
+        with pytest.raises(AssertionError, match="attention_mask"):
+            layer(hidden_states[:, :1], attention_mask=attention_mask[:, :P + 1], past_key_values=cache, use_cache=True)
+    assert cache.get_seq_length(0) == P + q_len
 
 
 @pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
