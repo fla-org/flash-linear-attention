@@ -1095,10 +1095,10 @@ def _select_dense_single_slab_tail_tiles(
         return None
 
     if gk is None:
-        # on 910, the ragged 128x256 slab exceeds the raw UB budget.
+        # a ragged 128x256 slab can exceed the raw UB budget.
         budget = get_ub_manager().ub_capacity_bytes
         if is_ascend_950:
-            # on 950DT, 128x128 tails fit with BT<=32 and overflow with BT=64.
+            # 128x128 tails fit at BT <= 32 and overflow at BT = 64.
             if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
                 return BK, BV
             budget *= _FWD_UB_MASKED
@@ -2093,7 +2093,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             elif not state_v_first and gk is None and (BV <= 64 or (K == BK and BV <= 128)):
                 bv_cap = BV
         BV = min(BV, bv_cap)
-    # on 950DT with CANN 9.1, masked FP16 Delta Rule tails can overflow at BV=128.
+    # masked FP16 Delta Rule tails can overflow UB at BV=128.
     if (
         is_ascend_950 and masked and not state_v_first and gk is None
         and g is None and cu_seqlens is None and q.dtype == torch.float16
