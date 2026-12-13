@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 import triton
 import triton.language as tl
@@ -24,6 +26,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_dma_mask,
     time_axis_needs_mask,
 )
+from fla.ops.common.backends.triton_ascend.chunk_o import chunk_bwd_dqkwg_npu, sum_chunk_gradients
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg
 from fla.ops.gated_delta_rule.backends.triton_ascend.chunk_fwd_wy import (
     allocate_time_buffer,
@@ -43,6 +46,7 @@ from fla.ops.gated_delta_rule.chunk_bwd_wy import (
 )
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
+from fla.ops.utils.triton_ascend.addressing import load_chunk_indices
 from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv
 
 # finalize_k / a2 keep a conservative 4.5x slab (BK=256 overflows 192KB UB);
@@ -90,14 +94,16 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
         i_bh = task_id % (B * HV)
         i_b, i_h = i_bh // HV, i_bh % HV
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t_o, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
-        if is_valid:
-            if IS_VARLEN:
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t_o)
+                is_valid = i_n >= 0
+            else:
                 i_n, i_t = tl.load(chunk_indices + i_t_o * 2).to(tl.int32), tl.load(
                     chunk_indices + i_t_o * 2 + 1
                 ).to(tl.int32)
+        if is_valid:
+            if IS_VARLEN:
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
                     cu_seqlens + i_n + 1
                 ).to(tl.int64)
@@ -234,11 +240,14 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu(
     i_bh = tl.program_id(1) + BH_OFFSET
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
+                chunk_indices + i_t * 2 + 1
+            ).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
             cu_seqlens + i_n + 1
         ).to(tl.int64)
@@ -292,9 +301,12 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     i_bh = tl.program_id(1) + BH_OFFSET
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -361,11 +373,14 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu(
     i_b, i_h = i_bh // HV, i_bh % HV
     T_seq = T
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
+                chunk_indices + i_t * 2 + 1
+            ).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
             cu_seqlens + i_n + 1
         ).to(tl.int64)
@@ -384,13 +399,24 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu(
             p_g = g_ptr + o_t
         else:
             p_g = g + (bos * HV + i_h) + o_t * HV
-        m_col = m_t[None, :]
-        p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_t[None, :] * (HV * BT)
+        if USE_GRAPH:
+            # keep dot2's transposed layout through the gate update.
+            m_dA = m_t[:, None]
+            p_dA = dA_out + (bos * HV + i_h) * BT + o_t[:, None] * (HV * BT) + o_i[None, :]
+        else:
+            m_dA = m_t[None, :]
+            p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_t[None, :] * (HV * BT)
         b_g = tl.load(p_g, mask=m_t, other=0).to(tl.float32)
-        b_dA = tl.load(p_dA, mask=m_col, other=0).to(tl.float32)
-        b_prod = b_dA * exp2(b_g[:, None] - b_g[None, :])
-        b_dA = tl.where(b_prod == b_prod, b_prod, 0.0)
-        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_col)
+        b_dA = tl.load(p_dA, mask=m_dA, other=0).to(tl.float32)
+        if USE_GRAPH:
+            # dot2 stores the strict upper triangle in transposed order.
+            m_valid = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
+            diff = tl.where(m_valid, b_g[None, :] - b_g[:, None], 0.0)
+            b_dA = tl.where(m_valid, b_dA * exp2(diff), 0.0)
+        else:
+            b_prod = b_dA * exp2(b_g[:, None] - b_g[None, :])
+            b_dA = tl.where(b_prod == b_prod, b_prod, 0.0)
+        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
     else:
         row_base, o_t, m_t = chunk_token_rows(i_t, T, BT)
         if G_T_CONTIG:
@@ -406,6 +432,16 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu(
         b_prod = b_dA * exp2(b_g[:, None] - b_g[None, :])
         b_dA = tl.where(b_prod == b_prod, b_prod, 0.0)
         tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty))
+
+
+@triton.jit
+def _load_wy_da_tail(base, o_safe, o_i, m_t, STRIDE: tl.constexpr, USE_GRAPH: tl.constexpr):
+    # keep clamped rows on the outer axis for contiguous graph loads.
+    if USE_GRAPH:
+        b_dA = tl.trans(tl.load(base + o_safe[:, None] * STRIDE + o_i[None, :]))
+    else:
+        b_dA = tl.load(base + o_i[:, None] + o_safe[None, :] * STRIDE)
+    return tl.where(m_t[None, :], b_dA.to(tl.float32), 0)
 
 
 @triton.heuristics({
@@ -429,14 +465,16 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
         i_bh = task_id % (B * HV)
         i_b, i_h = i_bh // HV, i_bh % HV
         is_valid = True
-        if USE_GRAPH:
-            i_n_check = tl.load(chunk_indices + tl.cast(i_t_o, tl.int64) * 2).to(tl.int32)
-            is_valid = i_n_check >= 0
-        if is_valid:
-            if IS_VARLEN:
+        if IS_VARLEN:
+            if USE_GRAPH:
+                i_n, i_t = load_chunk_indices(chunk_indices, i_t_o)
+                is_valid = i_n >= 0
+            else:
                 i_n, i_t = tl.load(chunk_indices + i_t_o * 2).to(tl.int32), tl.load(
                     chunk_indices + i_t_o * 2 + 1
                 ).to(tl.int32)
+        if is_valid:
+            if IS_VARLEN:
                 bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
                     cu_seqlens + i_n + 1
                 ).to(tl.int64)
@@ -460,17 +498,17 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
                 m_t = (o_t >= 0) & (o_t < T)
                 o_safe = tl.minimum(o_t, tl.maximum(tl.cast(T, tl.int64) - 1, 0))
                 if BETA_T_CONTIG:
-                    p_b = beta_ptr + o_safe
+                    p_b = beta_ptr + (o_t if USE_GRAPH else o_safe)
                 else:
                     p_b = beta + (bos * HV + i_h) + o_safe * HV
                 if DB_T_CONTIG:
-                    p_db = db_ptr + o_safe
+                    p_db = db_ptr + (o_t if USE_GRAPH else o_safe)
                 else:
                     p_db = db + (bos * HV + i_h) + o_safe * HV
-                p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_safe[None, :] * (HV * BT)
-                b_b = tl.where(m_t, tl.load(p_b).to(tl.float32), 0)
-                b_db = tl.where(m_t, tl.load(p_db).to(tl.float32), 0)
-                b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
+                p_dA = dA_out + (bos * HV + i_h) * BT
+                b_b = tl.where(m_t, mload(p_b, m_t, USE_GRAPH).to(tl.float32), 0)
+                b_db = tl.where(m_t, mload(p_db, m_t, USE_GRAPH).to(tl.float32), 0)
+                b_dA = _load_wy_da_tail(p_dA, o_safe, o_i, m_t, HV * BT, USE_GRAPH)
             else:
                 row_base, o_t, m_t = chunk_token_rows(i_t, T, BT)
                 if BETA_T_CONTIG:
@@ -551,9 +589,12 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
     i_b, i_h = i_bh // HV, i_bh % HV
     T_seq = T
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
+        if USE_GRAPH:
+            i_n, i_t = load_chunk_indices(chunk_indices, i_t)
+            if i_n < 0:
+                return
+        else:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
@@ -570,17 +611,17 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
         m_t = (o_t >= 0) & (o_t < T)
         o_safe = tl.minimum(o_t, tl.maximum(tl.cast(T, tl.int64) - 1, 0))
         if BETA_T_CONTIG:
-            p_b = beta_ptr + o_safe
+            p_b = beta_ptr + (o_t if USE_GRAPH else o_safe)
         else:
             p_b = beta + (bos * HV + i_h) + o_safe * HV
-        p_dA = dA_out + (bos * HV + i_h) * BT + o_i[:, None] + o_safe[None, :] * (HV * BT)
+        p_dA = dA_out + (bos * HV + i_h) * BT
         if DG_T_CONTIG:
-            p_dg = dg_ptr + o_safe
-            p_dg_out = dg_out_ptr + o_safe
+            p_dg = dg_ptr + (o_t if USE_GRAPH else o_safe)
+            p_dg_out = dg_out_ptr + (o_t if USE_GRAPH else o_safe)
         else:
             p_dg = dg + (bos * HV + i_h) + o_safe * HV
             p_dg_out = dg_out + (bos * HV + i_h) + o_safe * HV
-        b_b = tl.where(m_t, tl.load(p_b).to(tl.float32), 0)
+        b_b = tl.where(m_t, mload(p_b, m_t, USE_GRAPH).to(tl.float32), 0)
     else:
         row_base, o_t, m_t = chunk_token_rows(i_t, T, BT)
         if BETA_T_CONTIG:
@@ -616,14 +657,14 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
         b_A2 = tl.where(m_t[:, None] & m_t[None, :], b_A2, 0)
     b_A2 *= b_b[:, None]
     if MASK_T:
-        b_dA = tl.where(m_t[None, :], tl.load(p_dA).to(tl.float32), 0)
+        b_dA = _load_wy_da_tail(p_dA, o_safe, o_i, m_t, HV * BT, USE_GRAPH)
     else:
         b_dA = mload(p_dA, m_t[None, :], MASK_DMA).to(tl.float32)
     b_prod = b_dA * b_A2
     if MASK_T:
         # Both row and column sums run over the padded token axis.
         b_prod = tl.where(m_t[:, None] & m_t[None, :], b_prod, 0)
-        b_dg = tl.where(m_t, tl.load(p_dg).to(tl.float32), 0)
+        b_dg = tl.where(m_t, mload(p_dg, m_t, USE_GRAPH).to(tl.float32), 0)
     else:
         b_dg = mload(p_dg, m_t, MASK_DMA).to(tl.float32)
     b_dg += tl.sum(b_prod, axis=1) - tl.sum(b_prod, axis=0)
@@ -648,8 +689,6 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     B, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[-1]
     BT = A.shape[-1]
-    if use_graph and (cu_seqlens is None or chunk_indices is None):
-        raise ValueError("GDN graph backward requires fixed chunk indices and cu_seqlens.")
     if cu_seqlens is None and T >= 8 * BT and T % BT:
         T_pad = triton.cdiv(T, BT) * BT
         dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_npu(
@@ -716,10 +755,16 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         if dg is not None:
             dg.zero_()
     dg_arg = dg if use_g else beta
-    dA_scr = (torch.zeros_like if use_graph else torch.empty_like)(A, dtype=torch.float32)
-    dA_mid = (torch.zeros_like if use_graph else torch.empty_like)(A, dtype=torch.float32)
-    # dot2 is the last reader of each independent full dA_mid tile.
-    dA_out = dA_mid if fuse_g else (torch.zeros_like if use_graph else torch.empty_like)(A, dtype=torch.float32)
+    dA_scr = torch.empty_like(A, dtype=torch.float32)
+    dA_mid = torch.empty_like(A, dtype=torch.float32)
+    if use_graph:
+        # dot1 consumes every active scratch row before dot2 overwrites those same rows.
+        dA_out = dA_scr
+    elif fuse_g:
+        # dot2 is the last reader of each independent full dA_mid tile.
+        dA_out = dA_mid
+    else:
+        dA_out = torch.empty_like(A, dtype=torch.float32)
 
     mask_dma = use_graph or need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
     mask_fin = use_graph or need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
@@ -893,17 +938,24 @@ def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T, _, K = k.shape
     HV = v.shape[2]
-    dq, dk, dw, dg = chunk_bwd_dqkwg(
+    bwd_dqkwg = chunk_bwd_dqkwg
+    bwd_wy = chunk_gated_delta_rule_bwd_wy
+    if use_graph:
+        bwd_dqkwg = partial(chunk_bwd_dqkwg_npu, use_graph=True)
+        bwd_wy = partial(chunk_gated_delta_rule_bwd_wy_npu, use_graph=True)
+    dq, dk, dw, dg = bwd_dqkwg(
         q=q,
         k=k,
         v=v_new,
         do=do,
         h=h,
         dh=dh,
-        w=k.new_empty(B, T, HV, K),
+        # w only determines the shape of dw, and graph mode requires equal head counts.
+        w=k if use_graph else k.new_empty(B, T, HV, K),
         g=g,
         dv=dv,
         scale=scale,
@@ -912,7 +964,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
-    dk2, dv2, db, dg2 = chunk_gated_delta_rule_bwd_wy(
+    dk2, dv2, db, dg2 = bwd_wy(
         k=k,
         v=v,
         beta=beta,
@@ -923,7 +975,12 @@ def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
-    dk.add_(dk2)
-    if dg is not None:
-        dg.add_(dg2)
+    if use_graph:
+        sum_chunk_gradients(dk, dk2)
+        if dg is not None:
+            sum_chunk_gradients(dg, dg2)
+    else:
+        dk.add_(dk2)
+        if dg is not None:
+            dg.add_(dg2)
     return dq, dk, dv2, db, dg

@@ -19,6 +19,7 @@ def _validate_graph_config(q_shape, v_shape, dtype, options):
         'allow_neg_eigval': False, 'state_v_first': False, 'cu_seqlens_cpu': None,
         'chunk_indices': None, 'cp_context': None, 'use_gate_in_kernel': False,
         'A_log': None, 'dt_bias': None, 'chunk_size': 64, 'disable_recompute': False,
+        'return_intermediate_states': False,
     }
     for name, value in options.items():
         expected = allowed.get(name)
@@ -32,16 +33,25 @@ def _validate_graph_config(q_shape, v_shape, dtype, options):
         raise ValueError("graph q/k/v must have the same fp16 or bf16 dtype")
 
 
-def _validate_graph_inputs(q, k, v, g, beta, scale, initial_state, cu_seqlens, options):
-    # only inspect host metadata: offset values belong to the caller's replay contract.
-    if q.device.type != 'npu':
-        raise ValueError(
-            "use_graph=True is supported only on NPU and selects FLA's NPU-specific graph execution path, "
-            f"but q is on {q.device.type}. "
-            "For ordinary GPU execution, omit use_graph or set it to False. "
-            "CUDA Graph capture is controlled separately by the caller."
-        )
+def _validate_graph_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    max_num_seqs: int | None,
+    options: dict,
+):
+    # reading offset values on the host would synchronize the capture stream.
     _validate_graph_config(q.shape, v.shape, str(q.dtype).removeprefix('torch.'), options)
+    if not isinstance(output_final_state, bool):
+        raise ValueError("graph output_final_state must be a Python bool")
+    if max_num_seqs is not None and type(max_num_seqs) is not int:
+        raise ValueError("graph max_num_seqs must be a Python integer")
     if k.shape != q.shape:
         raise ValueError("graph requires equal q/k/v shapes")
     if g.shape != q.shape[:3] or beta.shape != q.shape[:3]:
@@ -54,6 +64,8 @@ def _validate_graph_inputs(q, k, v, g, beta, scale, initial_state, cu_seqlens, o
         raise ValueError("graph requires cu_seqlens with shape [N_max+1], N_max>0")
     if cu_seqlens.dtype not in (torch.int32, torch.int64):
         raise ValueError("graph cu_seqlens must have int32 or int64 dtype")
+    if max_num_seqs is not None and cu_seqlens.numel() != max_num_seqs + 1:
+        raise ValueError("cu_seqlens must be padded with zero-length tail sequences to max_num_seqs + 1 entries")
     if initial_state is not None:
         shape = (cu_seqlens.numel() - 1, q.shape[2], q.shape[3], q.shape[3])
         if initial_state.shape != shape or initial_state.dtype != torch.float32:
@@ -62,5 +74,5 @@ def _validate_graph_inputs(q, k, v, g, beta, scale, initial_state, cu_seqlens, o
         if tensor is not None:
             if tensor.device != q.device or not tensor.is_contiguous():
                 raise ValueError("graph inputs must be contiguous and on the same NPU")
-    if scale is not None and (not isinstance(scale, int | float) or not math.isfinite(scale)):
+    if scale is not None and (type(scale) not in (int, float) or not math.isfinite(scale)):
         raise ValueError("graph scale must be a finite Python number")
