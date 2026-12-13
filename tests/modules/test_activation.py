@@ -120,6 +120,10 @@ def test_sigmoid(shape: tuple[int, ...], noncontiguous: bool, grad_stride: int, 
 def test_logsigmoid(shape: tuple[int, ...], temperature: float, noncontiguous: bool, grad_stride: int, compile: bool):
     torch.manual_seed(42)
     (x,) = make_inputs(shape=shape, n=1, noncontiguous=noncontiguous)
+    if len(shape) == 1:
+        # Every entry is in the positive tail, so ordinary values cannot hide cancellation.
+        with torch.no_grad():
+            x.add_(18.)
     y_ref = F.logsigmoid(x) / temperature
     y_tri = logsigmoid(x, temperature) if not compile else torch.compile(logsigmoid)(x, temperature)
 
@@ -127,8 +131,8 @@ def test_logsigmoid(shape: tuple[int, ...], temperature: float, noncontiguous: b
     dx_ref, = torch.autograd.grad(y_ref, (x,), g)
     dx_tri, = torch.autograd.grad(y_tri, (x,), g)
 
-    assert_close('logsigmoid fwd', y_ref, y_tri, 1e-3)
-    assert_close('logsigmoid dx ', dx_ref, dx_tri, 1e-3)
+    assert_close('logsigmoid fwd', y_ref, y_tri, 1e-3, err_atol=0)
+    assert_close('logsigmoid dx ', dx_ref, dx_tri, 1e-3, err_atol=0)
 
 
 @pytest.mark.parametrize(
