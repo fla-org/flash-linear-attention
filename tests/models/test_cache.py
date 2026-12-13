@@ -62,6 +62,10 @@ def make_nsa(**kwargs):
     )
 
 
+def make_memory(**kwargs):
+    return MemoryAttention(vocab_size=32, **kwargs)
+
+
 @pytest.mark.parametrize('layer_idx', [0, 5, None], ids=['first', 'missing', 'default'])
 def test_get_seq_length(layer_idx):
     cache = FLACache()
@@ -397,29 +401,59 @@ def test_cached_continuation_without_kv_state(make_layer, cache_class, cache_win
 
 @pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_INTEL), reason="requires a supported GPU")
 @pytest.mark.parametrize(
-    ('make_layer', 'layer_kwargs', 'q_len'),
+    ('make_layer', 'layer_kwargs', 'cache_class', 'q_len'),
     [
-        pytest.param(make_mla, dict(window_size=4), 3, id='mla-chunk', marks=REQUIRES_FLASH_ATTN),
-        pytest.param(make_mla, dict(window_size=4), 4, id='mla-window-boundary', marks=REQUIRES_FLASH_ATTN),
-        pytest.param(make_moba, dict(window_size=4), 3, id='moba-chunk', marks=REQUIRES_FLASH_ATTN),
-        pytest.param(make_moba, dict(window_size=4), 4, id='moba-window-boundary', marks=REQUIRES_FLASH_ATTN),
-        pytest.param(make_nsa, {}, 3, id='nsa-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_mla, dict(window_size=4), Cache, 3, id='mla-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_mla, dict(window_size=4), Cache, 4, id='mla-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, dict(window_size=4), Cache, 3, id='moba-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_moba, dict(window_size=4), Cache, 4, id='moba-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_nsa, {}, Cache, 3, id='nsa-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(Attention, dict(window_size=4), Cache, 3, id='attention-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(Attention, dict(window_size=4), LegacyFLACache, 4,
+                     id='attention-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(BitAttention, dict(window_size=4), LegacyFLACache, 3, id='bitattention-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(BitAttention, dict(window_size=4), Cache, 4,
+                     id='bitattention-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_memory, dict(window_size=4), Cache, 3, id='memory-chunk', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(make_memory, dict(window_size=4), LegacyFLACache, 4,
+                     id='memory-window-boundary', marks=REQUIRES_FLASH_ATTN),
+        pytest.param(
+            SlidingWindowSharedKeyAttention, dict(window_size=4), LegacyFLACache, 3,
+            id='rodimus-chunk', marks=REQUIRES_FLASH_ATTN,
+        ),
+        pytest.param(
+            SlidingWindowSharedKeyAttention, dict(window_size=4), Cache, 4,
+            id='rodimus-window-boundary', marks=REQUIRES_FLASH_ATTN,
+        ),
     ],
 )
 @torch.no_grad()
-def test_masked_chunked_continuation_rejected(make_layer, layer_kwargs, q_len):
+def test_masked_chunked_continuation_rejected(make_layer, layer_kwargs, cache_class, q_len):
     B, P, H, D = 1, 6, 2, 64
     torch.manual_seed(42)
     layer = make_layer(hidden_size=H * D, layer_idx=0, **layer_kwargs).to(device=device, dtype=torch.float16).eval()
     hidden_states = torch.randn(B, P + q_len, H * D, device=device, dtype=torch.float16)
+    input_ids = torch.randint(0, 32, (B, P + q_len), device=device)
     attention_mask = torch.ones(B, P + q_len, dtype=torch.long, device=device)
 
-    cache = Cache()
-    layer(hidden_states=hidden_states[:, :P], attention_mask=None, past_key_values=cache, use_cache=True)
+    cache = cache_class()
+    layer(
+        hidden_states=hidden_states[:, :P],
+        input_ids=input_ids[:, :P],
+        attention_mask=None,
+        past_key_values=cache,
+        use_cache=True,
+    )
     cached_k, cached_v = (state.clone() for state in cache[0]['attn_state'])
 
     with pytest.raises(NotImplementedError, match="q_len == k_len"):
-        layer(hidden_states=hidden_states[:, P:], attention_mask=attention_mask, past_key_values=cache, use_cache=True)
+        layer(
+            hidden_states=hidden_states[:, P:],
+            input_ids=input_ids[:, P:],
+            attention_mask=attention_mask,
+            past_key_values=cache,
+            use_cache=True,
+        )
 
     assert cache.get_seq_length(0) == P
     actual_k, actual_v = cache[0]['attn_state']
