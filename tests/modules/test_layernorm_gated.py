@@ -172,20 +172,21 @@ def test_gated_norm_sigmoid_saturated(D: int, is_rms_norm: bool):
     tri_inputs = [t for t in (x, g, tri.weight, tri.bias) if t is not None]
     tri_grads = torch.autograd.grad(tri(x, g), tri_inputs, do)
 
-    ref_x = x.detach().double().requires_grad_()
-    ref_g = g.detach().double().requires_grad_()
-    ref_w = tri.weight.detach().double().requires_grad_()
-    ref_b = tri.bias.detach().double().requires_grad_() if tri.bias is not None else None
+    # NPU fp64 sigmoid evaluates in fp32 internally, so compute the reference on CPU.
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref_g = g.detach().cpu().double().requires_grad_()
+    ref_w = tri.weight.detach().cpu().double().requires_grad_()
+    ref_b = tri.bias.detach().cpu().double().requires_grad_() if tri.bias is not None else None
     if is_rms_norm:
         ref_norm = F.rms_norm(ref_x, (D,), ref_w, tri.eps)
     else:
         ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, tri.eps)
     ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
-    ref_grads = torch.autograd.grad(ref_norm * torch.sigmoid(ref_g), ref_inputs, do.double())
+    ref_grads = torch.autograd.grad(ref_norm * torch.sigmoid(ref_g), ref_inputs, do.cpu().double())
 
     assert (tri_grads[1] != 0).all()
     for name, ref_grad, tri_grad in zip(('dx', 'dg', 'dw', 'db'), ref_grads, tri_grads):
-        assert_close(name, ref_grad, tri_grad, 1e-4, err_atol=0)
+        assert_close(name, ref_grad.to(device), tri_grad, 1e-4, err_atol=0)
 
 
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")

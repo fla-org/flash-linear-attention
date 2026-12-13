@@ -169,23 +169,27 @@ def test_grpo_small_diff_kl():
     B, T, V = 2, 8, 32
     logits = torch.randn(B, T + 1, V, device=device, dtype=torch.float32, requires_grad=True)
     input_ids = torch.randint(0, V, (B, T + 3), device=device)
-    logp64 = torch.log_softmax(logits[:, :-1].detach().double(), dim=-1).gather(2, input_ids[:, -T:].unsqueeze(-1)).squeeze(-1)
+    # NPU fp64 log_softmax/expm1 evaluate in fp32 internally, so compute the reference on CPU.
+    target_ids = input_ids[:, -T:].cpu().unsqueeze(-1)
+    logp64 = torch.log_softmax(logits[:, :-1].detach().cpu().double(), dim=-1).gather(2, target_ids).squeeze(-1)
     delta = (torch.rand(B, T, device=device, dtype=torch.float64) * 0.5 + 0.5) * 1e-4
     delta[::2] = -delta[::2]
-    ref_logp = (logp64 + delta).float()
+    ref_logp = (logp64 + delta.cpu()).float().to(device)
     advantages = torch.randn(B, device=device, dtype=torch.float32)
     beta = 0.1
 
     loss, kl = fused_grpo_loss(logits, ref_logp, input_ids, advantages, beta, save_kl=True, inplace=False)
     (loss.sum() + kl.sum()).backward()
 
-    ref_logits = logits.detach().double().requires_grad_()
-    ref_loss, ref_kl = grpo_loss_torch(ref_logits, ref_logp.double(), input_ids, advantages.double(), beta, save_kl=True)
+    ref_logits = logits.detach().cpu().double().requires_grad_()
+    ref_loss, ref_kl = grpo_loss_torch(
+        ref_logits, ref_logp.cpu().double(), input_ids.cpu(), advantages.cpu().double(), beta, save_kl=True,
+    )
     (ref_loss.sum() + ref_kl.sum()).backward()
 
     assert (kl > 0).all()
-    torch.testing.assert_close(kl, ref_kl.float(), rtol=5e-2, atol=1e-11)
-    torch.testing.assert_close(logits.grad, ref_logits.grad.float(), rtol=1e-4, atol=1e-9)
+    torch.testing.assert_close(kl, ref_kl.float().to(device), rtol=5e-2, atol=1e-11)
+    torch.testing.assert_close(logits.grad, ref_logits.grad.float().to(device), rtol=1e-4, atol=1e-9)
 
 
 @pytest.mark.parametrize("B", [2])

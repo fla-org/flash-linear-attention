@@ -217,12 +217,13 @@ def test_saturated_gate_grads():
     y = fused_recurrent_slstm(x, recurrent_weight)[0]
     y.backward(dy)
 
-    ref_x = x.detach().double().requires_grad_()
-    ref_rw = recurrent_weight.detach().double().requires_grad_()
-    ref_dx, ref_drw = torch.autograd.grad(official_slstm(ref_x, ref_rw), (ref_x, ref_rw), dy.double())
+    # NPU fp64 sigmoid/tanh evaluate in fp32 internally, so compute the reference on CPU.
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref_rw = recurrent_weight.detach().cpu().double().requires_grad_()
+    ref_dx, ref_drw = torch.autograd.grad(official_slstm(ref_x, ref_rw), (ref_x, ref_rw), dy.cpu().double())
 
     assert (x.grad[:, :, 3] != 0).all()
     assert (x.grad[:, 1:, 1] != 0).all()
-    torch.testing.assert_close(x.grad[:, :, 3], ref_dx[:, :, 3].float(), rtol=1e-4, atol=0)
-    torch.testing.assert_close(x.grad[:, 1:, 1], ref_dx[:, 1:, 1].float(), rtol=1e-4, atol=0)
-    assert_close('d_recurrent_weight', ref_drw, recurrent_weight.grad, 1e-4)
+    torch.testing.assert_close(x.grad[:, :, 3], ref_dx[:, :, 3].float().to(device), rtol=1e-4, atol=0)
+    torch.testing.assert_close(x.grad[:, 1:, 1], ref_dx[:, 1:, 1].float().to(device), rtol=1e-4, atol=0)
+    assert_close('d_recurrent_weight', ref_drw.to(device), recurrent_weight.grad, 1e-4)
