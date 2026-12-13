@@ -30,6 +30,10 @@ from fla.utils import assert_close, device
             (2, 130, 4, 64, 128, True, True, None, False, torch.bfloat16),
             (2, 130, 4, 64, 100, True, True, -5.0, False, torch.bfloat16),
             (1, 75, 4, 64, 256, False, True, -5.0, True, torch.float32),
+            # Wide vector gates must budget the padded feature tile and parameter reductions.
+            (1, 137, 2, 32, 193, True, True, None, False, torch.bfloat16),
+            (1, 137, 2, 64, 256, True, True, -5.0, True, torch.float16),
+            (1, 65, 2, 32, 129, False, False, None, False, torch.float32),
         ]
     ],
 )
@@ -110,6 +114,9 @@ def test_chunk_gate_cumsum(
             (4, 64, None, [0, 64, 193], -5.0, True, torch.float32),
             (4, 64, 128, [0, 15, 100, 100, 260], None, True, torch.bfloat16),
             (4, 64, 100, [0, 1, 65, 193, 300], -5.0, False, torch.bfloat16),
+            (2, 32, 193, [0, 1, 65, 65, 137], None, True, torch.bfloat16),
+            (2, 64, 256, [0, 31, 64, 137], -5.0, True, torch.float16),
+            (2, 32, 129, [0, 17, 65, 137], None, False, torch.float32),
         ]
     ],
 )

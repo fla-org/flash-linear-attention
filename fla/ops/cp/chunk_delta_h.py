@@ -24,6 +24,12 @@ if TYPE_CHECKING:
 
 
 @dispatch('cp')
+def prepare_cp_graph_context(cu_seqlens: torch.Tensor, context: FLACPContext) -> FLACPContext:
+    """Let backends prepare graph data while the default path reuses the caller's context."""
+    return context
+
+
+@dispatch('cp')
 def chunk_gated_delta_rule_fwd_h_pre_process(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -266,6 +272,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     return dht, None
 
 
+@dispatch('cp')
 def compress_h0(h0: torch.Tensor | None, context: FLACPContext) -> torch.Tensor | None:
     if h0 is None or len(context.cu_seqlens) == 2:
         return h0
@@ -279,6 +286,7 @@ def compress_h0(h0: torch.Tensor | None, context: FLACPContext) -> torch.Tensor 
     return h0[:1].clone()
 
 
+@dispatch('cp')
 def expand_h0(h0: torch.Tensor | None, context: FLACPContext) -> torch.Tensor | None:
     if h0 is None or len(context.cu_seqlens) == 2:
         return h0

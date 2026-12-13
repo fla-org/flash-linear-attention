@@ -537,10 +537,16 @@ def chunk_gate_cumsum_bwd_npu(
     else:
         H, S = g.shape[-2:]
         T = g.numel() // (H * S)
+        BS = triton.next_power_of_2(S)
+        # UB holds the padded BS columns, including FP32 intermediates for graph masking,
+        # parameter reductions and the bounded sigmoid derivative when those branches are active.
+        memory_multiplier = GATE_BWD_MEM_MULT + use_graph + (A_log is not None) + (dt_bias is not None)
+        if lower_bound is not None:
+            memory_multiplier += 2
         BT = compute_row_tile_block_size(
             row_dim=T,
-            fixed_dim=S,
-            memory_multiplier=GATE_BWD_MEM_MULT,
+            fixed_dim=BS,
+            memory_multiplier=memory_multiplier,
             tiling_row=True,
             safety_margin=SAFETY_MARGIN,
             dtype_size=4,
@@ -551,7 +557,7 @@ def chunk_gate_cumsum_bwd_npu(
         dA = g.new_empty(NT, H, dtype=torch.float32) if A_log is not None else None
         dbias = g.new_empty(NT, H * S, dtype=torch.float32) if dt_bias is not None else None
         kernel = chunk_gate_cumsum_bwd_vector_kernel
-        extra = dict(S=S, BS=triton.next_power_of_2(S))
+        extra = dict(S=S, BS=BS)
 
     launch_grid_chunked(
         kernel=kernel,
