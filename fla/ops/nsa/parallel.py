@@ -906,6 +906,9 @@ def parallel_nsa(
     if cu_seqlens is not None:
         if isinstance(cu_seqlens, tuple):
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
+            # both backward passes treat a tuple as mismatched boundaries, even for padded self-attention
+            if q.shape[1] == k.shape[1] and (cu_seqlens_q is cu_seqlens_k or torch.equal(cu_seqlens_q, cu_seqlens_k)):
+                cu_seqlens = cu_seqlens_q
         else:
             cu_seqlens_q = cu_seqlens_k = cu_seqlens
     else:
