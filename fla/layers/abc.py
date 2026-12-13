@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
-from fla.layers.utils import get_layer_cache, update_layer_cache
+from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, RotaryEmbedding, ShortConvolution
 from fla.modules.activations import swiglu, swish
 from fla.ops.abc.chunk import chunk_abc
@@ -162,32 +162,39 @@ class ABCAttention(nn.Module):
         cu_seqlens = kwargs.get('cu_seqlens')
         if cu_seqlens is not None:
             raise NotImplementedError("Training with cu_seqlens is not supported yet for ABCAttention")
+        batch_size, q_len, _ = hidden_states.shape
+        valid = None
+        if attention_mask is not None:
+            # chunk_abc needs dense rows with no empty prefix in the slot normalizer
+            valid, order = attention_mask[:, -q_len:].bool().sort(dim=1, descending=True, stable=True)
+            hidden_states = hidden_states.gather(1, order.unsqueeze(-1).expand_as(hidden_states))
+            hidden_states.masked_fill_(~valid.unsqueeze(-1), 0)
+
         if self.use_short_conv:
             conv_state_q, conv_state_k, conv_state_v = None, None, None
             if last_state is not None:
                 conv_state_q, conv_state_k, conv_state_v = last_state['conv_state']
-            conv_mask = attention_mask[:, -hidden_states.shape[1]:] if attention_mask is not None else None
+            # trailing padding must not advance the convolution state
+            x, indices, cu_seqlens = unpad_hidden_states(hidden_states, cu_seqlens, valid, q_len)
             q, conv_state_q = self.q_conv1d(
-                x=self.q_proj(hidden_states),
-                mask=conv_mask,
+                x=self.q_proj(x),
                 cache=conv_state_q,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             k, conv_state_k = self.k_conv1d(
-                x=self.k_proj(hidden_states),
-                mask=conv_mask,
+                x=self.k_proj(x),
                 cache=conv_state_k,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             v, conv_state_v = self.v_conv1d(
-                x=self.v_proj(hidden_states),
-                mask=conv_mask,
+                x=self.v_proj(x),
                 cache=conv_state_v,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
+            q, k, v = (repad_hidden_states(t, indices, batch_size, q_len) for t in (q, k, v))
         else:
             q = self.q_proj(hidden_states)
             k = self.k_proj(hidden_states)
@@ -195,9 +202,6 @@ class ABCAttention(nn.Module):
 
         if self.use_input_gate:
             q, k, v = map(lambda x: swish(x), (q, k, v))
-        # dealing with left-padding
-        if attention_mask is not None:
-            v = v.mul_(attention_mask[:, -v.shape[-2]:, None])
 
         q, k = map(lambda x: rearrange(x, '... (h d) -> ... h d', d=self.head_k_dim), (q, k))
         v = rearrange(v, '... (h d) -> ... h d', d=self.head_v_dim)
@@ -205,10 +209,16 @@ class ABCAttention(nn.Module):
             seqlen_offset = 0
             if past_key_values is not None:
                 seqlen_offset = past_key_values.get_seq_length(self.layer_idx)
-            q, k = self.rotary(q, k, seqlen_offset=seqlen_offset)
+            max_seqlen = seqlen_offset + q_len
+            if seqlen_offset > 0 and attention_mask is not None and attention_mask.shape[1] > q_len:
+                seqlen_offset = seqlen_offset - attention_mask[:, :-q_len].eq(0).sum(-1)
+            q, k = self.rotary(q, k, seqlen_offset=seqlen_offset, max_seqlen=max_seqlen)
 
         s = rearrange(self.s_proj(hidden_states), '... (h m) -> ... h m', m=self.num_slots)
         s = s.clamp_(self.clamp_min, self.clamp_max)
+        if valid is not None:
+            # keep a finite first score on empty rows, where zero keys and values preserve the incoming state
+            s[:, 1:].masked_fill_(~valid[:, 1:, None, None], -torch.inf)
 
         recurrent_state = last_state['recurrent_state'] if last_state is not None else None
         o, recurrent_state = chunk_abc(
@@ -234,6 +244,9 @@ class ABCAttention(nn.Module):
             o = self.g_norm(o, g) if self.use_norm else swiglu(g, o)
         o = rearrange(o, '... h d -> ... (h d)')
         o = self.o_proj(o)
+        if valid is not None:
+            o.masked_fill_(~valid.unsqueeze(-1), 0)
+            o = torch.zeros_like(o).scatter_(1, order.unsqueeze(-1).expand_as(o), o)
 
         return o, None, past_key_values
 
