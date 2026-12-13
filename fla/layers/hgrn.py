@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fla.layers.utils import get_layer_cache, update_layer_cache
+from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, ShortConvolution
 from fla.modules.activations import swiglu
 from fla.ops.hgrn import chunk_hgrn, fused_recurrent_hgrn
@@ -98,6 +98,7 @@ class HGRNAttention(nn.Module):
                 "Arbitrary attention masks of shape [batch_size, seq_len, seq_len] are not allowed."
             )
 
+        batch_size, q_len, _ = hidden_states.shape
         # launching the triton kernel for just one token will actually be slower
         if torch.is_grad_enabled() and kwargs.get('cu_seqlens') is None:
             mode = 'chunk'
@@ -110,24 +111,25 @@ class HGRNAttention(nn.Module):
 
         cu_seqlens = kwargs.get('cu_seqlens')
         if self.use_short_conv:
+            # padding must not advance the convolution state
+            x, indices, conv_cu_seqlens = unpad_hidden_states(hidden_states, cu_seqlens, attention_mask, q_len)
             conv_state_i, conv_state_f = None, None
             if last_state is not None:
                 conv_state_i, conv_state_f = last_state['conv_state']
-            conv_mask = attention_mask[:, -hidden_states.shape[1]:] if attention_mask is not None else None
             i, conv_state_i = self.i_conv1d(
-                x=self.i_proj(hidden_states),
-                mask=conv_mask,
+                x=self.i_proj(x),
                 cache=conv_state_i,
                 output_final_state=use_cache,
-                cu_seqlens=cu_seqlens,
+                cu_seqlens=conv_cu_seqlens,
             )
             f, conv_state_f = self.f_conv1d(
-                x=self.f_proj(hidden_states),
-                mask=conv_mask,
+                x=self.f_proj(x),
                 cache=conv_state_f,
                 output_final_state=use_cache,
-                cu_seqlens=cu_seqlens,
+                cu_seqlens=conv_cu_seqlens,
             )
+            i = repad_hidden_states(i, indices, batch_size, q_len)
+            f = repad_hidden_states(f, indices, batch_size, q_len)
         else:
             i = self.i_proj(hidden_states)
             f = self.f_proj(hidden_states)
@@ -140,7 +142,9 @@ class HGRNAttention(nn.Module):
 
         # dealing with left-padding
         if attention_mask is not None:
-            i = i.mul(attention_mask[:, -i.shape[-2]:, None])
+            mask = attention_mask[:, -i.shape[-2]:, None]
+            i = i.mul(mask)
+            f = f.mul(mask)
 
         recurrent_state = last_state['recurrent_state'] if last_state is not None else None
         if mode == 'chunk':
