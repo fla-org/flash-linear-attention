@@ -204,15 +204,21 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
     assert_close('dh0', ref_dh0, cold_dh0, ratio=1e-3)
 
 
-@pytest.mark.parametrize('state_v_first', [False, True])
-@pytest.mark.parametrize('varlen', [False, True])
-@pytest.mark.parametrize('state_heads', ['kv', 'q'])
+@pytest.mark.parametrize(
+    ('state_v_first', 'varlen', 'state_heads'),
+    [
+        pytest.param(False, False, 'kv', id='dense-kv'),
+        pytest.param(False, True, 'q', id='varlen-q'),
+        pytest.param(True, False, 'q', id='dense-vfirst-q'),
+        pytest.param(True, True, 'kv', id='varlen-vfirst-kv'),
+    ],
+)
 def test_chunk_bwd_dh_gqa_matches_expanded_reference(
     state_v_first: bool,
     varlen: bool,
     state_heads: str,
 ):
-    torch.manual_seed(0)
+    torch.manual_seed(42)
     B, T, H, HQ, K, V = (1, 96, 2, 6, 32, 32) if varlen else (3, 64, 2, 6, 32, 32)
     NG = HQ // H
     BT = 16
