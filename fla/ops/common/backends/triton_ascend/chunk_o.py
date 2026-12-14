@@ -26,11 +26,11 @@ from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_f
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
 from fla.utils import (
-    IS_ASCEND_950,
     ascend_compile_kwargs,
     ascend_disable_dynamiccv,
     autotune_cache_kwargs,
     input_guard,
+    is_ascend_950,
 )
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
@@ -152,7 +152,7 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
 
 def _use_portable_lowering() -> bool:
     """Whether the current target requires conservative dot lowering."""
-    return IS_ASCEND_950
+    return is_ascend_950
 
 
 _HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)

@@ -22,7 +22,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, input_guard, is_ascend_950
+from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
@@ -32,7 +32,7 @@ _BV = 64
 
 def _use_portable_lowering() -> bool:
     """Whether the current target requires conservative dot lowering."""
-    return IS_ASCEND_950
+    return is_ascend_950
 
 
 def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool) -> tuple[int, int]:
