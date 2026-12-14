@@ -13,9 +13,10 @@ import torch.nn.functional as F
 
 from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate
 from fla.ops.precond_kda import chunk_precond_kda, fused_recurrent_precond_kda
+from fla.ops.precond_kda.chunk_bwd import chunk_precond_kda_bwd_wy_dqkg
 from fla.ops.precond_kda.fused_recurrent import fused_recurrent_precond_kda_fwd
 from fla.ops.precond_kda.naive import naive_recurrent_precond_kda
-from fla.utils import assert_close, device
+from fla.utils import assert_close, device, testing
 
 
 @pytest.mark.parametrize(
@@ -488,6 +489,68 @@ def test_chunk(
     if tri_dlog_atk_scale is not None and ref_dlog_atk_scale is not None:
         assert_close("dlog_atk_scale", ref_dlog_atk_scale, tri_dlog_atk_scale, 0.02)
     assert_close("dh0", ref_dh0, tri_dh0, 0.008)
+
+
+@pytest.mark.parametrize(
+    ('K', 'V', 'transpose_state_layout', 'dtype'),
+    [
+        pytest.param(128, 128, False, torch.float16, id='K128-V128-kv-float16'),
+        pytest.param(128, 256, True, torch.float16, id='K128-V256-vk-float16'),
+        pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kv-bfloat16'),
+        pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vk-bfloat16'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg_gate_reduction(
+    K: int,
+    V: int,
+    transpose_state_layout: bool,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    """WY backward must reduce h * dh in FP32 to avoid FP16 overflow and BF16 drift in dg."""
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    torch.manual_seed(42)
+    B, T, H, BT = 2, 128, 2, 64
+    NT = T // BT
+
+    q = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    k = torch.zeros_like(q)
+    k_precond = torch.zeros_like(q)
+    v = torch.zeros(B, T, H, V, dtype=dtype, device=device)
+    v_new = torch.zeros_like(v)
+    g = torch.zeros(B, T, H, K, dtype=torch.float32, device=device)
+    beta = torch.zeros(B, T, H, dtype=dtype, device=device)
+    A = torch.zeros(B, T, H, BT, dtype=dtype, device=device)
+    do = torch.zeros_like(v)
+    dv = torch.zeros_like(v)
+    # large states saturate FP16 h * dh products and expose BF16 reduction drift
+    h_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    dh_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    h = h_kv.transpose(-1, -2).contiguous() if transpose_state_layout else h_kv
+    dh = dh_kv.transpose(-1, -2).contiguous() if transpose_state_layout else dh_kv
+
+    _, _, _, _, _, dg, _ = chunk_precond_kda_bwd_wy_dqkg(
+        q=q,
+        k=k,
+        k_precond=k_precond,
+        v=v,
+        v_new=v_new,
+        g=g,
+        beta=beta,
+        A=A,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        scale=K ** -0.5,
+        transpose_state_layout=transpose_state_layout,
+    )
+
+    # compute the fp64 reference on CPU to avoid NPU fp64 limitations
+    ref_dg = (h_kv.cpu().double() * dh_kv.cpu().double()).sum(dim=-1).to(device)
+    tri_dg = dg[:, BT - 1::BT]
+    assert torch.isfinite(dg).all()
+    assert_close('dg', ref_dg, tri_dg, 1e-4)
 
 
 @pytest.mark.parametrize(
