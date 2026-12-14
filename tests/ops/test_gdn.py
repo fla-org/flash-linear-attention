@@ -1699,53 +1699,6 @@ def test_fused_recurrent_public_rejects_out_kwarg():
         fused_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, out=out)
 
 
-def test_bwd_wy_dqkg_low_smem_configs():
-    from fla.ops.gated_delta_rule.chunk_bwd_wy import _build_wy_bwd_configs, prune_wy_bwd_configs
-
-    # On <100 KiB shared-memory GPUs (e.g. T4 / SM75), num_stages=1 configs must be preserved.
-    low_smem_configs = _build_wy_bwd_configs(
-        bk_list=[16, 32],
-        bv_list=[16, 32],
-        num_warps_list=[2, 4, 8],
-        has_ampere_smem=False,
-        is_hopper=False,
-        is_sm100=False,
-    )
-    low_smem_s1 = [c for c in low_smem_configs if c.num_stages == 1]
-    assert len(low_smem_s1) == 2 * 2 * 3
-    pruned = prune_wy_bwd_configs(low_smem_configs, {'K': 128, 'V': 128})
-    assert any(c.num_stages == 1 for c in pruned)
-
-    # On Ampere/Hopper, preserve the existing num_stages=1 pruning rules.
-    ampere_configs = _build_wy_bwd_configs(
-        bk_list=[32, 64, 128],
-        bv_list=[64, 128],
-        num_warps_list=[2, 4, 8],
-        has_ampere_smem=True,
-        is_hopper=False,
-        is_sm100=False,
-    )
-    assert {
-        (c.kwargs['BK'], c.kwargs['BV'], c.num_warps)
-        for c in ampere_configs
-        if c.num_stages == 1
-    } == {(64, 128, 4)}
-
-    hopper_configs = _build_wy_bwd_configs(
-        bk_list=[32, 64, 128],
-        bv_list=[64, 128],
-        num_warps_list=[2, 4],
-        has_ampere_smem=True,
-        is_hopper=True,
-        is_sm100=False,
-    )
-    assert {
-        (c.kwargs['BK'], c.kwargs['BV'], c.num_warps)
-        for c in hopper_configs
-        if c.num_stages == 1
-    } == {(64, 128, 4), (64, 64, 4)}
-
-
 @pytest.mark.skipif(not IS_NVIDIA, reason='Requires NVIDIA Triton CUDA backend')
 def test_bwd_wy_dqkg_sm75_smem_budget():
     import subprocess

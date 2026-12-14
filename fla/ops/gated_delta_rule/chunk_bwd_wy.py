@@ -31,33 +31,6 @@ BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
 
 
-def _build_wy_bwd_configs(
-    bk_list: list[int] = BK_LIST,
-    bv_list: list[int] = BV_LIST,
-    num_warps_list: list[int] = NUM_WARPS,
-    has_ampere_smem: bool | None = None,
-    is_hopper: bool = IS_NVIDIA_HOPPER,
-    is_sm100: bool = IS_NVIDIA_SM100,
-) -> list[triton.Config]:
-    if has_ampere_smem is None:
-        has_ampere_smem = check_shared_mem('ampere')
-    return [
-        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in bk_list
-        for BV in bv_list
-        for num_warps in num_warps_list
-        for num_stages in [1, 2, 3, 4]
-        if not (
-            has_ampere_smem
-            and num_stages == 1
-            and not (BK == 64 and num_warps == 4 and (BV == 128 or (is_hopper and BV == 64)))
-        )
-        if not (is_hopper and BK == 32 and num_warps == 4)
-        if not (is_sm100 and BK == 32 and num_warps != 2)
-        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
-    ]
-
-
 def prune_wy_bwd_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     max_bk = max(min(BK_LIST), triton.next_power_of_2(args['K']))
@@ -87,7 +60,21 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=_build_wy_bwd_configs(),
+    configs=[
+        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in BK_LIST
+        for BV in BV_LIST
+        for num_warps in NUM_WARPS
+        for num_stages in [1, 2, 3, 4]
+        if not (
+            check_shared_mem('ampere')
+            and num_stages == 1
+            and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64)))
+        )
+        if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
+        if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
+    ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V', 'USE_G'],
     prune_configs_by={'early_config_prune': prune_wy_bwd_configs},
     restore_value=['dv'],
