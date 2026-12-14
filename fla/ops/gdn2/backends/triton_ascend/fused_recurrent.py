@@ -17,7 +17,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import ascend_compile_kwargs, get_multiprocessor_count, input_guard
+from fla.utils import ascend_compile_kwargs, get_multiprocessor_count, input_guard, validate_gva_tensors
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size
 
 # includes compiler temporaries for the recurrent state tile, calibrated at BK=256.
@@ -316,8 +316,8 @@ def fused_recurrent_gdn2_fwd_npu(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
 

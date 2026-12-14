@@ -19,7 +19,7 @@ from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precon
 from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, validate_gva_tensors
 
 
 def chunk_precond_gated_delta_rule_fwd(
@@ -518,17 +518,7 @@ def chunk_precond_gated_delta_rule(
         )
     """
     # Validate head dimensions
-    if q.shape[2] != k.shape[2]:
-        raise ValueError(
-            f"q and k must have the same number of heads, "
-            f"but got q.shape[2]={q.shape[2]} and k.shape[2]={k.shape[2]}"
-        )
-    H, HV = q.shape[2], v.shape[2]
-    if HV % H != 0:
-        raise ValueError(
-            f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
-            f"num_heads (H={H}), but got HV % H = {HV % H}"
-        )
+    validate_gva_tensors(q, k, v)
 
     if cp_context is not None:
         raise NotImplementedError(

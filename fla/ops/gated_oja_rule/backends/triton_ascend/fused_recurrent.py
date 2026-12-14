@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, input_guard, validate_gva_tensors
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size
 
 # Peak UB footprint per [BK, BV] fp32 tile on A2/A3, derived not inherited:
@@ -211,9 +211,9 @@ def fused_recurrent_oja_fwd_npu(
     use_k_l2norm: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
     assert V <= 128
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     BV = _get_bv(K, V)

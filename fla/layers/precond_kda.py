@@ -24,6 +24,7 @@ from fla.layers.utils import (
 from fla.modules import FusedRMSNormGated, ShortConvolution
 from fla.ops.kda.gate import fused_kda_gate
 from fla.ops.precond_kda import chunk_precond_kda, fused_recurrent_precond_kda
+from fla.utils import validate_gva_heads
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -142,10 +143,7 @@ class PrecondKDA(nn.Module):
                 f"expand_v={expand_v} does not produce an integer value when multiplied by key_dim={self.key_dim}. "
                 f"Resulting value_dim would be {self.num_v_heads * self.head_dim * expand_v}, which is invalid for nn.Linear.",
             )
-        if self.num_v_heads > self.num_heads and self.num_v_heads % self.num_heads != 0:
-            raise ValueError(
-                f"num_v_heads={self.num_v_heads} must be divisible by num_heads={self.num_heads}.",
-            )
+        validate_gva_heads(self.num_heads, self.num_v_heads, require_ge_msg=True)
 
         if not math.isclose(head_dim * expand_v, self.head_v_dim, rel_tol=1e-5):
             raise ValueError(

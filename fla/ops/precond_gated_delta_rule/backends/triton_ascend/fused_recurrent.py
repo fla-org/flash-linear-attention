@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.precond_gated_delta_rule.fused_recurrent import fused_recurrent_precond_gated_delta_rule_fwd
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs, assert_inference_only
+from fla.utils import ascend_compile_kwargs, assert_inference_only, validate_gva_tensors
 
 
 @triton.heuristics({
@@ -257,8 +257,9 @@ def fused_recurrent_precond_gated_delta_rule_fwd_npu(
     log_atk_scale: torch.Tensor = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K = k.shape
-    HV, V = v.shape[2], v.shape[-1]
+    V = v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     BV = min(8, triton.next_power_of_2(V)) if gv is None else triton.next_power_of_2(V)

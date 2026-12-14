@@ -580,3 +580,25 @@ def test_chunk_rejects_gva():
     beta = torch.rand(B, T, HV, device=device)
     with pytest.raises(ValueError, match="does not support GVA"):
         chunk_gated_oja_rule(q=q, k=k, v=v, gv=gv, beta=beta)
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [('fused_recurrent', 4, 4, 2), ('fused_recurrent_fwd', 4, 4, 0), ('fused_recurrent_fwd_npu', 2, 4, 4)],
+)
+def test_oja_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    from fla.ops.gated_oja_rule.backends.triton_ascend.fused_recurrent import fused_recurrent_oja_fwd_npu
+    from fla.ops.gated_oja_rule.fused_recurrent import fused_recurrent_oja_fwd
+
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    gv = torch.zeros(1, 2, HV)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_gated_oja_rule(q, k, v, gv, beta)
+        elif op_name == 'fused_recurrent_fwd':
+            fused_recurrent_oja_fwd(q, k, v, gv, beta)
+        else:
+            fused_recurrent_oja_fwd_npu(q, k, v, gv, beta)

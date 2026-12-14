@@ -28,6 +28,7 @@ from fla.ops.precond_gated_delta_rule import (
     fused_recurrent_precond_gated_delta_rule,
     naive_recurrent_precond_gated_delta_rule,
 )
+from fla.utils import validate_gva_heads
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -152,10 +153,7 @@ class PrecondGatedDeltaNet(nn.Module):
                 f"expand_v={expand_v} does not produce an integer value when multiplied by key_dim={self.key_dim}. "
                 f"Resulting value_dim would be {self.num_v_heads * self.head_dim * expand_v}, which is invalid for nn.Linear.",
             )
-        if self.num_v_heads > self.num_heads and self.num_v_heads % self.num_heads != 0:
-            raise ValueError(
-                f"num_v_heads={self.num_v_heads} must be divisible by num_heads={self.num_heads}.",
-            )
+        validate_gva_heads(self.num_heads, self.num_v_heads, require_ge_msg=True)
         if not math.isclose(head_dim * expand_v, self.head_v_dim, rel_tol=1e-5):
             raise ValueError(
                 f"expand_v={expand_v} does not produce an integer value when multiplied by head_dim={head_dim}. "

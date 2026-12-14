@@ -1094,3 +1094,22 @@ def test_chunk_A_state(
     assert_close("dh0", h0.grad, tri_dh0, 0.008)
     assert_close("dh0_atk", A0.grad, tri_dA0, 0.02)
     assert_close("d_log_atk_scale", log_atk_scale.grad, tri_dlog_atk_scale, 0.02)
+
+
+@pytest.mark.parametrize(
+    ('op_name', 'H_q', 'H_k', 'HV'),
+    [('fused_recurrent', 4, 4, 2), ('fused_recurrent_fwd', 4, 4, 6), ('fused_recurrent', 2, 4, 4)],
+)
+def test_precond_kda_rejects_invalid_gva_heads(op_name: str, H_q: int, H_k: int, HV: int):
+    q = torch.empty(1, 2, H_q, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 2, H_k, 16, dtype=torch.bfloat16)
+    v = torch.empty(1, 2, HV, 16, dtype=torch.bfloat16)
+    g = torch.zeros(1, 2, HV, 16)
+    g_atk = torch.zeros(1, 2, HV)
+    beta_atk = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    beta = torch.ones(1, 2, HV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        if op_name == 'fused_recurrent':
+            fused_recurrent_precond_kda(q, k, v, g, g_atk, beta_atk, beta)
+        else:
+            fused_recurrent_precond_kda_fwd(q, k, v, g, g_atk, beta_atk, beta, inplace_final_state=False)

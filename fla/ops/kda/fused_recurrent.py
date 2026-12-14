@@ -16,7 +16,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_NVIDIA_HOPPER, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, input_guard, validate_gva_tensors
 
 
 @triton.heuristics(
@@ -257,11 +257,11 @@ def fused_recurrent_kda_fwd(
     out: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _, HV = validate_gva_tensors(q, k, v)
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
     B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
     if IS_NVIDIA_HOPPER and not state_v_first:

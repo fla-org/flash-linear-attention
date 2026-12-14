@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard, validate_gva_tensors
 
 
 @triton.heuristics({
@@ -181,7 +181,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
-def fused_recurrent_gated_delta_rule_fwd(
+def _fused_recurrent_gated_delta_rule_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -271,6 +271,51 @@ def fused_recurrent_gated_delta_rule_fwd(
     return o, final_state
 
 
+def fused_recurrent_gated_delta_rule_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None = None,
+    gk: torch.Tensor | None = None,
+    gv: torch.Tensor | None = None,
+    beta: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    scale: float = None,
+    initial_state: torch.Tensor = None,
+    output_final_state: bool = False,
+    inplace_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
+    allow_neg_eigval: bool = False,
+    state_v_first: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_gva_tensors(q, k, v)
+    return _fused_recurrent_gated_delta_rule_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        gk=gk,
+        gv=gv,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        inplace_final_state=inplace_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+        allow_neg_eigval=allow_neg_eigval,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        out=out,
+    )
+
+
 class FusedRecurrentFunction(torch.autograd.Function):
 
     @staticmethod
@@ -295,7 +340,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         state_v_first: bool = False,
         cu_seqlens: torch.LongTensor | None = None,
     ):
-        o, final_state = fused_recurrent_gated_delta_rule_fwd(
+        o, final_state = _fused_recurrent_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -461,12 +506,7 @@ def fused_recurrent_gated_delta_rule(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
-    H, HV = k.shape[2], v.shape[2]
-    if HV % H != 0:
-        raise ValueError(
-            f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
-            f"num_heads (H={H}), but got HV % H = {HV % H}"
-        )
+    validate_gva_tensors(q, k, v)
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if beta is None:

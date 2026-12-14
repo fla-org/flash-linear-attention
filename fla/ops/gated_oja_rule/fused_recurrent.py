@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp
-from fla.utils import input_guard
+from fla.utils import input_guard, validate_gva_tensors
 
 
 @triton.heuristics({
@@ -135,9 +135,9 @@ def fused_recurrent_oja_fwd(
     use_k_l2norm: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _, HV = validate_gva_tensors(q, k, v)
     B, T, H, K, V = *k.shape, v.shape[-1]
     assert V <= 128
-    HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 256)
     NV = triton.cdiv(V, BV)

@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
+from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard, validate_gva_tensors
 
 
 @triton.heuristics({
@@ -120,7 +120,7 @@ def fused_recurrent_comba_fwd_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
-def fused_recurrent_comba_fwd(
+def _fused_recurrent_comba_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -195,6 +195,39 @@ def fused_recurrent_comba_fwd(
     return o, final_state
 
 
+def fused_recurrent_comba_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    p: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool = False,
+    inplace_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_gva_tensors(q, k, v, p=p)
+    return _fused_recurrent_comba_fwd(
+        q=q,
+        k=k,
+        v=v,
+        p=p,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        inplace_final_state=inplace_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        cu_seqlens=cu_seqlens,
+        out=out,
+    )
+
+
 class FusedRecurrentCombaFunction(torch.autograd.Function):
 
     @staticmethod
@@ -213,7 +246,7 @@ class FusedRecurrentCombaFunction(torch.autograd.Function):
         use_qk_l2norm_in_kernel: bool = False,
         cu_seqlens: torch.LongTensor | None = None,
     ):
-        o, final_state = fused_recurrent_comba_fwd(
+        o, final_state = _fused_recurrent_comba_fwd(
             q=q,
             k=k,
             p=p,
@@ -339,6 +372,7 @@ def fused_recurrent_comba(
         beta = torch.ones_like(v[..., 0])
     if p is None:
         p = k
+    validate_gva_tensors(q, k, v, p=p)
     o, final_state = FusedRecurrentCombaFunction.apply(
         q,
         k,

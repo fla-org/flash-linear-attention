@@ -14,7 +14,7 @@ from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_g
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, solve_tril
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, validate_gva_tensors
 
 
 def chunk_comba_fwd(
@@ -374,17 +374,7 @@ def chunk_comba(
     """
     if p is None:
         p = k
-    if q.shape[2] != k.shape[2] or q.shape[2] != p.shape[2]:
-        raise ValueError(
-            f"q, k and p must have the same number of heads, "
-            f"but got q.shape[2]={q.shape[2]}, k.shape[2]={k.shape[2]} and p.shape[2]={p.shape[2]}"
-        )
-    H, HV = q.shape[2], v.shape[2]
-    if HV % H != 0:
-        raise ValueError(
-            f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
-            f"num_heads (H={H}), but got HV % H = {HV % H}"
-        )
+    validate_gva_tensors(q, k, v, p=p)
     if cu_seqlens is not None:
         if q.shape[0] != 1:
             raise ValueError(
