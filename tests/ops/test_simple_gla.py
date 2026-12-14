@@ -14,9 +14,6 @@ import torch
 import torch.nn.functional as F
 
 from fla import utils
-from fla.ops.common.backends.triton_ascend import chunk_h as triton_ascend_chunk_h
-from fla.ops.common.backends.triton_ascend import chunk_o as triton_ascend_chunk_o
-from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
 from fla.ops.simple_gla.chunk import chunk_simple_gla
 from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
@@ -323,6 +320,7 @@ def test_chunk(
         initial_state=h0,
         output_final_state=True,
     )
+    forward_ht = tri_ht.detach().clone()
     ((tri * do).sum() + (dht * tri_ht).sum()).backward()
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
@@ -331,7 +329,8 @@ def test_chunk(
     tri_dh0, h0.grad = h0.grad.clone(), None
 
     assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('ht before backward', ref_ht, forward_ht, 0.005)
+    assert torch.equal(tri_ht, forward_ht), 'backward modified the returned final state'
     assert_close('dq', ref_dq, tri_dq, 0.005)
     assert_close('dk', ref_dk, tri_dk, 0.005)
     assert_close('dv', ref_dv, tri_dv, 0.005)
@@ -465,21 +464,23 @@ def test_chunk_with_chunk_size(
 
 @pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
 @pytest.mark.parametrize(
-    ('T', 'D', 'chunk_size', 'g_gamma_value', 'portable', 'cu_seqlens'),
+    ('T', 'D', 'chunk_size', 'g_gamma_value', 'portable', 'cu_seqlens', 'expected_flags'),
     [
-        pytest.param(64, 64, 64, None, False, None, id='native'),
-        pytest.param(16, 64, 16, -0.25, True, None, id='manual-dot'),
-        pytest.param(17, 64, 16, -10.0, True, None, id='manual-dot-partial-tail'),
-        pytest.param(256, 128, 64, None, True, None, id='safe-dot'),
-        pytest.param(192, 64, 64, None, True, [0, 63, 192], id='safe-dot-varlen'),
+        pytest.param(64, 64, 64, None, False, None, (False, False), id='native'),
+        pytest.param(16, 64, 16, -0.25, True, None, (True, True), id='manual-dot'),
+        pytest.param(17, 64, 16, -10.0, True, None, (True, True), id='manual-dot-partial-tail'),
+        pytest.param(256, 128, 64, None, True, None, (False, False), id='token-gate-native'),
+        pytest.param(192, 64, 64, None, True, [0, 63, 192], (False, False), id='token-gate-native-varlen'),
     ],
 )
-def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, g_gamma_value, portable, cu_seqlens):
-    """Run the public SimpleGLA chunk path with each guarded dot lowering enabled."""
+def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, D, chunk_size, g_gamma_value, portable, cu_seqlens, expected_flags):
+    """Check gamma-only and token-gated dispatch through the public SimpleGLA chunk path."""
+    from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+
+    monkeypatch.setattr(chunk_h, '_use_portable_lowering', lambda: portable)
+    monkeypatch.setattr(chunk_o, '_use_portable_lowering', lambda: portable)
     torch.manual_seed(42)
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
-    monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
-    monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
 
     B, H = 1, 1
     N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
@@ -517,6 +518,7 @@ def test_chunk_dot_paths(monkeypatch, T, D, chunk_size, g_gamma_value, portable,
 
     ref = run(fused_recurrent_simple_gla)
     tri = run(chunk_simple_gla, chunk_size=chunk_size)
+    check_ascend_dot_flags(expected_flags)
 
     for name, expected, actual in zip(
         ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'dh0'),
@@ -1058,6 +1060,8 @@ def test_simple_gla_to_mamba2(vary_A, dtype):
     ids=['off-npu', 'cpu-input', 'missing-input', 'npu-input'],
 )
 def test_simple_gla_ascend_verifier(monkeypatch, is_npu, device, accepted, reason):
+    from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
+
     monkeypatch.setattr(utils, 'IS_NPU', is_npu)
     q = SimpleNamespace(device=SimpleNamespace(type=device)) if device is not None else None
     assert simple_gla_verifier(q=q, k=q, v=q) == (accepted, reason)

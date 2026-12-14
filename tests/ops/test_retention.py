@@ -6,14 +6,13 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
 
-from fla.ops.common.backends.triton_ascend import chunk_h as triton_ascend_chunk_h
-from fla.ops.common.backends.triton_ascend import chunk_o as triton_ascend_chunk_o
 from fla.ops.retention import chunk_retention, fused_chunk_retention, fused_recurrent_retention, parallel_retention
-from fla.utils import assert_close, device
+from fla.utils import IS_ASCEND_950, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -472,54 +471,27 @@ def test_no_host_sync(fn):
         torch.cuda.set_sync_debug_mode('default')
 
 
-@pytest.mark.parametrize(
-    ('module', 'is_npu', 'arch', 'expected'),
-    [
-        pytest.param(triton_ascend_chunk_h, False, 'Ascend950', False, id='h-off-npu'),
-        pytest.param(triton_ascend_chunk_h, True, 'Ascend910_9382', False, id='h-a2'),
-        pytest.param(triton_ascend_chunk_h, True, 'Ascend950', True, id='h-950'),
-        pytest.param(triton_ascend_chunk_o, False, 'Ascend950', False, id='o-off-npu'),
-        pytest.param(triton_ascend_chunk_o, True, 'Ascend910_9382', False, id='o-a2'),
-        pytest.param(triton_ascend_chunk_o, True, 'Ascend950', True, id='o-950'),
-    ],
-)
-def test_triton_ascend_portable_lowering_predicate(monkeypatch, module, is_npu, arch, expected):
-    monkeypatch.setattr(module, 'IS_NPU', is_npu)
-    monkeypatch.setattr(module, 'get_device_arch', lambda: arch)
-    assert module._use_portable_lowering() is expected
-
-
-@pytest.mark.parametrize(
-    ('K', 'V', 'T', 'expected'),
-    [
-        (32, 32, 16, (16, 16)),
-        (64, 128, 256, (64, 64)),
-        (64, 128, 1024, (32, 32)),
-        (256, 64, 256, (16, 16)),
-    ],
-)
-def test_triton_ascend_chunk_h_portable_tile_selection(monkeypatch, K, V, T, expected):
-    monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: True)
-    assert triton_ascend_chunk_h._chunk_h_tile_size(K=K, V=V, T=T) == expected
-
-
 @pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
 @pytest.mark.parametrize(
-    ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens'),
+    ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens', 'expected_flags'),
     [
-        pytest.param(64, 64, 64, 64, None, None, id='default'),
-        pytest.param(16, 64, 64, 16, True, None, id='manual-dot'),
-        pytest.param(256, 64, 128, 64, True, None, id='safe-dot'),
-        pytest.param(256, 64, 128, 64, True, [0, 128, 256], id='safe-dot-varlen'),
+        pytest.param(64, 64, 64, 64, None, None, None, id='default'),
+        pytest.param(16, 64, 64, 16, True, None, (True, True), id='manual-dot'),
+        pytest.param(256, 64, 128, 64, True, None, (False, True), id='safe-dot'),
+        pytest.param(256, 64, 128, 64, True, [0, 128, 256], (False, True), id='safe-dot-varlen'),
+        pytest.param(128, 32, 32, 64, True, [0, 63, 128], (False, True), id='bc-dqkwg-varlen'),
     ],
 )
-def test_chunk_dot_paths(monkeypatch, T, K, V, chunk_size, portable, cu_seqlens):
+def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, K, V, chunk_size, portable, cu_seqlens, expected_flags):
     """Run the public chunk path with each guarded dot lowering enabled."""
     torch.manual_seed(42)
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     if portable is not None:
-        monkeypatch.setattr(triton_ascend_chunk_h, '_use_portable_lowering', lambda: portable)
-        monkeypatch.setattr(triton_ascend_chunk_o, '_use_portable_lowering', lambda: portable)
+        from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+        monkeypatch.setattr(chunk_h, '_use_portable_lowering', lambda: portable)
+        monkeypatch.setattr(chunk_o, '_use_portable_lowering', lambda: portable)
+
+    from fla.ops.common.backends.triton_ascend.chunk_o import chunk_dqkwg_bwd_kernel
 
     B, H = 1, 1
     N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
@@ -547,7 +519,13 @@ def test_chunk_dot_paths(monkeypatch, T, K, V, chunk_size, portable, cu_seqlens)
         return o, ht, q_.grad, k_.grad, v_.grad, h0_.grad
 
     ref_o, ref_ht, ref_dq, ref_dk, ref_dv, ref_dh0 = run(fused_recurrent_retention)
-    tri_o, tri_ht, tri_dq, tri_dk, tri_dv, tri_dh0 = run(chunk_retention, chunk_size=chunk_size)
+    with patch.object(chunk_dqkwg_bwd_kernel, 'run', wraps=chunk_dqkwg_bwd_kernel.run) as bc_launch:
+        tri_o, tri_ht, tri_dq, tri_dk, tri_dv, tri_dh0 = run(chunk_retention, chunk_size=chunk_size)
+    if expected_flags is None:
+        expected_flags = (False, IS_ASCEND_950)
+    check_ascend_dot_flags(expected_flags)
+    if expected_flags[1]:
+        bc_launch.assert_called()
 
     assert_close('o', ref_o, tri_o, 0.005)
     assert_close('ht', ref_ht, tri_ht, 0.005)

@@ -22,7 +22,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NPU, ascend_compile_kwargs, ascend_disable_dynamiccv, get_device_arch, input_guard
+from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
@@ -32,16 +32,16 @@ _BV = 64
 
 def _use_portable_lowering() -> bool:
     """Whether the current target requires conservative dot lowering."""
-    return IS_NPU and get_device_arch().startswith(("Ascend950", "Ascend910_95"))
+    return IS_ASCEND_950
 
 
-def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool | None = None) -> tuple[int, int]:
+def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool) -> tuple[int, int]:
     """Use smaller tiles for large states and restricted dot-lowering targets.
 
     The 950 tile rule is only needed by the small manual-dot recurrence; other
     dot paths keep the tiles the target used before the guarded lowering.
     """
-    if _use_portable_lowering() if portable_dot is None else portable_dot:
+    if portable_dot:
         if T <= 32:
             return 16, 16
         if K <= 64 and V <= 128:
@@ -428,9 +428,7 @@ def chunk_fwd_h_npu(
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
     BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
     state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=gamma_only) if use_portable_lowering else {}
-    if g is not None and T % BT:
-        state_compile_kwargs.update(ascend_disable_dynamiccv())
-    # manual dot implements the gamma-only decay; gk/gv gating is not applied there
+    # Triton-Ascend#1809: keep token-gated partial chunks on the native path.
     manual_dot = (
         gamma_only
         and k.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
@@ -559,7 +557,7 @@ def chunk_bwd_dh_npu(
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
     BK, BV = _chunk_h_tile_size(K=K, V=V, T=T, portable_dot=use_portable_lowering and gamma_only)
     state_compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=gamma_only) if use_portable_lowering else {}
-    # manual dot implements the gamma-only decay; gk/gv gating is not applied there
+    # Triton-Ascend#1809: manual dot is limited to gamma-only recurrence.
     manual_dot = (
         gamma_only
         and q.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16

@@ -26,11 +26,10 @@ from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_f
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
 from fla.utils import (
-    IS_NPU,
+    IS_ASCEND_950,
     ascend_compile_kwargs,
     ascend_disable_dynamiccv,
     autotune_cache_kwargs,
-    get_device_arch,
     input_guard,
 )
 from fla.utils.ascend_ub_manager import (
@@ -153,7 +152,7 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
 
 def _use_portable_lowering() -> bool:
     """Whether the current target requires conservative dot lowering."""
-    return IS_NPU and get_device_arch().startswith(("Ascend950", "Ascend910_95"))
+    return IS_ASCEND_950
 
 
 _HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)
@@ -1753,10 +1752,8 @@ def chunk_bwd_dqkwg_npu(
         if use_portable_lowering:
             BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel
-        # some compiler modes may read the fused fp32 scratch before in-kernel initialization
-        scratch_init = torch.zeros if use_portable_lowering else torch.empty
-        dq_f32 = scratch_init(B, T, HV, K, dtype=torch.float32, device=q.device)
-        dk_f32 = scratch_init(B, T, HV, K, dtype=torch.float32, device=q.device)
+        dq_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
+        dk_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
     NK = triton.cdiv(K, BK)
     if g is not None:
         g_arg, g_t_contig = _g_npu_arg(g=g, HV=HV)
@@ -1764,7 +1761,7 @@ def chunk_bwd_dqkwg_npu(
         g_arg = q
         g_t_contig = False
     dq = q.new_empty(B, T, HV, K)
-    dk = k.new_zeros(B, T, HV, K) if use_portable_lowering else k.new_empty(B, T, HV, K)
+    dk = k.new_empty(B, T, HV, K)
     dg = torch.empty(NK, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if use_dw else None
 
@@ -1920,7 +1917,7 @@ def chunk_bwd_dqkwg_npu(
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T', 'PID_OFFSET', 'BH_OFFSET', 'SCORE_STRIDE'])
+@triton.jit(do_not_specialize=['T', 'PID_OFFSET', 'BH_OFFSET'])
 def chunk_bwd_kernel_dv_npu(
     q,
     k,
@@ -1929,7 +1926,6 @@ def chunk_bwd_kernel_dv_npu(
     do,
     dv,
     dh,
-    score_sink,
     cu_seqlens,
     chunk_indices,
     scale,
@@ -1945,10 +1941,8 @@ def chunk_bwd_kernel_dv_npu(
     USE_G_GAMMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
-    MATERIALIZE_SCORE: tl.constexpr,
     PID_OFFSET,
     BH_OFFSET,
-    SCORE_STRIDE,
 ):
     pid = tl.cast(tl.program_id(0), tl.int64) + PID_OFFSET
     NV = tl.cdiv(V, BV)
@@ -1996,13 +1990,6 @@ def chunk_bwd_kernel_dv_npu(
             b_dh = tl.load(p_dh, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
         b_dv = tl.dot(b_k_c, b_dh.to(b_k_c.dtype), b_dv)
 
-    if MATERIALIZE_SCORE:
-        # preserve the first dot result until the second matrix multiply consumes it
-        tl.store(
-            score_sink + i_bh * SCORE_STRIDE + pid,
-            tl.sum(tl.sum(b_A, axis=1), axis=0),
-        )
-
     if USE_G:
         g += bos * HV + i_h
         p_g = g + row_base * HV + rows * HV
@@ -2019,11 +2006,6 @@ def chunk_bwd_kernel_dv_npu(
         b_dv *= tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
     else:
         b_A = tl.where(m_A, b_A * scale, 0).to(do.dtype.element_ty)
-    if MATERIALIZE_SCORE:
-        tl.store(
-            score_sink + i_bh * SCORE_STRIDE + pid,
-            tl.sum(tl.sum(b_A, axis=1), axis=0).to(tl.float32),
-        )
     p_do = do + row_base * (HV * V) + rows[:, None] * (HV * V) + o_v[None, :]
     p_dv = dv + row_base * (HV * V) + rows[:, None] * (HV * V) + o_v[None, :]
     b_do = tl.load(p_do, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
@@ -2061,8 +2043,6 @@ def chunk_bwd_dv_npu(
 
     dv = torch.empty_like(do)
     grid = (NV * NT, B * HV)
-    materialize_score = g is None and g_gamma is not None and _use_portable_lowering()
-    score_sink = torch.empty(B * HV * grid[0], dtype=torch.float32, device=do.device) if materialize_score else dv
     dv_kwargs = dict(
         q=q,
         k=k,
@@ -2071,7 +2051,6 @@ def chunk_bwd_dv_npu(
         do=do,
         dv=dv,
         dh=dh,
-        score_sink=score_sink,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         scale=scale,
@@ -2084,10 +2063,8 @@ def chunk_bwd_dv_npu(
         BK=BK,
         BV=BV,
         STATE_V_FIRST=state_v_first,
-        MATERIALIZE_SCORE=materialize_score,
         PID_OFFSET=0,
         BH_OFFSET=0,
-        SCORE_STRIDE=grid[0] if materialize_score else 0,
     )
     compile_kwargs = ascend_compile_kwargs(
         blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}

@@ -50,6 +50,25 @@ _ORIGINAL_NEW_EMPTY = torch.Tensor.new_empty
 
 
 @pytest.fixture
+def check_ascend_dot_flags(monkeypatch):
+    from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+
+    launch = chunk_h.launch_grid_chunked
+    observed = set()
+
+    def record(kernel, grid, *, kernel_kwargs, **kwargs):
+        observed.add((kernel, kernel_kwargs['MANUAL_DOT'], kernel_kwargs['USE_SAFE_DOT']))
+        return launch(kernel, grid, kernel_kwargs=kernel_kwargs, **kwargs)
+
+    monkeypatch.setattr(chunk_h, 'launch_grid_chunked', record)
+
+    def check(expected):
+        assert observed == {(chunk_h.chunk_h_fwd_kernel, *expected), (chunk_h.chunk_h_bwd_kernel, *expected)}
+
+    return check
+
+
+@pytest.fixture
 def run_python():
     def run(source, **env):
         result = subprocess.run(
