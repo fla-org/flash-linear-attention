@@ -25,7 +25,7 @@ MAX_FUSED_SIZE = 65536 // 2
 STATIC_WARPS = 32 if not IS_AMD else 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['N'])
 def kl_div_kernel(
     logits,
     target_logits,
@@ -33,7 +33,7 @@ def kl_div_kernel(
     s_logits,
     s_loss,
     reduction: tl.constexpr,
-    N: tl.constexpr,
+    N,
     V: tl.constexpr,
     BV: tl.constexpr,
 ):
@@ -91,7 +91,7 @@ def elementwise_mul_kernel(
     out,
     g,
     scale,
-    N: tl.constexpr,
+    N,
     B: tl.constexpr,
     INPLACE: tl.constexpr,
 ):

@@ -12,7 +12,7 @@ import triton.language as tl
 
 from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
 from fla.modules.norm.l2norm import l2norm_bwd_kernel, l2norm_fwd_kernel
-from fla.modules.token_shift import token_shift_bwd_kernel_long, token_shift_fwd_kernel_long
+from fla.modules.token_shift.ops import token_shift_bwd_kernel, token_shift_fwd_kernel
 from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.utils import device
@@ -70,8 +70,8 @@ def test_fla_cache_autotune_handles_none_restore_value():
 @pytest.mark.parametrize("autotuner", [
     pytest.param(causal_conv1d_fwd_kernel.fn, id="causal_conv1d_fwd"),
     pytest.param(causal_conv1d_bwd_kernel.fn, id="causal_conv1d_bwd"),
-    pytest.param(token_shift_fwd_kernel_long.fn, id="token_shift_fwd_long"),
-    pytest.param(token_shift_bwd_kernel_long.fn, id="token_shift_bwd_long"),
+    pytest.param(token_shift_fwd_kernel.fn, id="token_shift_fwd"),
+    pytest.param(token_shift_bwd_kernel.fn, id="token_shift_bwd"),
     pytest.param(l2norm_fwd_kernel, id="l2norm_fwd"),
     pytest.param(l2norm_bwd_kernel, id="l2norm_bwd"),
 ])

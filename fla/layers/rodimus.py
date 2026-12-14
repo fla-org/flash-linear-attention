@@ -326,7 +326,10 @@ class SlidingWindowSharedKeyAttention(nn.Module):
 
             cache_has_content = past_key_values.get_seq_length(layer_idx) > 0
             attn_state = [k.flatten(-2, -1), v.flatten(-2, -1)]
-            cached_attn_state = past_key_values[layer_idx]['attn_state'] if cache_has_content else None
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 recurrent_state=recurrent_state,
                 conv_state=conv_state,
@@ -341,7 +344,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
@@ -355,7 +358,7 @@ class SlidingWindowSharedKeyAttention(nn.Module):
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(
                 q=q,
                 states=(k, v),
-                attention_mask=attention_mask[:, -max(self.window_size, q_len):],
+                attention_mask=attention_mask[:, -k.shape[1]:],
                 q_len=q_len,
             )
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
@@ -389,7 +392,4 @@ class SlidingWindowSharedKeyAttention(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o.to(dtype=self.o_proj.weight.dtype))
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

@@ -344,10 +344,14 @@ def fused_recurrent_rwkv6_bwd_kernel_dw(
 
     i_t = 0 if not REVERSE else NT - 1
     for _ in range(NT):
-        o_q = i_t.to(tl.int64) * BT + 1 + o_i
+        # This scan runs opposite to the forward recurrence.
+        o_q = i_t.to(tl.int64) * BT + (1 if REVERSE else -1) + o_i
         o_kt = i_t.to(tl.int64) * BT + o_i
-        m_q = (o_q[:, None] < T) & m_k[None, :]
-        m_kt = (o_kt[:, None] < T - 1) & m_k[None, :]
+        m_q = (o_q[:, None] >= 0) & (o_q[:, None] < T) & m_k[None, :]
+        if REVERSE:
+            m_kt = (o_kt[:, None] < T - 1) & m_k[None, :]
+        else:
+            m_kt = (o_kt[:, None] > 0) & (o_kt[:, None] < T) & m_k[None, :]
         m_wt = (o_kt[:, None] < T) & m_k[None, :]
         p_q = q + (bos*H + i_h) * K + o_q[:, None] * (H*K) + o_k[None, :]
         p_k = k + (bos*H + i_h) * K + o_kt[:, None] * (H*K) + o_k[None, :]

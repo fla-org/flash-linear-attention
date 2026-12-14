@@ -15,7 +15,7 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import RotaryEmbedding
 from fla.modules.fused_bitlinear import FusedBitLinear
 from fla.ops.utils.index import prepare_lens_from_mask
@@ -116,7 +116,10 @@ class BitAttention(nn.Module):
             assert cu_seqlens is None or not cache_has_content, \
                 "cu_seqlens should not be provided when past_key_values has content"
             attn_state = (k.flatten(-2, -1), v.flatten(-2, -1))
-            cached_attn_state = past_key_values[self.layer_idx]['attn_state'] if cache_has_content else None
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 attn_state=attn_state,
                 layer_idx=self.layer_idx,
@@ -129,7 +132,7 @@ class BitAttention(nn.Module):
                 v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
                 k = k[:, -(self.window_size + q_len - 1):]
                 v = v[:, -(self.window_size + q_len - 1):]
-            elif cache_has_content:
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
@@ -171,7 +174,4 @@ class BitAttention(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o)
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

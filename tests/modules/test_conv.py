@@ -1508,6 +1508,37 @@ def test_conv_varlen_empty_sequence():
     assert_close("y", ref, tri, 1e-3)
 
 
+@torch.no_grad
+def test_conv_varlen_decode_after_inplace_cu_seqlens_update():
+    """Editing cu_seqlens in place must re-run the one-token-per-sequence check of the decode path."""
+    torch.manual_seed(42)
+    D, W = 16, 4
+    dtype = torch.float32
+    N, T = 2, 2
+    x = torch.randn(1, T, D).to(device, dtype)
+
+    conv = ShortConvolution(hidden_size=D, kernel_size=W, bias=False, activation='silu', device=device, dtype=dtype)
+    weight = rearrange(conv.weight, "d 1 w -> d w")
+
+    cache = torch.randn(N, D, W - 1).to(device, dtype)
+    zero_pad = torch.zeros(N, D, 1, device=device, dtype=dtype)
+
+    # one token per sequence: each token continues the state of its own sequence
+    cu_seqlens = torch.tensor([0, 1, 2], device=device, dtype=torch.int32)
+    ref = torch.cat([
+        causal_conv1d_ref(x=x[:, i:i+1].transpose(1, 2), weight=weight, initial_state=cache[i:i+1], activation='silu')
+        for i in range(N)
+    ], dim=-1).transpose(1, 2)
+    tri, _ = conv(x=x, cache=torch.cat([zero_pad, cache], dim=-1), cu_seqlens=cu_seqlens)
+    assert_close("decode y", ref, tri, 1e-3)
+
+    # the same tensor now holds an empty sequence and a two-token one
+    cu_seqlens[1] = 0
+    ref = causal_conv1d_ref(x=x.transpose(1, 2), weight=weight, initial_state=cache[1:2], activation='silu').transpose(1, 2)
+    tri, _ = conv(x=x, cache=torch.cat([zero_pad, cache], dim=-1), cu_seqlens=cu_seqlens)
+    assert_close("prefill y", ref, tri, 1e-3)
+
+
 def test_conv_backend_override(monkeypatch: pytest.MonkeyPatch):
     from fla.modules.causal_conv1d import ops
 

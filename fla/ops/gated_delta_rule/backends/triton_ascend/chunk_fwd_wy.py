@@ -25,7 +25,7 @@ from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -111,10 +111,16 @@ def launch_wy_kernel(
             kernel[(nt_len, bh_len)](**launch_opts, **kernel_kwargs)
 
 
-def launch_wy_core_grid(kernel, *, task_num: int, kernel_kwargs: dict) -> None:
+def launch_wy_core_grid(
+    kernel, *, task_num: int, kernel_kwargs: dict, disable_dynamic_cv_pipeline: bool = False,
+    compile_kwargs: dict | None = None,
+) -> None:
     num_core = min(get_npu_properties()['num_aicore'], max(1, task_num))
-    # disable auto-multi-buffer on this core-grid launch
-    kernel[(num_core,)](task_num=task_num, num_core=num_core, **ascend_compile_kwargs(), **kernel_kwargs)
+    launch_kwargs = ascend_compile_kwargs()
+    if disable_dynamic_cv_pipeline:
+        launch_kwargs.update(ascend_disable_dynamiccv())
+    launch_kwargs.update(compile_kwargs or {})
+    kernel[(num_core,)](task_num=task_num, num_core=num_core, **launch_kwargs, **kernel_kwargs)
 
 
 def get_varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
@@ -125,10 +131,16 @@ def get_varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
     return [(indices, is_tail) for indices, is_tail in ((full, False), (tail, True)) if indices is not None]
 
 
-def launch_wy_core_full_tail(kernel, *, task_num: int, kernel_kwargs: dict, feature_mask: bool) -> None:
+def launch_wy_core_full_tail(
+    kernel, *, task_num: int, kernel_kwargs: dict, feature_mask: bool, disable_dynamic_cv_pipeline: bool = False,
+    compile_kwargs: dict | None = None,
+) -> None:
     cu_seqlens = kernel_kwargs.get('cu_seqlens')
     if cu_seqlens is None or torch.npu.is_current_stream_capturing():
-        launch_wy_core_grid(kernel, task_num=task_num, kernel_kwargs=kernel_kwargs)
+        launch_wy_core_grid(
+            kernel, task_num=task_num, kernel_kwargs=kernel_kwargs,
+            disable_dynamic_cv_pipeline=disable_dynamic_cv_pipeline, compile_kwargs=compile_kwargs,
+        )
         return
     for chunk_indices, is_tail in get_varlen_chunk_passes(
         cu_seqlens, kernel_kwargs['chunk_indices'], kernel_kwargs['BT'],
@@ -141,7 +153,10 @@ def launch_wy_core_full_tail(kernel, *, task_num: int, kernel_kwargs: dict, feat
         }
         if 'MASK_T' in kwargs:
             kwargs['MASK_T'] = is_tail
-        launch_wy_core_grid(kernel, task_num=pass_task_num, kernel_kwargs=kwargs)
+        launch_wy_core_grid(
+            kernel, task_num=pass_task_num, kernel_kwargs=kwargs,
+            disable_dynamic_cv_pipeline=disable_dynamic_cv_pipeline, compile_kwargs=compile_kwargs,
+        )
 
 
 def launch_wy_kernel_full_tail(
@@ -246,6 +261,7 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
         p_A = add_token_rows(
             A + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
+        b_A = mload(p_A, m_p_A, MASK_DMA)
         if USE_G:
             if G_T_CONTIG:
                 g_ptr = get_gate_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
@@ -261,8 +277,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             p_u = add_token_rows(u_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             b_v = mload(p_v, m_p_v, MASK_DMA)
             b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-            # Ascend tl.dot may clobber the left operand; reload A each V tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
             mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
         for i_k in range(tl.cdiv(K, BK)):
@@ -275,8 +289,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             b_kb = b_k * b_b[:, None]
             if USE_G:
                 b_kb = b_kb * b_g[:, None]
-            # Ascend tl.dot may clobber the left operand; reload A each K tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
             mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
 
@@ -325,8 +337,6 @@ def chunk_gated_delta_rule_fwd_wy_npu(
     # Minimize V/K slab iterations under independent UB budgets for u- and w-slabs.
     max_bk = get_wy_block_size(BT, K, FWD_WY_MEM_MULT, MAX_TILE_FWD)
     max_bv = get_wy_block_size(BT, V, FWD_WY_MEM_MULT, MAX_TILE_FWD)
-    BK = max(8, min(max_bk, triton.next_power_of_2(K)))
-    BV = max(8, min(max_bv, triton.next_power_of_2(V)))
     # Dividing tiles keep the kernel on static DMA. A partial last slab masks every load.
     k_tiles = [b for b in get_fwd_block_sizes(K) if b <= max_bk and K % b == 0]
     v_tiles = [b for b in get_fwd_block_sizes(V) if b <= max_bv and V % b == 0]
@@ -334,17 +344,21 @@ def chunk_gated_delta_rule_fwd_wy_npu(
         k_tiles = [b for b in get_fwd_block_sizes(K) if b <= max_bk]
     if not v_tiles:
         v_tiles = [b for b in get_fwd_block_sizes(V) if b <= max_bv]
-    best_cost = None
-    for bk in k_tiles:
-        for bv in v_tiles:
-            cost = triton.cdiv(V, bv) + triton.cdiv(K, bk)
-            if best_cost is None or cost < best_cost or (cost == best_cost and bk + bv > BK + BV):
-                best_cost, BK, BV = cost, bk, bv
+    # Slab counts decrease independently with tile width; the tie-break also prefers wider tiles.
+    if k_tiles and v_tiles:
+        BK, BV = max(k_tiles), max(v_tiles)
+    else:
+        BK = max(8, min(max_bk, triton.next_power_of_2(K)))
+        BV = max(8, min(max_bv, triton.next_power_of_2(V)))
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, HV, K)
-    beta, beta_t_contig = prepare_beta_input(beta, HV)
-    g, g_t_contig = prepare_gate_input(g, HV)
+    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None:
+        # Short sequences do not amortize separate gate and beta transposes.
+        beta_t_contig, g_t_contig = False, False
+    else:
+        beta, beta_t_contig = prepare_beta_input(beta, HV)
+        g, g_t_contig = prepare_gate_input(g, HV)
 
     launch_wy_core_grid(
         chunk_gated_delta_rule_fwd_kernel_wy_npu,

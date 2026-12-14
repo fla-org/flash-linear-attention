@@ -275,11 +275,22 @@ def _chunk_cyfa_bwd_dqk_kernel(
     dq += (bos * H + i_h) * K
     dk += (bos * H + i_h) * K
 
+    # g_last transports recurrent state into the next chunk; inject its boundary adjoint at the last cumsum coordinate.
+    # Decouple the FP32 b_dg_last reduction from the dot loop so no tl.dot accumulators are live during the reduction.
+    b_dg_last = tl.zeros((1,), dtype=tl.float32)
+    for i_v in range(0, tl.cdiv(V, BV)):
+        o_h_0 = i_v * BV + tl.arange(0, BV)
+        o_h_1 = i_k * BK + tl.arange(0, BK)
+        p_h = h + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        m_h = (o_h_0[:, None] < V) & (o_h_1[None, :] < K)
+        p_dh = dh + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        b_h = tl.load(p_h, mask=m_h, other=0.0).to(tl.float32)
+        b_dh = tl.load(p_dh, mask=m_h, other=0.0).to(tl.float32)
+        b_dg_last += tl.sum(b_h * b_dh)
+
     b_dq = tl.zeros((BT, BK), dtype=tl.float32)
     b_dk = tl.zeros((BT, BK), dtype=tl.float32)
     b_ds = tl.zeros((BT, BT), dtype=tl.float32)
-    # g_last transports recurrent state into the next chunk; inject its boundary adjoint at the last cumsum coordinate.
-    b_dg_last = tl.zeros((1,), dtype=tl.float32)
     for i_v in range(0, tl.cdiv(V, BV)):
         o_v_0 = i_t * BT + tl.arange(0, BT)
         o_v_1 = i_v * BV + tl.arange(0, BV)
@@ -301,7 +312,6 @@ def _chunk_cyfa_bwd_dqk_kernel(
         b_do = tl.load(p_do, mask=m_do, other=0.0)
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_dh, other=0.0)
-        b_dg_last += tl.sum(b_h * b_dh)
         b_ds += tl.dot(b_do, tl.trans(b_v))
         b_dq += tl.dot(b_do, b_h.to(b_do.dtype))
         b_dk += tl.dot(b_v, b_dh.to(b_v.dtype))
@@ -484,10 +494,20 @@ def _chunk_cyfa_bwd_dqk_dv_kernel(
     b_A_dv = b_A_dv.to(do.dtype.element_ty)
     b_dv_decay = tl.where(mask_t, exp2(-b_g + b_g_last), 0.0)
 
+    b_dg_last = tl.zeros((1,), dtype=tl.float32)
+    for i_v in range(0, tl.cdiv(V, BV)):
+        o_h_0 = i_v * BV + tl.arange(0, BV)
+        o_h_1 = 0 + tl.arange(0, BK)
+        p_h = h + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        m_h = (o_h_0[:, None] < V) & (o_h_1[None, :] < K)
+        p_dh = dh + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        b_h = tl.load(p_h, mask=m_h, other=0.0).to(tl.float32)
+        b_dh = tl.load(p_dh, mask=m_h, other=0.0).to(tl.float32)
+        b_dg_last += tl.sum(b_h * b_dh)
+
     b_dq = tl.zeros((BT, BK), dtype=tl.float32)
     b_dk = tl.zeros((BT, BK), dtype=tl.float32)
     b_ds = tl.zeros((BT, BT), dtype=tl.float32)
-    b_dg_last = tl.zeros((1,), dtype=tl.float32)
     for i_v in range(0, tl.cdiv(V, BV)):
         o_v_0 = i_t * BT + tl.arange(0, BT)
         o_v_1 = i_v * BV + tl.arange(0, BV)
@@ -513,7 +533,6 @@ def _chunk_cyfa_bwd_dqk_dv_kernel(
         b_do = tl.load(p_do, mask=m_do, other=0.0)
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_dh, other=0.0)
-        b_dg_last += tl.sum(b_h * b_dh)
         b_ds += tl.dot(b_do, tl.trans(b_v))
         b_dq += tl.dot(b_do, b_h.to(b_do.dtype))
         b_dk += tl.dot(b_v, b_dh.to(b_v.dtype))

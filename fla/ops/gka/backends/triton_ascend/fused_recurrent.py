@@ -25,11 +25,12 @@ from fla.ops.gka.chunk import check_gka_inputs
 from fla.ops.gka.fused_recurrent import (
     FusedRecurrentGKAFunction,
     fused_recurrent_gka,
+    fused_recurrent_gka_fwd,
     fused_recurrent_gka_solve_fwd_kernel,
 )
 from fla.ops.simple_gla import fused_recurrent_simple_gla
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, assert_inference_only, input_guard
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM
 
 # Four resident [BS, BK] fp32 panels plus the rank-1 update. A full [BK, BK] tile at BK=128
@@ -298,41 +299,67 @@ def gka_query_mix_fwd_kernel_npu(q, x, alpha, N: tl.constexpr, K: tl.constexpr, 
     tl.store(x + offsets, b_mix.to(x.dtype.element_ty, fp_downcast_rounding='rtne'), mask=mask)
 
 
-class FusedRecurrentGKANPUFunction(FusedRecurrentGKAFunction):
-
-    @staticmethod
-    @input_guard
-    def forward(ctx, q, k, v, g, gk, alpha, scale, ridge_ratio, num_iter, h_kk0, h_kv0, output_final_state, cu_seqlens):
-        x, h_kk = _run_fused_solve(q, k, gk, ridge_ratio, num_iter, h_kk0, output_final_state, cu_seqlens)
-        if (
-            alpha is not None and alpha.dtype == torch.float32
-            and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and 0 < q.numel() <= 256 * ASCEND_MAX_GRID_DIM
-        ):
-            gka_query_mix_fwd_kernel_npu[(triton.cdiv(q.numel(), 256),)](
-                q=q, x=x, alpha=alpha, N=q.numel(), K=q.shape[-1], BLOCK=256, enable_fp_fusion=False,
-            )
-            q_mix = x
-        else:
-            q_mix = x if alpha is None else (q + alpha[..., None] * (x - q)).to(q.dtype)
-        o, h_kv = fused_recurrent_simple_gla(
-            q=q_mix,
-            k=k,
-            v=v,
-            g=g,
-            scale=scale,
-            initial_state=h_kv0,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-        )
-        return o, h_kk, h_kv
-
-
 def fused_recurrent_gka_verifier(q, k, *args, **kwargs):
     K = k.shape[-1]
     if K > _BK:
         return False, f'NPU fused_recurrent_gka supports K<={_BK}, got K={K}'
     return True, None
+
+
+@register(fused_recurrent_gka_fwd, backend=TritonAscendBackend, verifier=fused_recurrent_gka_verifier)
+@input_guard(no_guard_contiguous={'out'})
+def fused_recurrent_gka_fwd_npu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    gk: torch.Tensor | None,
+    alpha: torch.Tensor | None,
+    scale: float,
+    ridge_ratio: float,
+    num_iter: int,
+    h_kk0: torch.Tensor | None,
+    h_kv0: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if out is not None:
+        assert_inference_only(q, k, v, g, gk, alpha, h_kk0, h_kv0)
+    x, h_kk = _run_fused_solve(q, k, gk, ridge_ratio, num_iter, h_kk0, output_final_state, cu_seqlens)
+    if (
+        alpha is not None and alpha.dtype == torch.float32
+        and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and 0 < q.numel() <= 256 * ASCEND_MAX_GRID_DIM
+    ):
+        gka_query_mix_fwd_kernel_npu[(triton.cdiv(q.numel(), 256),)](
+            q=q, x=x, alpha=alpha, N=q.numel(), K=q.shape[-1], BLOCK=256, enable_fp_fusion=False,
+        )
+        q_mix = x
+    else:
+        q_mix = x if alpha is None else (q + alpha[..., None] * (x - q)).to(q.dtype)
+    o, h_kv = fused_recurrent_simple_gla(
+        q=q_mix,
+        k=k,
+        v=v,
+        g=g,
+        scale=scale,
+        initial_state=h_kv0,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        out=out,
+    )
+    return o, h_kk, h_kv
+
+
+class FusedRecurrentGKANPUFunction(FusedRecurrentGKAFunction):
+
+    @staticmethod
+    @input_guard
+    def forward(ctx, q, k, v, g, gk, alpha, scale, ridge_ratio, num_iter, h_kk0, h_kv0, output_final_state, cu_seqlens):
+        return fused_recurrent_gka_fwd_npu(
+            q, k, v, g, gk, alpha, scale, ridge_ratio, num_iter, h_kk0, h_kv0, output_final_state, cu_seqlens,
+        )
 
 
 @register(fused_recurrent_gka, backend=TritonAscendBackend, verifier=fused_recurrent_gka_verifier)

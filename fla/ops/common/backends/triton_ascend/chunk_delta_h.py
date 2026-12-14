@@ -26,7 +26,7 @@ from fla.ops.utils.triton_ascend.addressing import (
     mload,
     mstore,
 )
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -471,9 +471,9 @@ def _dhu_peak_bytes(
     partial_kv: bool = False,
     row_select: bool = False,
     use_gate: bool = False,
+    gate_inline: bool = False,
 ) -> int:
     # dh slabs stay live. Non-v-first keeps dv, do, and the dot acc as [BT, BV] fp32.
-    # The extra do/dv copies are v-first only (lhs clobber), so they are not charged here.
     # +512 B is the address tile. D256 / BV=128 / 4 slabs is ~230 KiB and relies on ubuf_saving.
     # Ragged K/V keeps one more [BK, BV] fp32 tile. D100 / 2 slabs / BV=128 asks for
     # 197120 B, 512 B over 192 KiB, and ubuf_saving does not reclaim it.
@@ -487,6 +487,10 @@ def _dhu_peak_bytes(
     if row_select:
         peak += BT * BV * 4
     if use_gate and partial_kv and n_slabs >= 2:
+        peak += 7 * BT * BV * 4
+    elif is_ascend_950 and gate_inline and n_slabs >= 4:
+        # Restrict the measured four-slab correction to Ascend 950.
+        # D256/BV64 varlen needs 285984 B even with ubuf_saving enabled.
         peak += 7 * BT * BV * 4
     return peak
 
@@ -553,7 +557,7 @@ def _select_bwd_dhu_tiles(
             # chunk, or a partial K/V tile.
             if _dhu_peak_bytes(
                 bk, bv, n_slabs, partial_kv=partial, row_select=masked or partial,
-                use_gate=use_gate,
+                use_gate=use_gate, gate_inline=gate_inline,
             ) <= cap:
                 cost = _dhu_tile_cost(K, V, bk, bv)
                 if best is None or cost < best[0] or (cost == best[0] and bk > best[1]):
@@ -1071,11 +1075,52 @@ def _dense_chunk_store(base, row_base, lanes, cols, values, T, STRIDE: tl.conste
         tl.store((base + row_base * STRIDE) + lanes * STRIDE + cols, values)
 
 
-def _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens):
+def _select_dense_single_slab_tail_tiles(
+    K: int,
+    V: int,
+    BT: int,
+    *,
+    low_precision_inputs: bool,
+    state_v_first: bool,
+    g: torch.Tensor | None,
+    gk: torch.Tensor | None,
+    cu_seqlens: torch.LongTensor | None,
+) -> tuple[int, int] | None:
     if cu_seqlens is not None or state_v_first or g is not None:
-        return False
+        return None
+
+    # retile only inputs already eligible for the ragged single-slab kernel.
     BK, BV = _select_fwd_h_tiles(K, V, False)
-    return K == BK and V % BV == 0
+    if K != BK or V % BV != 0:
+        return None
+
+    if gk is None:
+        # a ragged 128x256 slab can exceed the raw UB budget.
+        budget = get_ub_manager().ub_capacity_bytes
+        if is_ascend_950:
+            # 128x128 tails fit at BT <= 32 and overflow at BT = 64.
+            if BK <= 128 and BV <= 128 and (min(BK, BV) <= 64 or BT <= 32):
+                return BK, BV
+            budget *= _FWD_UB_MASKED
+        return (BK, BV) if _fwd_h_peak_bytes(BK, BV, 1, BT) <= budget else None
+
+    if not is_ascend_950 or BT != _FWD_H_BT:
+        return BK, BV
+
+    # Small single-slab tails with 16-bit WY inputs fit the 950 UB at BV <= 64.
+    if low_precision_inputs and BK <= 128 and V == BV <= 64:
+        return BK, BV
+
+    # The analytical footprint misses temporaries introduced by masked DMA and gate
+    # scaling. Use the conservative masked budget and allow a second FP32 state tile.
+    cap = get_ub_manager().ub_capacity_bytes * _FWD_UB_MASKED
+    for BV in (256, 128, 64, 32, 16):
+        if BV > V or V % BV:
+            continue
+        peak = _fwd_h_peak_bytes(K, BV, 1, BT) + 4 * K * (BV + 1)
+        if peak <= cap:
+            return K, BV
+    return None
 
 
 @triton.heuristics(
@@ -1291,8 +1336,15 @@ def chunk_gated_delta_rule_fwd_h_npu(
 
     # blockdim64 keeps T/K/V masks (and inline exp2 when T % BT != 0).
     masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
-    dense_tail = T % BT != 0 and _dense_single_slab_tail(K, V, state_v_first, g, cu_seqlens)
-    BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked and not dense_tail)
+    tail_tiles = None
+    if T % BT != 0:
+        tail_tiles = _select_dense_single_slab_tail_tiles(
+            K, V, BT,
+            low_precision_inputs=k.dtype == w.dtype == u.dtype in (torch.float16, torch.bfloat16),
+            state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
+        )
+    dense_tail = tail_tiles is not None
+    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
@@ -1751,10 +1803,6 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                     ).to(tl.float32)
                     mstore(p_dv2,  b_dv.to(p_dv2.dtype.element_ty), m_p_dv,
                            (MASK_DMA and phase == 0) or MASK_KV)
-                    # v-first uses dv as lhs of the subtract dot, which clobbers it.
-                    if STATE_V_FIRST:
-                        b_dv_pristine = b_dv + 0.0
-
                     if USE_G:
                         b_dh1 *= bg_last_exp
                         if K > 64:
@@ -1766,15 +1814,6 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                         b_do = b_do * (b_g_exp * scale)[:, None]
                     else:
                         b_do = b_do * scale
-                    # v-first feeds do as lhs, so each K-slab needs its own copy.
-                    # Non-v-first uses do only as rhs; one buffer is enough.
-                    if STATE_V_FIRST:
-                        b_do_c = b_do + 0.0
-                        if K > 128:
-                            b_do_c2 = b_do + 0.0
-                        if K > 192:
-                            b_do_c3 = b_do + 0.0
-
                     m_p_w = m_i[:, None] & m_rows[None, :]
                     p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i[:, None]
                     p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
@@ -1787,8 +1826,7 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             b_dh1 *= exp2(b_gk_last1[:, None])
                     if STATE_V_FIRST:
                         b_dh1 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh1, allow_tf32=False)
-                        b_dv_i = b_dv_pristine + 0.0
-                        b_dh1 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                        b_dh1 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                     else:
                         b_dh1 += (
                             tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False)
@@ -1809,9 +1847,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh2 *= exp2(b_gk_last2[:, None])
                         if STATE_V_FIRST:
-                            b_dh2 = tl.dot(tl.trans(b_do_c.to(b_q.dtype)), tl.trans(b_q), b_dh2, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh2 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh2 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh2, allow_tf32=False)
+                            b_dh2 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False
@@ -1831,9 +1868,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh3 *= exp2(b_gk_last3[:, None])
                         if STATE_V_FIRST:
-                            b_dh3 = tl.dot(tl.trans(b_do_c2.to(b_q.dtype)), tl.trans(b_q), b_dh3, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh3 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh3 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh3, allow_tf32=False)
+                            b_dh3 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False
@@ -1853,9 +1889,8 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                             else:
                                 b_dh4 *= exp2(b_gk_last4[:, None])
                         if STATE_V_FIRST:
-                            b_dh4 = tl.dot(tl.trans(b_do_c3.to(b_q.dtype)), tl.trans(b_q), b_dh4, allow_tf32=False)
-                            b_dv_i = b_dv_pristine + 0.0
-                            b_dh4 -= tl.dot(tl.trans(b_dv_i.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
+                            b_dh4 = tl.dot(tl.trans(b_do.to(b_q.dtype)), tl.trans(b_q), b_dh4, allow_tf32=False)
+                            b_dh4 -= tl.dot(tl.trans(b_dv.to(b_w.dtype)), tl.trans(b_w), allow_tf32=False)
                         else:
                             b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype), allow_tf32=False) - tl.dot(
                                 b_w, b_dv.to(b_w.dtype), allow_tf32=False
@@ -2046,6 +2081,25 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         masked=masked,
         use_gate=g is not None,
     )
+    mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
+    if is_ascend_950 and BT == _DHU_BT and mask_dma and (gk is not None or k.dtype == torch.float32):
+        # masked DMA can overflow 950 UB at BV=128 or at BV=64 with more than two K slabs.
+        bv_cap = 32 if K > 2 * BK else 64
+        low_precision = q.dtype == w.dtype == do.dtype == dv.dtype in (torch.float16, torch.bfloat16)
+        # Keep the original tile for validated single-value-tile layouts.
+        if low_precision and g is None and V == BV and K % BK == 0 and K <= 3 * BK:
+            if state_v_first and cu_seqlens is None and k.dtype == q.dtype:
+                bv_cap = 64
+            elif not state_v_first and gk is None and (BV <= 64 or (K == BK and BV <= 128)):
+                bv_cap = BV
+        BV = min(BV, bv_cap)
+    # masked FP16 Delta Rule tails can overflow UB at BV=128.
+    if (
+        is_ascend_950 and masked and not state_v_first and gk is None
+        and g is None and cu_seqlens is None and q.dtype == torch.float16
+    ):
+        BV = min(BV, 64)
+    mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
@@ -2089,9 +2143,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "USE_FINAL_STATE_GRADIENT": dht is not None,
             "STATE_V_FIRST": state_v_first,
             "IS_VARLEN": cu_seqlens is not None,
-            "MASK_DMA": need_dma_mask(
-                T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens, cu_seqlens_cpu,
-            ),
+            "MASK_DMA": mask_dma,
         },
     )
     if K_orig != K or V_orig != V:

@@ -486,7 +486,7 @@ def test_fused_recurrent(
     assert_close('h_kv_final', ref_hkv, tri_hkv, tol(0.001, dtype))
 
     out = torch.empty_like(v)
-    tri_out, _, _ = fused_recurrent_gka_fwd(
+    tri_out, out_hkk, out_hkv = fused_recurrent_gka_fwd(
         q=q,
         k=k,
         v=v,
@@ -501,8 +501,12 @@ def test_fused_recurrent(
         output_final_state=True,
         out=out,
     )
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        assert fused_solve.call_count == 2
     assert tri_out.data_ptr() == out.data_ptr()
     assert_close('o_out', ref.float(), tri_out.float(), 0.024 if dtype == torch.bfloat16 else 0.002)
+    assert_close('h_kk_out', ref_hkk, out_hkk, tol(0.001, dtype))
+    assert_close('h_kv_out', ref_hkv, out_hkv, tol(0.001, dtype))
 
 
 @pytest.mark.parametrize(
