@@ -414,8 +414,8 @@ def chunk_bwd_kernel_dh_reduction(
     o_v = i_v * BV + tl.arange(0, BV)
     m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
     for i_s in range(NS - 2, -1, -1):
-        p_dhs = dhs + ((boh+i_s+1) * H + i_h) * K*V + o_k[:, None] * V + o_v[None, :]
-        p_dhr = dhr + ((boh+i_s) * H + i_h) * K*V + o_k[:, None] * V + o_v[None, :]
+        p_dhs = dhs + ((boh + i_s + 1) * HQ + i_hq).to(tl.int64) * K*V + o_k[:, None] * V + o_v[None, :]
+        p_dhr = dhr + ((boh + i_s) * HQ + i_hq).to(tl.int64) * K*V + o_k[:, None] * V + o_v[None, :]
         b_dh += tl.load(p_dhs, mask=m_kv, other=0.0).to(tl.float32)
         tl.store(p_dhr, b_dh.to(p_dhr.dtype.element_ty), mask=m_kv)
 
@@ -438,7 +438,7 @@ def chunk_bwd_kernel_dh_reduction(
 
     if NS > 1:
         if STORE_INITIAL_STATE_GRADIENT:
-            p_dhs = dhs + (boh * H + i_h)*K*V + o_k[:, None] * V + o_v[None, :]
+            p_dhs = dhs + (boh * HQ + i_hq).to(tl.int64) * K*V + o_k[:, None] * V + o_v[None, :]
             p_dh0 = dh0 + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
             b_dh += tl.load(p_dhs, mask=m_kv, other=0.0).to(tl.float32)
             tl.store(p_dh0, b_dh.to(p_dh0.dtype.element_ty), mask=m_kv)
@@ -562,11 +562,24 @@ def chunk_bwd_dh(
         N = len(cu_seqlens) - 1
         NS = split_offsets[-1]
     # number of groups in GQA
+    assert HQ % H == 0, f"HQ ({HQ}) must be divisible by H ({H})"
     NG = HQ // H
 
     dhs = q.new_empty(NS, HQ, K, V, dtype=torch.float)
     dhr = q.new_empty(NS, HQ, K, V, dtype=torch.float if states_in_fp32 else k.dtype)
-    dh0 = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
+    if dht is not None:
+        assert dht.shape[1] in (H, HQ), f"Expected dht head dim {H} or {HQ}, got {dht.shape[1]}"
+        if NG > 1 and dht.shape[1] == H:
+            dht_hq = dht.new_zeros(N, H, NG, K, V)
+            dht_hq[:, :, 0] = dht
+            dht = dht_hq.view(N, HQ, K, V)
+    reduce_dh0 = False
+    if h0 is not None:
+        assert h0.shape[1] in (H, HQ), f"Expected h0 head dim {H} or {HQ}, got {h0.shape[1]}"
+        reduce_dh0 = NG > 1 and h0.shape[1] == H
+        dh0 = q.new_empty(N, HQ, K, V, dtype=torch.float) if reduce_dh0 else torch.empty_like(h0, dtype=torch.float)
+    else:
+        dh0 = None
 
     # parallelized over splits
     def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * NS * HQ,)
@@ -618,4 +631,6 @@ def chunk_bwd_dh(
         USE_GK=gk is not None,
         USE_GV=gv is not None,
     )
+    if reduce_dh0:
+        dh0 = dh0.view(N, H, NG, K, V).sum(dim=2)
     return dhr, dh0
