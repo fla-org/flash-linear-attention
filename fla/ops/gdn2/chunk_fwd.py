@@ -116,11 +116,8 @@ def chunk_gdn2_fwd(
     )
 
     if cp_context is not None:
-        # In Context Parallel (CP) mode, global initial states are not supported at the entry point.
-        # The `initial_state` here is computed internally via inter-rank communication.
-        # Since only the first sequence in the local batch can be a continuation of a cross-rank sequence,
-        # only the first state in the tensor is relevant. We compress it to optimize memory for `save_for_backward`.
-        initial_state = compress_h0(initial_state, context=cp_context)
+        # backward only needs the cross-rank boundary state when recomputing fwd_h
+        initial_state = None if disable_recompute else compress_h0(initial_state, context=cp_context)
 
     o = chunk_gla_fwd_o_gk(
         q=q,

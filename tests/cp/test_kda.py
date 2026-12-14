@@ -369,6 +369,8 @@ def _run_chunk(
                      'contiguous', id='cp2-v-first-legacy-precision-true'),
         pytest.param(2, [10240], True, True, False, False, None, 'zigzag', id='cp2-zigzag-single-sequence'),
         pytest.param(2, [3000, 4000, 3240], True, True, False, False, None, 'zigzag', id='cp2-zigzag-sequence-cut'),
+        pytest.param(2, [1500, 1000, 4500, 1240, 2000], True, True, False, False, None, 'zigzag', id='cp2-zigzag-packed'),
+        pytest.param(2, [1500, 1000, 4500, 1240, 2000], True, True, True, False, None, 'zigzag', id='cp2-zigzag-no-recompute'),
         pytest.param(4, [1500, 2600, 3000, 3140], True, True, False, False, None, 'zigzag', id='cp4-zigzag-sequence-cut'),
         pytest.param(4, [2560, 2560, 2560, 2560], True, True, False, False, None, 'zigzag', id='cp4-zigzag-boundary-aligned'),
     ],

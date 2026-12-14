@@ -52,10 +52,9 @@ def chunk_gated_delta_rule_bwd(
             chunk_indices=chunk_indices,
         )
 
-    if cp_context is not None:
-        initial_state = expand_h0(initial_state, context=cp_context)
-
     if h is None:
+        if cp_context is not None:
+            initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,

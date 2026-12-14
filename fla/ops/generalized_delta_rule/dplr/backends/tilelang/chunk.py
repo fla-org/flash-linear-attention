@@ -225,25 +225,25 @@ def _chunk_dplr_delta_rule_bwd_core(
             chunk_layout=layout,
         )
         del A_ab
-    if cp_context is not None:
-        # CP: rebuild the corrected initial state (boundary exchange across
-        # ranks) before recomputing the chunk states
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
-            k=kg,
-            w=w,
-            u=u,
-            gk=gi,
-            bg=bg,
-            v=v,
-            cu_seqlens=cu,
-            initial_state=None,
-            context=cp_context,
-            chunk_size=chunk_size,
-        )
     if saved_h is not None and saved_v_new is not None:
         h = saved_h
         v_new = saved_v_new
     else:
+        if cp_context is not None:
+            # CP: rebuild the corrected initial state (boundary exchange across
+            # ranks) before recomputing the chunk states
+            initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+                k=kg,
+                w=w,
+                u=u,
+                gk=gi,
+                bg=bg,
+                v=v,
+                cu_seqlens=cu,
+                initial_state=None,
+                context=cp_context,
+                chunk_size=chunk_size,
+            )
         h, v_new, _ = chunk_dplr_fwd_h(
             kg=kg,
             v=v,
@@ -293,7 +293,7 @@ def _chunk_dplr_delta_rule_bwd_core(
             chunk_size=chunk_size,
             chunk_indices=layout.chunk_indices if is_varlen else None,
         )
-        dht_arg, _ = chunk_gated_delta_rule_bwd_dhu_pre_process(
+        dht_arg, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
             q=qg,
             k=kg,
             w=w,

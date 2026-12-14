@@ -100,11 +100,6 @@ def chunk_kda_bwd(
     )
     fuse_l2norm = fuse_wy_intra_safe and use_qk_l2norm and HV == H
 
-    if cp_context is not None:
-        # Restore the full initial_state tensor from the compressed version.
-        # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
-        initial_state = expand_h0(initial_state, context=cp_context)
-
     if not disable_recompute:
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
@@ -130,6 +125,8 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             use_graph=use_graph,
         )
+        if cp_context is not None:
+            initial_state = expand_h0(initial_state, context=cp_context)
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w,

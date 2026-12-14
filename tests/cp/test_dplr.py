@@ -248,7 +248,8 @@ def test_chunk(run_distributed, world_size, lengths, op, layout, disable_recompu
 
 
 @pytest.mark.skipif(os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1", reason="backend dispatch disabled")
-def test_chunk_tilelang(run_distributed, monkeypatch):
+@pytest.mark.parametrize('disable_recompute', [False, True], ids=['recompute', 'saved'])
+def test_chunk_tilelang(run_distributed, monkeypatch, disable_recompute: bool):
     """CP2 through the TileLang DPLR backend (FLA_TILELANG=1), with route assertion."""
     if not DPLRTileLangBackend.is_available():
         pytest.skip("TileLang backend not available")
@@ -259,8 +260,9 @@ def test_chunk_tilelang(run_distributed, monkeypatch):
         world_size=2,
         H=128,
         D=64,
-        lengths=[400, 624],
+        lengths=[400, 300, 324],
         dtype=torch.bfloat16,
         op_chunk_size=32,
         assert_tilelang=True,
+        disable_recompute=disable_recompute,
     )

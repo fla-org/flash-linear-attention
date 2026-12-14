@@ -11,7 +11,9 @@ import pytest
 import torch
 
 from fla.ops.cp import context
-from fla.ops.cp.context import build_cp_context, get_cp_cu_seqlens
+from fla.ops.cp.chunk_delta_h import compress_h0, expand_h0
+from fla.ops.cp.context import FLACPContext, build_cp_context, get_cp_cu_seqlens
+from fla.utils import device
 
 
 @pytest.mark.parametrize(
@@ -98,3 +100,45 @@ def test_device_requirement(is_nvidia, is_npu, device_name, capability, supporte
         with pytest.raises(RuntimeError, match='compute capability >= 8.0'):
             context._check_cp_device(device)
     assert checked_devices == ([1] if is_nvidia else [])
+
+
+@pytest.mark.parametrize(
+    ('layout', 'num_seqs', 'front_num_seqs', 'transpose'),
+    [
+        pytest.param('contiguous', 1, None, False, id='contiguous-single'),
+        pytest.param('contiguous', 4, None, False, id='contiguous-packed'),
+        pytest.param('zigzag', 2, 1, False, id='zigzag-two-segments'),
+        pytest.param('zigzag', 4, 1, False, id='zigzag-front1-of-4'),
+        pytest.param('zigzag', 5, 3, True, id='zigzag-front3-of-5-noncontig'),
+    ],
+)
+def test_compress_expand_h0(layout: str, num_seqs: int, front_num_seqs: int | None, transpose: bool):
+    torch.manual_seed(42)
+    cu_seqlens = torch.arange(0, (num_seqs + 1) * 16, 16, device=device, dtype=torch.int32)
+    cp_context = FLACPContext(cu_seqlens=cu_seqlens, layout=layout, front_num_seqs=front_num_seqs)
+
+    assert compress_h0(None, cp_context) is None
+    assert expand_h0(None, cp_context) is None
+
+    base = torch.randn(num_seqs, 2, 8, 6, device=device, dtype=torch.float32)
+    h0 = base.transpose(-1, -2) if transpose else base
+    compressed = compress_h0(h0, cp_context)
+    expanded = expand_h0(compressed, cp_context)
+
+    if num_seqs == 1 or (layout == 'zigzag' and num_seqs == 2):
+        assert compressed is h0
+        assert expanded is h0
+        return
+
+    kept = [0] if layout == 'contiguous' else [0, front_num_seqs]
+    assert compressed.shape == (len(kept), *h0.shape[1:])
+    assert compressed.untyped_storage().data_ptr() != h0.untyped_storage().data_ptr()
+    for out_idx, src_idx in enumerate(kept):
+        assert torch.equal(compressed[out_idx], h0[src_idx])
+
+    assert expanded.shape == h0.shape
+    for seq_idx in range(num_seqs):
+        if seq_idx in kept:
+            assert torch.equal(expanded[seq_idx], h0[seq_idx])
+        else:
+            assert torch.count_nonzero(expanded[seq_idx]).item() == 0
