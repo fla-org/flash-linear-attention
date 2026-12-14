@@ -1067,3 +1067,38 @@ def test_retention_ascend_registration_import_order(run_python):
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )
+
+
+def test_chunk_large_bh():
+    from fla.ops.common.chunk_o import chunk_bwd_dv_local
+
+    torch.manual_seed(42)
+    B, T, H, D = 2048, 32, 32, 32
+    q = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device, requires_grad=True)
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=torch.bfloat16, device=device)).detach().requires_grad_(True)
+    do = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device)
+
+    idx = [0, B - 1]
+    q_ref = q.detach()[idx].clone().requires_grad_(True)
+    k_ref = k.detach()[idx].clone().requires_grad_(True)
+    v_ref = v.detach()[idx].clone().requires_grad_(True)
+    g_ref = g.detach()[idx].clone().requires_grad_(True)
+    ref, _ = chunk_simple_gla(q=q_ref, k=k_ref, v=v_ref, g=g_ref, chunk_size=32)
+    ref.backward(do[idx])
+
+    tri, _ = chunk_simple_gla(q=q, k=k, v=v, g=g, chunk_size=32)
+    tri.backward(do)
+
+    assert_close('o', ref, tri[idx], 0.005)
+    assert_close('dq', q_ref.grad, q.grad[idx], 0.005)
+    assert_close('dk', k_ref.grad, k.grad[idx], 0.005)
+    assert_close('dv', v_ref.grad, v.grad[idx], 0.005)
+    assert_close('dg', g_ref.grad, g.grad[idx], 0.005)
+
+    dv_local_tri = chunk_bwd_dv_local(q=q.detach(), k=k.detach(), g=g.detach(), do=do, scale=D ** -0.5, chunk_size=32)
+    dv_local_ref = chunk_bwd_dv_local(
+        q=q.detach()[idx], k=k.detach()[idx], g=g.detach()[idx], do=do[idx], scale=D ** -0.5, chunk_size=32,
+    )
+    assert_close('dv_local', dv_local_ref, dv_local_tri[idx], 0.005)
