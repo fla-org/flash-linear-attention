@@ -473,6 +473,8 @@ def chunk_bwd_dh_npu(
                 if dh0 is not None and dht is not None:
                     if NG > 1 and dh0.shape[1] == H and dht.shape[1] == HQ:
                         dh0[i_n].copy_(dht[i_n].view(H, NG, *state_shape).sum(dim=1))
+                    elif NG > 1 and dh0.shape[1] == HQ and dht.shape[1] == H:
+                        dh0[i_n].view(H, NG, *state_shape)[:, 0].copy_(dht[i_n])
                     else:
                         dh0[i_n].copy_(dht[i_n])
                 continue
