@@ -22,8 +22,8 @@ from fla.utils import assert_close, device
             (2, 64, 2, 32, 16, torch.float32),
             # T not a multiple of the chunk size, so the last chunk is partial
             (2, 100, 2, 32, 32, torch.float32),
-            # Non-power-of-2 D and M to exercise masked tail lanes in fwd/bwd
-            (2, 100, 2, 48, 24, torch.float16),
+            # Non-power-of-2 D with power-of-2 M (required by logcumsumexp_fwd_kernel)
+            (2, 100, 2, 48, 16, torch.float16),
             (2, 130, 2, 64, 64, torch.float16),
         ]
     ],
