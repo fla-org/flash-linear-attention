@@ -360,3 +360,19 @@ def test_local_cumsum_public_helpers_noncontiguous(vector: bool):
     out = helper(view, chunk_size=16)
     assert out.is_contiguous()
     assert_close('local_cumsum_noncontiguous', ref, out, 1e-3)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_local_cumsum_large_bh(reverse: bool):
+    torch.manual_seed(42)
+    B, T, H, C, D = 2048, 32, 32, 16, 33
+    s = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=reverse, output_dtype=torch.float32)
+
+    idx = [0, B - 1]
+    s_edge = s[idx].float()
+    if reverse:
+        ref = torch.cat([reversed_cumsum(s_edge[:, i:i+C], 1) for i in range(0, T, C)], 1)
+    else:
+        ref = torch.cat([s_edge[:, i:i+C].cumsum(1) for i in range(0, T, C)], 1)
+    assert_close('local_vector_cumsum_large_bh', ref, tri[idx], 1e-3)

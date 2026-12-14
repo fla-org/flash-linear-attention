@@ -308,3 +308,43 @@ def test_chunk_tilelang_verifier(D, accepted, reason):
     ge = SimpleNamespace(dtype=torch.float32, shape=q.shape)
     u = SimpleNamespace(dtype=torch.bfloat16, shape=(2, D))
     assert chunk_rwkv6_fwd_intra_verifier(q=q, k=k, gi=gi, ge=ge, u=u, scale=1.0) == (accepted, reason)
+
+
+@pytest.mark.parametrize(
+    ('T', 'K', 'V', 'chunk_size'),
+    [
+        pytest.param(32, 32, 32, 32, id='T32-K32-V32-C32'),
+        pytest.param(8, 260, 16, 16, id='T8-K260-V16-C16'),
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_large_bh(T: int, K: int, V: int, chunk_size: int):
+    torch.manual_seed(42)
+    B, H = 2048, 32
+    r = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device, requires_grad=True)
+    w = F.logsigmoid(torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device)).detach().requires_grad_(True)
+    u = torch.randn((H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    do = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device)
+
+    idx = [0, B - 1]
+    r_ref = r.detach()[idx].clone().requires_grad_(True)
+    k_ref = k.detach()[idx].clone().requires_grad_(True)
+    v_ref = v.detach()[idx].clone().requires_grad_(True)
+    w_ref = w.detach()[idx].clone().requires_grad_(True)
+    u_ref = u.detach().clone().requires_grad_(True)
+    ref, _ = chunk_rwkv6(r=r_ref, k=k_ref, v=v_ref, w=w_ref, u=u_ref, chunk_size=chunk_size)
+    ref.backward(do[idx])
+
+    tri, _ = chunk_rwkv6(r=r, k=k, v=v, w=w, u=u, chunk_size=chunk_size)
+    tri.backward(do)
+
+    assert_close('o', ref, tri[idx], 0.005)
+    assert_close('dr', r_ref.grad, r.grad[idx], 0.005)
+    assert_close('dk', k_ref.grad, k.grad[idx], 0.005)
+    assert_close('dv', v_ref.grad, v.grad[idx], 0.005)
+    assert_close('dw', w_ref.grad, w.grad[idx], 0.005)

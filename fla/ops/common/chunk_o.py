@@ -57,7 +57,7 @@ if IS_INTEL:
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(configs=_O_CONFIGS, key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'], **autotune_cache_kwargs)
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_fwd_kernel_o(
     q,
     k,
@@ -70,6 +70,7 @@ def chunk_fwd_kernel_o(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -83,8 +84,7 @@ def chunk_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_v, i_t, i_bh = unflatten_program_id(tl.cdiv(V, BV), NT)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:
@@ -177,7 +177,7 @@ def chunk_fwd_kernel_o(
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_bwd_kernel_dqkwg(
     q,
     k,
@@ -197,6 +197,7 @@ def chunk_bwd_kernel_dqkwg(
     scale,
     B: tl.constexpr,
     T,
+    NT,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -210,8 +211,7 @@ def chunk_bwd_kernel_dqkwg(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_t, i_bh = unflatten_program_id(tl.cdiv(K, BK), NT)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     all = (B * T).to(tl.int64)
@@ -365,7 +365,7 @@ def chunk_bwd_kernel_dqkwg(
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_bwd_kernel_dv(
     q,
     k,
@@ -378,6 +378,7 @@ def chunk_bwd_kernel_dv(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -390,8 +391,7 @@ def chunk_bwd_kernel_dv(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
 ):
-    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_v, i_t, i_bh = unflatten_program_id(tl.cdiv(V, BV), NT)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_tg = i_t
@@ -470,7 +470,7 @@ def chunk_bwd_kernel_dv(
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_bwd_kernel_dv_local(
     q,
     k,
@@ -483,6 +483,7 @@ def chunk_bwd_kernel_dv_local(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -495,7 +496,7 @@ def chunk_bwd_kernel_dv_local(
     USE_A: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t, i_bh = unflatten_program_id(NT)
     i_b, i_h = i_bh // HV, i_bh % HV
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -572,7 +573,7 @@ def chunk_fwd_o(
         scale = k.shape[-1] ** -0.5
 
     o = torch.empty_like(v)
-    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT * B * HV,)
     chunk_fwd_kernel_o[grid](
         q=q,
         k=k,
@@ -585,6 +586,7 @@ def chunk_fwd_o(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        NT=NT,
         H=H,
         HV=HV,
         K=K,
@@ -635,7 +637,7 @@ def chunk_bwd_dv(
         scale = k.shape[-1] ** -0.5
 
     dv = torch.empty_like(do)
-    grid = (NV * NT, B * HV)
+    grid = (NV * NT * B * HV,)
     chunk_bwd_kernel_dv[grid](
         q=q,
         k=k,
@@ -648,6 +650,7 @@ def chunk_bwd_dv(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        NT=NT,
         H=H,
         HV=HV,
         K=K,
@@ -692,7 +695,7 @@ def chunk_bwd_dv_local(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dv = torch.empty_like(do)
-    grid = (NT, B * HV)
+    grid = (NT * B * HV,)
     chunk_bwd_kernel_dv_local[grid](
         q=q,
         k=k,
@@ -705,6 +708,7 @@ def chunk_bwd_dv_local(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        NT=NT,
         H=H,
         HV=HV,
         K=K,
@@ -765,7 +769,7 @@ def chunk_bwd_dqkwg(
     dg = torch.empty(NK, *g.shape, dtype=torch.float32, device=g.device) if g is not None else None
     dw = torch.empty_like(w) if w is not None else None
 
-    grid = (NK * NT, B * HV)
+    grid = (NK * NT * B * HV,)
     chunk_bwd_kernel_dqkwg[grid](
         q=q,
         k=k,
@@ -785,6 +789,7 @@ def chunk_bwd_dqkwg(
         scale=scale,
         B=B,
         T=T,
+        NT=NT,
         H=H,
         HV=HV,
         K=K,

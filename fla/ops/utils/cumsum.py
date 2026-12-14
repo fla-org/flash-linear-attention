@@ -113,8 +113,7 @@ def chunk_local_cumsum_vector_kernel(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_s, i_bh, i_t = unflatten_program_id(tl.cdiv(S, BS), B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
@@ -338,7 +337,7 @@ def chunk_local_cumsum_vector(
         o = torch.empty_like(g, dtype=output_dtype or g.dtype)
 
     def grid(meta):
-        return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
+        return (triton.cdiv(meta['S'], meta['BS']) * B * H * NT,)
 
     # keep cumulative normalizer in fp32
     # this kernel is equivalent to the following for full dense chunks without scaling or reversal

@@ -525,3 +525,41 @@ def test_chunk_gate_reset(T: int, resets: tuple[int, ...], gate_value: float):
     assert_close('dv', ref_dv, v.grad, 0.005)
     assert_close('dh0', ref_dh0, h0.grad, 0.005)
     assert torch.isfinite(g.grad).all()
+
+
+@pytest.mark.parametrize(
+    ('T', 'K', 'V'),
+    [
+        pytest.param(32, 32, 32, id='T32-K32-V32'),
+        pytest.param(8, 260, 16, id='T8-K260-V16'),
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_large_bh(T: int, K: int, V: int):
+    torch.manual_seed(42)
+    B, H = 2048, 32
+    q = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device, requires_grad=True)
+    g = F.logsigmoid(torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device)).detach().requires_grad_(True)
+    do = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device)
+
+    idx = [0, B - 1]
+    q_ref = q.detach()[idx].clone().requires_grad_(True)
+    k_ref = k.detach()[idx].clone().requires_grad_(True)
+    v_ref = v.detach()[idx].clone().requires_grad_(True)
+    g_ref = g.detach()[idx].clone().requires_grad_(True)
+    ref, _ = chunk_gla(q=q_ref, k=k_ref, v=v_ref, g=g_ref)
+    ref.backward(do[idx])
+
+    tri, _ = chunk_gla(q=q, k=k, v=v, g=g)
+    tri.backward(do)
+
+    assert_close('o', ref, tri[idx], 0.005)
+    assert_close('dq', q_ref.grad, q.grad[idx], 0.005)
+    assert_close('dk', k_ref.grad, k.grad[idx], 0.005)
+    assert_close('dv', v_ref.grad, v.grad[idx], 0.005)
+    assert_close('dg', g_ref.grad, g.grad[idx], 0.005)
