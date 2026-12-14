@@ -14,6 +14,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import (
+    IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
     IS_NVIDIA_SM100,
@@ -23,10 +24,38 @@ from fla.utils import (
 )
 
 DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
+IS_PRE_AMPERE_NVIDIA = tl.constexpr(IS_NVIDIA and not IS_TF32_SUPPORTED)
 
 BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+
+
+def _build_wy_bwd_configs(
+    bk_list: list[int] = BK_LIST,
+    bv_list: list[int] = BV_LIST,
+    num_warps_list: list[int] = NUM_WARPS,
+    has_ampere_smem: bool | None = None,
+    is_hopper: bool = IS_NVIDIA_HOPPER,
+    is_sm100: bool = IS_NVIDIA_SM100,
+) -> list[triton.Config]:
+    if has_ampere_smem is None:
+        has_ampere_smem = check_shared_mem('ampere')
+    return [
+        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in bk_list
+        for BV in bv_list
+        for num_warps in num_warps_list
+        for num_stages in [1, 2, 3, 4]
+        if not (
+            has_ampere_smem
+            and num_stages == 1
+            and not (BK == 64 and num_warps == 4 and (BV == 128 or (is_hopper and BV == 64)))
+        )
+        if not (is_hopper and BK == 32 and num_warps == 4)
+        if not (is_sm100 and BK == 32 and num_warps != 2)
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
+    ]
 
 
 def prune_wy_bwd_configs(configs, nargs, **kwargs):
@@ -58,17 +87,7 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in BK_LIST
-        for BV in BV_LIST
-        for num_warps in NUM_WARPS
-        for num_stages in [1, 2, 3, 4]
-        if not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
-        if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
-        if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
-        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
-    ],
+    configs=_build_wy_bwd_configs(),
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V', 'USE_G'],
     prune_configs_by={'early_config_prune': prune_wy_bwd_configs},
     restore_value=['dv'],
@@ -320,10 +339,20 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         p_dq = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
-        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk, input_precision=DOT_PRECISION)
+        if IS_PRE_AMPERE_NVIDIA:
+            # Pre-Ampere NVIDIA GPUs (e.g. SM75 / T4) lower tl.dot via fp32 FMA and hoist separate
+            # [BT, BT] fp32 shared-memory buffers for b_ds/b_dA and their transposes (64 KiB for
+            # BT=64), exceeding the 64 KiB SMEM limit even with num_stages=1. Reusing b_ds and b_dA
+            # via A^T @ B = (B^T @ A)^T cuts shared memory by 32 KiB.
+            b_dk += tl.trans(tl.dot(tl.trans(b_q.to(b_k.dtype)), b_ds, input_precision=DOT_PRECISION))
+        else:
+            b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk, input_precision=DOT_PRECISION)
         b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_kb = (b_k * b_beta[:, None]).to(b_dA.dtype)
-        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk, input_precision=DOT_PRECISION)
+        if IS_PRE_AMPERE_NVIDIA:
+            b_dk += tl.trans(tl.dot(tl.trans(b_kb), b_dA, input_precision=DOT_PRECISION))
+        else:
+            b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk, input_precision=DOT_PRECISION)
 
         if USE_G:
             b_dkb -= b_dkgb * b_g_exp[:, None]
