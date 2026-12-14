@@ -51,7 +51,7 @@ _ORIGINAL_NEW_EMPTY = torch.Tensor.new_empty
 
 @pytest.fixture
 def check_ascend_dot_flags(monkeypatch):
-    from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+    from fla.ops.common.backends.triton_ascend import chunk_h
 
     launch = chunk_h.launch_grid_chunked
     observed = set()
