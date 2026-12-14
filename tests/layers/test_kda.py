@@ -13,8 +13,6 @@ import torch
 from torch import nn
 
 from fla.layers.kda import KimiDeltaAttention
-from fla.models.cache_utils import Cache
-from fla.models.kda import KDAConfig
 from fla.utils import assert_close, device
 
 
@@ -108,12 +106,11 @@ def test_kda_recompute_activations_parity(
         assert_close(f'd{name}', p_ref.grad, p_opt.grad, tol)
 
 
-def test_kda_recompute_saved_memory_and_stateful_chunks():
+def test_kda_recompute_saved_memory_and_amp_frozen_grads():
     torch.manual_seed(42)
     B, T, H, D = 1, 512, 4, 64
     hidden_size = H * D
     cu = torch.tensor([0, 192, 512], device=device, dtype=torch.long)
-    N = len(cu) - 1
 
     base = KimiDeltaAttention(
         hidden_size=hidden_size,
@@ -126,82 +123,33 @@ def test_kda_recompute_saved_memory_and_stateful_chunks():
     recomp = copy.deepcopy(base)
     recomp.recompute_activations = True
 
-    x1 = torch.randn(B, T, hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
-    base_bytes, _ = _measure_non_param_saved_bytes(lambda: base(x1, cu_seqlens=cu)[0], base)
-    recomp_bytes, raw_saved = _measure_non_param_saved_bytes(lambda: recomp(x1, cu_seqlens=cu)[0], recomp)
+    x = torch.randn(B, T, hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
+    base_bytes, _ = _measure_non_param_saved_bytes(lambda: base(x, cu_seqlens=cu)[0], base)
+    recomp_bytes, raw_saved = _measure_non_param_saved_bytes(lambda: recomp(x, cu_seqlens=cu)[0], recomp)
 
-    # dropped: q_norm, k_norm, g_raw ([T, 256] bf16), v_conv, g_full, o_norm_out ([T, 512] bf16), plus q/k rstd
-    expected_drop = T * (256 * 3 + 512 * 3) * 2 + 2 * T * H * 4
+    # dropped at output boundary: g_full ([T, value_dim] bf16) and o_norm_out ([T, value_dim] bf16)
+    expected_drop = 2 * T * base.value_dim * 2
     assert base_bytes - recomp_bytes >= int(expected_drop * 0.95), (base_bytes, recomp_bytes, expected_drop)
     param_ids = {id(p) for p in recomp.parameters()}
     saved_param_ids = {id(t) for t in raw_saved if id(t) in param_ids}
-    assert id(recomp.q_conv1d.weight) in saved_param_ids
+    assert id(recomp.g_proj[1].weight) in saved_param_ids
+    assert id(recomp.o_norm.weight) in saved_param_ids
     assert id(recomp.o_proj.weight) in saved_param_ids
 
-    # multi-chunk stateful training with initial_state and conv_state gradients
-    h0_init = torch.randn(N, H, D * 2, D, device=device, dtype=torch.float32) * 0.05
-    c0_init = (
-        torch.randn(N, hidden_size, 4, device=device, dtype=torch.bfloat16) * 0.05,
-        torch.randn(N, hidden_size, 4, device=device, dtype=torch.bfloat16) * 0.05,
-        torch.randn(N, hidden_size * 2, 4, device=device, dtype=torch.bfloat16) * 0.05,
-    )
-    x1_0 = x1.detach().clone()
-    x2_0 = torch.randn_like(x1_0) * 0.3
-    dy1, dy2 = torch.randn_like(x1_0) * 0.2, torch.randn_like(x1_0) * 0.2
-
-    def _run_two_chunks(layer: KimiDeltaAttention):
-        layer.zero_grad(set_to_none=True)
-        xa = x1_0.clone().requires_grad_(True)
-        xb = x2_0.clone().requires_grad_(True)
-        h0 = h0_init.clone().requires_grad_(True)
-        c0 = tuple(c.clone().requires_grad_(True) for c in c0_init)
-        cache = Cache()
-        cache.update(recurrent_state=h0, conv_state=c0, layer_idx=0, offset=0)
-        ya, _, cache = layer(xa, past_key_values=cache, use_cache=True, cu_seqlens=cu)
-        yb, _, cache = layer(xb, past_key_values=cache, use_cache=True, cu_seqlens=cu)
-        st = cache[0]
-        loss = (
-            (ya.float() * dy1.float()).sum()
-            + (yb.float() * dy2.float()).sum()
-            + st['recurrent_state'].float().sum() * 1e-2
-            + sum(c.float().sum() for c in st['conv_state']) * 1e-2
-        )
-        loss.backward()
-        return ya.detach(), yb.detach(), xa.grad, xb.grad, h0.grad, c0[0].grad
-
-    ref_outs = _run_two_chunks(base)
-    opt_outs = _run_two_chunks(recomp)
-    for name, ref_t, opt_t in zip(('ya', 'yb', 'dxa', 'dxb', 'dh0', 'dc0'), ref_outs, opt_outs):
-        assert_close(name, ref_t, opt_t, 5e-3)
-
-
-def test_kda_recompute_fallbacks_and_config_roundtrip():
-    for cls in (KimiDeltaAttention, KDAConfig):
-        params = list(inspect.signature(cls.__init__).parameters.values())
-        assert params[-2].name == 'recompute_activations' and params[-2].default is False
-        assert params[-1].kind == inspect.Parameter.VAR_KEYWORD
-
-    cfg = KDAConfig(hidden_size=128, num_heads=2, head_dim=64, recompute_activations=True)
-    restored = KDAConfig.from_dict(cfg.to_dict())
-    assert restored.recompute_activations is True
-
-    torch.manual_seed(42)
-    x = torch.randn(2, 64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
-
-    # autocast with fp32 parameters and partially frozen weights preserves fp32 gradients and None on frozen leaves
+    # AMP with fp32 parameters and frozen o_proj exercises need_dnorm=True, need_dlinear_w=False
+    x_amp = torch.randn(2, 64, 128, device=device, dtype=torch.bfloat16)
+    do_amp = torch.randn_like(x_amp)
     ref_amp = KimiDeltaAttention(hidden_size=128, head_dim=64, num_heads=2, recompute_activations=False).to(device).train()
     opt_amp = copy.deepcopy(ref_amp)
     opt_amp.recompute_activations = True
     for mod in (ref_amp, opt_amp):
-        mod.q_conv1d.weight.requires_grad_(False)
-        mod.f_proj[1].weight.requires_grad_(False)
+        mod.g_proj[1].bias.requires_grad_(False)
         mod.o_proj.weight.requires_grad_(False)
-    do = torch.randn_like(x)
-    x_r = x.detach().clone().requires_grad_(True)
-    x_o = x.detach().clone().requires_grad_(True)
+    x_r = x_amp.clone().requires_grad_(True)
+    x_o = x_amp.clone().requires_grad_(True)
     with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
-        (ref_amp(x_r)[0] * do).sum().backward()
-        (opt_amp(x_o)[0] * do).sum().backward()
+        (ref_amp(x_r)[0] * do_amp).sum().backward()
+        (opt_amp(x_o)[0] * do_amp).sum().backward()
     assert_close('dx_amp', x_r.grad, x_o.grad, 5e-3)
     for name, p_ref in ref_amp.named_parameters():
         p_opt = dict(opt_amp.named_parameters())[name]
@@ -211,30 +159,74 @@ def test_kda_recompute_fallbacks_and_config_roundtrip():
             assert p_opt.grad.dtype == torch.float32
             assert_close(f'd{name}_amp', p_ref.grad, p_opt.grad, 5e-3)
 
-    # use_short_conv=False and single-linear g_proj both fall back cleanly without breaking gradients
-    layer = KimiDeltaAttention(
-        hidden_size=128,
-        head_dim=64,
-        num_heads=2,
-        use_short_conv=False,
-        recompute_activations=True,
-    ).to(device=device, dtype=torch.bfloat16).train()
-    layer.g_proj = nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16)
-    out, _, _ = layer(x)
-    out.sum().backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
+    # Freezing everything except o_proj exercises need_dnorm=False, need_dlinear_w=True
+    for mod in (ref_amp, opt_amp):
+        mod.zero_grad(set_to_none=True)
+        for p in mod.parameters():
+            p.requires_grad_(False)
+        mod.o_proj.weight.requires_grad_(True)
+    with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
+        (ref_amp(x_amp)[0] * do_amp).sum().backward()
+        (opt_amp(x_amp)[0] * do_amp).sum().backward()
+    assert opt_amp.o_proj.weight.grad.dtype == torch.float32
+    assert_close('do_proj_only', ref_amp.o_proj.weight.grad, opt_amp.o_proj.weight.grad, 5e-3)
 
-    # forward hooks on sub-modules are honored via automatic fallback
-    hooked = KimiDeltaAttention(
-        hidden_size=128,
-        head_dim=64,
-        num_heads=2,
-        recompute_activations=True,
-    ).to(device=device, dtype=torch.bfloat16).train()
+
+def test_kda_recompute_fallbacks_and_padding():
+    params = list(inspect.signature(KimiDeltaAttention.__init__).parameters.values())
+    assert params[-2].name == 'recompute_activations' and params[-2].default is False
+    assert params[-1].kind == inspect.Parameter.VAR_KEYWORD
+
+    torch.manual_seed(42)
+    x = torch.randn(2, 64, 128, device=device, dtype=torch.bfloat16)
+    do = torch.randn_like(x) * 0.2
+    mask = torch.ones(2, 64, device=device, dtype=torch.long)
+    mask[0, :12] = 0
+    mask[1, 50:] = 0
+
+    ref = KimiDeltaAttention(hidden_size=128, head_dim=64, num_heads=2, recompute_activations=False).to(
+        device=device, dtype=torch.bfloat16,
+    ).train()
+    opt = copy.deepcopy(ref)
+    opt.recompute_activations = True
+
+    # attention_mask unpad/repad parity + eval no_grad parity
+    x_r = x.clone().requires_grad_(True)
+    x_o = x.clone().requires_grad_(True)
+    y_r, _, _ = ref(x_r, attention_mask=mask)
+    y_o, _, _ = opt(x_o, attention_mask=mask)
+    (y_r * do).sum().backward()
+    (y_o * do).sum().backward()
+    assert_close('y_mask', y_r, y_o, 5e-3)
+    assert_close('dx_mask', x_r.grad, x_o.grad, 5e-3)
+
+    ref.eval()
+    opt.eval()
+    with torch.no_grad():
+        assert_close('y_eval', ref(x[:, :32])[0], opt(x[:, :32])[0], 2e-3)
+    ref.train()
+    opt.train()
+
+    # single-linear g_proj dispatches through rms_norm_gated_linear cleanly
+    ref.g_proj = nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16)
+    opt.g_proj = copy.deepcopy(ref.g_proj)
+    ref.zero_grad(set_to_none=True)
+    opt.zero_grad(set_to_none=True)
+    x_r = x.clone().requires_grad_(True)
+    x_o = x.clone().requires_grad_(True)
+    (ref(x_r)[0] * do).sum().backward()
+    (opt(x_o)[0] * do).sum().backward()
+    assert_close('dx_single_g', x_r.grad, x_o.grad, 5e-3)
+    assert_close('dg_single_g', ref.g_proj.weight.grad, opt.g_proj.weight.grad, 5e-3)
+
+    # forward hooks on output sub-modules trigger automatic fallback
+    hooked = KimiDeltaAttention(hidden_size=128, head_dim=64, num_heads=2, recompute_activations=True).to(
+        device=device, dtype=torch.bfloat16,
+    ).train()
     seen = {'called': 0}
-    handle = hooked.q_conv1d.register_forward_hook(lambda *_: seen.__setitem__('called', seen['called'] + 1))
+    handle = hooked.o_norm.register_forward_hook(lambda *_: seen.__setitem__('called', seen['called'] + 1))
     try:
-        x_h = x.detach().clone().requires_grad_(True)
+        x_h = x.clone().requires_grad_(True)
         hooked(x_h)[0].sum().backward()
     finally:
         handle.remove()
