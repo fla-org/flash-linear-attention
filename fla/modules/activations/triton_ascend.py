@@ -140,8 +140,10 @@ def sigmoid_bwd_kernel(
     dx_off = _flat_offset(offs=offs, D=D, stride=stride_dx_row, IS_LINEAR=DX_LINEAR)
     x_val = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
     g_val = tl.load(dy + dy_off, mask=mask, other=0.).to(tl.float32)
-    s = tl.sigmoid(x_val)
-    dx_val = g_val * s * (1.0 - s)
+    # avoid cancellation in 1 - sigmoid(x) when the input saturates
+    r = tl.exp(-tl.abs(x_val))
+    inv = 1.0 / (1.0 + r)
+    dx_val = g_val * r * (inv * inv)
     tl.store(dx + dx_off, dx_val.to(dx.dtype.element_ty), mask=mask)
 
 
