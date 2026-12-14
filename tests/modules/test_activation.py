@@ -502,6 +502,55 @@ def test_powglu_singleton_strides(compile: bool, linear: bool):
         assert_close(f'singleton-stride gradient {i}', ref_grad, tri_grad, 1e-3)
 
 
+@pytest.mark.parametrize('power', [1.0, 2.0, 3.0, 4.0])
+def test_powglu_subnormal_and_extreme_backward(power: float):
+    bits = torch.tensor(
+        [
+            0x00000001,  # smallest positive FP32 subnormal (~1.4e-45)
+            0x00000100,  # mid FP32 subnormal
+            0x007FFFFF,  # largest FP32 subnormal
+            0x00800000,  # smallest positive FP32 normal (~1.18e-38)
+            0x7F7FFFFF,  # largest finite FP32 (~3.4e38)
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    x_vals = torch.cat(
+        [
+            bits.view(torch.float32),
+            torch.tensor([1e-30, 1e-20, 0.0, -0.0, 1.0, 100.0, -100.0], dtype=torch.float32, device=device),
+        ]
+    )
+    x = x_vals.clone().requires_grad_()
+    y = torch.ones_like(x, requires_grad=True)
+    grad = torch.ones_like(x)
+
+    out = powglu(x, y, power=power)
+    dx, dy = torch.autograd.grad(out, (x, y), grad_outputs=grad)
+
+    x_ref = x_vals.to(torch.float64).requires_grad_()
+    y_ref = torch.ones_like(x_ref, requires_grad=True)
+    out_ref = powglu_ref(x_ref, y_ref, power=power)
+    dx_ref, dy_ref = torch.autograd.grad(out_ref, (x_ref, y_ref), grad_outputs=torch.ones_like(x_ref))
+
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(dx).all()
+    assert torch.isfinite(dy).all()
+    torch.testing.assert_close(out, out_ref.to(torch.float32), rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(dx, dx_ref.to(torch.float32), rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(dy, dy_ref.to(torch.float32), rtol=1e-4, atol=1e-6)
+
+    # Also verify powglu_linear (HAS_WEIGHT=True in powglu_fwdbwd_kernel) stays finite on subnormals.
+    x_lin = x_vals.unsqueeze(0).clone().requires_grad_()
+    y_lin = torch.ones_like(x_lin, requires_grad=True)
+    w = torch.ones((2, x_vals.numel()), dtype=torch.float32, device=device, requires_grad=True)
+    b = torch.zeros(2, dtype=torch.float32, device=device, requires_grad=True)
+    out_lin = powglu_linear(x_lin, y_lin, w, b, power=power)
+    dx_lin, dy_lin, dw_lin, db_lin = torch.autograd.grad(out_lin, (x_lin, y_lin, w, b), grad_outputs=torch.ones_like(out_lin))
+    for name, tensor in (('out', out_lin), ('dx', dx_lin), ('dy', dy_lin), ('dw', dw_lin), ('db', db_lin)):
+        assert torch.isfinite(tensor).all(), f'powglu_linear {name} produced non-finite values for power={power}'
+
+
 @pytest.mark.parametrize(
     ('shape', 'strides', 'needs_copy'),
     [
