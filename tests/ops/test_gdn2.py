@@ -21,6 +21,7 @@ from fla.ops.gdn2 import (
     naive_recurrent_gdn2,
     naive_recurrent_gdn2_checkpointed,
 )
+from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
@@ -788,6 +789,90 @@ def test_chunk_ascend_regression(B: int, T: int, H: int, K: int, V: int, strict:
         has_dt_bias=False,
         dtype=torch.float16,
     )
+
+
+@pytest.mark.parametrize(
+    ('K', 'V', 'state_v_first', 'dtype'),
+    [
+        pytest.param(128, 128, False, torch.float16, id='K128-V128-kfirst-float16'),
+        pytest.param(128, 256, True, torch.float16, id='K128-V256-vfirst-float16'),
+        pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kfirst-bfloat16'),
+        pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vfirst-bfloat16'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg_gate_reduction(K: int, V: int, state_v_first: bool, dtype: torch.dtype, monkeypatch):
+    """WY backward must accumulate h * dh in FP32 to avoid FP16 overflow and BF16 gate drift."""
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    torch.manual_seed(42)
+    B, T, H, BT = 2, 128, 2, 64
+    NT = T // BT
+    scale = K ** -0.5
+
+    q = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    k = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype) * 0.5
+    v_new = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    # per-chunk cumulative log2 decay
+    g = -0.05 * torch.rand(B, T, H, K, device=device, dtype=torch.float32).to(dtype)
+    b = torch.rand(B, T, H, K, device=device, dtype=dtype)
+    w_gate = torch.rand(B, T, H, V, device=device, dtype=dtype)
+    do = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    dv = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    A = torch.tril(torch.randn(B, NT, H, BT, BT, device=device) * 0.02, -1) + torch.eye(BT, device=device)
+    A = A.transpose(1, 2).reshape(B, T, H, BT).to(dtype)
+    # large states saturate FP16 h * dh products and expose BF16 reduction drift
+    h_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    dh_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    h = h_kv.transpose(-1, -2).contiguous() if state_v_first else h_kv
+    dh = dh_kv.transpose(-1, -2).contiguous() if state_v_first else dh_kv
+
+    _, _, _, _, _, tri_dg, _ = chunk_gdn2_bwd_wy_dqkg(
+        q=q,
+        k=k,
+        v=v,
+        v_new=v_new,
+        g=g,
+        b=b,
+        w_gate=w_gate,
+        A=A,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        scale=scale,
+        state_v_first=state_v_first,
+    )
+
+    # compute the fp64 reference on CPU to avoid NPU fp64 matmul limitations
+    q64 = q.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    k64 = k.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    b64 = b.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    g64 = g.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    v_new64 = v_new.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    do64 = do.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    dv64 = dv.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    A64 = A.cpu().double().transpose(1, 2).view(B, H, NT, BT, BT)
+    h64 = h_kv.cpu().double().transpose(1, 2)
+    dh64 = dh_kv.cpu().double().transpose(1, 2)
+
+    ref_dg = torch.empty(B, H, NT, BT, K, dtype=torch.float64)
+    for n in range(NT):
+        g_cum = g64[:, :, n]
+        g_last = g_cum[:, :, -1]
+        dq = (do64[:, :, n] @ h64[:, :, n].transpose(-1, -2)) * torch.exp2(g_cum) * scale
+        dk = (v_new64[:, :, n] @ dh64[:, :, n].transpose(-1, -2)) * torch.exp2(g_last.unsqueeze(-2) - g_cum)
+        kg = k64[:, :, n] * torch.exp2(g_cum)
+        kdk = k64[:, :, n] * dk
+        dw_flow = -(dv64[:, :, n] @ h64[:, :, n].transpose(-1, -2))
+        dkgb = A64[:, :, n].transpose(-1, -2) @ dw_flow
+        dgk = (h64[:, :, n] * dh64[:, :, n]).sum(-1) * torch.exp2(g_last) + kdk.sum(-2)
+        dg = q64[:, :, n] * dq - kdk + kg * dkgb * b64[:, :, n]
+        dg[:, :, -1] += dgk
+        ref_dg[:, :, n] = dg
+
+    ref_dg = ref_dg.reshape(B, H, T, K).transpose(1, 2).to(device)
+    assert torch.isfinite(tri_dg).all()
+    assert_close('dg', ref_dg, tri_dg, 0.002, err_atol=0)
 
 
 @pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels whose anchors are unchanged')
