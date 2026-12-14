@@ -1700,3 +1700,322 @@ def test_chunk_bwd_wy_verifier():
     bound_daqk.apply_defaults()
     assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
+
+
+# ---------------------------------------------------------------------------
+# Complex KDA: alpha in [-1, 1] via running-parity sign gauge
+# ---------------------------------------------------------------------------
+
+
+def _make_sign(sign_mode: str, B: int, T: int, H: int, D: int, dev=None, seed: int = 42) -> torch.Tensor:
+    dev = device if dev is None else dev
+    if sign_mode == 'positive':
+        return torch.ones(B, T, H, D, dtype=torch.int8, device=dev)
+    if sign_mode == 'alternating':
+        t = torch.arange(T, device=dev).view(1, T, 1, 1)
+        return torch.where(t % 2 == 0, 1, -1).expand(B, T, H, D).to(torch.int8).contiguous()
+    if sign_mode == 'random':
+        gen = torch.Generator(device='cpu').manual_seed(seed)
+        return torch.where(torch.rand(B, T, H, D, generator=gen) < 0.5, -1, 1).to(torch.int8).to(dev)
+    raise ValueError(f'Unknown sign_mode {sign_mode!r}')
+
+
+def _running_gauge_ref(sign: torch.Tensor, cu_seqlens: torch.LongTensor | None = None) -> torch.Tensor:
+    p = sign.float().cumprod(dim=1)
+    if cu_seqlens is not None:
+        for i in range(len(cu_seqlens) - 1):
+            bos, eos = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            p[:, bos:eos] = sign[:, bos:eos].float().cumprod(dim=1)
+    return p
+
+
+def _ungauge_ref(ht: torch.Tensor | None, p_last: torch.Tensor, state_v_first: bool = False) -> torch.Tensor | None:
+    if ht is None:
+        return None
+    p_last = p_last.to(ht.dtype)
+    return ht * (p_last.unsqueeze(-2) if state_v_first else p_last.unsqueeze(-1))
+
+
+def test_complex_kda_validation_and_flash_kda_rejection():
+    from fla.ops.kda.gauge import gauge_last, gauge_state
+
+    B, T, H, D = 1, 8, 2, 16
+    q = torch.randn(B, T, H, D)
+    k = torch.randn(B, T, H, D)
+    v_gva = torch.randn(B, T, 2 * H, D)
+    g_gva = torch.randn(B, T, 2 * H, D)
+    beta_gva = torch.rand(B, T, 2 * H)
+    sign_gva = torch.ones(B, T, 2 * H, D, dtype=torch.int8)
+
+    with pytest.raises(AssertionError, match='GVA group'):
+        chunk_kda(q, k, v_gva, g_gva, beta_gva, sign=sign_gva)
+
+    v = torch.randn(B, T, H, D)
+    g = torch.randn(B, T, H, D)
+    beta = torch.rand(B, T, H)
+    sign = torch.ones(B, T, H, D, dtype=torch.int8)
+
+    with pytest.raises(ValueError, match='use_gate_in_kernel'):
+        chunk_kda(q, k, v, g, beta, use_gate_in_kernel=True, sign=sign)
+    with pytest.raises(NotImplementedError, match='use_graph'):
+        chunk_kda(q, k, v, g, beta, use_graph=True, sign=sign)
+    with pytest.raises(ValueError, match='use_gate_in_kernel'):
+        fused_recurrent_kda(q, k, v, g, beta, use_gate_in_kernel=True, sign=sign)
+    with pytest.raises(ValueError, match='GVA group'):
+        fused_recurrent_kda(q, k, v_gva, g_gva, beta_gva, sign=sign_gva)
+
+    # FlashKDA verifier must reject Complex KDA (sign is not None) calls even if all other conditions pass.
+    x = torch.ones(1, 2, 1, 128, dtype=torch.bfloat16)
+    b = torch.ones(1, 2, 1, dtype=torch.bfloat16)
+    s = torch.ones(1, 2, 1, 128, dtype=torch.int8)
+    with torch.no_grad():
+        ok, reason = FlashKDABackend().chunk_kda_verifier(
+            q=x,
+            k=x,
+            v=x,
+            g=x,
+            beta=b,
+            A_log=torch.ones(1),
+            dt_bias=torch.ones(128),
+            sign=s,
+            **FLASH_KDA_REQUIRED_KWARGS,
+        )
+    assert ok is False
+    assert 'sign' in reason
+
+    # Pure-torch gauge boundary helpers work on CPU with empty varlen segments too.
+    p = torch.tensor([[[[1, -1]], [[-1, 1]], [[1, 1]]]], dtype=torch.int8)
+    cu = torch.tensor([0, 2, 2, 3], dtype=torch.long)
+    p_last = gauge_last(p, cu)
+    expected_last = torch.tensor([[[-1, 1]], [[1, 1]], [[1, 1]]], dtype=torch.int8)
+    torch.testing.assert_close(p_last, expected_last)
+    state_kv = torch.randn(3, 1, 2, 4)
+    torch.testing.assert_close(gauge_state(gauge_state(state_kv, p_last, False), p_last, False), state_kv)
+    state_vk = torch.randn(3, 1, 4, 2)
+    torch.testing.assert_close(gauge_state(gauge_state(state_vk, p_last, True), p_last, True), state_vk)
+
+
+@pytest.mark.parametrize('sign_mode', ['positive', 'alternating', 'random'])
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'safe_gate', 'state_v_first', 'dtype'),
+    [
+        pytest.param(
+            *test,
+            id='B{}-T{}-H{}-D{}-l2{}-safe{}-vfirst{}-{}'.format(*test),
+        )
+        for test in [
+            (2, 128, 3, 64, True, True, False, torch.bfloat16),
+            (2, 128, 3, 64, True, True, True, torch.bfloat16),
+            (2, 128, 3, 64, False, False, False, torch.float32),
+            (1, 256, 2, 128, True, True, True, torch.bfloat16),
+        ]
+    ],
+)
+def test_chunk_complex_kda(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    use_qk_l2norm_in_kernel: bool,
+    safe_gate: bool,
+    state_v_first: bool,
+    dtype: torch.dtype,
+    sign_mode: str,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    g = (-5.0 * torch.sigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device))).requires_grad_(True)
+    beta = torch.randn(B, T, H, dtype=dtype, device=device).requires_grad_(True)
+    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
+    sign = _make_sign(sign_mode, B, T, H, D)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+
+    p_ref = _running_gauge_ref(sign)
+    q_ref = F.normalize(q.float(), p=2, dim=-1) if use_qk_l2norm_in_kernel else q.float()
+    k_ref = F.normalize(k.float(), p=2, dim=-1) if use_qk_l2norm_in_kernel else k.float()
+    ref, ref_ht = naive_recurrent_kda(
+        q=q_ref * p_ref,
+        k=k_ref * p_ref,
+        v=v.float(),
+        g=g.float(),
+        beta=2.0 * torch.sigmoid(beta.float()),
+        initial_state=h0.float(),
+        output_final_state=True,
+    )
+    ref_ht = _ungauge_ref(ref_ht, p_ref[:, -1], state_v_first=False)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_dq, ref_dk, ref_dv, ref_dg, ref_db, ref_dh0 = (
+        x.grad.clone() for x in (q, k, v, g, beta, h0)
+    )
+    for x in (q, k, v, g, beta, h0):
+        x.grad = None
+
+    h0_tri = h0.transpose(-1, -2).contiguous().detach().requires_grad_(True) if state_v_first else h0
+    dht_tri = dht.transpose(-1, -2).contiguous() if state_v_first else dht
+    tri, tri_ht = chunk_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        sign=sign,
+        initial_state=h0_tri,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=True,
+        allow_neg_eigval=True,
+        safe_gate=safe_gate,
+        lower_bound=-5.0 if safe_gate else None,
+        state_v_first=state_v_first,
+    )
+    ((tri * do).sum() + (tri_ht * dht_tri).sum()).backward()
+    if state_v_first:
+        tri_ht = tri_ht.transpose(-1, -2)
+        tri_dh0 = h0_tri.grad.transpose(-1, -2)
+    else:
+        tri_dh0 = h0.grad
+
+    tol = 0.005 if dtype == torch.float32 else 0.015
+    assert_close('o', ref, tri, tol)
+    assert_close('ht', ref_ht, tri_ht, tol)
+    assert_close('dq', ref_dq, q.grad, tol)
+    assert_close('dk', ref_dk, k.grad, tol)
+    assert_close('dv', ref_dv, v.grad, tol)
+    assert_close('dg', ref_dg, g.grad, tol)
+    assert_close('db', ref_db, beta.grad, tol)
+    assert_close('dh0', ref_dh0, tri_dh0, tol)
+
+
+@pytest.mark.parametrize('sign_mode', ['alternating', 'random'])
+@pytest.mark.parametrize('state_v_first', [False, True])
+def test_chunk_complex_kda_varlen(sign_mode: str, state_v_first: bool):
+    torch.manual_seed(42)
+    cu_seqlens = torch.tensor([0, 37, 101, 192], dtype=torch.long, device=device)
+    N = len(cu_seqlens) - 1
+    T = int(cu_seqlens[-1])
+    H, D = 2, 64
+
+    q = torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device).requires_grad_(True)
+    k = torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device).requires_grad_(True)
+    v = torch.randn(1, T, H, D, dtype=torch.bfloat16, device=device).requires_grad_(True)
+    g = (-5.0 * torch.sigmoid(torch.randn(1, T, H, D, dtype=torch.float32, device=device))).requires_grad_(True)
+    beta = torch.randn(1, T, H, dtype=torch.bfloat16, device=device).requires_grad_(True)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
+    sign = _make_sign(sign_mode, 1, T, H, D)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+
+    p_ref = _running_gauge_ref(sign, cu_seqlens)
+    q_ref = F.normalize(q.float(), p=2, dim=-1) * p_ref
+    k_ref = F.normalize(k.float(), p=2, dim=-1) * p_ref
+    beta_ref = 2.0 * torch.sigmoid(beta.float())
+    ref_os, ref_hts = [], []
+    for i in range(N):
+        bos, eos = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+        o_i, ht_i = naive_recurrent_kda(
+            q=q_ref[:, bos:eos],
+            k=k_ref[:, bos:eos],
+            v=v[:, bos:eos].float(),
+            g=g[:, bos:eos].float(),
+            beta=beta_ref[:, bos:eos],
+            initial_state=h0[i : i + 1].float(),
+            output_final_state=True,
+        )
+        ref_os.append(o_i)
+        ref_hts.append(_ungauge_ref(ht_i, p_ref[:, eos - 1], state_v_first=False))
+    ref = torch.cat(ref_os, dim=1)
+    ref_ht = torch.cat(ref_hts, dim=0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_dq, ref_dk, ref_dv, ref_dg, ref_db, ref_dh0 = (
+        x.grad.clone() for x in (q, k, v, g, beta, h0)
+    )
+    for x in (q, k, v, g, beta, h0):
+        x.grad = None
+
+    h0_tri = h0.transpose(-1, -2).contiguous().detach().requires_grad_(True) if state_v_first else h0
+    dht_tri = dht.transpose(-1, -2).contiguous() if state_v_first else dht
+    tri, tri_ht = chunk_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        sign=sign,
+        initial_state=h0_tri,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=True,
+        allow_neg_eigval=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+    )
+    ((tri * do).sum() + (tri_ht * dht_tri).sum()).backward()
+    if state_v_first:
+        tri_ht = tri_ht.transpose(-1, -2)
+        tri_dh0 = h0_tri.grad.transpose(-1, -2)
+    else:
+        tri_dh0 = h0.grad
+
+    assert_close('o', ref, tri, 0.015)
+    assert_close('ht', ref_ht, tri_ht, 0.015)
+    assert_close('dq', ref_dq, q.grad, 0.015)
+    assert_close('dk', ref_dk, k.grad, 0.015)
+    assert_close('dv', ref_dv, v.grad, 0.015)
+    assert_close('dg', ref_dg, g.grad, 0.015)
+    assert_close('db', ref_db, beta.grad, 0.015)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.015)
+
+
+@pytest.mark.parametrize('sign_mode', ['alternating', 'random'])
+@pytest.mark.parametrize('state_v_first', [False, True])
+def test_fused_recurrent_complex_kda(sign_mode: str, state_v_first: bool):
+    torch.manual_seed(42)
+    B, T, H, D = 2, 64, 3, 64
+    q = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    g = -5.0 * torch.sigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device))
+    beta = torch.randn(B, T, H, dtype=torch.float32, device=device)
+    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    sign = _make_sign(sign_mode, B, T, H, D)
+
+    p_ref = _running_gauge_ref(sign)
+    ref, ref_ht = naive_recurrent_kda(
+        q=F.normalize(q, p=2, dim=-1) * p_ref,
+        k=F.normalize(k, p=2, dim=-1) * p_ref,
+        v=v,
+        g=g,
+        beta=2.0 * torch.sigmoid(beta),
+        initial_state=h0,
+        output_final_state=True,
+    )
+    ref_ht = _ungauge_ref(ref_ht, p_ref[:, -1], state_v_first=False)
+
+    h0_tri = h0.transpose(-1, -2).contiguous() if state_v_first else h0
+    tri, tri_ht = fused_recurrent_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        sign=sign,
+        initial_state=h0_tri,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=True,
+        allow_neg_eigval=True,
+        state_v_first=state_v_first,
+    )
+    if state_v_first:
+        tri_ht = tri_ht.transpose(-1, -2)
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)

@@ -9,6 +9,7 @@ from fla.models.abc import ABCConfig, ABCForCausalLM, ABCModel
 from fla.models.bitnet import BitNetConfig, BitNetForCausalLM, BitNetModel
 from fla.models.cat import CATConfig, CATForCausalLM, CATModel
 from fla.models.comba import CombaConfig, CombaForCausalLM, CombaModel
+from fla.models.complex_kda import ComplexKDAConfig, ComplexKDAForCausalLM, ComplexKDAModel
 from fla.models.cyfa import CyclicFlowAttentionConfig, CyclicFlowAttentionForCausalLM, CyclicFlowAttentionModel
 from fla.models.delta_net import DeltaNetConfig, DeltaNetForCausalLM, DeltaNetModel
 from fla.models.deltaformer import DeltaFormerConfig, DeltaFormerForCausalLM, DeltaFormerModel
@@ -79,6 +80,9 @@ __all__ = [
     'CombaConfig',
     'CombaForCausalLM',
     'CombaModel',
+    'ComplexKDAConfig',
+    'ComplexKDAForCausalLM',
+    'ComplexKDAModel',
     'CyclicFlowAttentionConfig',
     'CyclicFlowAttentionForCausalLM',
     'CyclicFlowAttentionModel',
