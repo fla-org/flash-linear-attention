@@ -82,6 +82,8 @@ def kda_sign_cumprod(
         `int8` tensor in `{-1, +1}` of shape `[B, T, HV, K]`.
     """
     B, T, HV, K = sign.shape
+    if T == 0:
+        return torch.empty(B, 0, HV, K, device=sign.device, dtype=torch.int8)
     D = HV * K
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     p = torch.empty(B, T, HV, K, device=sign.device, dtype=torch.int8)
@@ -105,6 +107,9 @@ def gauge_last(
     cu_seqlens: torch.LongTensor | None = None,
 ) -> torch.Tensor:
     """Return `P_T` per sequence, of shape `[N, HV, K]`."""
+    if p.shape[1] == 0:
+        N = p.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
+        return torch.ones((N, p.shape[2], p.shape[3]), dtype=p.dtype, device=p.device)
     if cu_seqlens is None:
         return p[:, -1]
     empty = cu_seqlens[1:] == cu_seqlens[:-1]

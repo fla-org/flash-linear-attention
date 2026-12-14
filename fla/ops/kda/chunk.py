@@ -192,6 +192,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         if p_last is not None and dht is not None:
             dht = gauge_state(dht, p_last, ctx.state_v_first)
 
+        keep_fp32_qk = ctx.use_qk_l2norm_in_kernel or p is not None or ctx.use_graph or q.dtype != k.dtype
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
@@ -226,7 +227,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             chunk_size=ctx.chunk_size,
             cp_context=ctx.cp_context,
             use_graph=ctx.use_graph,
-            output_dtype=None if (ctx.use_qk_l2norm_in_kernel or p is not None or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
+            output_dtype=None if keep_fp32_qk else q.dtype,
         )
         if p is not None:
             if ctx.use_qk_l2norm_in_kernel:

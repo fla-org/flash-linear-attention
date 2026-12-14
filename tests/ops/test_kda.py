@@ -1789,6 +1789,13 @@ def test_complex_kda_validation_and_flash_kda_rejection():
     state_vk = torch.randn(3, 1, 4, 2)
     torch.testing.assert_close(gauge_state(gauge_state(state_vk, p_last, True), p_last, True), state_vk)
 
+    # all-empty T == 0 varlen and dense inputs must return +1 without out-of-bounds indexing
+    p_empty_varlen = torch.empty(1, 0, 2, 4, dtype=torch.int8)
+    cu_empty = torch.tensor([0, 0, 0], dtype=torch.long)
+    torch.testing.assert_close(gauge_last(p_empty_varlen, cu_empty), torch.ones(2, 2, 4, dtype=torch.int8))
+    p_empty_dense = torch.empty(2, 0, 2, 4, dtype=torch.int8)
+    torch.testing.assert_close(gauge_last(p_empty_dense), torch.ones(2, 2, 4, dtype=torch.int8))
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'safe_gate', 'state_v_first', 'sign_mode', 'dtype'),
@@ -1923,7 +1930,7 @@ def test_chunk_complex_kda_varlen(sign_mode: str, state_v_first: bool):
             v=v[:, bos:eos].float(),
             g=g[:, bos:eos].float(),
             beta=beta_ref[:, bos:eos],
-            initial_state=h0[i : i + 1].float(),
+            initial_state=h0[i: i + 1].float(),
             output_final_state=True,
         )
         ref_os.append(o_i)
@@ -1975,35 +1982,73 @@ def test_chunk_complex_kda_varlen(sign_mode: str, state_v_first: bool):
 
 
 @pytest.mark.parametrize(
-    ('sign_mode', 'state_v_first'),
+    ('sign_mode', 'state_v_first', 'cu_seqlens_list', 'dtype'),
     [
-        pytest.param('alternating', False, id='alternating-vfirstFalse'),
-        pytest.param('random', True, id='random-vfirstTrue'),
-        pytest.param('random', False, id='random-vfirstFalse'),
+        pytest.param('alternating', False, None, torch.float32, id='dense-alternating-vfirstFalse-fp32'),
+        pytest.param('random', True, None, torch.bfloat16, id='dense-random-vfirstTrue-bf16'),
+        pytest.param('random', False, [0, 19, 19, 45], torch.float32, id='varlen-emptyseg-random-vfirstFalse-fp32'),
+        pytest.param('random', True, [0, 0, 0], torch.bfloat16, id='varlen-allempty-vfirstTrue-bf16'),
     ],
 )
-def test_fused_recurrent_complex_kda(sign_mode: str, state_v_first: bool):
+def test_fused_recurrent_complex_kda(
+    sign_mode: str,
+    state_v_first: bool,
+    cu_seqlens_list: list[int] | None,
+    dtype: torch.dtype,
+):
     torch.manual_seed(42)
-    B, T, H, D = 2, 64, 3, 64
-    q = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
-    k = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
-    v = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    H, D = 3, 64
+    if cu_seqlens_list is None:
+        B, T, N = 2, 64, 2
+        cu_seqlens = None
+    else:
+        cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.long, device=device)
+        B, T, N = 1, int(cu_seqlens[-1]), len(cu_seqlens) - 1
+
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
     g = -5.0 * torch.sigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device))
-    beta = torch.randn(B, T, H, dtype=torch.float32, device=device)
-    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    beta = torch.randn(B, T, H, dtype=dtype, device=device)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
     sign = _make_sign(sign_mode, B, T, H, D)
 
-    p_ref = _running_gauge_ref(sign)
-    ref, ref_ht = naive_recurrent_kda(
-        q=F.normalize(q, p=2, dim=-1) * p_ref,
-        k=F.normalize(k, p=2, dim=-1) * p_ref,
-        v=v,
-        g=g,
-        beta=2.0 * torch.sigmoid(beta),
-        initial_state=h0,
-        output_final_state=True,
-    )
-    ref_ht = _ungauge_ref(ref_ht, p_ref[:, -1], state_v_first=False)
+    if cu_seqlens is None:
+        p_ref = _running_gauge_ref(sign)
+        ref, ref_ht = naive_recurrent_kda(
+            q=F.normalize(q.float(), p=2, dim=-1) * p_ref,
+            k=F.normalize(k.float(), p=2, dim=-1) * p_ref,
+            v=v.float(),
+            g=g,
+            beta=2.0 * torch.sigmoid(beta.float()),
+            initial_state=h0,
+            output_final_state=True,
+        )
+        ref_ht = _ungauge_ref(ref_ht, p_ref[:, -1], state_v_first=False)
+    else:
+        p_ref = _running_gauge_ref(sign, cu_seqlens)
+        q_ref = F.normalize(q.float(), p=2, dim=-1) * p_ref
+        k_ref = F.normalize(k.float(), p=2, dim=-1) * p_ref
+        beta_ref = 2.0 * torch.sigmoid(beta.float())
+        ref_os, ref_hts = [], []
+        for i in range(N):
+            bos, eos = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            if bos == eos:
+                ref_hts.append(h0[i: i + 1])
+            else:
+                o_i, ht_i = naive_recurrent_kda(
+                    q=q_ref[:, bos:eos],
+                    k=k_ref[:, bos:eos],
+                    v=v[:, bos:eos].float(),
+                    g=g[:, bos:eos],
+                    beta=beta_ref[:, bos:eos],
+                    initial_state=h0[i: i + 1],
+                    output_final_state=True,
+                )
+                ref_os.append(o_i)
+                ref_hts.append(_ungauge_ref(ht_i, p_ref[:, eos - 1], state_v_first=False))
+        ref = torch.cat(ref_os, dim=1) if ref_os else torch.empty(1, 0, H, D, dtype=torch.float32, device=device)
+        ref_ht = torch.cat(ref_hts, dim=0)
 
     h0_tri = h0.transpose(-1, -2).contiguous() if state_v_first else h0
     tri, tri_ht = fused_recurrent_kda(
@@ -2020,9 +2065,14 @@ def test_fused_recurrent_complex_kda(sign_mode: str, state_v_first: bool):
         use_beta_sigmoid_in_kernel=True,
         allow_neg_eigval=True,
         state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
     )
     if state_v_first:
         tri_ht = tri_ht.transpose(-1, -2)
 
-    assert_close('o', ref, tri, 0.005)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
+    tol = 0.005 if dtype == torch.float32 else 0.015
+    if T > 0:
+        assert_close('o', ref, tri, tol)
+    else:
+        assert tri.shape == (1, 0, H, D)
+    assert_close('ht', ref_ht, tri_ht, tol)
