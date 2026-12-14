@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import RMSNorm, RotaryEmbedding
 from fla.ops.utils.index import prepare_lens_from_mask
 
@@ -178,12 +178,23 @@ class MultiheadLatentAttention(nn.Module):
             cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
             assert cu_seqlens is None or not cache_has_content, \
                 "cu_seqlens should not be provided when past_key_values has content"
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 attn_state=(k, v),
                 layer_idx=self.layer_idx,
                 offset=q_len,
+                cache_kwargs=dict(window_size=self.window_size),
             )['attn_state']
-            if cache_has_content:
+            if self.window_size is not None and q_len > 1 and attention_mask is None and cached_attn_state is not None:
+                k_cached, v_cached = cached_attn_state
+                k = torch.cat([k_cached, k], dim=1)
+                v = torch.cat([v_cached, v], dim=1)
+                k = k[:, -(self.window_size + q_len - 1):]
+                v = v[:, -(self.window_size + q_len - 1):]
+            elif cached_attn_state is not None:
                 k, v = k_cached, v_cached
 
         # Head dim match to use flash-attn
@@ -192,8 +203,11 @@ class MultiheadLatentAttention(nn.Module):
 
         # Contains at least one padding token in the sequence
         if cu_seqlens is None and attention_mask is not None:
-            if q.shape[1] == 1 and self.window_size is not None:
-                attention_mask = attention_mask[:, -self.window_size:]
+            if attention_mask.shape[-1] < k.shape[1]:
+                raise ValueError(
+                    f"attention_mask length ({attention_mask.shape[-1]}) must cover key length ({k.shape[1]})"
+                )
+            attention_mask = attention_mask[:, -k.shape[1]:]
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(q, (k, v), attention_mask, q_len)
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
             max_seqlen_q, max_seqlen_k = max_seq_lens
@@ -203,6 +217,7 @@ class MultiheadLatentAttention(nn.Module):
                 cu_seqlens_k=cu_seqlens_k,
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=max_seqlen_k,
+                softmax_scale=self.scaling,
                 causal=True,
                 window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
             )
@@ -214,12 +229,14 @@ class MultiheadLatentAttention(nn.Module):
                 cu_seqlens_k=cu_seqlens,
                 max_seqlen_q=max_seqlen,
                 max_seqlen_k=max_seqlen,
+                softmax_scale=self.scaling,
                 causal=True,
                 window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
             ).unsqueeze(0)
         else:
             o = flash_attn_func(
                 q, k, v,
+                softmax_scale=self.scaling,
                 causal=True,
                 window_size=(-1, -1) if self.window_size is None else (self.window_size-1, 0),
             )

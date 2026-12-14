@@ -150,6 +150,45 @@ def test_rmsnorm_gated(
     assert_close('dw', ref_dw.to(dtype), tri_dw, tol)
 
 
+@pytest.mark.parametrize(
+    ('D', 'is_rms_norm'),
+    [
+        pytest.param(128, False, id='layer-D128'),
+        pytest.param(1024, True, id='rms-D1024'),
+    ],
+)
+def test_gated_norm_sigmoid_saturated(D: int, is_rms_norm: bool):
+    torch.manual_seed(42)
+    B, H, T = 2, 2, 63
+    x = torch.randn(B, H, T, D, device=device, dtype=torch.float32, requires_grad=True)
+    g = (torch.randn(B, H, T, D, device=device, dtype=torch.float32) + 18.0).requires_grad_()
+    do = torch.randn(B, H, T, D, device=device, dtype=torch.float32)
+
+    tri = (FusedRMSNormGated(D, activation="sigmoid") if is_rms_norm else FusedLayerNormGated(
+        D, bias=True, activation="sigmoid")).to(device=device, dtype=torch.float32)
+    nn.init.normal_(tri.weight)
+    if tri.bias is not None:
+        nn.init.normal_(tri.bias)
+    tri_inputs = [t for t in (x, g, tri.weight, tri.bias) if t is not None]
+    tri_grads = torch.autograd.grad(tri(x, g), tri_inputs, do)
+
+    # NPU fp64 sigmoid evaluates in fp32 internally, so compute the reference on CPU.
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref_g = g.detach().cpu().double().requires_grad_()
+    ref_w = tri.weight.detach().cpu().double().requires_grad_()
+    ref_b = tri.bias.detach().cpu().double().requires_grad_() if tri.bias is not None else None
+    if is_rms_norm:
+        ref_norm = F.rms_norm(ref_x, (D,), ref_w, tri.eps)
+    else:
+        ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, tri.eps)
+    ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
+    ref_grads = torch.autograd.grad(ref_norm * torch.sigmoid(ref_g), ref_inputs, do.cpu().double())
+
+    assert (tri_grads[1] != 0).all()
+    for name, ref_grad, tri_grad in zip(('dx', 'dg', 'dw', 'db'), ref_grads, tri_grads):
+        assert_close(name, ref_grad.to(device), tri_grad, 1e-4, err_atol=0)
+
+
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
 @pytest.mark.parametrize(
     ('D', 'activation', 'is_rms_norm', 'dtype'),

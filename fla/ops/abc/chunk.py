@@ -45,9 +45,10 @@ def chunk_abc_fwd_kernel_h(
         b_h += tl.load(p_h0, mask=m_kv, other=0.0).to(tl.float32)
     if NORMK:
         p_z0 = z + i_bh * T*K + o_k
+        b_zp = tl.load(p_z0, mask=o_k < K, other=0.0).to(tl.float32)
     else:
         p_z0 = z + i_bh * T*V + o_v
-    b_zp = tl.load(p_z0).to(tl.float32)
+        b_zp = tl.load(p_z0, mask=o_v < V, other=0.0).to(tl.float32)
     for i_t in range(NT):
         o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_kt = (o_k[:, None] < K) & (o_t[None, :] < T)
@@ -406,7 +407,7 @@ def chunk_abc_bwd_kernel_dh(
             b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
             b_r, b_zp = exp(b_zc - b_zp), b_zc
             # [BT, BV]
-            b_z = tl.load(p_z, mask=m_t[:, None], other=0.0)
+            b_z = tl.load(p_z, mask=m_tv, other=0.0)
             b_do = (b_do * exp(b_zc[None, :] - b_z)).to(b_do.dtype)
             # [BK, BV]
             b_dh = b_dh * b_r[None, :]
