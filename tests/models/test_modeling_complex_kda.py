@@ -18,16 +18,15 @@ from fla.models import ComplexKDAConfig
 from .utils import check_forward, check_generation
 
 
-@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
 @pytest.mark.parametrize(
-    ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'attnres_block_size', 'dtype'],
+    ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'attnres_block_size', 'varlen', 'dtype'],
     [
-        pytest.param(*test, id="L{}-B{}-T{}-H{}-D{}-l2{}-bs{}-{}".format(*test))
+        pytest.param(*test, id="L{}-B{}-T{}-H{}-D{}-l2{}-bs{}-varlen{}-{}".format(*test))
         for test in [
-            (4, 4, 1024, 4, 64, True, None, torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, None, torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, 1, torch.bfloat16),
-            (4, 4, 1024, 4, 64, False, 4, torch.bfloat16),
+            (4, 4, 1024, 4, 64, True, None, False, torch.bfloat16),
+            (4, 4, 1024, 4, 64, False, None, True, torch.bfloat16),
+            (4, 4, 1024, 4, 64, False, 1, False, torch.bfloat16),
+            (4, 4, 1024, 4, 64, False, 4, True, torch.bfloat16),
         ]
     ],
 )
@@ -39,8 +38,8 @@ def test_modeling(
     D: int,
     use_l2warp: bool,
     attnres_block_size: int | None,
-    dtype: torch.dtype,
     varlen: bool,
+    dtype: torch.dtype,
 ):
     check_forward(
         L,

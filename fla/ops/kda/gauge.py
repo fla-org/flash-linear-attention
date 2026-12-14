@@ -5,19 +5,9 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-# Sign gauge for Complex KDA with decay `alpha` in `[-1, 1]`.
-#
-# The recurrence kernels only ever see `|alpha|`. The sign is carried as a running parity
-# `P_t = prod_{u<=t} s_u` pushed onto `q` and `k`, which is exact: every use of `q`/`k`
-# in the recurrence is bilinear against the state, so a pair `(t, s)` picks up
-# `P_t P_s = prod_{u=s+1..t} s_u`, the sign the pair should carry. The state is left in
-# the gauged frame and un-gauged once at the boundary.
-#
-# `P` is applied in an L2-norm epilogue rather than in a pass of its own -- the norm
-# already materializes the `q`/`k` the chunk kernels read -- and it commutes with the
-# norm exactly (`l2norm(P q) = P l2norm(q)`, since the norm depends only on squares).
-# The norm used for that is KDA-local so `fla/modules/norm/l2norm.py` stays untouched for
-# all other callers.
+# sign gauge for Complex KDA with decay `alpha` in `[-1, 1]`: carry the sign as a running
+# parity `P_t = prod_{u<=t} s_u` pushed onto `q` and `k` in a KDA-local L2-norm epilogue
+# so the recurrence kernels run unchanged on `|alpha|`, then un-gauge the boundary state.
 
 import torch
 import triton
@@ -49,7 +39,7 @@ def kda_sign_cumprod_kernel(
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_d, i_n = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    i_d, i_n = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
     else:
@@ -57,7 +47,7 @@ def kda_sign_cumprod_kernel(
 
     o_d = i_d * BD + tl.arange(0, BD)
     m_d = o_d < D
-    # Parity carried across tiles as a count; only its low bit matters.
+    # parity carried across tiles as a count; only its low bit matters
     b_carry = tl.zeros([BD], dtype=tl.int32)
     for i_t in range(bos, eos, BT):
         o_t = i_t + tl.arange(0, BT)
@@ -136,11 +126,7 @@ def gauge_state(
     return state * (p_last.unsqueeze(-2) if state_v_first else p_last.unsqueeze(-1))
 
 
-# -- L2-norm with the sign gauge folded into its epilogue -------------------
-#
-# A KDA-local copy of `fla/modules/norm/l2norm.py`'s BT-tiled kernels, differing only
-# in the `* P` on the store. Only the `D <= 512` path is mirrored (`chunk_kda` asserts
-# `K <= 256`).
+# KDA-local copy of `fla/modules/norm/l2norm.py` with `* P` fused into the epilogue (D <= 512)
 
 @fla_cache_autotune(
     configs=[
@@ -172,7 +158,7 @@ def l2norm_gauge_fwd_kernel(
 
     b_x = tl.load(x + o_x, mask=m_x, other=0.0).to(tl.float32)
     b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
-    # L2-norm is sign-blind, so the gauge commutes: l2norm(P x) == P l2norm(x).
+    # L2-norm depends only on squares, so the gauge commutes: l2norm(P x) == P l2norm(x)
     b_y = b_x * b_rstd[:, None] * tl.load(p + o_x, mask=m_x, other=1).to(tl.float32)
 
     tl.store(y + o_x, b_y.to(y.dtype.element_ty), mask=m_x)
@@ -212,7 +198,7 @@ def l2norm_gauge_bwd_kernel(
     b_rstd = tl.load(rstd + o_t, mask=m_t, other=0.0).to(tl.float32)
     b_dy = tl.load(dy + o_x, mask=m_x, other=0.0).to(tl.float32)
     b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
-    # `y` is stored gauged, so `sum(dy * y)` is gauge-invariant and only the outer sign remains.
+    # y is stored gauged, so sum(dy * y) is gauge-invariant and only the outer sign remains
     b_dx *= tl.load(p + o_x, mask=m_x, other=1).to(tl.float32)
     tl.store(dx + o_x, b_dx.to(dx.dtype.element_ty), mask=m_x)
 

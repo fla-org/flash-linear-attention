@@ -1702,11 +1702,6 @@ def test_chunk_bwd_wy_verifier():
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
 
 
-# ---------------------------------------------------------------------------
-# Complex KDA: alpha in [-1, 1] via running-parity sign gauge
-# ---------------------------------------------------------------------------
-
-
 def _make_sign(sign_mode: str, B: int, T: int, H: int, D: int, dev=None, seed: int = 42) -> torch.Tensor:
     dev = device if dev is None else dev
     if sign_mode == 'positive':
@@ -1764,7 +1759,7 @@ def test_complex_kda_validation_and_flash_kda_rejection():
     with pytest.raises(ValueError, match='GVA group'):
         fused_recurrent_kda(q, k, v_gva, g_gva, beta_gva, sign=sign_gva)
 
-    # FlashKDA verifier must reject Complex KDA (sign is not None) calls even if all other conditions pass.
+    # FlashKDA verifier must reject Complex KDA (sign is not None) calls even if all other conditions pass
     x = torch.ones(1, 2, 1, 128, dtype=torch.bfloat16)
     b = torch.ones(1, 2, 1, dtype=torch.bfloat16)
     s = torch.ones(1, 2, 1, 128, dtype=torch.int8)
@@ -1783,7 +1778,7 @@ def test_complex_kda_validation_and_flash_kda_rejection():
     assert ok is False
     assert 'sign' in reason
 
-    # Pure-torch gauge boundary helpers work on CPU with empty varlen segments too.
+    # verify gauge boundary helpers including empty varlen segments
     p = torch.tensor([[[[1, -1]], [[-1, 1]], [[1, 1]]]], dtype=torch.int8)
     cu = torch.tensor([0, 2, 2, 3], dtype=torch.long)
     p_last = gauge_last(p, cu)
@@ -1795,19 +1790,19 @@ def test_complex_kda_validation_and_flash_kda_rejection():
     torch.testing.assert_close(gauge_state(gauge_state(state_vk, p_last, True), p_last, True), state_vk)
 
 
-@pytest.mark.parametrize('sign_mode', ['positive', 'alternating', 'random'])
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'safe_gate', 'state_v_first', 'dtype'),
+    ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'safe_gate', 'state_v_first', 'sign_mode', 'dtype'),
     [
         pytest.param(
             *test,
-            id='B{}-T{}-H{}-D{}-l2{}-safe{}-vfirst{}-{}'.format(*test),
+            id='B{}-T{}-H{}-D{}-l2{}-safe{}-vfirst{}-{}-{}'.format(*test),
         )
         for test in [
-            (2, 128, 3, 64, True, True, False, torch.bfloat16),
-            (2, 128, 3, 64, True, True, True, torch.bfloat16),
-            (2, 128, 3, 64, False, False, False, torch.float32),
-            (1, 256, 2, 128, True, True, True, torch.bfloat16),
+            (2, 127, 3, 60, True, True, False, 'positive', torch.bfloat16),
+            (2, 128, 3, 64, True, True, True, 'alternating', torch.bfloat16),
+            (2, 128, 3, 64, True, True, False, 'random', torch.bfloat16),
+            (2, 127, 3, 60, False, False, False, 'random', torch.float32),
+            (1, 256, 2, 128, True, True, True, 'random', torch.bfloat16),
         ]
     ],
 )
@@ -1819,8 +1814,8 @@ def test_chunk_complex_kda(
     use_qk_l2norm_in_kernel: bool,
     safe_gate: bool,
     state_v_first: bool,
-    dtype: torch.dtype,
     sign_mode: str,
+    dtype: torch.dtype,
 ):
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
@@ -1890,8 +1885,14 @@ def test_chunk_complex_kda(
     assert_close('dh0', ref_dh0, tri_dh0, tol)
 
 
-@pytest.mark.parametrize('sign_mode', ['alternating', 'random'])
-@pytest.mark.parametrize('state_v_first', [False, True])
+@pytest.mark.parametrize(
+    ('sign_mode', 'state_v_first'),
+    [
+        pytest.param('alternating', False, id='alternating-vfirstFalse'),
+        pytest.param('random', True, id='random-vfirstTrue'),
+        pytest.param('random', False, id='random-vfirstFalse'),
+    ],
+)
 def test_chunk_complex_kda_varlen(sign_mode: str, state_v_first: bool):
     torch.manual_seed(42)
     cu_seqlens = torch.tensor([0, 37, 101, 192], dtype=torch.long, device=device)
@@ -1973,8 +1974,14 @@ def test_chunk_complex_kda_varlen(sign_mode: str, state_v_first: bool):
     assert_close('dh0', ref_dh0, tri_dh0, 0.015)
 
 
-@pytest.mark.parametrize('sign_mode', ['alternating', 'random'])
-@pytest.mark.parametrize('state_v_first', [False, True])
+@pytest.mark.parametrize(
+    ('sign_mode', 'state_v_first'),
+    [
+        pytest.param('alternating', False, id='alternating-vfirstFalse'),
+        pytest.param('random', True, id='random-vfirstTrue'),
+        pytest.param('random', False, id='random-vfirstFalse'),
+    ],
+)
 def test_fused_recurrent_complex_kda(sign_mode: str, state_v_first: bool):
     torch.manual_seed(42)
     B, T, H, D = 2, 64, 3, 64

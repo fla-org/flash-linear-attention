@@ -128,7 +128,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             use_graph=use_graph,
         )
 
-        # The recurrence runs in the gauged frame; hand the final state back in the true frame.
+        # recurrence runs in the gauged frame; return the final state in the true frame
         p_last = None
         if p is not None and final_state is not None:
             p_last = gauge_last(p, cu_seqlens)
@@ -188,7 +188,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             ctx.saved_tensors
         )
 
-        # `gauge_state` is its own inverse, so this re-enters the gauged frame.
+        # gauge_state is its own inverse, so this re-enters the gauged frame
         if p_last is not None and dht is not None:
             dht = gauge_state(dht, p_last, ctx.state_v_first)
 

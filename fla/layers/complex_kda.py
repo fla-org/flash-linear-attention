@@ -366,7 +366,7 @@ class ComplexKimiDeltaAttention(nn.Module):
 
         sign, g = complex_kda_gate(g, self.A_log, self.dt_bias, self.lower_bound)
 
-        # GVA: the sign gauge is per value head, so expand shared q/k to HV.
+        # under GVA the sign gauge is per value head, so expand shared q/k to HV
         if sign.shape[2] != q.shape[2]:
             r = sign.shape[2] // q.shape[2]
             q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)

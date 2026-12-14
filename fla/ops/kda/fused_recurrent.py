@@ -478,7 +478,7 @@ def fused_recurrent_kda(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
 
-    # Sign gauge. Decode-length, so a plain multiply; the kernel's L2-norm commutes with it.
+    # decode-length sign gauge; the kernel's L2-norm commutes with it
     p = None
     if sign is not None:
         if use_gate_in_kernel:
