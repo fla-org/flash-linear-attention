@@ -22,7 +22,7 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, input_guard
+from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
@@ -439,7 +439,7 @@ def chunk_fwd_h_npu(
     # Triton-Ascend#1809: keep token-gated partial chunks on the native path.
     manual_dot = (
         gamma_only
-        and k.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
+        and in_dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
     safe_dot = use_portable_lowering and gamma_only
     if state_compile_kwargs and manual_dot:
@@ -574,7 +574,7 @@ def chunk_bwd_dh_npu(
     # Triton-Ascend#1809: manual dot is limited to gamma-only recurrence.
     manual_dot = (
         gamma_only
-        and q.dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
+        and in_dtype == torch.float16 and use_portable_lowering and BK <= 16 and BV <= 16
     )
     safe_dot = use_portable_lowering and gamma_only
     if state_compile_kwargs and manual_dot:
