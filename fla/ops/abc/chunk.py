@@ -407,7 +407,7 @@ def chunk_abc_bwd_kernel_dh(
             b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
             b_r, b_zp = exp(b_zc - b_zp), b_zc
             # [BT, BV]
-            b_z = tl.load(p_z, mask=m_t[:, None], other=0.0)
+            b_z = tl.load(p_z, mask=m_tv, other=0.0)
             b_do = (b_do * exp(b_zc[None, :] - b_z)).to(b_do.dtype)
             # [BK, BV]
             b_dh = b_dh * b_r[None, :]
