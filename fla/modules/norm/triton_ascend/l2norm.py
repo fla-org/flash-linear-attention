@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.norm.l2norm import l2norm, l2norm_bwd, l2norm_fwd
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -21,12 +21,12 @@ from fla.utils.ascend_ub_manager import (
     iter_axis_launch_chunks,
 )
 
-# peak live fp32 tiles relative to [BT, BD].
-# forward keeps ~b_x/b_y; backward keeps b_y/b_dy/b_dx plus reduction temps.
-# calibrated multipliers avoid UB overflow under Ascend multi-buffering;
-# backward overflows at BT=128, BD=128, while BT=64 is safe.
+# keep the single-row budget separate from the number of rows in a tile.
 _FWD_MEM_MULT = 2.0
 _BWD_MEM_MULT = 4.0
+# On Ascend 950, the split FP32 projection needs 322.5 KiB for a 64 x 128
+# tile under multibuffering, just over ten FP32 tiles. A single wide row still fits.
+_ASCEND_950_FP32_BWD_MEM_MULT = 11.0
 _UB_SAFETY_MARGIN = 0.85
 # legacy byte cap when UB capacity cannot be detected (65536 // fp32).
 _FALLBACK_MAX_BD = 65536 // 4
@@ -34,7 +34,7 @@ _FALLBACK_MAX_BD = 65536 // 4
 _MAX_BT = 128
 
 
-def _get_l2norm_tiles(D: int, is_forward: bool) -> tuple[int, int]:
+def _get_l2norm_tiles(D: int, is_forward: bool, *, fp32_from_input: bool = False) -> tuple[int, int]:
     """Return (BD, BT) under UB constraints. BT may be 1 for large D."""
     memory_multiplier = _FWD_MEM_MULT if is_forward else _BWD_MEM_MULT
     BD = compute_ub_block_size(
@@ -49,6 +49,8 @@ def _get_l2norm_tiles(D: int, is_forward: bool) -> tuple[int, int]:
             f"L2Norm feature dim {D} exceeds UB-safe block size {BD}. "
             "Column-tiled kernels are not yet implemented for this size."
         )
+    if is_ascend_950 and fp32_from_input:
+        memory_multiplier = _ASCEND_950_FP32_BWD_MEM_MULT
     # large synthetic row dim so BT is limited by UB, not by a host-side T guess.
     BT = compute_row_tile_block_size(
         row_dim=1 << 20,
@@ -214,7 +216,7 @@ def _l2norm_bwd(source: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps:
     T, D = y.shape
     assert rstd.numel() == T
 
-    BD, BT = _get_l2norm_tiles(D=D, is_forward=False)
+    BD, BT = _get_l2norm_tiles(D=D, is_forward=False, fp32_from_input=from_input and source.dtype == torch.float32)
     NT = triton.cdiv(T, BT)
     for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
         l2norm_bwd_kernel[(nt_len,)](
