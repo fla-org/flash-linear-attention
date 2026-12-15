@@ -229,7 +229,8 @@ def chunk_gated_delta_rule(
             GVA (Grouped Value Attention) is applied if `HV > H`, where `HV` must be divisible by `H`.
         g (torch.Tensor):
             (forget) gating tensor of shape `[B, T, HV]`.
-            When `use_gate_in_kernel=False` (default), `g` should be in log space (pre-computed decay).
+            When `use_gate_in_kernel=False` (default), `g` should be in log space (pre-computed decay);
+            a gate of `-inf` resets the state, see `GATE_LOG_MIN` for its fp32 precision.
             When `use_gate_in_kernel=True`, `g` is the raw input before gate activation;
             the kernel fuses `-exp(A_log) * softplus(g + dt_bias)` + chunk cumsum internally.
         beta (torch.Tensor):
