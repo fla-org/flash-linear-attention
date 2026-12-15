@@ -11,7 +11,7 @@ from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 
 
 def chunk_simple_gla_fwd(
@@ -27,7 +27,8 @@ def chunk_simple_gla_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_h: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     h, ht = chunk_fwd_h(
         k=k,
         v=v,
@@ -56,6 +57,8 @@ def chunk_simple_gla_fwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
+    if return_h:
+        return o, ht, h
     return o, ht
 
 
@@ -73,23 +76,25 @@ def chunk_simple_gla_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    h: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # (SY 09/22) states_in_fp32 seems not affecting the error of dg but for safety, set to True
-    h, _ = chunk_fwd_h(
-        k=k,
-        v=v,
-        g=g,
-        g_gamma=g_gamma,
-        gk=None,
-        gv=None,
-        h0=initial_state,
-        output_final_state=False,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        states_in_fp32=True,
-        state_v_first=state_v_first,
-        chunk_indices=chunk_indices,
-    )
+    if h is None:
+        # (SY 09/22) states_in_fp32 seems not affecting the error of dg but for safety, set to True
+        h, _ = chunk_fwd_h(
+            k=k,
+            v=v,
+            g=g,
+            g_gamma=g_gamma,
+            gk=None,
+            gv=None,
+            h0=initial_state,
+            output_final_state=False,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            states_in_fp32=True,
+            state_v_first=state_v_first,
+            chunk_indices=chunk_indices,
+        )
     dh, dh0 = chunk_bwd_dh(
         q=q,
         k=k,
@@ -159,8 +164,14 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
         cu_seqlens_cpu,
         chunk_size: int | None = None,
     ):
+        small_ungated = False
         if chunk_size is None:
-            chunk_size = 64
+            # Shorter reductions limit cancellation in normalized linear attention's query gradient.
+            small_ungated = (
+                is_ascend_950 and g is None and g_gamma is None and cu_seqlens is None
+                and q.dtype == torch.float32 and max(q.shape[-1], v.shape[-1]) <= 16
+            )
+            chunk_size = 8 if small_ungated else 64
 
         if cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(
@@ -182,7 +193,7 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
             )
         if g_gamma is not None:
             g_gamma = g_gamma * RCP_LN2
-        o, ht = chunk_simple_gla_fwd(
+        o, ht, *saved_h = chunk_simple_gla_fwd(
             q=q,
             k=k,
             v=v,
@@ -195,8 +206,9 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
+            return_h=small_ungated,
         )
-        ctx.save_for_backward(q, k, v, g, g_gamma, initial_state, chunk_indices)
+        ctx.save_for_backward(q, k, v, g, g_gamma, initial_state, chunk_indices, *saved_h)
         ctx.chunk_size = chunk_size
         ctx.scale = scale
         ctx.cu_seqlens = cu_seqlens
@@ -208,7 +220,7 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, do, dht):
         chunk_size, scale, cu_seqlens = ctx.chunk_size, ctx.scale, ctx.cu_seqlens
-        q, k, v, g, g_gamma, initial_state, chunk_indices = ctx.saved_tensors
+        q, k, v, g, g_gamma, initial_state, chunk_indices, *saved_h = ctx.saved_tensors
         dq, dk, dv, dg, dh0 = chunk_simple_gla_bwd(
             q=q,
             k=k,
@@ -218,6 +230,7 @@ class ChunkSimpleGLAFunction(torch.autograd.Function):
             initial_state=initial_state,
             do=do,
             dht=dht,
+            h=saved_h[0] if saved_h else None,
             scale=scale,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,

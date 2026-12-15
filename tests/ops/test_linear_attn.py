@@ -274,12 +274,13 @@ def test_normalize_split_resume(fn, B: int, T: int, split: int, H: int, D: int):
 @pytest.mark.parametrize(
     ('fn', 'B', 'T', 'H', 'D'),
     [
-        pytest.param(fn, 2, 256, 4, 64, id=f"{name}-normgrad")
+        pytest.param(fn, 2, T, 4, D, id=f"{name}-normgrad{suffix}")
         for fn, name in [
             (fused_recurrent_linear_attn, 'fused_recurrent'),
             (fused_chunk_linear_attn, 'fused_chunk'),
             (chunk_linear_attn, 'chunk'),
         ]
+        for T, D, suffix in [(256, 64, ""), (73, 16, "-T73-D16")]
     ],
 )
 def test_normalize_grad(fn, B: int, T: int, H: int, D: int):
@@ -314,6 +315,34 @@ def test_normalize_grad(fn, B: int, T: int, H: int, D: int):
     assert_close('dq', ref_dq, tri_dq, 0.005)
     assert_close('dk', ref_dk, tri_dk, 0.005)
     assert_close('dv', ref_dv, tri_dv, 0.005)
+
+
+@pytest.mark.parametrize("state_only", [False, True])
+def test_packed_normalize_grad(state_only: bool):
+    torch.manual_seed(42)
+    shape = (1, 97, 2, 16)
+    q = torch.rand(shape, device=device, requires_grad=True)
+    k = torch.rand(shape, device=device, requires_grad=True)
+    v = torch.randn(shape, device=device, requires_grad=True)
+    cu_seqlens = torch.tensor([0, 32, 97], dtype=torch.int32, device=device)
+    out, state = chunk_linear_attn(q, k, v, cu_seqlens=cu_seqlens, output_final_state=state_only)
+    if state_only:
+        dq, dk, dv = torch.autograd.grad(state[1].sum(), (q, k, v))
+        torch.testing.assert_close(dq, torch.zeros_like(q))
+        torch.testing.assert_close(dk, torch.ones_like(k))
+        torch.testing.assert_close(dv, torch.zeros_like(v))
+        return
+
+    ref = torch.cat([
+        naive_recurrent_linear_attn(q[:, a:b], k[:, a:b], v[:, a:b], normalize=True)[0]
+        for a, b in [(0, 32), (32, 97)]
+    ], dim=1)
+    do = torch.randn_like(out)
+    assert_close('o', ref, out, 0.005)
+    ref_grads = torch.autograd.grad(ref, (q, k, v), do)
+    grads = torch.autograd.grad(out, (q, k, v), do)
+    for name, expected, actual in zip(('dq', 'dk', 'dv'), ref_grads, grads, strict=True):
+        assert_close(name, expected, actual, 0.005)
 
 
 @pytest.mark.parametrize(
