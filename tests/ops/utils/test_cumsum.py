@@ -266,9 +266,11 @@ def test_local_cumsum_min_value(vector: bool):
     tri = chunk_local_cumsum(s, chunk_size=C, scale=2.0, min_value=-30.0)
     assert torch.isfinite(tri).all()
     assert_close('local_cumsum_min_value', ref, tri, 1e-5)
-    # values at or above the floor are unchanged
+    # values at or above the floor are unchanged, up to compiler rounding (~1 ULP on Ascend A5)
     s = torch.randn(shape).to(device)
-    assert torch.equal(chunk_local_cumsum(s, chunk_size=C), chunk_local_cumsum(s, chunk_size=C, min_value=-1e4))
+    ref = chunk_local_cumsum(s, chunk_size=C)
+    tri = chunk_local_cumsum(s, chunk_size=C, min_value=-1e4)
+    assert_close('local_cumsum_no_op_floor', ref, tri, 1e-6)
 
 
 @pytest.mark.parametrize(
