@@ -19,7 +19,7 @@ from fla.ops.kda.chunk_fwd_h import chunk_kda_fwd_h_o
 from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_intra_wy, chunk_kda_fwd_intra_wy_safe
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
+from fla.utils import IS_NVIDIA, IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 FWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
@@ -48,7 +48,11 @@ def chunk_kda_fwd(
     chunk_size: int = 64,
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
+    compact_h: bool = False,
 ):
+    assert not compact_h or cp_context is None or cp_context.layout == 'contiguous', (
+        "compact_h requires contiguous CP layout"
+    )
     B, T, _, K = q.shape
     HV = v.shape[2]
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
@@ -173,6 +177,13 @@ def chunk_kda_fwd(
         )
         h, v_new = None, None
     else:
+        use_singleton_cp_state = (
+            cp_context is not None
+            and IS_NVIDIA
+            and cp_context.group is not None
+            and cp_context.layout == 'contiguous'
+            and cu_seqlens is not None
+        )
         if cp_context is not None:
             initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
                 k=kg,
@@ -185,8 +196,15 @@ def chunk_kda_fwd(
                 initial_state=initial_state,
                 context=cp_context,
                 use_graph=use_graph,
+                **({"use_singleton_state": True} if use_singleton_cp_state else {}),
             )
 
+        compact_kwargs = {}
+        if use_singleton_cp_state or compact_h:
+            compact_kwargs = {
+                'use_first_initial_state': use_singleton_cp_state,
+                'compact_h': compact_h,
+            }
         h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w,
@@ -200,6 +218,7 @@ def chunk_kda_fwd(
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            **compact_kwargs,
         )
 
         if cp_context is not None:
@@ -221,6 +240,7 @@ def chunk_kda_fwd(
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            **({'compact_h': True} if compact_h else {}),
         )
 
     if not disable_recompute:
