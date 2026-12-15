@@ -423,7 +423,7 @@ def intracard_fwd_h(
     """Run independent subsequences after reconstructing their incoming recurrent states.
 
     The original initial state belongs to each sequence's first subsequence; later ones use affine-merge results.
-    Reusing a cu_seqlens object assumes its boundaries are unchanged while its cache entry is retained.
+    Cached partition plans are reused only while the contents and mutation version of `cu_seqlens` are unchanged.
     """
     _validate_cp_kwargs(**kwargs)
     _check_cp_device(k.device)
