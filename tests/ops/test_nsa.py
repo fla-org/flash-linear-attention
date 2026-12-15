@@ -1040,3 +1040,151 @@ def test_parallel_compressive_bq_fixture(
             assert torch.equal(actual, expected), f'{name} is not deterministic'
         assert torch.count_nonzero(tri[3][:, -1]) == 0
         assert torch.count_nonzero(tri[4][:, -1]) == 0
+
+
+@pytest.mark.parametrize(
+    ('mode', 'dtype'),
+    [
+        pytest.param('block_counts_zero', torch.bfloat16, id='zero-count-bf16'),
+        pytest.param('block_counts_zero', torch.float16, id='zero-count-fp16'),
+        pytest.param('all_neg_one', torch.bfloat16, id='negative-indices-bf16'),
+        pytest.param('future_only', torch.float16, id='future-blocks-fp16'),
+    ],
+)
+def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
+    torch.manual_seed(42)
+    B, T, H, HQ, K, V, BS, S = 1, 32, 1, 16, 32, 32, 16, 2
+    scale = K**-0.5
+
+    q = torch.randn((B, T, HQ, K), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device, requires_grad=True)
+    g_slc = torch.randn((B, T, HQ), dtype=dtype, device=device, requires_grad=True)
+    do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
+
+    block_indices = torch.full((B, T, H, S), -1, dtype=torch.int32, device=device)
+    if mode == 'block_counts_zero':
+        block_indices[:, :BS, :, 0] = 0
+        block_indices[:, BS:, :, 0] = 0
+        block_indices[:, BS:, :, 1] = 1
+        block_counts = torch.ones((B, T, H), dtype=torch.int32, device=device)
+        block_counts[:, ::2, :] = 0
+        zero_mask = block_counts[0, :, 0] == 0
+        ref_indices = block_indices.clone()
+        ref_indices[:, ::2, :, :] = -1
+        ref_indices[:, 1::2, :, 1:] = -1
+    elif mode == 'all_neg_one':
+        block_indices[:, 1:BS:2, :, 0] = 0
+        block_indices[:, BS + 1::2, :, 0] = 0
+        block_indices[:, BS + 1::2, :, 1] = 1
+        block_counts = S
+        zero_mask = torch.arange(T, device=device) % 2 == 0
+        ref_indices = block_indices
+    else:
+        block_indices[:, :BS, :, :] = 1
+        block_indices[:, BS:, :, 0] = 0
+        block_indices[:, BS:, :, 1] = 1
+        block_counts = S
+        zero_mask = torch.arange(T, device=device) < BS
+        ref_indices = block_indices
+
+    o_fwd, lse_fwd = parallel_nsa_fwd(q, k, v, block_indices, block_counts, BS, scale)
+    assert torch.isfinite(o_fwd).all()
+    assert torch.isfinite(lse_fwd).all()
+    assert torch.count_nonzero(o_fwd[:, zero_mask]) == 0
+    assert torch.count_nonzero(lse_fwd[:, zero_mask]) == 0
+
+    ref = naive_nsa_selection(
+        q=q, k=k, v=v, block_indices=ref_indices.long(), block_size=BS, scale=scale,
+    ) * g_slc.unsqueeze(-1)
+    ref.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg, g_slc.grad = g_slc.grad.clone(), None
+
+    tri = parallel_nsa(
+        q=q,
+        k=k,
+        v=v,
+        g_slc=g_slc,
+        block_indices=block_indices,
+        block_counts=block_counts,
+        block_size=BS,
+        scale=scale,
+    )
+    tri.backward(do)
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dg, g_slc.grad = g_slc.grad.clone(), None
+
+    for name, tensor in (('o', tri), ('dq', tri_dq), ('dk', tri_dk), ('dv', tri_dv), ('dg_slc', tri_dg)):
+        assert torch.isfinite(tensor).all(), f'{name} contains non-finite values'
+    assert torch.count_nonzero(tri[:, zero_mask]) == 0
+    assert torch.count_nonzero(tri_dq[:, zero_mask]) == 0
+    assert torch.count_nonzero(tri_dg[:, zero_mask]) == 0
+
+    tol = 0.005 if dtype == torch.float16 else 0.02
+    assert_close('     o', ref, tri, tol)
+    assert_close('    dq', ref_dq, tri_dq, tol)
+    assert_close('    dk', ref_dk, tri_dk, tol)
+    assert_close('    dv', ref_dv, tri_dv, tol)
+    assert_close('dg_slc', ref_dg, tri_dg, tol)
+
+
+def test_parallel_zero_selected_blocks_varlen():
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    H, HQ, K, V, BS, S = 1, 16, 32, 32, 16, 2
+    scale = K**-0.5
+
+    cu_seqlens = torch.tensor([0, 16, 48], dtype=torch.int32, device=device)
+    T = int(cu_seqlens[-1])
+    q = torch.randn((1, T, HQ, K), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((1, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((1, T, H, V), dtype=dtype, device=device, requires_grad=True)
+    g_slc = torch.randn((1, T, HQ), dtype=dtype, device=device, requires_grad=True)
+    do = torch.randn((1, T, HQ, V), dtype=dtype, device=device)
+
+    block_indices = torch.full((1, T, H, S), -1, dtype=torch.int32, device=device)
+    block_indices[:, :16, :, 0] = 0
+    block_indices[:, 16:32, :, 0] = 0
+    block_indices[:, 32:, :, 0] = 0
+    block_indices[:, 32:, :, 1] = 1
+    block_counts = torch.ones((1, T, H), dtype=torch.int32, device=device)
+    block_counts[:, 32:, :] = 2
+    zero_pos = [0, 7, 16, 25, 40]
+    block_counts[:, zero_pos, :] = 0
+    ref_indices = block_indices.clone()
+    ref_indices[:, zero_pos, :, :] = -1
+
+    tok_idx = prepare_token_indices(cu_seqlens)
+    o_fwd, lse_fwd = parallel_nsa_fwd(
+        q, k, v, block_indices, block_counts, BS, scale,
+        cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens, token_indices_q=tok_idx,
+    )
+    assert torch.isfinite(o_fwd).all() and torch.isfinite(lse_fwd).all()
+    assert torch.count_nonzero(o_fwd[:, zero_pos]) == 0
+    assert torch.count_nonzero(lse_fwd[:, zero_pos]) == 0
+
+    ref = naive_nsa_selection(
+        q, k, v, ref_indices.long(), block_size=BS, scale=scale, cu_seqlens=cu_seqlens,
+    ) * g_slc.unsqueeze(-1)
+    ref.backward(do)
+    ref_grads = (q.grad.clone(), k.grad.clone(), v.grad.clone(), g_slc.grad.clone())
+    q.grad = k.grad = v.grad = g_slc.grad = None
+
+    tri = parallel_nsa(
+        q, k, v, g_slc=g_slc, block_indices=block_indices, block_counts=block_counts,
+        block_size=BS, scale=scale, cu_seqlens=cu_seqlens,
+    )
+    tri.backward(do)
+    tri_grads = (q.grad.clone(), k.grad.clone(), v.grad.clone(), g_slc.grad.clone())
+    for name, tensor in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (tri, *tri_grads)):
+        assert torch.isfinite(tensor).all(), f'varlen {name} contains non-finite values'
+    assert torch.count_nonzero(tri[:, zero_pos]) == 0
+    assert torch.count_nonzero(tri_grads[0][:, zero_pos]) == 0
+    assert torch.count_nonzero(tri_grads[3][:, zero_pos]) == 0
+    for name, r, t in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (ref, *ref_grads), (tri, *tri_grads)):
+        assert_close(f'varlen {name}', r, t, 0.02)

@@ -239,7 +239,14 @@ class GatedSlotAttention(nn.Module):
         )
 
         o = rearrange(o, '... h d -> ... (h d)')
-        o = rms_norm_linear(F.silu(o), self.g_norm.weight, self.g_norm.bias, self.o_proj.weight, self.o_proj.bias)
+        o = rms_norm_linear(
+            F.silu(o),
+            self.g_norm.weight,
+            self.g_norm.bias,
+            self.o_proj.weight,
+            self.o_proj.bias,
+            eps=self.g_norm.eps,
+        )
         o = repad_hidden_states(o, indices, batch_size, q_len)
 
         return o, None, past_key_values
