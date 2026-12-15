@@ -190,3 +190,47 @@ def test_intracard_backend_verifier_rejects_graph_mode():
             k=x, w=x, u=x, cu_seqlens=torch.tensor([0, 64]), chunk_offsets=torch.tensor([0, 1]),
         )
     assert verdict == (False, 'chunk_offsets is given (CUDA Graph mode)')
+
+
+@pytest.mark.skipif(os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1", reason="backend dispatch disabled")
+@pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
+@pytest.mark.parametrize('inference_tensor', [False, True], ids=['ordinary', 'inference'])
+def test_chunk_gdn_cache_invalidated_on_cu_seqlens_mutation(monkeypatch, inference_tensor: bool):
+    """Reusing the cu_seqlens object after an in-place boundary update must recompute the plan."""
+    monkeypatch.setenv("FLA_INTRACARD_CP", "1")
+    monkeypatch.setattr(IntraCardCPBackend, 'priority', -1)
+    monkeypatch.setattr(intracard_cp, 'compute_subseq_len', lambda **kwargs: 256)
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    B, T, H, D = 1, 2048, 1, 32
+    q = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    k = F.normalize(torch.randn(B, T, H, D, device=device, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    g = torch.full((B, T, H), -0.05, device=device, dtype=torch.float32)
+    beta = torch.sigmoid(torch.randn(B, T, H, device=device, dtype=dtype))
+    first = torch.tensor([0, T // 4, T], device=device, dtype=torch.int32)
+    second = torch.tensor([0, T // 2, T], device=device, dtype=torch.int32)
+
+    def call(cu_seqlens):
+        return chunk_gated_delta_rule(
+            q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, output_final_state=True,
+        )
+
+    if not inference_tensor:
+        cu_seqlens = first.clone()
+    with torch.inference_mode():
+        if inference_tensor:
+            cu_seqlens = first.clone()
+        call(cu_seqlens)
+        assert _intracard_cache, 'the first call must populate the intra-card plan cache'
+        cu_seqlens.copy_(second)
+        o, ht = call(cu_seqlens)
+        assert len(_intracard_cache) == 1
+        _intracard_cache.clear()
+        o_ref, ht_ref = call(second.clone())
+        assert len(_intracard_cache) == 1
+
+    torch.testing.assert_close(o, o_ref)
+    torch.testing.assert_close(ht, ht_ref)
+    entry = next(iter(_intracard_cache.values()))
+    assert entry.cu_seqlens_values == tuple(second.tolist())
