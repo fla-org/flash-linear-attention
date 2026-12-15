@@ -1188,6 +1188,8 @@ def test_parallel_zero_selected_blocks_varlen():
     assert torch.count_nonzero(tri_grads[3][:, zero_pos]) == 0
     for name, r, t in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (ref, *ref_grads), (tri, *tri_grads)):
         assert_close(f'varlen {name}', r, t, 0.02)
+
+
 @pytest.mark.parametrize('use_tensor_counts', [False, True])
 def test_parallel_block_counts_ne_s(use_tensor_counts: bool):
     torch.manual_seed(42)
@@ -1201,7 +1203,7 @@ def test_parallel_block_counts_ne_s(use_tensor_counts: bool):
     g_slc = torch.randn((B, T, HQ), dtype=dtype, device=device, requires_grad=True)
     do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
 
-    # Populate all S=4 slots with valid causal block indices where available (e.g. t >= 48 has 4 blocks [0, 1, 2, 3])
+    # populate all S=4 slots with valid causal block indices where available (e.g. t >= 48 has 4 blocks [0, 1, 2, 3])
     block_indices = torch.full((B, T, H, S), -1, dtype=torch.int32, device=device)
     for t in range(T):
         num_causal = t // BS + 1
@@ -1209,12 +1211,12 @@ def test_parallel_block_counts_ne_s(use_tensor_counts: bool):
             block_indices[:, t, :, s_i] = s_i
 
     if not use_tensor_counts:
-        # Scalar block_counts < S (non-power-of-2 int 3 with S=4): only first 3 slots should be active
+        # scalar block_counts < S (non-power-of-2 int 3 with S=4): only first 3 slots should be active
         block_counts = 3
         ref_indices = block_indices.clone()
         ref_indices[..., 3:] = -1
     else:
-        # Tensor block_counts mixing < S (2, 3) and > S (6 > S=4, clamped to S=4)
+        # tensor block_counts mixing < S (2, 3) and > S (6 > S=4, clamped to S=4)
         block_counts = torch.full((B, T, H), 6, dtype=torch.int32, device=device)
         block_counts[:, :32, :] = 2
         block_counts[:, 32:48, :] = 3
