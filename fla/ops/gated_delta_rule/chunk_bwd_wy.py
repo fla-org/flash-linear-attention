@@ -100,6 +100,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
     USE_G: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -108,6 +109,8 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
     if IS_VARLEN:
         i_tg = i_t
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        if USE_GRAPH and i_n < 0:
+            return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
@@ -357,6 +360,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
@@ -364,11 +368,13 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    dq = q.new_empty(B, T, HV, K)
-    dk = k.new_empty(B, T, HV, K)
-    dv2 = torch.empty_like(v)
-    db = torch.empty_like(beta)
-    dg = torch.empty_like(g, dtype=torch.float32) if g is not None else None
+    alloc = torch.zeros if use_graph else torch.empty
+    alloc_like = torch.zeros_like if use_graph else torch.empty_like
+    dq = alloc((B, T, HV, K), dtype=q.dtype, device=q.device)
+    dk = alloc((B, T, HV, K), dtype=k.dtype, device=k.device)
+    dv2 = alloc_like(v)
+    db = alloc_like(beta)
+    dg = alloc_like(g, dtype=torch.float32) if g is not None else None
 
     chunk_gated_delta_rule_bwd_kernel_wy_dqkg[(NT, B * HV)](
         q=q,
@@ -397,6 +403,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        USE_GRAPH=use_graph,
     )
     if H != HV:
         dq = dq.view(B, T, H, HV // H, K).sum(3)

@@ -6,7 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """
-Compare CP KDA graph replay with eager outputs and gradients.
+Compare CP KDA and GDN graph replay with eager outputs and gradients.
 
 Each rank captures a fwd+bwd step (cp_context + use_graph) once,
 replays it with several cu_seqlens layouts (different splits and zero-length tail padding),
@@ -20,6 +20,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from fla.ops.cp import FLACPContext, build_cp_context
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.ops.kda import chunk_kda
 from fla.utils import IS_TF32_SUPPORTED, assert_close, device
 from tests.ops.kda_graph import MAX_NUM_SEQS, VARLEN_CASES, D, H, T, make_inputs
@@ -31,7 +32,7 @@ INPUT_NAMES = TOKEN_NAMES + ["A_log", "dt_bias"]
 OUTPUT_NAMES = ["o", "dq", "dk", "dv", "dg", "db", "dA", "dbias"]
 
 
-def _make_inputs(seed: int, device: torch.device) -> dict[str, torch.Tensor]:
+def _make_inputs(seed: int, device: torch.device, op: str = "kda") -> dict[str, torch.Tensor]:
     """Same seed on every rank reproduces one logical global batch; ranks slice their shard."""
     generator = torch.Generator(device).manual_seed(seed)
     dtype = torch.bfloat16
@@ -39,15 +40,21 @@ def _make_inputs(seed: int, device: torch.device) -> dict[str, torch.Tensor]:
     q = torch.randn(1, T, H, D, dtype=dtype, device=device, generator=generator)
     k = F.normalize(torch.randn(1, T, H, D, dtype=torch.float32, device=device, generator=generator), p=2, dim=-1).to(dtype)
     v = torch.randn(1, T, hv, D, dtype=dtype, device=device, generator=generator)
-    g = torch.randn(1, T, hv, D, dtype=dtype, device=device, generator=generator)
-    A_log = torch.log(torch.empty(1, 1, hv, 1, device=device).uniform_(1, 16, generator=generator))
-    dt_bias = torch.randn(hv * D, dtype=torch.float32, device=device, generator=generator)
+    if op == "gdn":
+        g = torch.randn(1, T, hv, dtype=dtype, device=device, generator=generator)
+        A_log = torch.log(torch.empty(hv, device=device).uniform_(1, 16, generator=generator))
+        dt_bias = torch.randn(hv, dtype=torch.float32, device=device, generator=generator)
+    else:
+        g = torch.randn(1, T, hv, D, dtype=dtype, device=device, generator=generator)
+        A_log = torch.log(torch.empty(1, 1, hv, 1, device=device).uniform_(1, 16, generator=generator))
+        dt_bias = torch.randn(hv * D, dtype=torch.float32, device=device, generator=generator)
     beta = torch.rand(1, T, hv, dtype=dtype, device=device, generator=generator).sigmoid()
     do = torch.randn(1, T, hv, D, dtype=dtype, device=device, generator=generator)
     return dict(q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias, do=do)
 
 
-def _run_graph(rank, world_size):
+def _run_graph(rank, world_size, op: str = "kda"):
+    chunk_fn = chunk_gated_delta_rule if op == "gdn" else chunk_kda
     device = torch.device('cuda', rank)
     part = T // world_size
     lo, hi = rank * part, (rank + 1) * part
@@ -85,7 +92,7 @@ def _run_graph(rank, world_size):
             leaves[n] = inputs[n].detach().clone().requires_grad_()
         return leaves
 
-    initial_inputs = _make_inputs(0, device)
+    initial_inputs = _make_inputs(0, device, op=op)
     leaves = shard_leaves(initial_inputs)
     do = initial_inputs["do"][:, lo:hi].detach().clone()
 
@@ -93,7 +100,7 @@ def _run_graph(rank, world_size):
         for t in leaves.values():
             if t.grad is not None:
                 t.grad.zero_()
-        o, _ = chunk_kda(
+        o, _ = chunk_fn(
             q=leaves["q"],
             k=leaves["k"],
             v=leaves["v"],
@@ -122,7 +129,7 @@ def _run_graph(rank, world_size):
         o_captured = step()
 
     for seed, (tag, sequence_offsets) in enumerate(VARLEN_CASES, start=1):
-        inputs = _make_inputs(seed * 17, device)
+        inputs = _make_inputs(seed * 17, device, op=op)
         for n in TOKEN_NAMES:
             leaves[n].data.copy_(inputs[n][:, lo:hi])
         for n in ("A_log", "dt_bias"):
@@ -139,7 +146,7 @@ def _run_graph(rank, world_size):
 
         # eager CP reference on the same shard
         ref_leaves = shard_leaves(inputs)
-        o, _ = chunk_kda(
+        o, _ = chunk_fn(
             q=ref_leaves["q"],
             k=ref_leaves["k"],
             v=ref_leaves["v"],
@@ -166,8 +173,14 @@ def test_chunk_kda(run_distributed):
     run_distributed(worker=_run_graph, world_size=2, destroy_process_group=False)
 
 
-def _eager_cp(inputs, sequence_offsets, gate):
+def test_chunk_gdn(run_distributed):
+    # a communicator recorded by a CUDA graph must outlive the graph; worker exit reaps it
+    run_distributed(worker=_run_graph, world_size=2, destroy_process_group=False, op="gdn")
+
+
+def _eager_cp(inputs, sequence_offsets, gate, op: str = "kda"):
     """Eager CP reference: world_size=1 crosses no rank, so only real tokens matter."""
+    chunk_fn = chunk_gated_delta_rule if op == "gdn" else chunk_kda
     leaves = {n: inputs[n].detach().clone().requires_grad_() for n in ("q", "k", "v", "g", "beta")}
     extra = {}
     if gate:
@@ -175,7 +188,7 @@ def _eager_cp(inputs, sequence_offsets, gate):
         leaves["dt_bias"] = inputs["dt_bias"].detach().clone().requires_grad_()
         extra = dict(A_log=leaves["A_log"], dt_bias=leaves["dt_bias"])
     cu = torch.tensor(sequence_offsets, dtype=torch.long, device=device)
-    o, _ = chunk_kda(
+    o, _ = chunk_fn(
         q=leaves["q"],
         k=leaves["k"],
         v=leaves["v"],
@@ -191,9 +204,10 @@ def _eager_cp(inputs, sequence_offsets, gate):
     return out
 
 
-def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
+def _run_single_rank(monkeypatch, op: str):
     # keep the eager reference on the same backend as graph capture
     monkeypatch.setenv("FLA_TILELANG", "0")
+    chunk_fn = chunk_gated_delta_rule if op == "gdn" else chunk_kda
     gate = True
     cu = torch.tensor(VARLEN_CASES[0][1], dtype=torch.long, device=device)
     pre_dev = torch.zeros(1, dtype=torch.int32, device=device)
@@ -211,7 +225,10 @@ def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
         post_num_ranks_dev=post_dev,
     )
 
-    initial_inputs = make_inputs(seed=0, gate=gate, safe_gate=False)
+    def _gen(seed: int):
+        return _make_inputs(seed, device, op="gdn") if op == "gdn" else make_inputs(seed=seed, gate=gate, safe_gate=False)
+
+    initial_inputs = _gen(0)
     names = ["q", "k", "v", "g", "beta", "A_log", "dt_bias"]
     leaves = {n: initial_inputs[n].detach().clone().requires_grad_() for n in names}
     do = initial_inputs["do"].detach().clone()
@@ -220,7 +237,7 @@ def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
         for t in leaves.values():
             if t.grad is not None:
                 t.grad.zero_()
-        o, _ = chunk_kda(
+        o, _ = chunk_fn(
             q=leaves["q"],
             k=leaves["k"],
             v=leaves["v"],
@@ -249,7 +266,7 @@ def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
 
     names_out = ["o", "dq", "dk", "dv", "dg", "db", "dA", "dbias"]
     for seed, (tag, sequence_offsets) in enumerate(VARLEN_CASES, start=1):
-        inputs = make_inputs(seed=seed * 17, gate=gate, safe_gate=False)
+        inputs = _gen(seed * 17)
         for n in names:
             leaves[n].data.copy_(inputs[n])
         do.copy_(inputs["do"])
@@ -259,6 +276,14 @@ def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
         torch.cuda.synchronize()
 
         got = [o_captured] + [leaves[n].grad for n in names]
-        ref = _eager_cp(inputs, sequence_offsets, gate)
+        ref = _eager_cp(inputs, sequence_offsets, gate, op=op)
         for name, r, g in zip(names_out, ref, got):
-            assert_close(f"cp_world1::{tag}::{name}", r, g, 2e-3)
+            assert_close(f"cp_world1::{op}::{tag}::{name}", r, g, 2e-3)
+
+
+def test_chunk_kda_single_rank(single_rank_group, monkeypatch):
+    _run_single_rank(monkeypatch, op="kda")
+
+
+def test_chunk_gdn_single_rank(single_rank_group, monkeypatch):
+    _run_single_rank(monkeypatch, op="gdn")
