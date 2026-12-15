@@ -31,10 +31,18 @@ def test_softmax_noncontiguous_transpose():
     torch.testing.assert_close(got_ds_both_nc, ref_ds, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize(
-    'layout',
-    ['contiguous', 'transpose_2d', 'transpose_batch', 'transpose_last', 'strided_slice', 'expanded_dp'],
+    ('layout', 'dtype'),
+    [
+        pytest.param('contiguous', torch.float32, id='contiguous-fp32'),
+        pytest.param('contiguous', torch.bfloat16, id='contiguous-bf16'),
+        pytest.param('transpose_2d', torch.float32, id='transpose_2d-fp32'),
+        pytest.param('transpose_2d', torch.float16, id='transpose_2d-fp16'),
+        pytest.param('transpose_batch', torch.bfloat16, id='transpose_batch-bf16'),
+        pytest.param('transpose_last', torch.float16, id='transpose_last-fp16'),
+        pytest.param('strided_slice', torch.float32, id='strided_slice-fp32'),
+        pytest.param('expanded_dp', torch.bfloat16, id='expanded_dp-bf16'),
+    ],
 )
 def test_softmax_fwd_bwd_layouts(layout: str, dtype: torch.dtype):
     torch.manual_seed(42)

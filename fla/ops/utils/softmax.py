@@ -75,14 +75,12 @@ def softmax_fwd(
     dtype: torch.dtype | None = torch.float,
 ) -> torch.Tensor:
     shape = x.shape
-    if not x.is_contiguous():
-        x = x.contiguous()
-    x = x.reshape(-1, x.shape[-1])
+    x = x.view(-1, x.shape[-1])
 
     N, D = x.shape
     B = triton.next_power_of_2(D)
 
-    p = torch.empty(N, D, dtype=dtype or x.dtype, device=x.device)
+    p = torch.empty_like(x, dtype=dtype)
     softmax_fwd_kernel[(N,)](
         x=x,
         p=p,
@@ -99,16 +97,12 @@ def softmax_bwd(
     dtype: torch.dtype | None = torch.float,
 ) -> torch.Tensor:
     shape = p.shape
-    if not p.is_contiguous():
-        p = p.contiguous()
-    if not dp.is_contiguous():
-        dp = dp.contiguous()
-    p = p.reshape(-1, p.shape[-1])
-    dp = dp.reshape(-1, dp.shape[-1])
+    p = p.view(-1, p.shape[-1])
+    dp = dp.view(-1, dp.shape[-1])
+    ds = torch.empty_like(p, dtype=dtype)
 
     N, D = p.shape
     B = triton.next_power_of_2(D)
-    ds = torch.empty(N, D, dtype=dtype or p.dtype, device=p.device)
     softmax_bwd_kernel[(N,)](
         p=p,
         dp=dp,

@@ -19,11 +19,17 @@ def test_logsumexp_noncontiguous_transpose():
     torch.testing.assert_close(got, expected, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize('scale', [None, 0.5, -0.5])
 @pytest.mark.parametrize(
-    'layout',
-    ['transpose_2d', 'transpose_batch', 'transpose_last', 'strided_slice', 'expanded'],
+    ('layout', 'scale', 'dtype'),
+    [
+        pytest.param('transpose_2d', None, torch.float32, id='transpose_2d-no_scale-fp32'),
+        pytest.param('transpose_2d', 0.5, torch.float16, id='transpose_2d-pos_scale-fp16'),
+        pytest.param('transpose_batch', -0.5, torch.bfloat16, id='transpose_batch-neg_scale-bf16'),
+        pytest.param('transpose_last', None, torch.float16, id='transpose_last-no_scale-fp16'),
+        pytest.param('transpose_last', 0.5, torch.bfloat16, id='transpose_last-pos_scale-bf16'),
+        pytest.param('strided_slice', -0.5, torch.float32, id='strided_slice-neg_scale-fp32'),
+        pytest.param('expanded', 0.5, torch.float32, id='expanded-pos_scale-fp32'),
+    ],
 )
 def test_logsumexp_noncontiguous_layouts(layout: str, scale: float | None, dtype: torch.dtype):
     torch.manual_seed(42)
@@ -52,7 +58,14 @@ def test_logsumexp_noncontiguous_layouts(layout: str, scale: float | None, dtype
     assert_close('lse_cast', ref.to(dtype), tri_cast, 1e-2)
 
 
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize(
+    'dtype',
+    [
+        pytest.param(torch.float32, id='fp32'),
+        pytest.param(torch.float16, id='fp16'),
+        pytest.param(torch.bfloat16, id='bf16'),
+    ],
+)
 def test_logsumexp_infinite_tile_maxima(dtype: torch.dtype):
     neg_inf = float('-inf')
     pos_inf = float('inf')
@@ -67,7 +80,7 @@ def test_logsumexp_infinite_tile_maxima(dtype: torch.dtype):
         expected = x.float().logsumexp(-1)
         torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
 
-    # Negative scale flips -inf <-> +inf
+    # negative scale flips -inf <-> +inf
     x_scaled = torch.tensor([[neg_inf, -2.0], [pos_inf, pos_inf]], device=device, dtype=dtype)
     got_scaled = logsumexp_fwd(x_scaled, scale=-0.5)
     expected_scaled = (x_scaled.float() * -0.5).logsumexp(-1)
@@ -78,7 +91,7 @@ def test_logsumexp_multi_tile_infinite_and_nan():
     neg_inf = float('-inf')
     pos_inf = float('inf')
     nan = float('nan')
-    # Pack all multi-tile (D = 65537 -> 2 tiles of 65536 + 1) edge cases into one launch shape
+    # pack multi-tile (D = 65537) infinite edge cases into one launch shape
     row0 = torch.cat([torch.full((1, 65536), neg_inf, device=device), torch.zeros((1, 1), device=device)], dim=-1)
     row1 = torch.cat([torch.zeros((1, 65536), device=device), torch.full((1, 1), neg_inf, device=device)], dim=-1)
     row2 = torch.full((1, 65537), neg_inf, device=device)

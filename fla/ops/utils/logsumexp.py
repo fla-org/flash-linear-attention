@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp, log
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, autotune_cache_kwargs, input_guard
 
 
 @triton.heuristics({
@@ -69,11 +69,10 @@ def logsumexp_fwd(
     """
 
     shape = x.shape
-    if not x.is_contiguous():
-        x = x.contiguous()
-    x = x.reshape(-1, shape[-1])
+    x = x.view(-1, shape[-1])
     N, D = x.shape
-    B = min(triton.next_power_of_2(D), 64 * 1024)
+    # Ascend NPU has a 192 KiB unified buffer; cap tile size to prevent UB overflow on large D.
+    B = min(triton.next_power_of_2(D), 4 * 1024 if IS_NPU else 64 * 1024)
     ND = triton.cdiv(D, B)
 
     z = x.new_empty(N, ND, dtype=torch.float)
