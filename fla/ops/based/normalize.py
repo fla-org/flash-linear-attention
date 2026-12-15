@@ -9,7 +9,16 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.utils import input_guard
+from fla.utils import IS_ASCEND_950, input_guard
+
+
+def prepare_based_inputs(q, k, v, block_size):
+    # Ascend 950 can leave masked gradient lanes undefined in the last backward tile.
+    pad = -q.shape[1] % block_size if IS_ASCEND_950 and torch.is_grad_enabled() else 0
+    q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+    if pad and (q.requires_grad or k.requires_grad or v.requires_grad):
+        q, k, v = (torch.nn.functional.pad(x, (0, 0, 0, pad)) for x in (q, k, v))
+    return q, k, v
 
 
 def sum_splits(x: torch.Tensor) -> torch.Tensor:

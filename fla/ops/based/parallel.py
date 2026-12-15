@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
+from fla.ops.based.normalize import BasedNormalizeFunction, prepare_based_inputs, sum_splits
 from fla.ops.utils.op import unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -431,10 +431,13 @@ def parallel_based(
     assert q.shape[-1] <= 128, "only support feature dim up to 128"
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
+    T = q.shape[1]
+    q, k, v = prepare_based_inputs(q, k, v, block_size=64)
     o, z = triton_parallel_based(q, k, v, scale)
     if use_norm:
         o = BasedNormalizeFunction.apply(o, z, q.dtype)
     else:
         o = o.to(q.dtype)
+    if o.shape[2] != T:
+        o = o[:, :, :T]
     return o.transpose(1, 2)
