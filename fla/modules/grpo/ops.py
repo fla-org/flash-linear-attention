@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.utils.op import exp, log
+from fla.ops.utils.op import exp, expm1, log
 from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autotune_cache_kwargs, input_guard
 
 NUM_WARPS_AUTOTUNE = [4, 8, 16] if IS_AMD else [4, 8, 16, 32]
@@ -85,7 +85,7 @@ def grpo_fwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
         diff = ref_logp - logp
-        kl = exp(diff) - diff - 1
+        kl = expm1(diff) - diff
         loss = kl * beta - advantage
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
@@ -154,10 +154,10 @@ def grpo_bwd_kernel(
         tl.debug_barrier()
         logp = x - lse
 
-        dlogp = (beta * (-1.0 * exp(ref_logp - logp) + 1) - advantage) * dloss
+        dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
         if save_kl:
             dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += (-1.0 * exp(ref_logp - logp) + 1) * dkl
+            dlogp += -expm1(ref_logp - logp) * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols
@@ -312,7 +312,7 @@ def grpo_loss_torch(logits, ref_logp, input_ids, advantages, beta=0.1, completio
     logits = logits[:, :-1]
     per_token_logps = get_log_probs(logits, input_ids)
     ref_per_token_logps = ref_logp
-    per_token_kl = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
+    per_token_kl = torch.expm1(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps)
 
     per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
     per_token_loss = -(per_token_loss - beta * per_token_kl)
@@ -365,7 +365,7 @@ def grpo_loss_with_old_logps(
     rewards_shaped = rewards.view(-1, B)  # B,num_generations
     advantages = (rewards_shaped - rewards_shaped.mean(dim=1, keepdim=True)) / (rewards_shaped.std(dim=1, keepdim=True) + 1e-8)
     advantages = advantages.view(-1)  # B*num_generations
-    per_token_kl = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1
+    per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
 
     importance_weights = torch.exp(logps - old_logps)
 

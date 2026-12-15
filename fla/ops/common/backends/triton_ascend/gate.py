@@ -66,8 +66,10 @@ def fused_beta_sigmoid_bwd_kernel(x, dy, dx, scale, n_elements, BLOCK_SIZE: tl.c
     mask = offs < n_elements
     b_x = tl.load(x + offs, mask=mask, other=0).to(tl.float32)
     b_dy = tl.load(dy + offs, mask=mask, other=0).to(tl.float32)
-    b_y = tl.sigmoid(b_x)
-    b_dx = b_dy * scale * b_y * (1.0 - b_y)
+    # avoid cancellation in 1 - sigmoid(x) when the gate saturates
+    b_r = tl.exp(-tl.abs(b_x))
+    b_inv = 1.0 / (1.0 + b_r)
+    b_dx = b_dy * scale * b_r * (b_inv * b_inv)
     tl.store(dx + offs, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -407,6 +409,7 @@ def chunk_gate_cumsum_fwd_npu(
     output_dtype: torch.dtype | None = torch.float,
     use_gate: bool = True,
     use_graph: bool = False,
+    min_value: float | None = None,
 ) -> torch.Tensor:
     if not use_gate:
         return chunk_local_cumsum(
@@ -418,7 +421,10 @@ def chunk_gate_cumsum_fwd_npu(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
+            min_value=min_value,
         )
+    if min_value is not None:
+        raise ValueError("`min_value` is only supported with `use_gate=False`.")
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
