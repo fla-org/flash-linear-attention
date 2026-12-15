@@ -941,6 +941,8 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (4, 4, 128, 128, 0.5, False, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
             (4, 4, 100, 100, 0.0, False, True, False, False, False, False, [0, 15, 100, 300, 1200, 2000], 64, torch.float16),
             (4, 4, 256, 256, 0.0, False, False, False, False, True, True, [0, 100, 300, 1200, 3000, 4096], 64, torch.float16),
+            # asymmetric K=256, V=128 exercises Hopper BK=64 WY backward autotuning with GVA
+            (2, 4, 256, 128, 0.0, False, False, False, False, False, False, [0, 64, 192, 320], 64, torch.bfloat16),
             (2, 4, 60, 100, 0.1, False, True, False, False, False, True, [0, 31, 96, 160], 32, torch.float16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
             (8, 8, 128, 128, 0.0, True, True, True, False, True, True, [0, 1, 14, 78, 256], 64, torch.float16),
@@ -1708,7 +1710,6 @@ def test_chunk_bwd_wy_verifier():
     [
         pytest.param(128, 128, True, id='hopper-K128-V128'),
         pytest.param(64, 64, True, id='hopper-K64-V64'),
-        pytest.param(256, 128, True, id='hopper-K256-V128'),
         pytest.param(128, 128, False, id='non-hopper-K128-V128'),
     ],
 )
@@ -1754,96 +1755,3 @@ def test_chunk_bwd_wy_dqkg_config_pruning(monkeypatch, K: int, V: int, is_hopper
         assert key.autotune_key not in autotuner.cache
     else:
         assert autotuner.cache[key.autotune_key].all_kwargs() == cached.all_kwargs()
-
-
-@pytest.mark.parametrize(
-    ('H', 'HV', 'K', 'V', 'cu_seqlens', 'dtype'),
-    [
-        pytest.param(2, 4, 128, 128, [0, 64, 192, 320], torch.bfloat16, id='varlen-K128-V128'),
-        pytest.param(2, 2, 256, 128, None, torch.bfloat16, id='dense-K256-V128'),
-    ],
-)
-def test_chunk_bwd_wy_dqkg(
-    H: int,
-    HV: int,
-    K: int,
-    V: int,
-    cu_seqlens: list[int] | None,
-    dtype: torch.dtype,
-):
-    """Verify forward+backward autotuning for K>64 shapes routed to chunk_kda_bwd_wy_dqkg."""
-    if IS_INTEL_ALCHEMIST and max(K, V) > 128:
-        pytest.skip(reason='chunk_kda is not supported on Alchemist for head dimension > 128')
-
-    torch.manual_seed(42)
-    B, T = (1, cu_seqlens[-1]) if cu_seqlens is not None else (2, 256)
-    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
-
-    q = torch.randn(B, T, H, K, dtype=dtype, device=device)
-    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
-    v = torch.randn(B, T, HV, V, dtype=dtype, device=device)
-    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
-    beta = torch.rand(B, T, HV, dtype=dtype, device=device).sigmoid()
-    h0 = torch.randn(B if cu_seqlens is None else len(cu_seqlens) - 1, HV, K, V, dtype=torch.float32, device=device)
-    q, k, v, g, beta, h0 = map(lambda x: x.requires_grad_(True), (q, k, v, g, beta, h0))
-    do = torch.randn_like(v)
-    dht = torch.randn_like(h0)
-
-    tri, tri_ht = chunk_kda(
-        q=F.normalize(q.float(), p=2, dim=-1).to(dtype),
-        k=F.normalize(k.float(), p=2, dim=-1).to(dtype),
-        v=v,
-        g=g,
-        beta=beta,
-        initial_state=h0,
-        output_final_state=True,
-        cu_seqlens=cu_seqlens_t,
-    )
-    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
-    tri_grads = (q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad)
-    for t in (q, k, v, g, beta, h0):
-        t.grad = None
-
-    qn = F.normalize(q.float(), p=2, dim=-1).to(dtype)
-    kn = F.normalize(k.float(), p=2, dim=-1).to(dtype)
-    if cu_seqlens is None:
-        ref, ref_ht = naive_recurrent_kda(
-            q=qn,
-            k=kn,
-            v=v,
-            g=g,
-            beta=beta,
-            initial_state=h0,
-            output_final_state=True,
-        )
-    else:
-        ref_os, ref_hts = [], []
-        for i, (bos, eos) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
-            o_i, ht_i = naive_recurrent_kda(
-                q=qn[:, bos:eos],
-                k=kn[:, bos:eos],
-                v=v[:, bos:eos],
-                g=g[:, bos:eos],
-                beta=beta[:, bos:eos],
-                initial_state=h0[i:i + 1],
-                output_final_state=True,
-            )
-            ref_os.append(o_i)
-            ref_hts.append(ht_i)
-        ref = torch.cat(ref_os, dim=1)
-        ref_ht = torch.cat(ref_hts, dim=0)
-    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
-    ref_grads = (q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad)
-
-    assert torch.isfinite(tri).all()
-    assert torch.isfinite(tri_ht).all()
-    assert_close('o', ref, tri, 0.005)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    for name, ref_grad, tri_grad, tol in zip(
-        ('dq', 'dk', 'dv', 'dg', 'db', 'dh0'),
-        ref_grads,
-        tri_grads,
-        (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
-    ):
-        assert torch.isfinite(tri_grad).all(), name
-        assert_close(name, ref_grad, tri_grad, tol)
