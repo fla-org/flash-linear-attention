@@ -10,7 +10,12 @@ import os
 import pytest
 import torch
 
-from fla.ops.utils import chunk_global_cumsum, chunk_local_cumsum
+from fla.ops.utils import (
+    chunk_global_cumsum,
+    chunk_local_cumsum,
+    chunk_local_cumsum_scalar,
+    chunk_local_cumsum_vector,
+)
 from fla.utils import IS_NPU, assert_close, device
 
 
@@ -331,3 +336,27 @@ def test_local_cumsum_varlen(
     ], 1)
     tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
     assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
+
+@pytest.mark.parametrize('vector', [False, True], ids=['scalar', 'vector'])
+def test_local_cumsum_public_helpers_noncontiguous(vector: bool):
+    """The exported local-cumsum helpers must accept non-contiguous views."""
+    torch.manual_seed(42)
+    B, T, H, T_pad, H_pad = 2, 32, 8, 48, 16
+    if vector:
+        clean = torch.randn(B, T, H, 8, device=device, dtype=torch.float32)
+        buf = torch.full((B, T_pad, H_pad, 8), -9999.0, device=device, dtype=torch.float32)
+        buf[:, :T, :H] = clean
+        view = buf[:, :T, :H]
+        helper = chunk_local_cumsum_vector
+    else:
+        clean = torch.randn(B, T, H, device=device, dtype=torch.float32)
+        buf = torch.full((B, T_pad, H_pad), -9999.0, device=device, dtype=torch.float32)
+        buf[:, :T, :H] = clean
+        view = buf[:, :T, :H]
+        helper = chunk_local_cumsum_scalar
+    assert not view.is_contiguous()
+    ref = chunk_local_cumsum(clean, chunk_size=16)
+    out = helper(view, chunk_size=16)
+    assert out.is_contiguous()
+    assert_close('local_cumsum_noncontiguous', ref, out, 1e-3)
