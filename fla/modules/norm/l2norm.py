@@ -108,6 +108,22 @@ def l2norm_bwd_kernel(y, rstd, dy, dx, eps, T, D: tl.constexpr, BD: tl.constexpr
     tl.store(p_dx, b_dx.to(p_dx.dtype.element_ty), mask=m_x)
 
 
+_MAX_TILED_D = 512
+
+
+def _launch_l2norm_deterministic(kernel, row_kernel, T: int, D: int, BD: int, **kwargs):
+    # Autotuning and cached configs can change the reduction order across processes.
+    # Bound each tile by the smallest candidate at the widest tiled dimension.
+    tiled = D <= _MAX_TILED_D
+    BT = min(BT_LIST[-1], BT_LIST[0] * _MAX_TILED_D // BD) if tiled else 1
+    # Apply the gated LayerNorm warp heuristic to all elements in the program.
+    num_warps = min(max(BT * BD // 256, 1), 8)
+    if tiled:
+        kernel.fn[(triton.cdiv(T, BT),)](**kwargs, T=T, D=D, BD=BD, BT=BT, num_warps=num_warps)
+    else:
+        row_kernel.fn[(T,)](**kwargs, D=D, BD=BD, num_warps=num_warps)
+
+
 @dispatch
 def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None):
     x_shape_og = x.shape
@@ -126,7 +142,11 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
     rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
-    if D <= 512:
+    if torch.are_deterministic_algorithms_enabled():
+        _launch_l2norm_deterministic(
+            l2norm_fwd_kernel, l2norm_fwd_kernel_row, T, D, BD, x=x, y=y, rstd=rstd, eps=eps,
+        )
+    elif D <= _MAX_TILED_D:
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 
@@ -152,7 +172,11 @@ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float
     if D > BD:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
 
-    if D <= 512:
+    if torch.are_deterministic_algorithms_enabled():
+        _launch_l2norm_deterministic(
+            l2norm_bwd_kernel, l2norm_bwd_kernel_row, T, D, BD, y=y, rstd=rstd, dy=dy, dx=dx, eps=eps,
+        )
+    elif D <= _MAX_TILED_D:
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 
@@ -182,6 +206,12 @@ class L2NormFunction(torch.autograd.Function):
 
 
 def l2norm(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Normalize along the last dimension.
+
+    With PyTorch deterministic algorithms enabled, the default Triton backend
+    uses shape-based launch configurations for forward and backward,
+    bypassing autotuning and FLA config overrides.
+    """
     return L2NormFunction.apply(x, eps, output_dtype)
 
 
