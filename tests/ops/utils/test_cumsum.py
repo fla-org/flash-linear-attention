@@ -341,7 +341,7 @@ def test_local_cumsum_varlen(
 @pytest.mark.parametrize('vector', [False, True], ids=['scalar', 'vector'])
 def test_local_cumsum_public_helpers_noncontiguous(vector: bool):
     """The exported local-cumsum helpers must accept non-contiguous views."""
-    torch.manual_seed(0)
+    torch.manual_seed(42)
     B, T, H, T_pad, H_pad = 2, 32, 8, 48, 16
     if vector:
         clean = torch.randn(B, T, H, 8, device=device, dtype=torch.float32)
