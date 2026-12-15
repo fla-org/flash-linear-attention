@@ -9,8 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.based.normalize import BasedNormalizeFunction, prepare_based_inputs, sum_splits
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
+from fla.utils import IS_ASCEND_950, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
 @triton.jit(do_not_specialize=['T'])
@@ -139,6 +139,7 @@ def fused_chunk_based_bwd_kernel(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
 ):
     i_v, i_k, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
@@ -255,7 +256,12 @@ def fused_chunk_based_bwd_kernel(
         b_k = tl.load(p_k, mask=m_k, other=0.0)
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_do = tl.load(p_do, mask=m_v, other=0.0).to(b_q.dtype)
-        b_dz = tl.load(p_dz, mask=(tl.arange(0, BT)+i) < T)
+        b_dz = tl.load(p_dz, mask=m_t, other=0.0)
+        if MASK_TAIL:
+            # Invalid query rows must not enter the reverse state reductions on Ascend 950.
+            b_do = tl.where(m_v, b_do, 0.0)
+            b_dz = tl.where(m_t, b_dz, 0.0)
+            b_q = tl.where(m_q, b_q, 0.0)
         b_q = (b_q * scale).to(b_k.dtype)
 
         # intra chunk
@@ -366,6 +372,7 @@ class FusedChunkBasedFunction(torch.autograd.Function):
             q, k, v, do, dz, dq, dk, dv,
             scale,
             T=T, B=B, H=H, K=K, V=V, BT=BT, BK=BK, BV=BV,
+            MASK_TAIL=IS_ASCEND_950 and T % BT != 0,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -385,13 +392,10 @@ def fused_chunk_based(
     assert q.shape[-1] <= 16, 'only support feature dimension up to 16.'
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    T = q.shape[1]
-    q, k, v = prepare_based_inputs(q, k, v, block_size=16)
+    q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = FusedChunkBasedFunction.apply(q, k, v, scale)
     if use_norm:
         o = BasedNormalizeFunction.apply(o, z, q.dtype)
     else:
         o = o.to(q.dtype)
-    if o.shape[2] != T:
-        o = o[:, :, :T]
     return o.transpose(1, 2)
