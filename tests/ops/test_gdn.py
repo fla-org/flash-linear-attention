@@ -1697,3 +1697,43 @@ def test_fused_recurrent_public_rejects_out_kwarg():
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         fused_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, out=out)
+
+
+@pytest.mark.skipif(not IS_NVIDIA, reason='Requires NVIDIA Triton CUDA backend')
+def test_bwd_wy_dqkg_sm75_smem_budget():
+    import subprocess
+    import sys
+
+    script = (
+        "import triton, triton.language as tl\n"
+        "from triton.backends.compiler import GPUTarget\n"
+        "from triton.compiler import ASTSource\n"
+        "import fla.ops.gated_delta_rule.chunk_bwd_wy as mod\n"
+        "mod.DOT_PRECISION = tl.constexpr('ieee')\n"
+        "mod.IS_PRE_AMPERE_NVIDIA = tl.constexpr(True)\n"
+        "fn = mod.chunk_gated_delta_rule_bwd_kernel_wy_dqkg.fn.fn\n"
+        "target = GPUTarget('cuda', 75, 32)\n"
+        "consts = {\n"
+        "    'cu_seqlens': None, 'chunk_indices': None,\n"
+        "    'H': 16, 'HV': 32, 'K': 128, 'V': 128, 'BT': 64,\n"
+        "    'BK': 32, 'BV': 32, 'USE_G': True, 'IS_VARLEN': False, 'STATE_V_FIRST': False,\n"
+        "}\n"
+        "for dt in ('*fp16', '*bf16'):\n"
+        "    sig = {\n"
+        "        'q': dt, 'k': dt, 'v': dt, 'v_new': dt, 'g': '*fp32', 'beta': dt,\n"
+        "        'A': dt, 'h': dt, 'do': dt, 'dh': dt, 'dv': dt, 'dq': dt,\n"
+        "        'dk': dt, 'dv2': dt, 'db': '*fp32', 'dg': '*fp32',\n"
+        "        'cu_seqlens': 'constexpr', 'chunk_indices': 'constexpr',\n"
+        "        'scale': 'fp32', 'T': 'i32',\n"
+        "        'H': 'constexpr', 'HV': 'constexpr', 'K': 'constexpr', 'V': 'constexpr',\n"
+        "        'BT': 'constexpr', 'BK': 'constexpr', 'BV': 'constexpr',\n"
+        "        'USE_G': 'constexpr', 'IS_VARLEN': 'constexpr', 'STATE_V_FIRST': 'constexpr',\n"
+        "    }\n"
+        "    compiled = triton.compile(\n"
+        "        ASTSource(fn=fn, signature=sig, constexprs=consts),\n"
+        "        target=target,\n"
+        "        options={'num_warps': 4, 'num_stages': 1},\n"
+        "    )\n"
+        "    assert compiled.metadata.shared <= 65536, (dt, compiled.metadata.shared)\n"
+    )
+    subprocess.run([sys.executable, '-c', script], check=True)

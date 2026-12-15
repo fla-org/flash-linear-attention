@@ -404,8 +404,8 @@ def causal_conv1d_update_kernel(
         p_cache_read = cache + i_n * D*W + o_d[:, None] * W + (o_w + 1)[None, :]
         b_cache = tl.load(p_cache_read, mask=m_d[:, None] & ((o_w + 1) < W)[None, :], other=0.0).to(tl.float32)
 
-        m_update = o_w == (W - 1)
-        b_cache = tl.where(m_update[None, :], b_x[:, None], b_cache)
+    m_update = o_w == (W - 1)
+    b_cache = tl.where(m_update[None, :], b_x[:, None], b_cache)
 
     if HAS_WEIGHT:
         b_w = tl.load(weight + o_d[:, None] * W + o_w, mask=m_d[:, None] & m_w, other=0)
