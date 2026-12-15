@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
+from fla.ops.based.single_tile import SingleTileBasedFunction, fits_single_tile
 from fla.utils import IS_ASCEND_950, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -392,6 +393,8 @@ def fused_chunk_based(
     assert q.shape[-1] <= 16, 'only support feature dimension up to 16.'
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    if IS_ASCEND_950 and use_norm and fits_single_tile(q, k, v):
+        return SingleTileBasedFunction.apply(q, k, v, scale)
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = FusedChunkBasedFunction.apply(q, k, v, scale)
     if use_norm:

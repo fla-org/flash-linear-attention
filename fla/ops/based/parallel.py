@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
+from fla.ops.based.single_tile import SingleTileBasedFunction, fits_single_tile
 from fla.ops.utils.op import unflatten_program_id
 from fla.utils import IS_ASCEND_950, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -439,6 +440,8 @@ def parallel_based(
     assert q.shape[-1] <= 128, "only support feature dim up to 128"
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    if IS_ASCEND_950 and use_norm and fits_single_tile(q, k, v):
+        return SingleTileBasedFunction.apply(q, k, v, scale)
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = triton_parallel_based(q, k, v, scale)
     if use_norm:
