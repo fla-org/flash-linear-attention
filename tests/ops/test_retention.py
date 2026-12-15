@@ -479,7 +479,7 @@ def test_no_host_sync(fn):
         pytest.param(16, 64, 64, 16, True, None, (True, True), id='manual-dot'),
         pytest.param(256, 64, 128, 64, True, None, (False, True), id='safe-dot'),
         pytest.param(256, 64, 128, 64, True, [0, 128, 256], (False, True), id='safe-dot-varlen'),
-        pytest.param(128, 32, 32, 64, True, [0, 63, 128], (False, True), id='bc-dqkwg-varlen'),
+        pytest.param(128, 64, 64, 64, True, [0, 63, 128], (False, True), id='bc-dqkwg-varlen'),
     ],
 )
 def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, K, V, chunk_size, portable, cu_seqlens, expected_flags):
