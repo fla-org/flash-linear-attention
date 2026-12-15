@@ -18,6 +18,7 @@ import triton
 from fla import backends
 from fla.ops.cp import FLACPContext
 from fla.ops.kda import (
+    chunk_bwd_wy,
     chunk_kda,
     fused_kda_gate,
     fused_recurrent_kda,
@@ -29,7 +30,7 @@ from fla.ops.kda import (
 from fla.ops.kda.backends.flash_kda import FlashKDABackend
 from fla.ops.kda.chunk import ChunkKDAFunction
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
-from fla.ops.utils.cache import FLA_CACHE_MODE
+from fla.ops.utils.cache import FLA_CACHE_MODE, AutotuneKey
 from fla.utils import IS_AMD, IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
 
 SKIP_FLASH_KDA = pytest.mark.skipif(
@@ -1700,3 +1701,149 @@ def test_chunk_bwd_wy_verifier():
     bound_daqk.apply_defaults()
     assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
+
+
+@pytest.mark.parametrize(
+    ('K', 'V', 'is_hopper'),
+    [
+        pytest.param(128, 128, True, id='hopper-K128-V128'),
+        pytest.param(64, 64, True, id='hopper-K64-V64'),
+        pytest.param(256, 128, True, id='hopper-K256-V128'),
+        pytest.param(128, 128, False, id='non-hopper-K128-V128'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg_config_pruning(monkeypatch, K: int, V: int, is_hopper: bool):
+    """Verify Hopper WY backward pruning drops invalid BK=64 tiles for autotune and cached configs."""
+    autotuner = chunk_bwd_wy.chunk_kda_bwd_kernel_wy_dqkg.fn
+    candidates = [
+        triton.Config({'BK': 32, 'BV': 64}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=2, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=2, num_stages=4),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=2),
+    ]
+    monkeypatch.setattr(chunk_bwd_wy, 'IS_NVIDIA_HOPPER', is_hopper)
+
+    kept = autotuner.early_config_prune(candidates, None, K=K, V=V)
+    expected = candidates
+    if V <= 64:
+        expected = [candidates[0], candidates[1], candidates[3], candidates[4], candidates[5]]
+    if is_hopper:
+        expected = [candidates[0], candidates[4], candidates[6], candidates[7]] if V > 64 else [
+            candidates[0], candidates[4], candidates[5]
+        ]
+    assert [c.all_kwargs() for c in kept] == [c.all_kwargs() for c in expected]
+
+    cached = triton.Config({'BK': 64, 'BV': min(128, V)}, num_warps=2, num_stages=2)
+    key = AutotuneKey(autotune_key=(64, 2, False, K, V, False))
+    monkeypatch.setattr(autotuner, 'configs', candidates)
+    monkeypatch.setattr(autotuner, 'cache', {key.autotune_key: cached})
+    monkeypatch.setattr('fla.ops.utils.cache.load_cached_config', lambda kernel_name, key: {
+        'kwargs': cached.kwargs,
+        'num_warps': cached.num_warps,
+        'num_stages': cached.num_stages,
+        'num_ctas': 1,
+    })
+
+    autotuner.maybe_load_cached_config(key=key, nargs={}, runtime_kwargs={'K': K, 'V': V})
+
+    if is_hopper:
+        assert key.autotune_key not in autotuner.cache
+    else:
+        assert autotuner.cache[key.autotune_key].all_kwargs() == cached.all_kwargs()
+
+
+@pytest.mark.parametrize(
+    ('H', 'HV', 'K', 'V', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(2, 4, 128, 128, [0, 64, 192, 320], torch.bfloat16, id='varlen-K128-V128'),
+        pytest.param(2, 2, 256, 128, None, torch.bfloat16, id='dense-K256-V128'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg(
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    """Verify forward+backward autotuning for K>64 shapes routed to chunk_kda_bwd_wy_dqkg."""
+    if IS_INTEL_ALCHEMIST and max(K, V) > 128:
+        pytest.skip(reason='chunk_kda is not supported on Alchemist for head dimension > 128')
+
+    torch.manual_seed(42)
+    B, T = (1, cu_seqlens[-1]) if cu_seqlens is not None else (2, 256)
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, T, HV, V, dtype=dtype, device=device)
+    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, HV, dtype=dtype, device=device).sigmoid()
+    h0 = torch.randn(B if cu_seqlens is None else len(cu_seqlens) - 1, HV, K, V, dtype=torch.float32, device=device)
+    q, k, v, g, beta, h0 = map(lambda x: x.requires_grad_(True), (q, k, v, g, beta, h0))
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+
+    tri, tri_ht = chunk_kda(
+        q=F.normalize(q.float(), p=2, dim=-1).to(dtype),
+        k=F.normalize(k.float(), p=2, dim=-1).to(dtype),
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens_t,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_grads = (q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad)
+    for t in (q, k, v, g, beta, h0):
+        t.grad = None
+
+    qn = F.normalize(q.float(), p=2, dim=-1).to(dtype)
+    kn = F.normalize(k.float(), p=2, dim=-1).to(dtype)
+    if cu_seqlens is None:
+        ref, ref_ht = naive_recurrent_kda(
+            q=qn,
+            k=kn,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+        )
+    else:
+        ref_os, ref_hts = [], []
+        for i, (bos, eos) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
+            o_i, ht_i = naive_recurrent_kda(
+                q=qn[:, bos:eos],
+                k=kn[:, bos:eos],
+                v=v[:, bos:eos],
+                g=g[:, bos:eos],
+                beta=beta[:, bos:eos],
+                initial_state=h0[i:i + 1],
+                output_final_state=True,
+            )
+            ref_os.append(o_i)
+            ref_hts.append(ht_i)
+        ref = torch.cat(ref_os, dim=1)
+        ref_ht = torch.cat(ref_hts, dim=0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_grads = (q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad)
+
+    assert torch.isfinite(tri).all()
+    assert torch.isfinite(tri_ht).all()
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    for name, ref_grad, tri_grad, tol in zip(
+        ('dq', 'dk', 'dv', 'dg', 'db', 'dh0'),
+        ref_grads,
+        tri_grads,
+        (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
+    ):
+        assert torch.isfinite(tri_grad).all(), name
+        assert_close(name, ref_grad, tri_grad, tol)
