@@ -14,6 +14,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import (
+    IS_AMD_RDNA4,
     IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
@@ -65,7 +66,8 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
         for BK in BK_LIST
         for BV in BV_LIST
         for num_warps in NUM_WARPS
-        for num_stages in [1, 2, 3, 4]
+        # RDNA4 (64 KiB LDS) spills VGPRs/LDS at num_stages > 2 with heavy cold-JIT cost
+        for num_stages in ([1, 2] if IS_AMD_RDNA4 else [1, 2, 3, 4])
         if not (
             check_shared_mem('ampere')
             and num_stages == 1
@@ -429,7 +431,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
 # Blackwell can select unstable Triton configs during autotuning (see #913);
 # restrict to the config validated on B200 until the wider config space is re-validated.
 BWD_WY_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
-BWD_WY_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
+BWD_WY_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else ([2] if IS_AMD_RDNA4 else [2, 3, 4])
 
 
 @triton.heuristics({

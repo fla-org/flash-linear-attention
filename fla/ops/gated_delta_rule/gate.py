@@ -14,7 +14,7 @@ from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD_RDNA4, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 
 def naive_gdn_gate(
@@ -144,7 +144,8 @@ def gdn_gate_bwd(
         triton.Config({'BT': BT}, num_warps=num_warps, num_stages=num_stages)
         for BT in [32, 64, 128]
         for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3]
+        # RDNA4 (64 KiB LDS) spills VGPRs/LDS at num_stages > 2 with heavy cold-JIT cost
+        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3])
     ],
     key=['H'],
     **autotune_cache_kwargs,

@@ -427,12 +427,6 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
     if key is None:
         key = []
 
-    from fla.utils.hardware import IS_AMD_RDNA4
-    if IS_AMD_RDNA4:
-        pruned = [c for c in configs if getattr(c, "num_stages", 2) <= 2]
-        if pruned:
-            configs = pruned
-
     def decorator(fn):
         kwargs = {"do_bench": do_bench, "cache_results": cache_results} if TRITON_ABOVE_3_4_0 else {}
 

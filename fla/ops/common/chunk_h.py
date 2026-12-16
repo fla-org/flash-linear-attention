@@ -12,7 +12,6 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils.hardware import IS_AMD_RDNA4
 from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
 
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
@@ -29,7 +28,7 @@ BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
         for BK in BKV_LIST
         for BV in BKV_LIST
         for num_warps in [1, 2, 4, 8]
-        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3, 4])
+        for num_stages in [2, 3, 4]
     ],
     key=['BT', 'USE_G', 'USE_GK', 'USE_GV', 'STATE_V_FIRST', 'K', 'V'],
     **autotune_cache_kwargs,
@@ -174,7 +173,7 @@ def chunk_fwd_kernel_h(
         for BK in BKV_LIST
         for BV in BKV_LIST
         for num_warps in [1, 2, 4, 8]
-        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3, 4])
+        for num_stages in [2, 3, 4]
     ],
     key=['HQ', 'H', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_GV', 'IS_VARLEN', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
