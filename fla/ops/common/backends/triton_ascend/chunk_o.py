@@ -1699,7 +1699,7 @@ def _dqkwg_two_stage(
         mask = valid[:, None] & (cols[None, :] < D)
         token = start + rows[:, None]
         off = (token * HV + head) * D + cols[None, :]
-        idx = chunk * HV + head
+        idx = chunk.to(tl.int64) * HV + head
         p_state = idx * D * D + state
         p_ds = ds + task.to(tl.int64) * BT * BT + rows[:, None] * BT + rows[None, :]
         # Each chunk-head stores BT key contributions and D state contributions.
