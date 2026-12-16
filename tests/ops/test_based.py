@@ -10,6 +10,7 @@ import torch
 
 from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.based.naive import naive_parallel_based
+from fla.ops.rebased import parallel_rebased
 from fla.utils import assert_close, device
 
 
@@ -108,3 +109,26 @@ def test_based_backward_last_row(fn, use_norm):
     grads = torch.autograd.grad(out[:, -1].sum(), inputs)
     for name, reference, actual in zip(("dq", "dk", "dv"), ref_grads, grads, strict=True):
         assert_close(name, reference, actual, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('fn', 'length', 'magnitude', 'value'),
+    [
+        pytest.param(parallel_based, 1, 9.5, 0., id='based-zero'),
+        pytest.param(parallel_based, 129, 9.5, 0., id='based-cross-tile'),
+        pytest.param(parallel_rebased, 1, 8., 1., id='rebased-unit'),
+        pytest.param(parallel_rebased, 129, 8., 0., id='rebased-cross-tile'),
+    ],
+)
+def test_parallel_fp16_weight_range(fn, length, magnitude, value):
+    shape = (1, length, 1, 16)
+    q = torch.full(shape, magnitude, device=device, dtype=torch.float16, requires_grad=True)
+    k = torch.full_like(q, magnitude, requires_grad=True)
+    v = torch.full_like(q, value, requires_grad=True)
+    out = fn(q, k, v)
+    torch.testing.assert_close(out, v)
+    # All last-row weights are equal, so each value receives 1 / length.
+    dq, dk, dv = torch.autograd.grad(out[:, -1].sum(), (q, k, v))
+    torch.testing.assert_close(dq, torch.zeros_like(q))
+    torch.testing.assert_close(dk, torch.zeros_like(k))
+    torch.testing.assert_close(dv, torch.full_like(v, 1 / length))

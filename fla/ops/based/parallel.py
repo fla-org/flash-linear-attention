@@ -75,6 +75,8 @@ def parallel_based_fwd_kernel(
         b_z += tl.sum(b_s, axis=1)
 
         # [BQ, BD]
+        if b_v.dtype == tl.float16:
+            b_v = b_v.to(tl.float32)
         b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o, allow_tf32=False)
 
     # # rescale interchunk output
@@ -102,7 +104,9 @@ def parallel_based_fwd_kernel(
         b_s = tl.where(m_s, b_s, 0)
         b_z += tl.sum(b_s, axis=1)
         # [BTL, BV]
-        b_o = tl.dot(b_s.to(b_q.dtype), b_v, b_o, allow_tf32=False)
+        if b_v.dtype == tl.float16:
+            b_v = b_v.to(tl.float32)
+        b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o, allow_tf32=False)
 
         o_k += BTS
 
@@ -247,12 +251,14 @@ def _parallel_based_bwd_dkv(
         p_do = do + i_bh * T*V + o_vv[:, None] + o_s[None, :] * V
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BK, BTS]
-        b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)  # [BV, BTS]
+        b_do = tl.load(p_do, mask=m_o, other=0.0)  # [BV, BTS]
         b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         b_s = tl.dot(b_k.to(b_q.dtype), b_q, allow_tf32=False) * scale  # [BTL, BTS]
         b_s2 = 1 + b_s + 0.5 * b_s * b_s
-        b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
-        b_ds = tl.dot(b_v, b_do, allow_tf32=False) * scale
+        if b_q.dtype != tl.float16:
+            b_do = b_do.to(b_q.dtype)
+        b_dv = tl.dot(b_s2.to(b_do.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
+        b_ds = tl.dot(b_v, b_do.to(b_q.dtype), allow_tf32=False) * scale
         if i_v == 0:
             b_ds += b_dz[None, :] * scale
         else:
@@ -269,7 +275,7 @@ def _parallel_based_bwd_dkv(
         p_do = do + i_bh * T*V + o_vv[:, None] + o_s[None, :] * V
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BD, BQ]
-        b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
+        b_do = tl.load(p_do, mask=m_o, other=0.0)
         b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         # [BK, BQ]
         m_s = o_k[:, None] <= o_q[None, :]
@@ -278,14 +284,16 @@ def _parallel_based_bwd_dkv(
         b_s = tl.where(m_s, b_s, 0)
         b_s2 = tl.where(m_s, b_s2, 0)
 
-        b_ds = tl.dot(b_v, b_do, allow_tf32=False)
+        b_ds = tl.dot(b_v, b_do.to(b_q.dtype), allow_tf32=False)
         if i_v == 0:
             b_ds += b_dz[None, :]
         else:
             b_ds = b_ds
         b_ds = tl.where(m_s, b_ds, 0) * scale
         # [BK, BD]
-        b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
+        if b_q.dtype != tl.float16:
+            b_do = b_do.to(b_q.dtype)
+        b_dv = tl.dot(b_s2.to(b_do.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
         b_dk = tl.dot((b_ds + b_ds * b_s).to(b_q.dtype), tl.trans(b_q), b_dk, allow_tf32=False)
         o_q += BTS
 
