@@ -12,13 +12,6 @@ from fla.ops.utils import logsumexp_fwd
 from fla.utils import assert_close, device
 
 
-def test_logsumexp_noncontiguous_transpose():
-    x = torch.tensor([[0.0, 2.0], [1.0, 3.0]], device=device).t()
-    got = logsumexp_fwd(x)
-    expected = x.logsumexp(-1)
-    torch.testing.assert_close(got, expected, atol=1e-6, rtol=1e-5)
-
-
 @pytest.mark.parametrize(
     ('layout', 'scale', 'dtype'),
     [

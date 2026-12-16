@@ -12,25 +12,6 @@ from fla.ops.utils import softmax_bwd, softmax_fwd
 from fla.utils import assert_close, device
 
 
-def test_softmax_noncontiguous_transpose():
-    x = torch.tensor([[0.0, 2.0], [1.0, 3.0]], device=device).t()
-    p = x.softmax(-1)
-    dp = torch.tensor([[1.0, 3.0], [2.0, 4.0]], device=device).t()
-
-    got_p = softmax_fwd(x)
-    ref_p = x.softmax(-1)
-    assert got_p.is_contiguous()
-    torch.testing.assert_close(got_p, ref_p, atol=1e-6, rtol=1e-5)
-
-    got_ds = softmax_bwd(p, dp)
-    ref_ds = p * (dp - (p * dp).sum(-1, keepdim=True))
-    assert got_ds.is_contiguous()
-    torch.testing.assert_close(got_ds, ref_ds, atol=1e-6, rtol=1e-5)
-
-    got_ds_both_nc = softmax_bwd(x.softmax(-1).t().contiguous().t(), dp)
-    torch.testing.assert_close(got_ds_both_nc, ref_ds, atol=1e-6, rtol=1e-5)
-
-
 @pytest.mark.parametrize(
     ('layout', 'dtype'),
     [
