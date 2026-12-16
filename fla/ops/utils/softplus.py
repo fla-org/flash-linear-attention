@@ -11,7 +11,7 @@
 import triton
 from triton import language as tl
 
-from fla.utils import IS_NVIDIA
+from fla.utils import IS_NPU, IS_NVIDIA
 
 
 def _generate_softplus(num_pack):
@@ -135,6 +135,20 @@ if IS_NVIDIA:
     @triton.jit
     def softplus2(x):
         return softplus2_nv(x)
+elif IS_NPU:
+    @triton.jit
+    def softplus(x):
+        # softplus(x) = max(x, 0) + log1p(exp(-|x|)).
+        # The zero tile used by maximum must die before the exp/log tiles.
+        # Holding both, plus the broadcast 1, overflows UB at BT=64, BD=128.
+        pos = tl.maximum(x, 0.0)
+        neg = tl.abs(x) * (-1.0)
+        tl.debug_barrier()
+        return pos + _softplus_log1p(neg)
+
+    @triton.jit
+    def softplus2(x):
+        return softplus2_triton(x)
 else:
     @triton.jit
     def softplus(x):

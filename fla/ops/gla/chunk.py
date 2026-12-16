@@ -13,7 +13,7 @@ from fla.backends import dispatch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.ops.utils.cumsum import chunk_local_cumsum
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
@@ -1225,6 +1225,7 @@ def chunk_gla_fwd(
             chunk_size,
             scale=RCP_LN2,
             cu_seqlens=cu_seqlens,
+            min_value=GATE_LOG_MIN,
         )
 
     h, ht = chunk_fwd_h(
@@ -1291,6 +1292,7 @@ def chunk_gla_bwd(
             chunk_size,
             scale=RCP_LN2,
             cu_seqlens=cu_seqlens,
+            min_value=GATE_LOG_MIN,
         )
 
     if h is None:
@@ -1480,6 +1482,7 @@ def chunk_gla(
             values of shape `[B, T, H, V]`.
         g (torch.Tensor):
             Forget gates of shape `[B, T, H, K]`.
+            A gate of `-inf` resets the state; see `GATE_LOG_MIN` for its fp32 precision.
         scale (Optional[float]):
             Scale factor for the attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.

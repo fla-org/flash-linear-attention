@@ -25,7 +25,13 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
+from fla.utils import (
+    ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
+    autotune_cache_kwargs,
+    input_guard,
+    is_ascend_950,
+)
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
@@ -142,6 +148,11 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
             if _dqkwg_full_peak_bytes(BT=BT, BK=BK, BV=BV, use_dw=use_dw) <= ub_budget:
                 return BK, BV
     return None
+
+
+def _use_portable_lowering() -> bool:
+    """Whether the current target requires conservative dot lowering."""
+    return is_ascend_950
 
 
 _HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)
@@ -1712,9 +1723,10 @@ def chunk_bwd_dqkwg_npu(
 
     use_dw = w is not None
     # ungated full-BT fails on a Cube-to-Cube tl.trans copy; gated paths flush ds through vector exp2.
+    use_portable_lowering = g is None and g_gamma is not None and _use_portable_lowering()
     masked_launch = time_axis_needs_mask(T, BT, cu_seqlens)
-    full_tiles = _get_dqkwg_full_tiles(BT=BT, K=K, V=V, use_dw=use_dw)
-    if masked_launch and max(K, V) > 64 and full_tiles is not None:
+    full_tiles = None if use_portable_lowering else _get_dqkwg_full_tiles(BT=BT, K=K, V=V, use_dw=use_dw)
+    if not use_portable_lowering and masked_launch and max(K, V) > 64 and full_tiles is not None:
         full_tiles = min(full_tiles[0], 32), min(full_tiles[1], 32)
     use_full = full_tiles is not None and (g is not None or g_gamma is not None)
     if use_full:
@@ -1729,6 +1741,8 @@ def chunk_bwd_dqkwg_npu(
         BC = _get_bc(BT=BT, K=K, V=V)
         BK = _get_bk(K=K, BC=BC)
         BV = _get_bv(V=V, BC=BC)
+        if use_portable_lowering:
+            BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel
         dq_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
         dk_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
@@ -2050,13 +2064,16 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
+    compile_kwargs = ascend_compile_kwargs(
+        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
             grid=grid,
             offset_keys=('PID_OFFSET', 'BH_OFFSET'),
             kernel_kwargs=dv_kwargs,
+            compile_kwargs=compile_kwargs,
         )
     else:
-        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs)
+        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs, **compile_kwargs)
     return dv
