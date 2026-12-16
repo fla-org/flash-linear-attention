@@ -37,6 +37,7 @@ from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
     get_npu_properties,
+    get_ub_manager,
     iter_axis_launch_chunks,
     launch_grid_chunked,
 )
@@ -134,7 +135,13 @@ def _dqkwg_full_peak_bytes(BT: int, BK: int, BV: int, use_dw: bool) -> int:
     return max(ds_pass, k_vloop, epilogue)
 
 
-def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, int] | None:
+def _get_dqkwg_full_tiles(
+    BT: int,
+    K: int,
+    V: int,
+    use_dw: bool,
+    allow_wide_key_tiles: bool = False,
+) -> tuple[int, int] | None:
     """Return (BK, BV) for the full-BT dqkwg path, or None if it cannot fit UB."""
     ub_budget = int(_UB_BYTES * _SAFETY_MARGIN)
     k_cap = min(_MAX_BK, triton.next_power_of_2(K))
@@ -146,6 +153,11 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
             if v_cap < BV:
                 continue
             if _dqkwg_full_peak_bytes(BT=BT, BK=BK, BV=BV, use_dw=use_dw) <= ub_budget:
+                if allow_wide_key_tiles and 128 <= K <= 256 and V <= 256:
+                    capacity = get_ub_manager().ub_capacity_bytes
+                    wide_peak = _dqkwg_full_peak_bytes(BT=BT, BK=128, BV=BV, use_dw=use_dw)
+                    if capacity > _UB_BYTES and wide_peak <= int(capacity * _SAFETY_MARGIN):
+                        return 128, BV
                 return BK, BV
     return None
 
@@ -1335,7 +1347,10 @@ def chunk_dg_bwd_kernel_hdh(
             g_base = g + bos * HV + i_h
             b_g_last = tl.load(g_base + tl.cast(last_idx, tl.int64) * HV).to(tl.float32)
 
-        acc = 0.0
+        if STATE_V_FIRST:
+            b_acc = tl.zeros((BV, BK), tl.float32)
+        else:
+            b_acc = tl.zeros((BK, BV), tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
             for i_v in range(tl.cdiv(V, BV)):
                 if STATE_V_FIRST:
@@ -1360,7 +1375,8 @@ def chunk_dg_bwd_kernel_hdh(
                 if MASK_DMA:
                     b_h = tl.where(m_p_h, b_h, 0)
                     b_dh = tl.where(m_p_h, b_dh, 0)
-                acc += tl.sum(b_h * b_dh)
+                b_acc += b_h * b_dh
+        acc = tl.sum(b_acc)
 
         dg_ptr = dg + bos * HV + i_h
         p_last = dg_ptr + tl.cast(last_idx, tl.int64) * HV
@@ -1724,7 +1740,19 @@ def chunk_bwd_dqkwg_npu(
     # ungated full-BT fails on a Cube-to-Cube tl.trans copy; gated paths flush ds through vector exp2.
     use_portable_lowering = g is None and g_gamma is not None and _use_portable_lowering()
     masked_launch = time_axis_needs_mask(T, BT, cu_seqlens)
-    full_tiles = None if use_portable_lowering else _get_dqkwg_full_tiles(BT=BT, K=K, V=V, use_dw=use_dw)
+    # wider tiles require the unmasked, uniform 16-bit live set.
+    allow_wide_key_tiles = (
+        K >= 128
+        and BT == 64
+        and not masked_launch
+        and g is not None
+        and g_gamma is None
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and all(tensor is None or tensor.dtype == q.dtype for tensor in (k, v, do, h, dh, w, dv))
+    )
+    full_tiles = None if use_portable_lowering else _get_dqkwg_full_tiles(
+        BT=BT, K=K, V=V, use_dw=use_dw, allow_wide_key_tiles=allow_wide_key_tiles,
+    )
     if not use_portable_lowering and masked_launch and max(K, V) > 64 and full_tiles is not None:
         full_tiles = min(full_tiles[0], 32), min(full_tiles[1], 32)
     use_full = full_tiles is not None and (g is not None or g_gamma is not None)
