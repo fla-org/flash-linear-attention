@@ -11,6 +11,7 @@ import torch
 from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.based.naive import naive_parallel_based
 from fla.ops.rebased import parallel_rebased
+from fla.ops.rebased.naive import naive_parallel_rebased
 from fla.utils import assert_close, device
 
 
@@ -132,3 +133,21 @@ def test_parallel_fp16_weight_range(fn, length, magnitude, value):
     torch.testing.assert_close(dq, torch.zeros_like(q))
     torch.testing.assert_close(dk, torch.zeros_like(k))
     torch.testing.assert_close(dv, torch.full_like(v, 1 / length))
+
+
+@pytest.mark.parametrize(('fn', 'reference'), [
+    (parallel_based, naive_parallel_based),
+    (parallel_rebased, naive_parallel_rebased),
+])
+def test_parallel_fp16_normalized_gradients(fn, reference):
+    torch.manual_seed(42)
+    # Positive inputs make the two terms of the normalized score gradient nearly cancel.
+    inputs = [torch.rand(1, 1024, 4, 16, device=device, dtype=torch.float16, requires_grad=True) for _ in range(3)]
+    grad = torch.randn_like(inputs[0])
+    ref_inputs = [x.float() for x in inputs]
+    ref = reference(*(x.transpose(1, 2) for x in ref_inputs)).transpose(1, 2)
+    out = fn(*inputs)
+    ref_grads = torch.autograd.grad(ref, ref_inputs, grad.float())
+    grads = torch.autograd.grad(out, inputs, grad)
+    for name, expected, actual in zip(('dq', 'dk', 'dv'), ref_grads, grads, strict=True):
+        assert_close(name, expected, actual.float(), 0.005)
