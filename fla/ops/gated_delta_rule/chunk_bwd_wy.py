@@ -431,7 +431,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg(
 # Blackwell can select unstable Triton configs during autotuning (see #913);
 # restrict to the config validated on B200 until the wider config space is re-validated.
 BWD_WY_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]
-BWD_WY_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else ([2] if IS_AMD_RDNA4 else [2, 3, 4])
+BWD_WY_NUM_STAGES = [4] if IS_NVIDIA_BLACKWELL else [2, 3, 4]
 
 
 @triton.heuristics({
