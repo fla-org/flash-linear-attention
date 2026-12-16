@@ -12,6 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
+from fla.utils.hardware import IS_AMD_RDNA4
 from fla.utils import autotune_cache_kwargs
 
 
@@ -24,7 +25,7 @@ from fla.utils import autotune_cache_kwargs
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3, 4])
     ],
     key=['H', 'HV', 'K', 'BT', 'IS_VARLEN'],
     **autotune_cache_kwargs,
