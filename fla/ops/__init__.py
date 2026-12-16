@@ -38,6 +38,7 @@ from fla.ops.momentum_delta_rule import (
 )
 from fla.ops.nsa import parallel_nsa
 from fla.ops.parallax import parallel_parallax
+from fla.ops.parattt import chunk_parattt, fused_recurrent_step_parattt
 from fla.ops.path_attn import parallel_path_attn
 from fla.ops.precond_gated_delta_rule import chunk_precond_gated_delta_rule, fused_recurrent_precond_gated_delta_rule
 from fla.ops.precond_kda import chunk_precond_kda, fused_recurrent_precond_kda
@@ -69,6 +70,7 @@ __all__ = [
     'chunk_log_linear_attn',
     'chunk_mesa_net',
     'chunk_momentum_delta_rule',
+    'chunk_parattt',
     'chunk_precond_gated_delta_rule',
     'chunk_precond_kda',
     'chunk_retention',
@@ -108,6 +110,7 @@ __all__ = [
     'fused_recurrent_rwkv6',
     'fused_recurrent_rwkv7',
     'fused_recurrent_simple_gla',
+    'fused_recurrent_step_parattt',
     'fused_recurrent_triadic_gdn',
     'parallel_attn',
     'parallel_based',
