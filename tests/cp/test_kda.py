@@ -399,3 +399,26 @@ def test_chunk(
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
     )
+
+
+def _run_chunk_on_caller_stream(rank, world_size):
+    caller_stream = torch.cuda.Stream()
+    caller_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(caller_stream):
+        _run_chunk(
+            rank=rank,
+            world_size=world_size,
+            H=12,
+            D=128,
+            lengths=[4096],
+            dtype=torch.bfloat16,
+            use_gate_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+        )
+    torch.cuda.current_stream().wait_stream(caller_stream)
+
+
+@pytest.mark.skipif(not IS_TF32_SUPPORTED, reason="requires NVIDIA Ampere or newer")
+def test_chunk_backward_on_caller_stream(run_distributed):
+    run_distributed(worker=_run_chunk_on_caller_stream, world_size=2)
