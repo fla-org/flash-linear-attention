@@ -202,6 +202,7 @@ def test_cache_unsupported():
 
 def test_iteration_options():
     # the options of the iteration reach the kernels: each changes the outputs, the gradient damping only the gradients
+    torch.manual_seed(42)
     x = torch.randn(2, 50, 64, device=device)
 
     def run(**options):
@@ -219,3 +220,67 @@ def test_iteration_options():
     o_damped, grad_damped = run(hidden_grad_damping=1.0)
     assert torch.equal(o, o_damped)
     assert not torch.allclose(grad, grad_damped, rtol=1e-3)
+
+
+@pytest.mark.parametrize('swa_window_size', [None, 8], ids=['memory', 'swa8'])
+@pytest.mark.parametrize('T', [1, 5], ids=['T1', 'T5'])
+def test_use_cache_false_preserves_cache(swa_window_size: int | None, T: int):
+    """`use_cache=False` leaves empty and populated caches untouched and keeps backward support."""
+    torch.manual_seed(42)
+    layer = ParaTTT(
+        hidden_size=64,
+        head_dim=32,
+        num_heads=2,
+        layer_idx=0,
+        swa_window_size=swa_window_size,
+        swa_norm=swa_window_size is not None,
+    ).to(device)
+    with torch.no_grad():
+        layer.W2.normal_(std=0.1)
+
+    prefix = torch.randn(2, 12, 64, device=device)
+    probe = torch.randn(2, T, 64, device=device, requires_grad=True)
+    tail = torch.randn(2, 4, 64, device=device)
+
+    # 1. Empty cache: `use_cache=False` neither populates the cache nor blocks backward,
+    #    and a later `use_cache=True` prefill matches a fresh cache.
+    empty_cache = Cache()
+    out_empty, _, _ = layer(probe, past_key_values=empty_cache, use_cache=False)
+    out_empty.sum().backward()
+    assert probe.grad is not None and torch.isfinite(probe.grad).all()
+    assert len(empty_cache) == 0
+    assert empty_cache.get_seq_length() == 0
+
+    fresh_cache = Cache()
+    with torch.no_grad():
+        o_after_empty, _, _ = layer(prefix, past_key_values=empty_cache, use_cache=True)
+        o_fresh, _, _ = layer(prefix, past_key_values=fresh_cache, use_cache=True)
+        assert_close('prefill_after_use_cache_false', o_fresh, o_after_empty, 1e-6)
+
+    # 2. Populated cache: `use_cache=False` leaves every cached tensor and token count unchanged,
+    #    still supports backward, and does not perturb subsequent `use_cache=True` decoding.
+    state = empty_cache[0]
+    saved_rec = [s.clone() for s in state['recurrent_state']]
+    saved_conv = [s.clone() for s in state['conv_state']]
+    saved_attn = [s.clone() for s in state['attn_state']] if state['attn_state'] is not None else None
+    saved_seen = empty_cache.get_seq_length()
+
+    probe2 = probe.detach().clone().requires_grad_(True)
+    out_pop, _, _ = layer(probe2, past_key_values=empty_cache, use_cache=False)
+    out_pop.sum().backward()
+    assert probe2.grad is not None and torch.isfinite(probe2.grad).all()
+
+    state = empty_cache[0]
+    assert empty_cache.get_seq_length() == saved_seen
+    for s0, s1 in zip(saved_rec, state['recurrent_state']):
+        assert torch.equal(s0, s1)
+    for c0, c1 in zip(saved_conv, state['conv_state']):
+        assert torch.equal(c0, c1)
+    if saved_attn is not None:
+        for a0, a1 in zip(saved_attn, state['attn_state']):
+            assert torch.equal(a0, a1)
+
+    with torch.no_grad():
+        o_cont_after, _, _ = layer(tail, past_key_values=empty_cache, use_cache=True)
+        o_cont_fresh, _, _ = layer(tail, past_key_values=fresh_cache, use_cache=True)
+        assert_close('decode_after_use_cache_false', o_cont_fresh, o_cont_after, 1e-6)

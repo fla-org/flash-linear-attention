@@ -188,12 +188,12 @@ def _launch_fused_recurrent_step(
     o = torch.empty(B, H, V, device=v.device, dtype=v.dtype)
     S_new, M_k_new, M_q_new = torch.empty_like(S), torch.empty_like(M_k), torch.empty_like(M_q)
     fused_recurrent_step_parattt_fwd_kernel[(B, H)](
-        q=q.contiguous(),
-        k=k.contiguous(),
-        v=v.contiguous(),
-        g=g.contiguous(),
-        lr_readout=lr_readout.contiguous(),
-        lr_hidden=lr_hidden.contiguous(),
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        lr_readout=lr_readout,
+        lr_hidden=lr_hidden,
         W1=W1,
         b1=b1 if b1 is not None else W1,
         W2=W2 if W2 is not None else W1,

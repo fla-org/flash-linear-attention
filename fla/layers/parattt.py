@@ -391,6 +391,9 @@ class ParaTTT(nn.Module):
 
         batch_size, q_len, _ = hidden_states.shape
         last_state = get_layer_cache(module=self, past_key_values=past_key_values)
+        cache_active = bool(use_cache and past_key_values is not None)
+        if not cache_active or (last_state is not None and last_state['recurrent_state'] is None):
+            last_state = None
         cu_seqlens = kwargs.get('cu_seqlens')
 
         # tokens that continue a cached state follow the exact recurrence, which has no backward pass;
@@ -419,19 +422,19 @@ class ParaTTT(nn.Module):
             q, conv_state_q = self.q_conv1d(
                 x=self.q_proj(hidden_states),
                 cache=conv_state_q,
-                output_final_state=use_cache,
+                output_final_state=cache_active,
                 cu_seqlens=cu_seqlens,
             )
             k, conv_state_k = self.k_conv1d(
                 x=self.k_proj(hidden_states),
                 cache=conv_state_k,
-                output_final_state=use_cache,
+                output_final_state=cache_active,
                 cu_seqlens=cu_seqlens,
             )
             v, conv_state_v = self.v_conv1d(
                 x=self.v_proj(hidden_states),
                 cache=conv_state_v,
-                output_final_state=use_cache,
+                output_final_state=cache_active,
                 cu_seqlens=cu_seqlens,
             )
         else:
@@ -452,7 +455,7 @@ class ParaTTT(nn.Module):
                 cu_seqlens=cu_seqlens,
                 q_len=q_len if indices is not None else None,
                 seen_tokens=past_key_values.get_seq_length(self.layer_idx) if last_state is not None else 0,
-                use_cache=past_key_values is not None,
+                use_cache=cache_active,
             )
 
         # log decay of the fast weights, shared by the two layers of the memory, and their learning rates
@@ -478,20 +481,21 @@ class ParaTTT(nn.Module):
                 num_iters=self._sample_num_iters(),
                 damping=self.damping,
                 readout=self.readout,
-                output_final_state=use_cache,
+                output_final_state=cache_active,
                 cu_seqlens=cu_seqlens,
                 hidden_grad_damping=self.hidden_grad_damping,
             )
 
-        update_layer_cache(
-            module=self,
-            past_key_values=past_key_values,
-            recurrent_state=recurrent_state,
-            conv_state=(conv_state_q, conv_state_k, conv_state_v) if self.use_short_conv else None,
-            attn_state=attn_state,
-            offset=q_len,
-            cache_kwargs=dict(window_size=self.swa_window_size),
-        )
+        if cache_active:
+            update_layer_cache(
+                module=self,
+                past_key_values=past_key_values,
+                recurrent_state=recurrent_state,
+                conv_state=(conv_state_q, conv_state_k, conv_state_v) if self.use_short_conv else None,
+                attn_state=attn_state,
+                offset=q_len,
+                cache_kwargs=dict(window_size=self.swa_window_size),
+            )
 
         o = self.o_norm(o)
         if swa_out is not None:

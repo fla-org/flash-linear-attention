@@ -26,6 +26,7 @@ from fla.utils import (
     IS_INTEL,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_4_0,
     TRITON_ABOVE_3_7_1,
     TRITON_ABOVE_3_8_0,
@@ -33,6 +34,7 @@ from fla.utils import (
     check_shared_mem,
 )
 
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
 
 if IS_NVIDIA_BLACKWELL:
@@ -147,214 +149,7 @@ def _tile_cap(is_16bit: bool, device_index: int | None = None) -> int:
     return 32
 
 
-# Chunk state recurrence (forward h and backward dhu)
-
-
-@triton.heuristics({
-    'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=_H_CONFIGS,
-    key=['H', 'K', 'V', 'BT', 'IS_FP32'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def parattt_chunk_fwd_h_kernel(
-    k,
-    v,
-    w,
-    v_new,
-    g,
-    h,
-    ht,
-    cu_seqlens,
-    chunk_offsets,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BV: tl.constexpr,
-    IS_FP32: tl.constexpr,
-    STORE_FINAL_STATE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    NV = tl.cdiv(V, BV)
-    i_v, i_nh = pid % NV, (pid // NV).to(tl.int64)
-    i_n, i_h = i_nh // H, i_nh % H
-    if IS_VARLEN:
-        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
-        NT = tl.cdiv(T, BT)
-        boh = tl.load(chunk_offsets + i_n).to(tl.int64)
-    else:
-        bos = i_n * T
-        NT = tl.cdiv(T, BT)
-        boh = i_n * NT
-
-    b_h1 = tl.zeros([64, BV], dtype=tl.float32)
-    if K > 64:
-        b_h2 = tl.zeros([64, BV], dtype=tl.float32)
-    if K > 128:
-        b_h3 = tl.zeros([64, BV], dtype=tl.float32)
-    if K > 192:
-        b_h4 = tl.zeros([64, BV], dtype=tl.float32)
-
-    h += (boh * H + i_h).to(tl.int64) * (K * V)
-    v += (bos * H + i_h).to(tl.int64) * V
-    v_new += (bos * H + i_h).to(tl.int64) * V
-    k += (bos * H + i_h).to(tl.int64) * K
-    w += (bos * H + i_h).to(tl.int64) * K
-    if STORE_FINAL_STATE:
-        ht = ht + i_nh * (K * V)
-
-    o_v = i_v * BV + tl.arange(0, BV)
-    m_v = o_v < V
-    o_k1 = tl.arange(0, 64)
-    m_k1 = o_k1 < K
-    o_k2 = 64 + o_k1
-    m_k2 = o_k2 < K
-    o_k3 = 128 + o_k1
-    m_k3 = o_k3 < K
-    o_k4 = 192 + o_k1
-    m_k4 = o_k4 < K
-
-    for i_t in range(NT):
-        i_t64 = i_t.to(tl.int64)
-        o_t = i_t64 * BT + tl.arange(0, BT)
-        m_t = o_t < T
-        h_off = i_t64 * (H * K * V)
-
-        tl.store(
-            h + h_off + o_k1[:, None] * V + o_v[None, :],
-            b_h1.to(h.dtype.element_ty),
-            mask=m_k1[:, None] & m_v[None, :],
-        )
-        if K > 64:
-            tl.store(
-                h + h_off + o_k2[:, None] * V + o_v[None, :],
-                b_h2.to(h.dtype.element_ty),
-                mask=m_k2[:, None] & m_v[None, :],
-            )
-        if K > 128:
-            tl.store(
-                h + h_off + o_k3[:, None] * V + o_v[None, :],
-                b_h3.to(h.dtype.element_ty),
-                mask=m_k3[:, None] & m_v[None, :],
-            )
-        if K > 192:
-            tl.store(
-                h + h_off + o_k4[:, None] * V + o_v[None, :],
-                b_h4.to(h.dtype.element_ty),
-                mask=m_k4[:, None] & m_v[None, :],
-            )
-
-        b_w = tl.load(w + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
-        b_v = tl.dot(b_w, b_h1.to(b_w.dtype))
-        if K > 64:
-            b_w = tl.load(w + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :], other=0.0)
-            b_v = tl.dot(b_w, b_h2.to(b_w.dtype), b_v)
-        if K > 128:
-            b_w = tl.load(w + o_t[:, None] * (H * K) + o_k3[None, :], mask=m_t[:, None] & m_k3[None, :], other=0.0)
-            b_v = tl.dot(b_w, b_h3.to(b_w.dtype), b_v)
-        if K > 192:
-            b_w = tl.load(w + o_t[:, None] * (H * K) + o_k4[None, :], mask=m_t[:, None] & m_k4[None, :], other=0.0)
-            b_v = tl.dot(b_w, b_h4.to(b_w.dtype), b_v)
-
-        p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
-        tl.store(
-            v_new + o_t[:, None] * (H * V) + o_v[None, :],
-            b_v.to(v_new.dtype.element_ty),
-            mask=m_t[:, None] & m_v[None, :],
-        )
-
-        last_idx = min((i_t64 + 1) * BT, T) - 1
-        b_g_last = tl.load(g + (bos + last_idx).to(tl.int64) * H + i_h).to(tl.float32)
-        b_g = tl.load(g + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
-        b_v = (b_v * tl.where(m_t, exp2(b_g_last - b_g), 0.0)[:, None]).to(k.dtype.element_ty)
-        b_g_last = exp2(b_g_last)
-
-        b_h1 *= b_g_last
-        b_k = tl.load(k + o_k1[:, None] + o_t[None, :] * (H * K), mask=m_k1[:, None] & m_t[None, :], other=0.0)
-        b_h1 = tl.dot(b_k, b_v, b_h1)
-        if K > 64:
-            b_h2 *= b_g_last
-            b_k = tl.load(k + o_k2[:, None] + o_t[None, :] * (H * K), mask=m_k2[:, None] & m_t[None, :], other=0.0)
-            b_h2 = tl.dot(b_k, b_v, b_h2)
-        if K > 128:
-            b_h3 *= b_g_last
-            b_k = tl.load(k + o_k3[:, None] + o_t[None, :] * (H * K), mask=m_k3[:, None] & m_t[None, :], other=0.0)
-            b_h3 = tl.dot(b_k, b_v, b_h3)
-        if K > 192:
-            b_h4 *= b_g_last
-            b_k = tl.load(k + o_k4[:, None] + o_t[None, :] * (H * K), mask=m_k4[:, None] & m_t[None, :], other=0.0)
-            b_h4 = tl.dot(b_k, b_v, b_h4)
-
-    if STORE_FINAL_STATE:
-        tl.store(ht + o_k1[:, None] * V + o_v[None, :], b_h1.to(ht.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
-        if K > 64:
-            tl.store(ht + o_k2[:, None] * V + o_v[None, :], b_h2.to(ht.dtype.element_ty), mask=m_k2[:, None] & m_v[None, :])
-        if K > 128:
-            tl.store(ht + o_k3[:, None] * V + o_v[None, :], b_h3.to(ht.dtype.element_ty), mask=m_k3[:, None] & m_v[None, :])
-        if K > 192:
-            tl.store(ht + o_k4[:, None] * V + o_v[None, :], b_h4.to(ht.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
-
-
-def parattt_chunk_fwd_h(
-    k: torch.Tensor,
-    w: torch.Tensor,
-    u: torch.Tensor,
-    g: torch.Tensor,
-    output_final_state: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    B, T, H, K, V = *k.shape, u.shape[-1]
-    assert K <= 256, "current kernel does not support head dimension larger than 256."
-    BT = chunk_size
-    if cu_seqlens is None:
-        N, NT = B, triton.cdiv(T, BT)
-        chunk_offsets = None
-        h = k.new_empty(B, NT, H, K, V)
-    else:
-        if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-        if chunk_offsets is None:
-            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
-        N = len(cu_seqlens) - 1
-        NT = len(chunk_indices)
-        h = k.new_empty(1, NT, H, K, V)
-    v_new = torch.empty_like(u)
-    ht = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
-    is_fp32 = k.element_size() == 4
-
-    def grid(meta):
-        return (triton.cdiv(V, meta['BV']) * N * H,)
-
-    parattt_chunk_fwd_h_kernel[grid](
-        k=k,
-        v=u,
-        w=w,
-        v_new=v_new,
-        g=g,
-        h=h,
-        ht=ht,
-        cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
-        T=T,
-        H=H,
-        K=K,
-        V=V,
-        BT=BT,
-        IS_FP32=is_fp32,
-    )
-    return h, v_new, ht
+# Chunk state recurrence (backward dhu; forward h uses shared chunk_gated_delta_rule_fwd_h)
 
 
 @triton.heuristics({
@@ -485,16 +280,16 @@ def parattt_chunk_bwd_dhu_kernel(
         b_do = tl.load(do + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
 
         b_k = tl.load(k + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
-        b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype))
+        b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype), input_precision=DOT_PRECISION)
         if K > 64:
             b_k = tl.load(k + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :], other=0.0)
-            b_dv = tl.dot(b_k, b_dh2.to(b_k.dtype), b_dv)
+            b_dv = tl.dot(b_k, b_dh2.to(b_k.dtype), b_dv, input_precision=DOT_PRECISION)
         if K > 128:
             b_k = tl.load(k + o_t[:, None] * (H * K) + o_k3[None, :], mask=m_t[:, None] & m_k3[None, :], other=0.0)
-            b_dv = tl.dot(b_k, b_dh3.to(b_k.dtype), b_dv)
+            b_dv = tl.dot(b_k, b_dh3.to(b_k.dtype), b_dv, input_precision=DOT_PRECISION)
         if K > 192:
             b_k = tl.load(k + o_t[:, None] * (H * K) + o_k4[None, :], mask=m_t[:, None] & m_k4[None, :], other=0.0)
-            b_dv = tl.dot(b_k, b_dh4.to(b_k.dtype), b_dv)
+            b_dv = tl.dot(b_k, b_dh4.to(b_k.dtype), b_dv, input_precision=DOT_PRECISION)
 
         b_dv *= tl.where(m_t, exp2(bg_last - b_g), 0.0)[:, None]
         b_dv += tl.load(dv + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
@@ -507,30 +302,30 @@ def parattt_chunk_bwd_dhu_kernel(
         b_w = tl.load(w + o_k1[:, None] + o_t[None, :] * (H * K), mask=m_k1[:, None] & m_t[None, :], other=0.0)
         b_dh1 *= bg_last_exp
         b_q = (b_q * b_g_exp_s[None, :]).to(q.dtype.element_ty)
-        b_dh1 = tl.dot(b_q, b_do_t, b_dh1)
-        b_dh1 = tl.dot(b_w, b_dv_neg_t, b_dh1)
+        b_dh1 = tl.dot(b_q, b_do_t, b_dh1, input_precision=DOT_PRECISION)
+        b_dh1 = tl.dot(b_w, b_dv_neg_t, b_dh1, input_precision=DOT_PRECISION)
 
         if K > 64:
             b_q = tl.load(q + o_k2[:, None] + o_t[None, :] * (H * K), mask=m_k2[:, None] & m_t[None, :], other=0.0)
             b_w = tl.load(w + o_k2[:, None] + o_t[None, :] * (H * K), mask=m_k2[:, None] & m_t[None, :], other=0.0)
             b_dh2 *= bg_last_exp
             b_q = (b_q * b_g_exp_s[None, :]).to(q.dtype.element_ty)
-            b_dh2 = tl.dot(b_q, b_do_t, b_dh2)
-            b_dh2 = tl.dot(b_w, b_dv_neg_t, b_dh2)
+            b_dh2 = tl.dot(b_q, b_do_t, b_dh2, input_precision=DOT_PRECISION)
+            b_dh2 = tl.dot(b_w, b_dv_neg_t, b_dh2, input_precision=DOT_PRECISION)
         if K > 128:
             b_q = tl.load(q + o_k3[:, None] + o_t[None, :] * (H * K), mask=m_k3[:, None] & m_t[None, :], other=0.0)
             b_w = tl.load(w + o_k3[:, None] + o_t[None, :] * (H * K), mask=m_k3[:, None] & m_t[None, :], other=0.0)
             b_dh3 *= bg_last_exp
             b_q = (b_q * b_g_exp_s[None, :]).to(q.dtype.element_ty)
-            b_dh3 = tl.dot(b_q, b_do_t, b_dh3)
-            b_dh3 = tl.dot(b_w, b_dv_neg_t, b_dh3)
+            b_dh3 = tl.dot(b_q, b_do_t, b_dh3, input_precision=DOT_PRECISION)
+            b_dh3 = tl.dot(b_w, b_dv_neg_t, b_dh3, input_precision=DOT_PRECISION)
         if K > 192:
             b_q = tl.load(q + o_k4[:, None] + o_t[None, :] * (H * K), mask=m_k4[:, None] & m_t[None, :], other=0.0)
             b_w = tl.load(w + o_k4[:, None] + o_t[None, :] * (H * K), mask=m_k4[:, None] & m_t[None, :], other=0.0)
             b_dh4 *= bg_last_exp
             b_q = (b_q * b_g_exp_s[None, :]).to(q.dtype.element_ty)
-            b_dh4 = tl.dot(b_q, b_do_t, b_dh4)
-            b_dh4 = tl.dot(b_w, b_dv_neg_t, b_dh4)
+            b_dh4 = tl.dot(b_q, b_do_t, b_dh4, input_precision=DOT_PRECISION)
+            b_dh4 = tl.dot(b_w, b_dv_neg_t, b_dh4, input_precision=DOT_PRECISION)
 
 
 def parattt_chunk_bwd_dhu(
@@ -661,8 +456,8 @@ def parattt_chunk_fwd_o_kernel(
         b_q = tl.load(q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_t[:, None] & m_k[None, :], other=0.0)
         b_k = tl.load(k + o_k[:, None] + o_t[None, :] * (H * K), mask=m_k[:, None] & m_t[None, :], other=0.0)
         b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_k[:, None] & m_v[None, :], other=0.0)
-        b_o = tl.dot(b_q, b_h.to(b_q.dtype), b_o)
-        b_A = tl.dot(b_q, b_k.to(b_q.dtype), b_A)
+        b_o = tl.dot(b_q, b_h.to(b_q.dtype), b_o, input_precision=DOT_PRECISION)
+        b_A = tl.dot(b_q, b_k.to(b_q.dtype), b_A, input_precision=DOT_PRECISION)
 
     b_g = tl.load(g + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
     b_o = b_o * exp2(b_g)[:, None]
@@ -673,7 +468,7 @@ def parattt_chunk_fwd_o_kernel(
     b_A = tl.where(m_A, b_A * exp2(b_g[:, None] - b_g[None, :]), 0.0)
 
     b_v = tl.load(v + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
-    b_o = (b_o + tl.dot(b_A.to(b_v.dtype), b_v)) * scale
+    b_o = (b_o + tl.dot(b_A.to(b_v.dtype), b_v, input_precision=DOT_PRECISION)) * scale
     tl.store(o + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
 
@@ -792,17 +587,17 @@ def parattt_chunk_kgrad_fwd_o_kernel(
         b_u = tl.load(u + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
         b_ug = (b_u * b_g_exp[:, None]).to(b_u.dtype)
         b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_k[:, None] & m_v[None, :], other=0.0)
-        b_eh = tl.dot(b_ug, tl.trans(b_h), b_eh)
+        b_eh = tl.dot(b_ug, tl.trans(b_h), b_eh, input_precision=DOT_PRECISION)
         if USE_OFFSET:
             b_w = tl.load(offset + o_k[:, None] * V + o_v[None, :], mask=m_k[:, None] & m_v[None, :], other=0.0)
-            b_eh = tl.dot(b_u, tl.trans(b_w.to(b_u.dtype)), b_eh)
-        b_A = tl.dot(b_u, tl.trans(b_u), b_A)
+            b_eh = tl.dot(b_u, tl.trans(b_w.to(b_u.dtype)), b_eh, input_precision=DOT_PRECISION)
+        b_A = tl.dot(b_u, tl.trans(b_u), b_A, input_precision=DOT_PRECISION)
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
     b_A = tl.where(m_A, b_A * exp2(b_g[:, None] - b_g[None, :]), 0.0)
 
     b_k = tl.load(k + o_t[:, None] * (H * K) + o_k[None, :], mask=m_t[:, None] & m_k[None, :], other=0.0)
-    b_e = -(b_eh + tl.dot(b_A.to(b_k.dtype), b_k))
+    b_e = -(b_eh + tl.dot(b_A.to(b_k.dtype), b_k, input_precision=DOT_PRECISION))
     tl.store(e + o_t[:, None] * (H * K) + o_k[None, :], b_e.to(e.dtype.element_ty), mask=m_t[:, None] & m_k[None, :])
 
 
@@ -905,7 +700,7 @@ def parattt_chunk_bwd_dv_local_kernel(
         m_k = o_k < K
         b_k = tl.load(k + o_t[:, None] * (H * K) + o_k[None, :], mask=m_t[:, None] & m_k[None, :], other=0.0)
         b_q = tl.load(q + o_k[:, None] + o_t[None, :] * (H * K), mask=m_k[:, None] & m_t[None, :], other=0.0)
-        b_A = tl.dot(b_k, b_q, b_A)
+        b_A = tl.dot(b_k, b_q, b_A, input_precision=DOT_PRECISION)
 
     if SHIFTED:
         m_A = (o_t[:, None] < o_t[None, :]) & (m_t[:, None] & m_t[None, :])
@@ -917,7 +712,7 @@ def parattt_chunk_bwd_dv_local_kernel(
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
         b_do = tl.load(do + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
-        b_dv = tl.dot(b_A, b_do)
+        b_dv = tl.dot(b_A, b_do, input_precision=DOT_PRECISION)
         tl.store(dv + o_t[:, None] * (H * V) + o_v[None, :], b_dv.to(dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
 
@@ -1041,19 +836,19 @@ def parattt_chunk_kgrad_bwd_dv_local_kernel(
         b_de = tl.load(de + o_t[:, None] * (H * K) + o_k[None, :], mask=m_t[:, None] & m_k[None, :], other=0.0)
         b_k = tl.load(k + o_k[:, None] + o_t[None, :] * (H * K), mask=m_k[:, None] & m_t[None, :], other=0.0)
         b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_k[:, None] & m_v[None, :], other=0.0)
-        b_M = tl.dot(b_de, b_k, b_M)
+        b_M = tl.dot(b_de, b_k, b_M, input_precision=DOT_PRECISION)
         b_de_g = (b_de * b_g_exp[:, None]).to(b_de.dtype)
-        b_dv = tl.dot(b_de_g, b_h.to(b_de.dtype), b_dv)
+        b_dv = tl.dot(b_de_g, b_h.to(b_de.dtype), b_dv, input_precision=DOT_PRECISION)
         if USE_OFFSET:
             b_w = tl.load(offset + o_k[:, None] * V + o_v[None, :], mask=m_k[:, None] & m_v[None, :], other=0.0)
-            b_dv = tl.dot(b_de, b_w.to(b_de.dtype), b_dv)
+            b_dv = tl.dot(b_de, b_w.to(b_de.dtype), b_dv, input_precision=DOT_PRECISION)
 
     m_lt = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
     b_M = tl.where(m_lt, b_M * exp2(b_g[:, None] - b_g[None, :]), 0.0)
     b_Msym = (b_M + tl.trans(b_M)).to(u.dtype.element_ty)
 
     b_u = tl.load(u + o_t[:, None] * (H * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
-    b_dv = -(b_dv + tl.dot(b_Msym, b_u))
+    b_dv = -(b_dv + tl.dot(b_Msym, b_u, input_precision=DOT_PRECISION))
     tl.store(dv + o_t[:, None] * (H * V) + o_v[None, :], b_dv.to(dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
 
@@ -1201,15 +996,15 @@ def parattt_chunk_bwd_dqkwg_kernel(
         b_dg_last += tl.sum(b_h * b_dh)
         if IS_KGRAD:
             # do = -v; negate b_ds and b_dq once after the loop
-            b_ds = tl.dot(b_v, tl.trans(b_v), b_ds)
-            b_dq = tl.dot(b_v, b_h.to(b_v.dtype), b_dq)
+            b_ds = tl.dot(b_v, tl.trans(b_v), b_ds, input_precision=DOT_PRECISION)
+            b_dq = tl.dot(b_v, b_h.to(b_v.dtype), b_dq, input_precision=DOT_PRECISION)
         else:
             b_do = tl.load(do + o_t[:, None] * (H * V) + o_v[None, :], mask=m_hv, other=0.0)
-            b_ds = tl.dot(b_do, tl.trans(b_v), b_ds)
-            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-        b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk)
+            b_ds = tl.dot(b_do, tl.trans(b_v), b_ds, input_precision=DOT_PRECISION)
+            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq, input_precision=DOT_PRECISION)
+        b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk, input_precision=DOT_PRECISION)
         b_dv = tl.load(dv + o_t[:, None] * (H * V) + o_v[None, :], mask=m_hv, other=0.0)
-        b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw)
+        b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw, input_precision=DOT_PRECISION)
 
     p_dw = dw + o_t[:, None] * (H * K) + o_k[None, :]
     if ACCUM_DW:
@@ -1240,8 +1035,9 @@ def parattt_chunk_bwd_dqkwg_kernel(
     b_dk = b_dk * tl.where(m_t, exp2(b_g_last - b_g), 0.0)[:, None]
     b_dg_last += tl.sum(b_dk * b_k)
 
-    b_dq = tl.dot(b_ds, b_k, b_dq)
-    b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk)
+    # tf32 rounding breaks diagonal QK cancellation in dg under fp32 decay
+    b_dq = tl.dot(b_ds, b_k, b_dq, input_precision=DOT_PRECISION)
+    b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk, input_precision=DOT_PRECISION)
     b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
     b_dg = tl.where(o_t < min(i_t * BT + BT, T) - 1, b_dg, b_dg + b_dg_last)
 
@@ -1405,7 +1201,7 @@ def parattt_compute_w_fwd_kernel(
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = m_t[:, None] & (o_k[None, :] < K)
         b_k = tl.load(k + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :], mask=m_k, other=0.0)
-        b_w = tl.dot(b_A, (b_k * b_bg[:, None]).to(b_k.dtype))
+        b_w = tl.dot(b_A, (b_k * b_bg[:, None]).to(b_k.dtype), input_precision=DOT_PRECISION)
         tl.store(w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :], b_w.to(w.dtype.element_ty), mask=m_k)
 
 
@@ -1719,8 +1515,8 @@ def parattt_anchored_u_bwd_stage1_kernel(
             b_r = tl.load(r + off_tv, mask=m_tv, other=0.0).to(tl.float32)
             b_vb += b_r * b_scale_r[:, None]
         b_du = tl.load(du + off_tv, mask=m_tv, other=0.0)
-        b_dA = tl.dot(b_du, tl.trans(b_vb.to(b_du.dtype)), b_dA)
-        b_dvb = tl.dot(b_AT, b_du.to(b_AT.dtype))
+        b_dA = tl.dot(b_du, tl.trans(b_vb.to(b_du.dtype)), b_dA, input_precision=DOT_PRECISION)
+        b_dvb = tl.dot(b_AT, b_du.to(b_AT.dtype), input_precision=DOT_PRECISION)
 
         if not USE_DAMPING:
             tl.store(dp + off_tv, (b_dvb * b_scale_p[:, None]).to(dp.dtype.element_ty), mask=m_tv)
@@ -2070,8 +1866,8 @@ def parattt_shared_key_wy_bwd_kernel(
             b_k = tl.load(k + off_k, mask=m_k, other=0.0)
             b_kbg = b_k * (b_b * b_g_exp)[:, None]
             b_dw = tl.load(dw + off_k, mask=m_k, other=0.0)
-            b_dA = tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), b_dA)
-            b_dkbg = tl.dot(b_AT, b_dw)
+            b_dA = tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), b_dA, input_precision=DOT_PRECISION)
+            b_dkbg = tl.dot(b_AT, b_dw, input_precision=DOT_PRECISION)
             b_dk = b_dkbg * (b_g_exp * b_b)[:, None]
             b_db += tl.sum(b_dkbg * b_k * b_g_exp[:, None], axis=1)
             b_dg += tl.sum(b_dkbg * b_kbg, axis=1)
@@ -2081,8 +1877,8 @@ def parattt_shared_key_wy_bwd_kernel(
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
     b_dA = tl.where(m_A, b_dA, 0.0)
-    b_dA = tl.dot(b_dA.to(b_AT.dtype), b_AT)
-    b_dA = tl.dot(b_AT, b_dA.to(b_AT.dtype))
+    b_dA = tl.dot(b_dA.to(b_AT.dtype), b_AT, input_precision=DOT_PRECISION)
+    b_dA = tl.dot(b_AT, b_dA.to(b_AT.dtype), input_precision=DOT_PRECISION)
     b_dA *= exp2(b_g[:, None] - b_g[None, :])
     b_dA = tl.where(m_A, -b_dA, 0.0).to(k.dtype.element_ty)
 
@@ -2094,10 +1890,10 @@ def parattt_shared_key_wy_bwd_kernel(
         off_k = (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
         b_k = tl.load(k + off_k, mask=m_k, other=0.0)
         b_kb = b_k * b_b[:, None]
-        b_Kgram = tl.dot(b_k, tl.trans(b_k), b_Kgram)
-        b_dkb = tl.dot(b_dA, b_k)
+        b_Kgram = tl.dot(b_k, tl.trans(b_k), b_Kgram, input_precision=DOT_PRECISION)
+        b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_db += tl.sum(b_dkb * b_k, axis=1)
-        b_dk_new = b_dkb * b_b[:, None] + tl.trans(tl.dot(tl.trans(b_kb).to(b_dA.dtype), b_dA))
+        b_dk_new = b_dkb * b_b[:, None] + tl.trans(tl.dot(tl.trans(b_kb).to(b_dA.dtype), b_dA, input_precision=DOT_PRECISION))
         if HAS_DW or ACCUM_DK:
             b_dk_new += tl.load(dk + off_k, mask=m_k, other=0.0).to(tl.float32)
         tl.store(dk + off_k, b_dk_new.to(dk.dtype.element_ty), mask=m_k)
@@ -2234,8 +2030,8 @@ def parattt_prepare_wy_repr_bwd_kernel(
         b_k = tl.load(k + off_k, mask=m_k, other=0.0)
         b_kbg = b_k * (b_b * b_g_exp)[:, None]
         b_dw = tl.load(dw + off_k, mask=m_k, other=0.0)
-        b_dA = tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), b_dA)
-        b_dkbg = tl.dot(b_AT, b_dw)
+        b_dA = tl.dot(b_dw, tl.trans(b_kbg).to(b_dw.dtype), b_dA, input_precision=DOT_PRECISION)
+        b_dkbg = tl.dot(b_AT, b_dw, input_precision=DOT_PRECISION)
         b_dk = b_dkbg * (b_g_exp * b_b)[:, None]
         b_db += tl.sum(b_dkbg * b_k * b_g_exp[:, None], axis=1)
         b_dg += tl.sum(b_dkbg * b_kbg, axis=1)
@@ -2250,15 +2046,15 @@ def parattt_prepare_wy_repr_bwd_kernel(
         b_v = tl.load(v + off_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
         b_du = tl.load(du + off_v, mask=m_v, other=0.0)
-        b_dA = tl.dot(b_du, tl.trans(b_vb), b_dA)
-        b_dvb = tl.dot(b_AT, b_du)
+        b_dA = tl.dot(b_du, tl.trans(b_vb), b_dA, input_precision=DOT_PRECISION)
+        b_dvb = tl.dot(b_AT, b_du, input_precision=DOT_PRECISION)
         b_db += tl.sum(b_dvb * b_v, axis=1)
         tl.store(dv + off_v, (b_dvb * b_b[:, None]).to(dv.dtype.element_ty), mask=m_v)
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
     b_dA = tl.where(m_A, b_dA, 0.0)
-    b_dA = tl.dot(b_dA.to(b_AT.dtype), b_AT)
-    b_dA = tl.dot(b_AT, b_dA.to(b_AT.dtype))
+    b_dA = tl.dot(b_dA.to(b_AT.dtype), b_AT, input_precision=DOT_PRECISION)
+    b_dA = tl.dot(b_AT, b_dA.to(b_AT.dtype), input_precision=DOT_PRECISION)
     b_dA *= exp2(b_g[:, None] - b_g[None, :])
     b_dA = tl.where(m_A, -b_dA, 0.0).to(k.dtype.element_ty)
 
@@ -2270,10 +2066,10 @@ def parattt_prepare_wy_repr_bwd_kernel(
         off_k = (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
         b_k = tl.load(k + off_k, mask=m_k, other=0.0)
         b_kb = b_k * b_b[:, None]
-        b_Kgram = tl.dot(b_k, tl.trans(b_k), b_Kgram)
-        b_dkb = tl.dot(b_dA, b_k)
+        b_Kgram = tl.dot(b_k, tl.trans(b_k), b_Kgram, input_precision=DOT_PRECISION)
+        b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_db += tl.sum(b_dkb * b_k, axis=1)
-        b_dk = b_dkb * b_b[:, None] + tl.trans(tl.dot(tl.trans(b_kb).to(b_dA.dtype), b_dA))
+        b_dk = b_dkb * b_b[:, None] + tl.trans(tl.dot(tl.trans(b_kb).to(b_dA.dtype), b_dA, input_precision=DOT_PRECISION))
         b_dk += tl.load(dk + off_k, mask=m_k, other=0.0)
         tl.store(dk + off_k, b_dk.to(dk.dtype.element_ty), mask=m_k)
 
@@ -2382,7 +2178,7 @@ def parattt_head_grad_w_kernel(
         m_m = o_m < m_end
         b_a = tl.load(a + (o_m * H + i_h)[:, None] * K + o_k[None, :], mask=m_m[:, None] & m_k[None, :], other=0.0)
         b_b = tl.load(b + (o_m * H + i_h)[:, None] * V + o_v[None, :], mask=m_m[:, None] & m_v[None, :], other=0.0)
-        acc = tl.dot(tl.trans(b_a), b_b.to(b_a.dtype), acc)
+        acc = tl.dot(tl.trans(b_a), b_b.to(b_a.dtype), acc, input_precision=DOT_PRECISION)
 
     acc = acc * scale
     p_out = part + ((i_s * H + i_h) * K + o_k[:, None]) * V + o_v[None, :]

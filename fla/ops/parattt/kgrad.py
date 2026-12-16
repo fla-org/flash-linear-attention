@@ -7,11 +7,11 @@
 
 import torch
 
+from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
 from fla.ops.parattt.kernels import (
     parattt_chunk_bwd_dhu,
     parattt_chunk_bwd_dqkwg,
-    parattt_chunk_fwd_h,
     parattt_chunk_kgrad_bwd_dv_local,
     parattt_chunk_kgrad_fwd_o,
     parattt_head_grad_w,
@@ -59,7 +59,7 @@ def chunk_gated_delta_rule_kgrad_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
-    h, v_new, _ = parattt_chunk_fwd_h(
+    h, v_new, _ = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
         u=u,

@@ -9,6 +9,7 @@ import math
 
 import torch
 
+from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
 from fla.ops.parattt.delta_rule import _kkt_solve_fwd
 from fla.ops.parattt.epilogue import (
@@ -23,7 +24,6 @@ from fla.ops.parattt.kernels import (
     parattt_chunk_bwd_dhu,
     parattt_chunk_bwd_dqkwg,
     parattt_chunk_bwd_dv_local,
-    parattt_chunk_fwd_h,
     parattt_chunk_fwd_o,
     parattt_chunk_kgrad_bwd_dv_local,
     parattt_chunk_kgrad_fwd_o,
@@ -181,7 +181,7 @@ def _chunk_parattt_fwd_impl(
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
             )
-            h_h, v_new_h, _ = parattt_chunk_fwd_h(
+            h_h, v_new_h, _ = chunk_gated_delta_rule_fwd_h(
                 k=k_hat,
                 w=w_h,
                 u=u_h,
@@ -229,7 +229,7 @@ def _chunk_parattt_fwd_impl(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-        h_kg, v_new_kg, _ = parattt_chunk_fwd_h(
+        h_kg, v_new_kg, _ = chunk_gated_delta_rule_fwd_h(
             k=phi_k,
             w=w_kg,
             u=u_kg,
@@ -280,7 +280,7 @@ def _chunk_parattt_fwd_impl(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-        h_fk, v_new_fk, M_k = parattt_chunk_fwd_h(
+        h_fk, v_new_fk, M_k = chunk_gated_delta_rule_fwd_h(
             k=k_hat,
             w=w_h,
             u=u_fk,
@@ -323,7 +323,7 @@ def _chunk_parattt_fwd_impl(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-        h_fq, v_new_fq, M_q = parattt_chunk_fwd_h(
+        h_fq, v_new_fq, M_q = chunk_gated_delta_rule_fwd_h(
             k=k_hat,
             w=w_h,
             u=u_fq,
@@ -360,7 +360,7 @@ def _chunk_parattt_fwd_impl(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
-    h_r, v_new_r, S = parattt_chunk_fwd_h(
+    h_r, v_new_r, S = chunk_gated_delta_rule_fwd_h(
         k=phi_k,
         w=w_r,
         u=u_r,
@@ -1134,7 +1134,8 @@ def chunk_parattt(
         q (torch.Tensor):
             queries of shape `[B, T, H, K]`, RMS-normalized (:math:`\|q_t\| = \sqrt K`).
         k (torch.Tensor):
-            keys of shape `[B, T, H, K]`, RMS-normalized.
+            keys of shape `[B, T, H, K]`, RMS-normalized (:math:`\|k_t\| = \sqrt K`; `chunk_parattt`
+            normalizes by :math:`1 / \sqrt K` assuming unit RMS norm).
         v (torch.Tensor):
             values of shape `[B, T, H, V]`.
         g (torch.Tensor):

@@ -9,12 +9,12 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.parattt.kernels import (
     parattt_chunk_bwd_dhu,
     parattt_chunk_bwd_dqkwg,
     parattt_chunk_bwd_dv_local,
-    parattt_chunk_fwd_h,
     parattt_chunk_fwd_o,
     parattt_compute_u_fwd,
     parattt_compute_w_fwd,
@@ -182,7 +182,7 @@ class ChunkSharedGatedDeltaRuleFunction(torch.autograd.Function):
                 k, beta, g_cumsum, A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
             )
         u = parattt_compute_u_fwd(v, beta, A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
-        h, v_new, final_state = parattt_chunk_fwd_h(
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,
             u=u,
