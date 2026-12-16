@@ -139,11 +139,15 @@ def test_l2norm_deterministic(D: int, dtype: torch.dtype):
         torch.use_deterministic_algorithms(True)
         y = l2_norm(x)
         dx = torch.autograd.grad(y, x, dy)[0]
+        y_repeat = l2_norm(x)
+        dx_repeat = torch.autograd.grad(y_repeat, x, dy)[0]
     finally:
         torch.set_deterministic_debug_mode(previous)
 
     assert_close('y', y_ref.to(dtype), y, 0.005)
     assert_close('dx', dx_ref.to(dtype), dx, 0.005)
+    assert torch.equal(y.view(torch.uint8), y_repeat.view(torch.uint8))
+    assert torch.equal(dx.view(torch.uint8), dx_repeat.view(torch.uint8))
 
 
 @pytest.mark.skipif(IS_NPU, reason="Ascend has a separate L2Norm backend")
@@ -168,21 +172,24 @@ def test_l2norm_deterministic_replay(tmp_path, run_python):
             from fla.utils import device
 
             torch.manual_seed(42)
-            x = torch.randn(1025, 64).to(device)
-            dy = torch.randn(1025, 64).to(device)
+            cases = [(64, torch.float32), (64, torch.bfloat16), (513, torch.float32)]
+            inputs = [
+                (torch.randn(1025, D, dtype=dtype).to(device), torch.randn(1025, D, dtype=dtype).to(device))
+                for D, dtype in cases
+            ]
 
-            def compute():
+            def compute(x, dy):
                 y, rstd = l2norm_fwd(x)
                 return y, rstd, l2norm_bwd(y, rstd, dy)
 
             torch.use_deterministic_algorithms(False)
-            warm = compute()
+            warm = compute(*inputs[0])
             torch.use_deterministic_algorithms(True)
-            fixed = compute()
+            fixed = [t.cpu() for x, dy in inputs for t in compute(x, dy)]
             torch.use_deterministic_algorithms(False)
-            for before, after in zip(warm, compute(), strict=True):
+            for before, after in zip(warm, compute(*inputs[0]), strict=True):
                 assert torch.equal(before, after)
-            torch.save(tuple(t.cpu() for t in fixed), Path(os.environ['FLA_CONFIG_DIR']) / 'result.pt')
+            torch.save(fixed, Path(os.environ['FLA_CONFIG_DIR']) / 'result.pt')
             """,
             FLA_CONFIG_DIR=str(directory),
             FLA_CACHE_MODE="default",
