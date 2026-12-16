@@ -97,8 +97,10 @@ def sigmoid_bwd_kernel(x, dy, dx, stride_x_row, stride_dy_row, stride_dx_row, T,
     col = offs % D
     b_x = tl.load(x + row * stride_x_row + col, mask=mask, other=0.).to(tl.float32)
     b_dy = tl.load(dy + row * stride_dy_row + col, mask=mask, other=0.).to(tl.float32)
-    b_s = tl.sigmoid(b_x)
-    b_dx = b_dy * b_s * (1.0 - b_s)
+    # avoid cancellation in 1 - sigmoid(x) when the input saturates
+    b_r = tl.exp(-tl.abs(b_x))
+    b_inv = 1.0 / (1.0 + b_r)
+    b_dx = b_dy * b_r * (b_inv * b_inv)
     tl.store(dx + row * stride_dx_row + col, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -245,6 +247,21 @@ def elu_p1(x: torch.Tensor) -> torch.Tensor:
     return ELUPlusOneFunction.apply(x)
 
 
+@triton.jit
+def _logsigmoid_value(x):
+    z = exp(-tl.abs(x))
+    denom = 1. + z
+    # Compensate for the part of z rounded away by 1 + z, including when denom is exactly 1.
+    log1p_z = log(denom) + (z - (denom - 1.)) / denom
+    return tl.minimum(0., x) - log1p_z
+
+
+@triton.jit
+def _logsigmoid_backward(x, dy, temperature):
+    z = exp(-tl.abs(x))
+    return dy * tl.where(x > 0., z, 1.) / (1. + z) / temperature
+
+
 @triton.autotune(configs=_activation_autotune_configs(), key=['D'], **autotune_cache_kwargs)
 @triton.jit(do_not_specialize=['T'])
 def logsigmoid_fwd_kernel(x, y, stride_x_row, stride_y_row, temperature, T, D: tl.constexpr, B: tl.constexpr):
@@ -254,9 +271,7 @@ def logsigmoid_fwd_kernel(x, y, stride_x_row, stride_y_row, temperature, T, D: t
     row = offs // D
     col = offs % D
     b_x = tl.load(x + row * stride_x_row + col, mask=mask, other=0.).to(tl.float32)
-    b_m = tl.minimum(0., b_x)
-    b_z = 1. + exp(-tl.abs(b_x))
-    b_y = (b_m - log(b_z)) / temperature
+    b_y = _logsigmoid_value(b_x) / temperature
     tl.store(y + row * stride_y_row + col, b_y.to(y.dtype.element_ty), mask=mask)
 
 
@@ -281,7 +296,7 @@ def logsigmoid_bwd_kernel(
     col = offs % D
     b_x = tl.load(x + row * stride_x_row + col, mask=mask, other=0.).to(tl.float32)
     b_dy = tl.load(dy + row * stride_dy_row + col, mask=mask, other=0.).to(tl.float32)
-    b_dx = b_dy * ((1. - tl.sigmoid(b_x)) / temperature)
+    b_dx = _logsigmoid_backward(b_x, b_dy, temperature)
     tl.store(dx + row * stride_dx_row + col, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -758,7 +773,10 @@ def sigmoidglu_fwdbwd_kernel(
     b_g = tl.load(g + row * stride_g_row + col, mask=mask, other=0.).to(tl.float32)
 
     b_s = tl.sigmoid(b_x)
-    b_dx = b_g * b_s * (1.0 - b_s) * b_y
+    # avoid cancellation in 1 - sigmoid(x) when the gate saturates
+    b_r = tl.exp(-tl.abs(b_x))
+    b_inv = 1.0 / (1.0 + b_r)
+    b_dx = b_g * b_r * (b_inv * b_inv) * b_y
     b_dy = b_g * b_s
 
     tl.store(dx + row * stride_dx_row + col, b_dx.to(dx.dtype.element_ty), mask=mask)

@@ -118,9 +118,9 @@ def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'D', 'scale', 'use_qk_l2norm_in_kernel', 'dtype', 'V'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
+        pytest.param(*test, test[3], id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
         for test in [
             (1, 63, 1, 64, 1, False, torch.float16),
             (2, 100, 4, 60, 0.1, False, torch.float16),
@@ -129,7 +129,7 @@ def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None
             (3, 2000, 4, 128, 0.1, False, torch.float16),
             (4, 2048, 8, 64, 0.1, False, torch.float16),
         ]
-    ],
+    ] + [pytest.param(3, 2000, 4, 128, 0.1, False, torch.float16, 256, id="fp16-rectangular-tail")],
 )
 @pytest.mark.skipif(
     device_platform == 'intel',
@@ -143,13 +143,14 @@ def test_chunk(
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     dtype: torch.dtype,
+    V: int,
 ):
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype)
     k = torch.randn(B, T, H, D, dtype=dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype)
+    v = torch.randn(B, T, H, V, dtype=dtype)
     beta = torch.randn(B, T, H, dtype=dtype).sigmoid()
-    h0 = torch.randn(B, H, D, D, dtype=torch.float32)
+    h0 = torch.randn(B, H, D, V, dtype=torch.float32)
     q, k, v, beta, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, beta, h0))
     do = torch.rand_like(v)
     dht = torch.rand_like(h0)

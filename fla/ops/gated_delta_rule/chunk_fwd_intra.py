@@ -23,6 +23,7 @@ from fla.ops.utils.solve_tril import (
     recursive_doubling_16x16,
 )
 from fla.utils import (
+    IS_AMD,
     IS_INTEL,
     IS_NPU,
     IS_TF32_SUPPORTED,
@@ -229,7 +230,11 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
         for num_warps in [2, 4]
         for num_stages in [1, 2, 3]
         if not (num_stages == 1 and not (BK == 64 and BV == 64 and num_warps == 2))
-    ],
+    ] + ([
+        # RDNA3 has 256 VGPRs per thread: single-stage 32x32 tiles are the ones that do not spill
+        triton.Config({'BK': 32, 'BV': 32}, num_warps=num_warps, num_stages=1)
+        for num_warps in [4, 8]
+    ] if IS_AMD else []),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G'],
     prune_configs_by={'early_config_prune': prune_inter_solve_configs},
     **autotune_cache_kwargs,

@@ -1508,6 +1508,37 @@ def test_conv_varlen_empty_sequence():
     assert_close("y", ref, tri, 1e-3)
 
 
+@torch.no_grad
+def test_conv_varlen_decode_after_inplace_cu_seqlens_update():
+    """Editing cu_seqlens in place must re-run the one-token-per-sequence check of the decode path."""
+    torch.manual_seed(42)
+    D, W = 16, 4
+    dtype = torch.float32
+    N, T = 2, 2
+    x = torch.randn(1, T, D).to(device, dtype)
+
+    conv = ShortConvolution(hidden_size=D, kernel_size=W, bias=False, activation='silu', device=device, dtype=dtype)
+    weight = rearrange(conv.weight, "d 1 w -> d w")
+
+    cache = torch.randn(N, D, W - 1).to(device, dtype)
+    zero_pad = torch.zeros(N, D, 1, device=device, dtype=dtype)
+
+    # one token per sequence: each token continues the state of its own sequence
+    cu_seqlens = torch.tensor([0, 1, 2], device=device, dtype=torch.int32)
+    ref = torch.cat([
+        causal_conv1d_ref(x=x[:, i:i+1].transpose(1, 2), weight=weight, initial_state=cache[i:i+1], activation='silu')
+        for i in range(N)
+    ], dim=-1).transpose(1, 2)
+    tri, _ = conv(x=x, cache=torch.cat([zero_pad, cache], dim=-1), cu_seqlens=cu_seqlens)
+    assert_close("decode y", ref, tri, 1e-3)
+
+    # the same tensor now holds an empty sequence and a two-token one
+    cu_seqlens[1] = 0
+    ref = causal_conv1d_ref(x=x.transpose(1, 2), weight=weight, initial_state=cache[1:2], activation='silu').transpose(1, 2)
+    tri, _ = conv(x=x, cache=torch.cat([zero_pad, cache], dim=-1), cu_seqlens=cu_seqlens)
+    assert_close("prefill y", ref, tri, 1e-3)
+
+
 def test_conv_backend_override(monkeypatch: pytest.MonkeyPatch):
     from fla.modules.causal_conv1d import ops
 
@@ -1635,3 +1666,65 @@ def test_conv_4d_backward(has_residual: bool, has_initial_state: bool):
         assert_close("dr", r_3d.grad.view(B, T, H, K), residual.grad, 1e-5)
     if has_initial_state:
         assert_close("dh0", h0_ref.grad, initial_state.grad, 1e-5)
+
+
+@pytest.mark.parametrize(
+    ('shape', 'W', 'has_bias', 'has_residual', 'activation', 'dtype'),
+    [
+        pytest.param((4, 64), 4, False, False, None, torch.float32, id='2d-fp32-plain'),
+        pytest.param((4, 1, 64), 4, True, True, 'silu', torch.bfloat16, id='3d-n1d-bf16-silu-bias-res'),
+        pytest.param((1, 4, 96), 3, True, False, 'swish', torch.float16, id='3d-1nd-fp16-swish-bias'),
+        pytest.param((3, 50), 4, False, True, None, torch.float32, id='2d-nonpow2-fp32-res'),
+    ],
+)
+@torch.no_grad
+def test_conv_update_without_cache(
+    shape: tuple[int, ...],
+    W: int,
+    has_bias: bool,
+    has_residual: bool,
+    activation: str | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    D = shape[-1]
+    N = 1
+    for dim in shape[:-1]:
+        N *= dim
+    x = torch.randn(shape, device=device, dtype=dtype)
+    weight = torch.randn(D, W, device=device, dtype=dtype)
+    bias = torch.randn(D, device=device, dtype=dtype) if has_bias else None
+    residual = torch.randn(shape, device=device, dtype=dtype) if has_residual else None
+
+    y_none, cache_out = causal_conv1d_update(
+        x=x,
+        cache=None,
+        residual=residual,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+    )
+    assert cache_out is None
+
+    zero_cache = torch.zeros(N, D, W, device=device, dtype=dtype)
+    y_zero, _ = causal_conv1d_update(
+        x=x,
+        cache=zero_cache.clone(),
+        residual=residual,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+    )
+    ref = causal_conv1d_update_ref(
+        x=x.reshape(N, D),
+        cache=zero_cache.clone(),
+        weight=weight,
+        bias=bias,
+        activation=activation,
+    ).view(shape)
+    if has_residual:
+        ref = ref + residual
+
+    tol = 1e-5 if dtype == torch.float32 else 1e-2
+    assert_close('y_none vs ref', ref, y_none, tol)
+    assert_close('y_none vs zero_cache', y_zero, y_none, 0.0)

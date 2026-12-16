@@ -45,7 +45,7 @@ def _prune_fwd_h_o_configs(configs, named_args, **kwargs):
         for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [1])
         for BV in ([16, 32, 64] if check_shared_mem('ada') else [16, 32])
     ],
-    key=['HV', 'K', 'V', 'BT', 'USE_GK_LAST', 'STATE_V_FIRST'],
+    key=['HV', 'K', 'V', 'BT', 'USE_GK_LAST', 'STATE_V_FIRST', 'USE_CP'],
     prune_configs_by={'early_config_prune': _prune_fwd_h_o_configs},
     **autotune_cache_kwargs,
 )
@@ -75,6 +75,7 @@ def chunk_kda_fwd_kernel_h_o(
     STORE_FINAL_STATE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_CP: tl.constexpr,
 ):
     """Fuse inter-chunk state propagation and output projection across ``[64, BV]`` value slabs."""
     i_v, i_nh = unflatten_program_id(tl.cdiv(V, BV))
@@ -150,7 +151,10 @@ def chunk_kda_fwd_kernel_h_o(
         p_q = q + o_t[:, None] * (HV * K) + o_k1[None, :]
         b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
         b_q = tl.load(p_q, mask=m_t[:, None] & m_k1[None, :], other=0.0)
-        b_v -= tl.dot(b_w, b_h1.to(b_w.dtype))
+        if USE_CP:
+            b_delta = tl.dot(b_w, b_h1.to(b_w.dtype))
+        else:
+            b_v -= tl.dot(b_w, b_h1.to(b_w.dtype))
         b_o = tl.dot(b_q, b_h1.to(b_q.dtype))
 
         if K > 64:
@@ -158,9 +162,14 @@ def chunk_kda_fwd_kernel_h_o(
             p_q = q + o_t[:, None] * (HV * K) + o_k2[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
             b_q = tl.load(p_q, mask=m_t[:, None] & m_k2[None, :], other=0.0)
-            b_v -= tl.dot(b_w, b_h2.to(b_w.dtype))
+            if USE_CP:
+                b_delta = tl.dot(b_w, b_h2.to(b_w.dtype), b_delta)
+            else:
+                b_v -= tl.dot(b_w, b_h2.to(b_w.dtype))
             b_o = tl.dot(b_q, b_h2.to(b_q.dtype), b_o)
 
+        if USE_CP:
+            b_v -= b_delta
         b_v = b_v.to(u.dtype.element_ty)
         p_Aqk = Aqk + o_t[:, None] * (HV * BT) + o_i[None, :]
         b_Aqk = tl.load(p_Aqk, mask=m_t[:, None], other=0.0)
@@ -213,6 +222,7 @@ def chunk_kda_fwd_h_o(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     chunk_size: int = 64,
+    use_cp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     B, T, HV, K = q.shape
     assert K <= 128, f"chunk_kda_fwd_h_o only supports K <= 128, got {K}"
@@ -255,5 +265,6 @@ def chunk_kda_fwd_h_o(
         V=V,
         BT=chunk_size,
         STATE_V_FIRST=state_v_first,
+        USE_CP=use_cp,
     )
     return o, final_state

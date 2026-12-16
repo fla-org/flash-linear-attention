@@ -273,7 +273,10 @@ def layer_norm_gated_bwd_kernel(
             b_dg = b_dy * b_y * (b_sigmoid_g + b_g * b_sigmoid_g * (1 - b_sigmoid_g))
         elif ACTIVATION == "sigmoid":
             b_gate = b_sigmoid_g
-            b_dg = b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)
+            # avoid cancellation in 1 - sigmoid(g) when the gate saturates
+            b_r = tl.exp(-tl.abs(b_g))
+            b_inv = 1.0 / (1.0 + b_r)
+            b_dg = b_dy * b_y * b_r * (b_inv * b_inv)
         # b_dg needs pre-gate b_y; the recomputed output must include the gate to match the caller's linear input.
         if RECOMPUTE_OUTPUT:
             p_y = y + o_t[:, None] * D + o_d[None, :]
@@ -400,7 +403,10 @@ def layer_norm_gated_bwd_kernel_row(
             b_dg = b_dy * b_y * (b_sigmoid_g + b_g * b_sigmoid_g * (1 - b_sigmoid_g))
         elif ACTIVATION == "sigmoid":
             b_gate = b_sigmoid_g
-            b_dg = b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)
+            # avoid cancellation in 1 - sigmoid(g) when the gate saturates
+            b_r = tl.exp(-tl.abs(b_g))
+            b_inv = 1.0 / (1.0 + b_r)
+            b_dg = b_dy * b_y * b_r * (b_inv * b_inv)
         # b_dg needs pre-gate b_y; the recomputed output must include the gate to match the caller's linear input.
         if RECOMPUTE_OUTPUT:
             tl.store(y + o_d, b_y * b_gate, mask=mask)

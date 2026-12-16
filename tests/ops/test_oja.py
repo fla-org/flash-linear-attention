@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from fla.ops.gated_oja_rule import chunk_gated_oja_rule, fused_recurrent_gated_oja_rule
+from fla.ops.gated_oja_rule.chunk_h import chunk_oja_bwd_dvwg_h
 from fla.utils import assert_close, device, is_intel_alchemist
 
 
@@ -580,3 +581,56 @@ def test_chunk_rejects_gva():
     beta = torch.rand(B, T, HV, device=device)
     with pytest.raises(ValueError, match="does not support GVA"):
         chunk_gated_oja_rule(q=q, k=k, v=v, gv=gv, beta=beta)
+
+
+@pytest.mark.parametrize(
+    'dtype',
+    [
+        pytest.param(torch.float16, id='fp16'),
+        pytest.param(torch.bfloat16, id='bf16'),
+    ],
+)
+def test_chunk_bwd_dvwg_h_large_state(dtype: torch.dtype):
+    """Large-magnitude states must be promoted to FP32 before the gate-adjoint product in chunk_oja_bwd_dvwg_h."""
+    torch.manual_seed(42)
+    B, T, H, K, V = 1, 128, 2, 64, 64
+    chunk_size = 64
+    NT = T // chunk_size
+
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device)
+    dk = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    gv = F.logsigmoid(torch.randn(B, T, H, V, dtype=torch.float32, device=device))
+    # |h * dh| exceeds fp16's max (65504); signed states also expose bf16 product rounding
+    h = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 256).to(dtype)
+    dh = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 256).to(dtype)
+
+    dv, dw, dgv_last = chunk_oja_bwd_dvwg_h(
+        k=k,
+        v=v,
+        h=h,
+        dh=dh,
+        dk=dk,
+        gv=gv,
+        chunk_size=chunk_size,
+    )
+
+    # compute the float64 reference oracle on CPU for portability across hardware backends (e.g. Ascend)
+    k64 = k.cpu().double().view(B, NT, chunk_size, H, K)
+    v64 = v.cpu().double().view(B, NT, chunk_size, H, V)
+    dk64 = dk.cpu().double().view(B, NT, chunk_size, H, K)
+    gv64 = gv.cpu().double().view(B, NT, chunk_size, H, V)
+    h64 = h.cpu().double()
+    dh64 = dh.cpu().double()
+
+    gv_last64 = gv64[:, :, -1]
+    dv64 = torch.einsum('bnthk,bnhkv->bnthv', k64, dh64)
+    dv64 = dv64 * (gv_last64[:, :, None] - gv64).exp()
+    dw64 = -torch.einsum('bnthk,bnhkv->bnthv', dk64, h64)
+    dgv_last64 = (h64 * dh64).sum(-2) * gv_last64.exp() + (dv64 * v64).sum(2)
+    dgv_last64 = dgv_last64[:, :, None].expand(B, NT, chunk_size, H, V).reshape(B, T, H, V)
+
+    assert torch.isfinite(dgv_last).all(), 'dgv_last contains non-finite values'
+    torch.testing.assert_close(dgv_last.cpu(), dgv_last64.float(), rtol=1e-3, atol=0.5)
+    assert_close('dv', dv64.reshape(B, T, H, V), dv.cpu(), 0.005)
+    assert_close('dw', dw64.reshape(B, T, H, V), dw.cpu(), 0.005)

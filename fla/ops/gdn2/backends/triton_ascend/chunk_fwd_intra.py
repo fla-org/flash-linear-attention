@@ -482,42 +482,26 @@ def chunk_gdn2_fwd_kernel_inter_solve_npu(
         p_Akk33 = Akkd + o_t_3[:, None] * (H * BC) + o_i[None, :]
         b_Ai33 = tl.load(p_Akk33, mask=m_p_Akk33, other=0).to(tl.float32)
 
-    # preserve Ai11 before the Ai10 Ascend tl.dot clobbers it; later rhs dots and the store need the original
-    b_Ai11_pristine = b_Ai11 + 0.0
-    if NC >= 3:
-        # Ai21 consumes Ai22 as lhs. Ai20 needs its own lhs copy.
-        # Ai32 reads Ai22 as rhs, which leaves the store copy intact.
-        b_Ai22_for_store = b_Ai22 + 0.0
-        b_Ai22_for_Ai20 = b_Ai22 + 0.0
-    if NC >= 4:
-        # preserve Ai33 before the Ai32 Ascend tl.dot clobbers it; Ai31, Ai30, and the store need independent values
-        b_Ai33_for_store = b_Ai33 + 0.0
-        b_Ai33_for_Ai31 = b_Ai33 + 0.0
-        b_Ai33_for_Ai30 = b_Ai33 + 0.0
-        # preserve Akk31/Akk32 before their Ai31 Ascend tl.dot lhs uses; Ai30 needs fresh lhs tiles
-        b_Akk31_for_Ai30 = b_Akk31 + 0.0
-        b_Akk32_for_Ai30 = b_Akk32 + 0.0
-
     b_Ai10 = -tl.dot(tl.dot(b_Ai11, b_Akk10, allow_tf32=False), b_Ai00, allow_tf32=False)
     if NC >= 3:
-        b_Ai21 = -tl.dot(tl.dot(b_Ai22, b_Akk21, allow_tf32=False), b_Ai11_pristine, allow_tf32=False)
+        b_Ai21 = -tl.dot(tl.dot(b_Ai22, b_Akk21, allow_tf32=False), b_Ai11, allow_tf32=False)
         b_Ai20 = -tl.dot(
-            b_Ai22_for_Ai20,
+            b_Ai22,
             tl.dot(b_Akk20, b_Ai00, allow_tf32=False) + tl.dot(b_Akk21, b_Ai10, allow_tf32=False),
             allow_tf32=False,
         )
     if NC >= 4:
-        b_Ai32 = -tl.dot(tl.dot(b_Ai33, b_Akk32, allow_tf32=False), b_Ai22_for_store, allow_tf32=False)
+        b_Ai32 = -tl.dot(tl.dot(b_Ai33, b_Akk32, allow_tf32=False), b_Ai22, allow_tf32=False)
         b_Ai31 = -tl.dot(
-            b_Ai33_for_Ai31,
-            tl.dot(b_Akk31, b_Ai11_pristine, allow_tf32=False) + tl.dot(b_Akk32, b_Ai21, allow_tf32=False),
+            b_Ai33,
+            tl.dot(b_Akk31, b_Ai11, allow_tf32=False) + tl.dot(b_Akk32, b_Ai21, allow_tf32=False),
             allow_tf32=False,
         )
         b_Ai30 = -tl.dot(
-            b_Ai33_for_Ai30,
+            b_Ai33,
             tl.dot(b_Akk30, b_Ai00, allow_tf32=False)
-            + tl.dot(b_Akk31_for_Ai30, b_Ai10, allow_tf32=False)
-            + tl.dot(b_Akk32_for_Ai30, b_Ai20, allow_tf32=False),
+            + tl.dot(b_Akk31, b_Ai10, allow_tf32=False)
+            + tl.dot(b_Akk32, b_Ai20, allow_tf32=False),
             allow_tf32=False,
         )
 
@@ -530,7 +514,7 @@ def chunk_gdn2_fwd_kernel_inter_solve_npu(
     p_Akk11 = Akk + o_t[:, None] * (H * BT) + o_t_3[None, :]
     tl.store(p_Akk00, b_Ai00.to(Akk.dtype.element_ty), mask=m_p_Akk00)
     tl.store(p_Akk10, b_Ai10.to(Akk.dtype.element_ty), mask=m_p_Akkx10)
-    tl.store(p_Akk11, b_Ai11_pristine.to(Akk.dtype.element_ty), mask=m_p_Akk11)
+    tl.store(p_Akk11, b_Ai11.to(Akk.dtype.element_ty), mask=m_p_Akk11)
     if NC >= 3:
         o_t_4 = i_tc2 + tl.arange(0, BC)
         m_t_4 = (o_t_4 >= 0) & (o_t_4 < T)
@@ -544,7 +528,7 @@ def chunk_gdn2_fwd_kernel_inter_solve_npu(
         p_Akk22 = Akk + o_t_4[:, None] * (H * BT) + o_t_5[None, :]
         tl.store(p_Akk20, b_Ai20.to(Akk.dtype.element_ty), mask=m_p_Akk20)
         tl.store(p_Akk21, b_Ai21.to(Akk.dtype.element_ty), mask=m_p_Akk21)
-        tl.store(p_Akk22, b_Ai22_for_store.to(Akk.dtype.element_ty), mask=m_p_Akk22)
+        tl.store(p_Akk22, b_Ai22.to(Akk.dtype.element_ty), mask=m_p_Akk22)
     if NC >= 4:
         o_t_4 = i_tc3 + tl.arange(0, BC)
         m_t_4 = (o_t_4 >= 0) & (o_t_4 < T)
@@ -563,7 +547,7 @@ def chunk_gdn2_fwd_kernel_inter_solve_npu(
         tl.store(p_Akk30, b_Ai30.to(Akk.dtype.element_ty), mask=m_p_Akk30)
         tl.store(p_Akk31, b_Ai31.to(Akk.dtype.element_ty), mask=m_p_Akk31)
         tl.store(p_Akk32, b_Ai32.to(Akk.dtype.element_ty), mask=m_p_Akk32)
-        tl.store(p_Akk33, b_Ai33_for_store.to(Akk.dtype.element_ty), mask=m_p_Akk33)
+        tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), mask=m_p_Akk33)
 
 
 def chunk_gdn2_fwd_intra_verifier(

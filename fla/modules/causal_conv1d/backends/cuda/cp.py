@@ -52,15 +52,12 @@ def causal_conv1d_cuda_cp(
 
     initial_state = None
     if cp_context.group is not None:
-        L = width - 1
-        x, heads = send_recv(x=x, group=cp_context.group, length=L)
-        valid_len = min(L, cp_context.pre_num_conv_tokens or 0)
+        x, recv = send_recv(x=x, group=cp_context.group, length=width - 1)
+        valid_len = 0 if cp_context.is_first_rank else min(width - 1, cp_context.pre_num_conv_tokens or 0)
         # history must not cross the first local document's global start
         if valid_len > 0:
-            initial_state = (
-                heads if valid_len == L
-                else torch.cat((heads.new_zeros(1, L - valid_len, heads.shape[-1]), heads[:, L - valid_len:]), dim=1)
-            )
+            pad_len = width - 1 - valid_len
+            initial_state = F.pad(recv[:, pad_len:], (0, 0, pad_len, 0)) if pad_len > 0 else recv
 
     channels = x.shape[-1]
     # the CUDA channel-last kernels require strides divisible by eight

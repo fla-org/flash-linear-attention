@@ -164,8 +164,11 @@ class WallAttention(nn.Module):
 
         if past_key_values is not None:
             assert cu_seqlens is None, "cu_seqlens should not be provided when past_key_values is not None"
-            cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
-            assert attention_mask is None or not cache_has_content, \
+            last_state = get_layer_cache(module=self, past_key_values=past_key_values)
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cached_attn_state is not None and cached_attn_state[0] is None:
+                cached_attn_state = None
+            assert attention_mask is None or cached_attn_state is None, \
                 "attention_mask should not be provided when past_key_values has content"
             if self.window_size is None:
                 # Non-windowed: cache the *pre-rescaled* decode state and extend it one
