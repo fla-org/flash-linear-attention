@@ -77,16 +77,6 @@ def test_addmm(shape, n, dtype, bias_shape):
     assert_close('addmm', ref, tri, 0.006)
 
 
-def test_addmm_unit_scalars():
-    x = torch.ones(1, 1, device=device)
-    a = torch.ones(1, 1, device=device)
-    b = torch.ones(1, 1, device=device)
-    for kwargs in ({}, {'alpha': 2.0}, {'beta': 0.5}, {'alpha': 2.0, 'beta': 0.5}):
-        expected = torch.addmm(x, a, b, **kwargs)
-        got = addmm(x, a, b, **kwargs)
-        torch.testing.assert_close(got, expected, atol=1e-6, rtol=1e-5)
-
-
 @pytest.mark.parametrize(
     ('alpha', 'beta', 'x_shape', 'dtype'),
     [
@@ -96,6 +86,7 @@ def test_addmm_unit_scalars():
         pytest.param(1.5, -0.5, (37, 41), torch.bfloat16, id='signed-2d-bf16'),
         pytest.param(-2.0, 3.0, (1, 41), torch.float32, id='broadcast-1xN-fp32'),
         pytest.param(0.5, 1.25, (37, 1), torch.float16, id='broadcast-Mx1-fp16'),
+        pytest.param(1.25, -0.75, (1,), torch.bfloat16, id='broadcast-1-bf16'),
         pytest.param(0.0, 0.5, (37, 41), torch.bfloat16, id='zero-alpha-bf16'),
         pytest.param(2.0, 0.0, (41,), torch.float16, id='zero-beta-fp16'),
         pytest.param(2, 3, (37, 41), torch.float32, id='int-scalars-fp32'),
@@ -128,6 +119,8 @@ def test_addmm_2d_scalars(alpha: float | int | None, beta: float | int | None, x
         pytest.param((3, 35, 49), 39, (3, 1, 39), 1.25, -0.75, torch.float32, False, id='3d-broadcast-B1N-fp32'),
         pytest.param((3, 35, 49), 39, (1, 35, 39), 0.5, 1.5, torch.bfloat16, False, id='3d-broadcast-1MN-bf16'),
         pytest.param((3, 35, 49), 39, (3, 35, 1), -1.0, 2.0, torch.float16, False, id='3d-broadcast-BM1-fp16'),
+        pytest.param((3, 35, 49), 39, (3, 1, 1), 0.75, -1.25, torch.float16, False, id='3d-broadcast-B11-fp16'),
+        pytest.param((3, 35, 49), 39, (1, 1, 39), -0.5, 1.25, torch.bfloat16, False, id='3d-broadcast-11N-bf16'),
         pytest.param((3, 35, 49), 39, (), 1.25, -0.75, torch.float32, False, id='3d-broadcast-scalar-fp32'),
         pytest.param((3, 35, 49), 39, (39,), 1.25, -0.75, torch.float16, True, id='3d-1d-host-contiguity-fp16'),
         pytest.param((3, 35, 49), 39, (35, 39), 1.25, -0.75, torch.bfloat16, True, id='3d-2d-host-contiguity-bf16'),

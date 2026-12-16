@@ -52,6 +52,8 @@ MATMUL_CONFIGS = [
     'HAS_BETA': lambda args: args['beta'] is not None,
     'IS_ALPHA_TENSOR': lambda args: isinstance(args['alpha'], torch.Tensor),
     'IS_BETA_TENSOR': lambda args: isinstance(args['beta'], torch.Tensor),
+    'HAS_INPUT_M': lambda args: args['stride_im'] != 0,
+    'HAS_INPUT_N': lambda args: args['stride_in'] != 0,
 })
 @triton.autotune(
     configs=MATMUL_CONFIGS,
@@ -85,6 +87,8 @@ def matmul_kernel(
     G: tl.constexpr,
     ACTIVATION: tl.constexpr,
     HAS_INPUT: tl.constexpr,
+    HAS_INPUT_M: tl.constexpr,
+    HAS_INPUT_N: tl.constexpr,
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
     IS_ALPHA_TENSOR: tl.constexpr,
@@ -154,21 +158,61 @@ def matmul_kernel(
             b_c *= b_alpha
 
     if HAS_INPUT:
-        p_i = input + i_b * stride_ib + o_cm[:, None] * stride_im + o_cn[None, :] * stride_in
         if HAS_BETA:
             b_beta = tl.load(beta).to(tl.float32) if IS_BETA_TENSOR else beta
             if b_beta != 0.0:
-                b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
-                b_c += b_i * b_beta
+                b_c = _add_input_tile(
+                    b_c, input, i_b, o_cm, o_cn, mask, M, N,
+                    stride_ib, stride_im, stride_in, b_beta,
+                    True, HAS_INPUT_M, HAS_INPUT_N,
+                )
         else:
-            b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
-            b_c += b_i
+            b_c = _add_input_tile(
+                b_c, input, i_b, o_cm, o_cn, mask, M, N,
+                stride_ib, stride_im, stride_in, 1.0,
+                False, HAS_INPUT_M, HAS_INPUT_N,
+            )
 
     # -----------------------------------------------------------
     # Write back the block of the output matrix C with masks.
     c_batch_ptr = c + i_b * stride_cb
     p_c = c_batch_ptr + stride_cm * o_cm[:, None] + stride_cn * o_cn[None, :]
     tl.store(p_c, b_c.to(c.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _add_input_tile(
+    b_c,
+    input,
+    i_b,
+    o_cm,
+    o_cn,
+    mask,
+    M,
+    N,
+    stride_ib,
+    stride_im,
+    stride_in,
+    b_beta,
+    HAS_BETA: tl.constexpr,
+    HAS_INPUT_M: tl.constexpr,
+    HAS_INPUT_N: tl.constexpr,
+):
+    i_batch_ptr = input + i_b * stride_ib
+    if HAS_INPUT_M and HAS_INPUT_N:
+        p_i = i_batch_ptr + o_cm[:, None] * stride_im + o_cn[None, :] * stride_in
+        b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
+    elif HAS_INPUT_M:
+        p_i = i_batch_ptr + o_cm * stride_im
+        b_i = tl.load(p_i, mask=o_cm < M, other=0.0).to(tl.float32)[:, None]
+    elif HAS_INPUT_N:
+        p_i = i_batch_ptr + o_cn * stride_in
+        b_i = tl.load(p_i, mask=o_cn < N, other=0.0).to(tl.float32)[None, :]
+    else:
+        b_i = tl.load(i_batch_ptr).to(tl.float32)
+    if HAS_BETA:
+        b_i = b_i * b_beta
+    return b_c + b_i
 
 
 # We can fuse `leaky_relu` by providing it as an `ACTIVATION` meta-parameter in `matmul_kernel`.
@@ -245,10 +289,14 @@ def addmm(
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
 
-    # Broadcast x to the output shape without copying so stride=0 indexes broadcast dims safely.
-    x = torch.broadcast_to(x, (M, N) if a_dim == 2 else (B, M, N))
-    if a_dim == 2:
-        x = x.unsqueeze(0)
+    # Validate broadcastability with PyTorch semantics (e.g. reject 3D x for 2D a).
+    torch.broadcast_to(x, (M, N) if a_dim == 2 else (B, M, N))
+    # Derive canonical contiguous strides with size-1 broadcast dims set to 0 so the
+    # kernel uses scalar/1D loads instead of 2D zero-stride block loads (which fault on Ascend MTE).
+    xb, xm, xn = (1,) * (3 - x.ndim) + x.shape
+    stride_ib = xm * xn if xb > 1 else 0
+    stride_im = xn if xm > 1 else 0
+    stride_in = 1 if xn > 1 else 0
 
     if isinstance(alpha, torch.Tensor):
         assert alpha.numel() == 1, f"alpha must be a scalar tensor, got shape {alpha.shape}"
@@ -272,7 +320,7 @@ def addmm(
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
-        x.stride(0), x.stride(1), x.stride(2),  # stride_ib, stride_im, stride_in
+        stride_ib, stride_im, stride_in,        # stride_ib, stride_im, stride_in
         ACTIVATION=None,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=True,
