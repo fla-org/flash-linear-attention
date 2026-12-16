@@ -607,11 +607,12 @@ def test_chunk_invalid_args():
             (2, 65, 2, 4, 64, 128, 0.1, 1.0, 0.0, True, True, True, True, False, False, False, False, 64, torch.bfloat16),
             (2, 129, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             # strong decay (0.01), non-power-of-2 D, chunk_size=16/32, GVA, in-kernel gate/beta, disable_recompute, K=V=256
+            # B=1 T=1000 bf16 D128 is the partial-chunk pad (T % 64 != 0) and the B=1 inline_g path
             (2, 75, 4, 4, 64, 64, 1.0, 0.01, 0.0, False, True, False, False, False, False, False, False, 64, torch.float16),
             (2, 500, 3, 3, 60, 60, 1.0, 1.0, 0.0, True, True, False, True, False, False, True, False, 64, torch.float16),
             (2, 1000, 3, 3, 64, 64, 0.1, 1.0, 0.5, True, True, False, False, False, False, True, False, 64, torch.float16),
             (3, 1024, 4, 4, 100, 100, 1.0, 0.1, 0.0, True, True, True, True, False, False, False, True, 64, torch.float16),
-            (4, 1024, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, True, True, False, False, 64, torch.float16),
+            (1, 1000, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, True, True, False, False, 64, torch.bfloat16),
             (2, 1024, 4, 8, 128, 128, 0.1, 1.0, 0.0, True, True, True, True, True, True, True, True, 64, torch.float16),
             (4, 2048, 8, 8, 64, 64, 0.1, 1.0, 0.0, True, True, True, False, True, False, False, False, 64, torch.float16),
             (1, 64, 2, 4, 32, 32, 0.1, 1.0, 0.0, True, True, False, False, False, False, False, False, 16, torch.float32),
@@ -1697,6 +1698,67 @@ def test_fused_recurrent_public_rejects_out_kwarg():
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         fused_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, out=out)
+
+
+@pytest.mark.parametrize(
+    ('T', 'resets', 'gate_value'),
+    [
+        pytest.param(*test, id="T{}-resets{}-gate{}".format(*test))
+        for test in [
+            (130, (70,), float('-inf')),
+            (130, (64,), float('-inf')),
+            (256, (3, 10, 11, 63, 64, 200), float('-inf')),
+            (130, (70,), -1e7),
+            (130, (70,), torch.finfo(torch.float32).min),
+        ]
+    ],
+)
+def test_chunk_gate_reset(T: int, resets: tuple[int, ...], gate_value: float):
+    torch.manual_seed(42)
+    B, H, D = 2, 2, 64
+    q = torch.randn(B, T, H, D, device=device).requires_grad_(True)
+    k = torch.randn(B, T, H, D, device=device).requires_grad_(True)
+    v = torch.randn(B, T, H, D, device=device).requires_grad_(True)
+    beta = torch.rand(B, T, H, device=device).sigmoid().requires_grad_(True)
+    h0 = torch.randn(B, H, D, D, device=device).requires_grad_(True)
+    g = F.logsigmoid(torch.randn(B, T, H, device=device))
+    # a log gate of -inf zeroes the state (a reset); the naive recurrence handles it exactly
+    g[:, list(resets)] = gate_value
+    g.requires_grad_(True)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+
+    tri, tri_ht = chunk_gated_delta_rule(
+        q=F.normalize(q, p=2, dim=-1),
+        k=F.normalize(k, p=2, dim=-1),
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0,
+        output_final_state=True,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_dq, tri_dk, tri_dv, tri_dbeta, tri_dg, tri_dh0 = q.grad, k.grad, v.grad, beta.grad, g.grad, h0.grad
+    q.grad = k.grad = v.grad = beta.grad = g.grad = h0.grad = None
+
+    ref, ref_ht = naive_recurrent_gated_delta_rule(
+        q=F.normalize(q, p=2, dim=-1),
+        k=F.normalize(k, p=2, dim=-1),
+        v=v,
+        beta=beta,
+        g=g,
+        initial_state=h0,
+        output_final_state=True,
+    )
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', q.grad, tri_dq, 0.008)
+    assert_close('dk', k.grad, tri_dk, 0.008)
+    assert_close('dv', v.grad, tri_dv, 0.008)
+    assert_close('db', beta.grad, tri_dbeta, 0.02)
+    assert_close('dh0', h0.grad, tri_dh0, 0.008)
+    assert torch.isfinite(tri_dg).all()
 
 
 @pytest.mark.skipif(not IS_NVIDIA, reason='Requires NVIDIA Triton CUDA backend')
