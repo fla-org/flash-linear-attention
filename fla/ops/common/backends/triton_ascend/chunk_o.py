@@ -1714,9 +1714,9 @@ def _dqkwg_two_stage(
             b_do = mload(do + off, mask, TAIL)
             b_v = mload(v + off, mask, TAIL)
             score = tl.dot(b_do, tl.trans(b_v))
-            causal = rows[:, None] >= rows[None, :]
-            if TAIL:
-                causal &= valid[:, None]
+            # Combining boolean masks at BT=16 gives VAND a misaligned 16-byte UB stride on A3.
+            causal_rows = tl.where(valid, rows, -1) if TAIL else rows
+            causal = causal_rows[:, None] >= rows[None, :]
             score = tl.where(causal, score * exp2(gates[:, None] - gates[None, :]), 0) * scale
             tl.store(p_ds, score.to(ds.dtype.element_ty))
             for part in range(D // BT):
@@ -1813,8 +1813,6 @@ def chunk_bwd_dqkwg_npu(
         and K == V and BT <= K <= 128 and triton.next_power_of_2(K) == K and HV % H == 0
         and B * T * HV >= 16384 and tasks > 0 and tasks // block <= ASCEND_MAX_GRID_DIM
         and not is_ascend_950 and not torch.npu.is_current_stream_capturing()
-        # Masked 16-row tiles trigger unaligned Vector accesses in UB on A3.
-        and (BT >= 32 or not time_axis_needs_mask(T, BT, cu_seqlens))
         and g is not None and g_gamma is None and w is not None and dv is not None
         and all(x.dtype == torch.bfloat16 for x in (q, k, v, do, h, dh, dv, w))
     ):

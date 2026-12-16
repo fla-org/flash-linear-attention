@@ -892,6 +892,7 @@ def test_chunk_state_v_first(
             # Exercise one and eight state-reduction tiles per chunk.
             (8, 16, 32, 32, 0.0, True, False, False, False, False, True, False, [0, 513, 1057], 32, torch.bfloat16),
             (8, 16, 128, 128, 0.0, True, False, False, False, False, False, False, [0, 512, 1040], 16, torch.bfloat16),
+            (8, 16, 128, 128, 0.0, True, False, False, False, False, False, False, [0, 513, 1040], 16, torch.bfloat16),
             # single-token, sub-block, and zero-length empty segments with poisoned trailing storage
             (2, 4, 64, 64, 0.0, True, True, True, True, False, False, False, [0, 1], 64, torch.bfloat16),
             (4, 4, 60, 60, 0.0, False, True, True, False, False, False, False, [0, 15], 64, torch.float16),
