@@ -1809,9 +1809,12 @@ def chunk_bwd_dqkwg_npu(
     dense_len = T if cu_seqlens is None and T % BT else None
     passes = None
     if (
-        BT in (32, 64) and K == V and K in (64, 128) and HV % H == 0
+        16 <= BT <= 64 and triton.next_power_of_2(BT) == BT
+        and K == V and BT <= K <= 128 and triton.next_power_of_2(K) == K and HV % H == 0
         and B * T * HV >= 16384 and tasks > 0 and tasks // block <= ASCEND_MAX_GRID_DIM
         and not is_ascend_950 and not torch.npu.is_current_stream_capturing()
+        # Masked 16-row tiles trigger unaligned Vector accesses in UB on A3.
+        and (BT >= 32 or not time_axis_needs_mask(T, BT, cu_seqlens))
         and g is not None and g_gamma is None and w is not None and dv is not None
         and all(x.dtype == torch.bfloat16 for x in (q, k, v, do, h, dh, dv, w))
     ):
