@@ -150,7 +150,7 @@ def chunk_precond_gated_delta_rule_bwd(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
 
-    # Triton 3.7 miscompiles 16-bit K/V-tail reductions on odd head dims (see chunk_bwd_dv).
+    # Odd head dims trigger Triton 3.7 tail miscompiles in chunk backward (see chunk_bwd_dv).
     # Zero-pad odd K/V by one channel so backward kernels see even tails; padded channels contribute zero.
     K, V = q.shape[-1], v.shape[-1]
     pad_k, pad_v = K % 2, V % 2
