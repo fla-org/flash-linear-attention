@@ -1157,3 +1157,70 @@ def test_chunk_A_state(
     assert_close("dh0", h0.grad, tri_dh0, 0.008)
     assert_close("dh0_atk", A0.grad, tri_dA0, 0.02)
     assert_close("d_log_atk_scale", log_atk_scale.grad, tri_dlog_atk_scale, 0.02)
+
+
+@pytest.mark.parametrize(
+    ('T', 'resets'),
+    [
+        pytest.param(130, (20,), id='mid-chunk-inf'),
+        pytest.param(130, (64,), id='chunk-boundary-inf'),
+        pytest.param(256, (3, 10, 11, 63, 64, 200), id='multiple-inf'),
+    ],
+)
+def test_chunk_gate_reset(T: int, resets: tuple[int, ...]):
+    torch.manual_seed(42)
+    B, H, K, V = 2, 2, 64, 64
+    q = torch.randn(B, T, H, K, device=device, requires_grad=True)
+    k = torch.randn(B, T, H, K, device=device, requires_grad=True)
+    v = torch.randn(B, T, H, V, device=device, requires_grad=True)
+    g_atk = F.logsigmoid(torch.randn(B, T, H, device=device))
+    beta_atk = torch.randn(B, T, H, device=device).sigmoid().requires_grad_(True)
+    beta = torch.randn(B, T, H, device=device).sigmoid().requires_grad_(True)
+    h0 = torch.randn(B, H, K, V, device=device, requires_grad=True)
+    g = F.logsigmoid(torch.randn(B, T, H, K, device=device))
+    # a log gate of -inf resets the channel state; the naive recurrence handles it exactly
+    g[:, list(resets)] = float('-inf')
+    g.requires_grad_(True)
+    do, dht = torch.randn_like(v), torch.randn_like(h0)
+
+    non_gate_inputs = (q, k, v, beta_atk, beta, h0)
+    ref, ref_ht, _ = naive_recurrent_precond_kda(
+        q=F.normalize(q, p=2, dim=-1),
+        k=F.normalize(k, p=2, dim=-1),
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h0,
+        output_final_state=True,
+    )
+    ref_grads = torch.autograd.grad((ref * do).sum() + (ref_ht * dht).sum(), non_gate_inputs)
+
+    # default use_gate_in_kernel=False and safe_gate=False exercise the precomputed gate path
+    tri, tri_ht, _ = chunk_precond_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h0,
+        output_final_state=True,
+    )
+    tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), non_gate_inputs + (g,))
+
+    assert torch.isfinite(tri).all()
+    assert_close('o', ref, tri, 0.005)
+    assert torch.isfinite(tri_ht).all()
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    for name, ref_grad, tri_grad, tol in zip(
+        ('dq', 'dk', 'dv', 'dbeta_atk', 'dbeta', 'dh0'),
+        ref_grads,
+        tri_grads[:-1],
+        (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
+    ):
+        assert torch.isfinite(tri_grad).all(), name
+        assert_close(name, ref_grad, tri_grad, tol)
+    assert torch.isfinite(tri_grads[-1]).all()
