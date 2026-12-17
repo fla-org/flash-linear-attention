@@ -154,6 +154,11 @@ def prepare_token_indices(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.Lo
     return torch.stack([prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu), position_ids], 1).to(cu_seqlens)
 
 
+def _chunk_counts(lens: torch.Tensor, chunk_size: int) -> torch.Tensor:
+    # ceil(n / k) = -floor(n / -k) avoids overflowing int32 in n + k - 1.
+    return -(lens // -chunk_size)
+
+
 @tensor_cache
 def prepare_chunk_indices(
     cu_seqlens: torch.LongTensor,
@@ -161,7 +166,7 @@ def prepare_chunk_indices(
     cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> torch.LongTensor:
     src = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens
-    chunk_counts = (prepare_lens(src) + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
+    chunk_counts = _chunk_counts(prepare_lens(src), chunk_size)
     seg_id, intra_chunk_idx = _segmented_arange(chunk_counts)
     return torch.stack([seg_id, intra_chunk_idx], 1).to(cu_seqlens)
 
@@ -171,7 +176,7 @@ def prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
 ) -> torch.LongTensor:
-    return F.pad(triton.cdiv(prepare_lens(cu_seqlens), chunk_size), (1, 0), value=0).cumsum(-1)
+    return F.pad(_chunk_counts(prepare_lens(cu_seqlens), chunk_size), (1, 0), value=0).cumsum(-1)
 
 
 @tensor_cache
@@ -249,7 +254,7 @@ def prepare_chunk_indices_static(
     Returns both tensors with the same dtype as ``cu_seqlens``.
     """
     lens = cu_seqlens[1:] - cu_seqlens[:-1]
-    chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
+    chunks = _chunk_counts(lens, chunk_size)
     chunk_offsets = F.pad(chunks.cumsum(0), (1, 0))
     slots = torch.arange(nt_max, device=cu_seqlens.device, dtype=chunk_offsets.dtype)
     i_n = torch.searchsorted(chunk_offsets, slots, right=True) - 1
