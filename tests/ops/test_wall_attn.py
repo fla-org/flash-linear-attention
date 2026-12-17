@@ -580,3 +580,57 @@ def test_decode_cache_layout_shapes():
         NC = (T + C - 1) // C
         assert k_tilde.shape == (B, T, HQ, K)
         assert r_cache.shape == (B, NC, HQ, K)
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('T_q', [1, 5], ids=['Tq1', 'Tq5'])
+@pytest.mark.parametrize('window_size', [None, 16], ids=['full', 'windowed'])
+def test_decode_noncontiguous_strides(dtype: torch.dtype, T_q: int, window_size: int | None):
+    """Sliced static KV-cache views and transposed query views must match contiguous inputs."""
+    torch.manual_seed(0)
+    B, T_kv, max_seq, H, HQ, K, V, C = 2, 32, 128, 2, 4, 64, 64, 16
+    scale = K ** -0.5
+
+    # Transposed [B, HQ, T_q, K].transpose(1, 2) views (stride(-1) == 1, non-contiguous dims 1 & 2)
+    q = torch.randn(B, HQ, T_q, K, device=device, dtype=dtype).transpose(1, 2)
+    p_curr = -torch.rand(B, HQ, T_q, K, device=device, dtype=dtype).transpose(1, 2)
+    # Pre-allocated static KV-cache buffers sliced along the sequence dim (non-contiguous batch stride)
+    v_buf = torch.randn(B, max_seq, H, V, device=device, dtype=dtype)
+    kt_buf = torch.randn(B, max_seq, HQ, K, device=device, dtype=dtype)
+    p_all = -torch.rand(B, max_seq, HQ, K, device=device, dtype=dtype)
+    gs_buf = -torch.rand(B, max_seq, HQ, device=device, dtype=torch.float32)
+    sink_buf = torch.randn(2 * HQ, device=device, dtype=torch.float32)
+
+    v_slice = v_buf[:, :T_kv]
+    kt_slice = kt_buf[:, :T_kv]
+    r_slice = p_all[:, :T_kv:C]
+    gs_slice = gs_buf[:, :T_kv]
+    sink_slice = sink_buf[::2]
+
+    out_ref, lse_ref = parallel_wall_attn_decoding(
+        q=q.contiguous(),
+        v=v_slice.contiguous(),
+        p_curr=p_curr.contiguous(),
+        k_tilde=kt_slice.contiguous(),
+        r_cache=r_slice.contiguous(),
+        sink_bias=sink_slice.contiguous(),
+        scale=scale,
+        cache_chunk_size=C,
+        g_scalar_cumsum=gs_slice.contiguous(),
+        window_size=window_size,
+    )
+    out_strided, lse_strided = parallel_wall_attn_decoding(
+        q=q,
+        v=v_slice,
+        p_curr=p_curr,
+        k_tilde=kt_slice,
+        r_cache=r_slice,
+        sink_bias=sink_slice,
+        scale=scale,
+        cache_chunk_size=C,
+        g_scalar_cumsum=gs_slice,
+        window_size=window_size,
+    )
+
+    torch.testing.assert_close(out_strided, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(lse_strided, lse_ref, rtol=0, atol=0)
