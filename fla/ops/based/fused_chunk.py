@@ -319,7 +319,7 @@ class FusedChunkBasedFunction(torch.autograd.Function):
 
         scale = scale
         BT = 16
-        BK, BV = min(K, 16), min(V, 32)
+        BK, BV = min(K, 16), min(triton.next_power_of_2(V), 32)
         BK, BV = max(BK, 16), max(BV, 16)
         NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
 
@@ -351,7 +351,7 @@ class FusedChunkBasedFunction(torch.autograd.Function):
         scale = ctx.scale
 
         BT = 16
-        BK, BV = min(K, 16), min(V, 32)
+        BK, BV = min(K, 16), min(triton.next_power_of_2(V), 32)
         BK, BV = max(BK, 16), max(BV, 16)
         NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
         num_stages = 1
