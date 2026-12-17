@@ -20,7 +20,7 @@ from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.precond_kda.chunk_bwd import chunk_precond_kda_bwd_dAv, chunk_precond_kda_bwd_wy_dqkg
 from fla.ops.precond_kda.chunk_intra import chunk_precond_kda_bwd_intra, chunk_precond_kda_fwd_intra
 from fla.ops.precond_kda.wy_fast import recompute_w_u_fwd
-from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -387,6 +387,7 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             use_gate=use_gate_in_kernel,
+            min_value=None if use_gate_in_kernel else GATE_LOG_MIN,
         )
 
         o, Aqk, Akk, final_state, at, w, u, kg, v_new, h = chunk_precond_kda_fwd(
