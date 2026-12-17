@@ -139,14 +139,19 @@ def test_parallel_fp16_weight_range(fn, length, magnitude, value):
     (parallel_based, naive_parallel_based),
     (parallel_rebased, naive_parallel_rebased),
 ])
-def test_parallel_fp16_normalized_gradients(fn, reference):
+@pytest.mark.parametrize('value_dim', [16, 65])
+def test_parallel_fp16_normalized_gradients(fn, reference, value_dim):
     torch.manual_seed(42)
     # Positive inputs make the two terms of the normalized score gradient nearly cancel.
-    inputs = [torch.rand(1, 1024, 4, 16, device=device, dtype=torch.float16, requires_grad=True) for _ in range(3)]
-    grad = torch.randn_like(inputs[0])
+    inputs = [
+        torch.rand(1, 1024, 4, dim, device=device, dtype=torch.float16, requires_grad=True)
+        for dim in (16, 16, value_dim)
+    ]
+    grad = torch.randn_like(inputs[2])
     ref_inputs = [x.float() for x in inputs]
     ref = reference(*(x.transpose(1, 2) for x in ref_inputs)).transpose(1, 2)
     out = fn(*inputs)
+    assert_close('o', ref, out.float(), 0.005)
     ref_grads = torch.autograd.grad(ref, ref_inputs, grad.float())
     grads = torch.autograd.grad(out, inputs, grad)
     for name, expected, actual in zip(('dq', 'dk', 'dv'), ref_grads, grads, strict=True):

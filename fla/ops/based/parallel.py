@@ -20,9 +20,11 @@ from fla.utils import IS_NVIDIA_BLACKWELL, IS_TF32_SUPPORTED, autocast_custom_bw
 _VALUE_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 
-def _backward_value_block_size(v: torch.Tensor) -> int:
-    # The wider value gradients need more tensor memory on Blackwell.
-    limit = 64 if IS_NVIDIA_BLACKWELL and v.dtype == torch.float16 else 128
+def _value_block_size(v: torch.Tensor, *, backward: bool) -> int:
+    limit = 128
+    if IS_NVIDIA_BLACKWELL and v.dtype == torch.float16:
+        # Limit register pressure in forward and tensor memory use in backward.
+        limit = 64 if backward else 32
     return min(limit, max(triton.next_power_of_2(v.shape[-1]), 16))
 
 
@@ -126,7 +128,8 @@ def parallel_based_fwd_kernel(
     p_o = o + (i_bh + B * H * i_k) * T*V + o_t[:, None] * V + o_vv[None, :]
     p_z = z + (i_bh + B * H * i_k) * T + i_c * BTL + tl.arange(0, BTL)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
-    tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=((i_c * BTL + tl.arange(0, BTL)) < T))
+    if i_v == 0:
+        tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=m_t)
 
 
 @triton.jit
@@ -362,7 +365,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         assert BTL % BTS == 0
         # assert q.shape[-1] % 16 == 0
         BK = min(128, max(triton.next_power_of_2(k.shape[-1]), 16))
-        BV = min(128, max(triton.next_power_of_2(v.shape[-1]), 16))
+        BV = _value_block_size(v, backward=False)
         B, H, T, K, V = *k.shape, v.shape[-1]
         num_stages = 2
         num_warps = 4
@@ -402,7 +405,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         BTL, BTS = 64, 32
         assert BTL % BTS == 0
         BK = min(128, max(triton.next_power_of_2(k.shape[-1]), 16))
-        BV = _backward_value_block_size(v)
+        BV = _value_block_size(v, backward=True)
         B, H, T, K, V = *k.shape, v.shape[-1]
         num_stages = 2
         num_warps = 4
