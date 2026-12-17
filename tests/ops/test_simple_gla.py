@@ -1151,6 +1151,50 @@ def test_chunk_gate_reset(T: int, resets: tuple[int, ...], gate_value: float):
     assert torch.isfinite(g.grad).all()
 
 
+@pytest.mark.parametrize(
+    ('T', 'resets', 'gate_value'),
+    [
+        pytest.param(*test, id="T{}-resets{}-gate{}".format(*test))
+        for test in [
+            (128, (15,), float('-inf')),
+            (130, (128,), float('-inf')),
+            (256, (3, 15, 32, 127, 128, 200), float('-inf')),
+            (130, (70,), -1e7),
+            (130, (70,), torch.finfo(torch.float32).min),
+        ]
+    ],
+)
+@pytest.mark.skipif(IS_NPU, reason='Ascend dispatches parallel_simple_gla to parallel_simple_gla_npu')
+def test_parallel_gate_reset(T: int, resets: tuple[int, ...], gate_value: float):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    B, H, D = 2, 2, 64
+    q = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=torch.float32, device=device))
+    # a log gate of -inf zeroes the state (a reset); fused_recurrent handles it exactly
+    g[:, list(resets)] = gate_value
+    g.requires_grad_(True)
+    do = torch.randn_like(v)
+
+    ref, _ = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g)
+    (ref * do).sum().backward()
+    ref_dq, ref_dk, ref_dv = q.grad, k.grad, v.grad
+    q.grad = k.grad = v.grad = g.grad = None
+
+    tri, tri_attn = parallel_simple_gla(q=q, k=k, v=v, g=g, output_attentions=True)
+    (tri * do).sum().backward()
+
+    assert torch.isfinite(tri).all()
+    assert torch.isfinite(tri_attn).all()
+    assert_close('o', ref, tri, 0.005)
+    assert_close('dq', ref_dq, q.grad, 0.005)
+    assert_close('dk', ref_dk, k.grad, 0.005)
+    assert_close('dv', ref_dv, v.grad, 0.005)
+    assert torch.isfinite(g.grad).all()
+
+
 def test_chunk_simple_gla_fp16_prescale_no_overflow():
     """Regression test: avoid premature FP16 downcast of b_A and b_ds before applying scale."""
     torch.manual_seed(42)
