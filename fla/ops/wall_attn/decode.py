@@ -34,6 +34,12 @@ WALL_DECODE_AUTOTUNE_CONFIGS = [
     'USE_SINK_BIAS': lambda args: args['sink_bias'] is not None,
     'USE_SCALAR_G': lambda args: args['g_scalar_cumsum'] is not None,
     'USE_WINDOW': lambda args: args['W'] is not None,
+    'PACKED_SEQ': lambda args: (
+        args['s_ktt'] == args['HQ'] * args['K']
+        and args['s_vt'] == args['H'] * args['V']
+        and args['s_rc'] == args['HQ'] * args['K']
+        and (args['g_scalar_cumsum'] is None or args['s_gt'] == args['HQ'])
+    ),
 })
 @triton.jit(do_not_specialize=['T_kv', 'NC', 'KV_CHUNKS_BUCKET'])
 def parallel_wall_attn_decode_kernel(
@@ -85,6 +91,7 @@ def parallel_wall_attn_decode_kernel(
     USE_SINK_BIAS: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    PACKED_SEQ: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV, NT = tl.cdiv(V, BV), tl.cdiv(T_q, BT)
@@ -110,7 +117,8 @@ def parallel_wall_attn_decode_kernel(
     b_pq = tl.load(p_pq, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0).to(tl.float32)
 
     if USE_SCALAR_G:
-        b_cq = tl.load(g_scalar_cumsum + i_b * s_gb + o_q_global * s_gt + i_hq * s_gh, mask=m_q, other=0).to(tl.float32)
+        g_base = g_scalar_cumsum + i_b * s_gb + i_hq * s_gh
+        b_cq = tl.load(g_base + o_q_global * s_gt, mask=m_q, other=0).to(tl.float32)
 
     if USE_SINK_BIAS:
         b_sink_bias = tl.load(sink_bias + i_hq * s_sb).to(tl.float32) * RCP_LN2
@@ -118,6 +126,14 @@ def parallel_wall_attn_decode_kernel(
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_m = tl.full([BT], float('-inf'), dtype=tl.float32)
     b_acc = tl.zeros([BT], dtype=tl.float32)
+
+    r_base = r_cache + i_b * s_rb + i_hq * s_rh
+    kt_base = k_tilde + i_b * s_ktb + i_hq * s_kth
+    v_base = v + i_b * s_vb + i_h * s_vh
+    stride_rc = (HQ * K) if PACKED_SEQ else s_rc
+    stride_ktt = (HQ * K) if PACKED_SEQ else s_ktt
+    stride_vt = (H * V) if PACKED_SEQ else s_vt
+    stride_gt = HQ if PACKED_SEQ else s_gt
 
     i_end = tl.minimum(T_kv, T_kv - T_q + (i_t + 1) * BT)
     i_start = tl.maximum((T_kv - T_q + i_t * BT - W + 1) // BS * BS, 0) if USE_WINDOW else 0
@@ -127,21 +143,21 @@ def parallel_wall_attn_decode_kernel(
         o_k = (i_s + tl.arange(0, BS)).to(tl.int64)
         m_k = o_k < T_kv
         o_c = (i_c + tl.arange(0, 1)).to(tl.int64)
-        p_r = r_cache + i_b * s_rb + i_hq * s_rh + o_c[:, None] * s_rc + o_d[None, :]
+        p_r = r_base + o_c[:, None] * stride_rc + o_d[None, :]
         b_R = tl.load(p_r, mask=(o_c[:, None] < NC) & (o_d[None, :] < K), other=0.0).to(tl.float32)
         # dot in the cache's dtype: the rescale runs in fp32, so casting down to the
         # (range-safe) storage dtype here loses only mantissa, matching training.
         b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_R)).to(k_tilde.dtype.element_ty)
 
-        p_kt = k_tilde + i_b * s_ktb + i_hq * s_kth + o_k[None, :] * s_ktt + o_d[:, None]
-        p_v = v + i_b * s_vb + i_h * s_vh + o_k[:, None] * s_vt + o_v[None, :]
+        p_kt = kt_base + o_k[None, :] * stride_ktt + o_d[:, None]
+        p_v = v_base + o_k[:, None] * stride_vt + o_v[None, :]
         b_kt = tl.load(p_kt, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
         b_v = tl.load(p_v, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
 
         b_s = tl.dot(b_q_til, b_kt) * scale * RCP_LN2
 
         if USE_SCALAR_G:
-            b_ck = tl.load(g_scalar_cumsum + i_b * s_gb + o_k * s_gt + i_hq * s_gh, mask=m_k, other=0).to(tl.float32)
+            b_ck = tl.load(g_base + o_k * stride_gt, mask=m_k, other=0).to(tl.float32)
             b_s += b_cq[:, None] - b_ck[None, :]
 
         m_s = m_k[None, :] & (o_k[None, :] <= o_q_global[:, None])
