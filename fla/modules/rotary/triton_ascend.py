@@ -87,45 +87,24 @@ def rotary_embedding_kernel(
         o_cs = o_t + tl.load(seq_offsets + i_n)
     m_t = (o_t >= 0) & (o_t < T) & (o_cs >= 0) & (o_cs < TR)
 
-    if not INTERLEAVED:
-        o_r = tl.arange(0, BD // 2)
-        p_x = x + o_t[:, None] * H*D + o_r[None, :]
-        p_cos = cos + (o_cs[:, None] * R + o_r[None, :])
-        p_sin = sin + (o_cs[:, None] * R + o_r[None, :])
-        mask = m_t[:, None] & (o_r < R)[None, :]
+    o_r = tl.arange(0, BD // 2)
+    # A lane rotates one pair, adjacent for interleaved RoPE or R channels apart.
+    o_d = 2 * o_r if INTERLEAVED else o_r
+    pair_stride = 1 if INTERLEAVED else R
+    o_x = o_t[:, None] * H*D + o_d[None, :]
+    o_cache = o_cs[:, None] * R + o_r[None, :]
+    mask = m_t[:, None] & (o_r < R)[None, :]
 
-        b_cos = tl.load(p_cos, mask=mask, other=1.0).to(tl.float32)
-        b_sin = tl.load(p_sin, mask=mask, other=0.0).to(tl.float32)
-        b_x0 = tl.load(p_x, mask=mask, other=0.0).to(tl.float32)
-        b_x1 = tl.load(p_x + R, mask=mask, other=0.0).to(tl.float32)
-        if CONJUGATE:
-            b_sin = -b_sin
-        b_o0 = b_x0 * b_cos - b_x1 * b_sin
-        b_o1 = b_x0 * b_sin + b_x1 * b_cos
-        p_y = y + (o_t[:, None] * H*D + o_r[None, :])
-        tl.store(p_y, b_o0, mask=mask)
-        tl.store(p_y + R, b_o1, mask=mask)
-    else:
-        o_d = tl.arange(0, BD)
-        o_d_repeat = tl.arange(0, BD) // 2
-        p_x0 = x + o_t[:, None] * H*D + o_d[None, :]
-        p_cos = cos + (o_cs[:, None] * R + o_d_repeat[None, :])
-        p_sin = sin + (o_cs[:, None] * R + o_d_repeat[None, :])
-        mask = m_t[:, None] & (o_d_repeat < R)[None, :]
-
-        b_cos = tl.load(p_cos, mask=mask, other=1.0).to(tl.float32)
-        b_sin = tl.load(p_sin, mask=mask, other=0.0).to(tl.float32)
-        b_x0 = tl.load(p_x0, mask=mask, other=0.0).to(tl.float32)
-        # swap adjacent values in UB instead of gathering them from GM.
-        b_even, b_odd = tl.split(b_x0.reshape(BT, BD // 2, 2))
-        b_x1 = tl.join(b_odd, b_even).reshape(BT, BD)
-        if CONJUGATE:
-            b_sin = -b_sin
-        b_o0 = b_x0 * b_cos
-        b_o1 = b_x1 * b_sin
-        b_y = tl.where(o_d[None, :] % 2 == 0, b_o0 - b_o1, b_o0 + b_o1)
-        p_y = y + (o_t[:, None] * H*D + o_d[None, :])
-        tl.store(p_y, b_y, mask=mask)
+    b_cos = tl.load(cos + o_cache, mask=mask, other=1.0).to(tl.float32)
+    b_sin = tl.load(sin + o_cache, mask=mask, other=0.0).to(tl.float32)
+    b_x0 = tl.load(x + o_x, mask=mask, other=0.0).to(tl.float32)
+    b_x1 = tl.load(x + o_x + pair_stride, mask=mask, other=0.0).to(tl.float32)
+    if CONJUGATE:
+        b_sin = -b_sin
+    b_o0 = b_x0 * b_cos - b_x1 * b_sin
+    b_o1 = b_x0 * b_sin + b_x1 * b_cos
+    tl.store(y + o_x, b_o0, mask=mask)
+    tl.store(y + o_x + pair_stride, b_o1, mask=mask)
 
 
 @register(rotary_embedding_fwdbwd, backend=TritonAscendBackend)
@@ -179,8 +158,8 @@ def rotary_embedding_fwdbwd_npu(
 
     BD = triton.next_power_of_2(R2)
     if interleaved:
-        # keep sub-32-byte interleaved vectors aligned in UB.
-        BD = max(BD, 32 // x.element_size())
+        # Each half-tile needs at least 32 bytes in UB.
+        BD = max(BD, 2 * (32 // x.element_size()))
     desired_bt = triton.next_power_of_2(triton.cdiv(T, get_multiprocessor_count(x.device.index)))
     bt_cap = compute_row_tile_block_size(
         row_dim=desired_bt,
