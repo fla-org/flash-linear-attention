@@ -164,6 +164,8 @@ def chunk_precond_gated_delta_rule_bwd(
             initial_state = F.pad(initial_state, (0, pad_v, 0, pad_k))
         if initial_A_state is not None:
             initial_A_state = F.pad(initial_A_state, (0, pad_k))
+        if dat is not None:
+            dat = F.pad(dat, (0, pad_k))
         if dht is not None:
             dht = F.pad(dht, (0, pad_v, 0, pad_k))
 
