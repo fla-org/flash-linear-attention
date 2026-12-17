@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum, chunk_local_cumsum
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
@@ -532,14 +532,7 @@ def parallel_simple_gla_fwd(
 
     # local cumulative decay in log space
     if g is not None:
-        g = chunk_local_cumsum(
-            g=g,
-            chunk_size=chunk_size,
-            scale=RCP_LN2,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            min_value=GATE_LOG_MIN,
-        )
+        g = chunk_local_cumsum(g=g, chunk_size=chunk_size, scale=RCP_LN2, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     grid = (NK * NV * NT, B * H)
     o = torch.empty(NK, *v.shape, dtype=v.dtype if NK == 1 else torch.float, device=q.device)
     attn = q.new_zeros(NK, B, H, T, T) if output_attentions else None
@@ -714,9 +707,7 @@ def parallel_simple_gla(
             values of shape `[B, T, H, V]`.
         g (torch.Tensor, Optional):
             Forget gates of shape `[B, T, H]`.
-            Compared to GLA, the gating is head-wise instead of elementwise.
-            A gate of `-inf` resets the state; see `GATE_LOG_MIN` for its fp32 precision.
-            Default: `None`.
+            Compared to GLA, the gating is head-wise instead of elementwise. Default: `None`.
         scale (float, Optional):
             Scale factor for attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.

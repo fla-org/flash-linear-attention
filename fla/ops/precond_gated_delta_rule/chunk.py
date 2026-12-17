@@ -6,7 +6,6 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import torch
-import torch.nn.functional as F
 
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.atk.chunk_atk_bwd import chunk_atk_bwd
@@ -18,7 +17,7 @@ from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.precond_gated_delta_rule.chunk_precond_kkt_fwd import chunk_precond_kkt_fwd
 from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precond_wy_repr_bwd
 from fla.ops.utils import chunk_local_cumsum, solve_tril
-from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -66,7 +65,6 @@ def chunk_precond_gated_delta_rule_fwd(
         scale=RCP_LN2,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        min_value=GATE_LOG_MIN,
     )
 
     # Asymmetric KKT: uses k_read for correction, k_precond for write
@@ -149,25 +147,6 @@ def chunk_precond_gated_delta_rule_bwd(
 ):
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
-
-    # Odd head dims trigger Triton 3.7 tail miscompiles in chunk backward (see chunk_bwd_dv).
-    # Zero-pad odd K/V by one channel so backward kernels see even tails; padded channels contribute zero.
-    K, V = q.shape[-1], v.shape[-1]
-    pad_k, pad_v = K % 2, V % 2
-    if pad_k or pad_v:
-        q = F.pad(q, (0, pad_k))
-        k_read = F.pad(k_read, (0, pad_k))
-        k_write = F.pad(k_write, (0, pad_k))
-        v = F.pad(v, (0, pad_v))
-        do = F.pad(do, (0, pad_v))
-        if initial_state is not None:
-            initial_state = F.pad(initial_state, (0, pad_v, 0, pad_k))
-        if initial_A_state is not None:
-            initial_A_state = F.pad(initial_A_state, (0, pad_k))
-        if dat is not None:
-            dat = F.pad(dat, (0, pad_k))
-        if dht is not None:
-            dht = F.pad(dht, (0, pad_v, 0, pad_k))
 
     # Recompute ATK forward intermediates
     k_precond, ac_atk, a_atk, sa_atk = recompute_atk_fwd(
@@ -281,16 +260,6 @@ def chunk_precond_gated_delta_rule_bwd(
 
     dg.add_(dg2)
     dg = chunk_local_cumsum(dg, chunk_size=64, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
-
-    if pad_k or pad_v:
-        dq = dq[..., :K].contiguous()
-        dk_read = dk_read[..., :K].contiguous()
-        dk_write = dk_write[..., :K].contiguous()
-        dv = dv[..., :V].contiguous()
-        if dh0 is not None:
-            dh0 = dh0[..., :K, :V].contiguous()
-        if dh0_atk is not None:
-            dh0_atk = dh0_atk[..., :K].contiguous()
 
     return dq, dk_read, dk_write, dv, dbeta_atk, dbeta, dg_atk, dg, dh0, dh0_atk, d_log_atk_scale
 
@@ -470,11 +439,11 @@ def chunk_precond_gated_delta_rule(
         v (torch.Tensor):
             values of shape `[B, T, HV, V]`.
             GVA (Grouped Value Attention) is applied if `HV > H`, where `HV` must be divisible by `H`.
+            For 16-bit inputs (`float16`/`bfloat16`), `K` and `V` must be even.
         g_atk (torch.Tensor):
             ATK gates (decays) in log space of shape `[B, T, H]`.
         g (torch.Tensor):
             gates (decays) in log space of shape `[B, T, HV]`.
-            A gate of `-inf` resets the state; see `GATE_LOG_MIN` for its fp32 precision.
         beta_atk (torch.Tensor):
             ATK betas of shape `[B, T, H]`.
         beta (torch.Tensor):
@@ -560,6 +529,12 @@ def chunk_precond_gated_delta_rule(
         raise ValueError(
             f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
             f"num_heads (H={H}), but got HV % H = {HV % H}"
+        )
+
+    K, V = q.shape[-1], v.shape[-1]
+    if q.dtype in (torch.float16, torch.bfloat16) and (K % 2 != 0 or V % 2 != 0):
+        raise ValueError(
+            f"chunk_precond_gated_delta_rule requires even head dims for {q.dtype}, but got K={K} and V={V}."
         )
 
     if cp_context is not None:

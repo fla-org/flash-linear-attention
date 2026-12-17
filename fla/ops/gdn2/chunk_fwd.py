@@ -18,7 +18,7 @@ from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
-from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
+from fla.ops.utils.constant import RCP_LN2
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -71,7 +71,6 @@ def chunk_gdn2_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
-        min_value=None if use_gate_in_kernel else GATE_LOG_MIN,
     )
 
     w_wy, u_wy, qg, kg, Aqk, Akk = chunk_gdn2_fwd_intra(

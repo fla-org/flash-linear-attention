@@ -20,7 +20,6 @@ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
-    'HAS_MIN': lambda args: args['min_value'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -36,7 +35,6 @@ def chunk_local_cumsum_scalar_kernel(
     s,
     o,
     scale,
-    min_value,
     cu_seqlens,
     chunk_indices,
     T,
@@ -45,7 +43,6 @@ def chunk_local_cumsum_scalar_kernel(
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
-    HAS_MIN: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
@@ -71,8 +68,6 @@ def chunk_local_cumsum_scalar_kernel(
     p_o = o + bos*H + i_h + o_t * H
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
-    if HAS_MIN:
-        b_s = tl.maximum(b_s, min_value)
     b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
@@ -81,7 +76,6 @@ def chunk_local_cumsum_scalar_kernel(
 
 @triton.heuristics({
     'HAS_SCALE': lambda args: args['scale'] is not None,
-    'HAS_MIN': lambda args: args['min_value'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -98,7 +92,6 @@ def chunk_local_cumsum_vector_kernel(
     s,
     o,
     scale,
-    min_value,
     cu_seqlens,
     chunk_indices,
     T,
@@ -109,7 +102,6 @@ def chunk_local_cumsum_vector_kernel(
     BS: tl.constexpr,
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
-    HAS_MIN: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
@@ -136,8 +128,6 @@ def chunk_local_cumsum_vector_kernel(
     p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     # [BT, BS]
     b_s = tl.load(p_s, mask=m_s, other=0.0).to(tl.float32)
-    if HAS_MIN:
-        b_s = tl.maximum(b_s, min_value)
     b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
@@ -271,7 +261,6 @@ def chunk_local_cumsum_scalar(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
-    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -294,7 +283,6 @@ def chunk_local_cumsum_scalar(
         s=g,
         o=o,
         scale=scale,
-        min_value=min_value,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
@@ -317,7 +305,6 @@ def chunk_local_cumsum_vector(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
-    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -347,7 +334,6 @@ def chunk_local_cumsum_vector(
         s=g,
         o=o,
         scale=scale,
-        min_value=min_value,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
@@ -476,7 +462,6 @@ def chunk_local_cumsum(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
-    min_value: float | None = None,
     **kwargs,
 ) -> torch.Tensor:
     if 'head_first' in kwargs:
@@ -495,7 +480,6 @@ def chunk_local_cumsum(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
-            min_value=min_value,
         )
     elif len(g.shape) == 4:
         return chunk_local_cumsum_vector(
@@ -507,7 +491,6 @@ def chunk_local_cumsum(
             output_dtype=output_dtype,
             chunk_indices=chunk_indices,
             use_graph=use_graph,
-            min_value=min_value,
         )
     else:
         raise ValueError(
