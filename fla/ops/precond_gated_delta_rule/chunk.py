@@ -17,7 +17,7 @@ from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.precond_gated_delta_rule.chunk_precond_kkt_fwd import chunk_precond_kkt_fwd
 from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precond_wy_repr_bwd
 from fla.ops.utils import chunk_local_cumsum, solve_tril
-from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -65,6 +65,7 @@ def chunk_precond_gated_delta_rule_fwd(
         scale=RCP_LN2,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        min_value=GATE_LOG_MIN,
     )
 
     # Asymmetric KKT: uses k_read for correction, k_precond for write
@@ -443,6 +444,7 @@ def chunk_precond_gated_delta_rule(
             ATK gates (decays) in log space of shape `[B, T, H]`.
         g (torch.Tensor):
             gates (decays) in log space of shape `[B, T, HV]`.
+            A gate of `-inf` resets the state; see `GATE_LOG_MIN` for its fp32 precision.
         beta_atk (torch.Tensor):
             ATK betas of shape `[B, T, H]`.
         beta (torch.Tensor):
