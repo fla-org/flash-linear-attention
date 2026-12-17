@@ -2302,6 +2302,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         and g is None and cu_seqlens is None and q.dtype == torch.float16
     ):
         BV = min(BV, 64)
+    # Dense D=100 tails with inline gates need 249 KiB at BV=32 on 950.
+    if (
+        is_ascend_950 and masked and cu_seqlens is None and not state_v_first and gk is None
+        and gate_inline and K > BK and need_kv_dma_mask(K, BK, V, BV)
+    ):
+        BV = min(BV, 16)
     mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     # unit_flag overlaps cube and fixpipe. On the v-first transpose path that
     # overlap deadlocks when the sequence is ragged or packed, and the device

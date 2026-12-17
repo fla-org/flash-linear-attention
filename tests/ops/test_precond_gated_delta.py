@@ -169,10 +169,10 @@ def test_fused_recurrent(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype', 'V'),
     [
         pytest.param(
-            *test,
+            *test, test[3],
             id="B{}-T{}-H{}-D{}-scale{}-gln{}-mask_p{}-qk_l2norm{}-{}".format(*test),
         )
         for test in [
@@ -188,6 +188,8 @@ def test_fused_recurrent(
             (1, 33, 1, 256, 0.1, 1, 0, False, torch.float16),
             (1, 129, 1, 256, 0.1, 1, 0, False, torch.float16),
         ]
+    ] + [
+        pytest.param(2, 65, 2, 96, 0.1, 1, 0.5, True, torch.float32, 32, id="fp32-rectangular-tail"),
     ],
 )
 def test_chunk(
@@ -200,13 +202,14 @@ def test_chunk(
     mask_p: float,
     use_qk_l2norm_in_kernel: bool,
     dtype: torch.dtype,
+    V: int,
 ):
     torch.manual_seed(42)
     x = 1.5
 
     q = torch.rand(B, T, H, D, dtype=dtype)
     k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
+    v = torch.rand(B, T, H, V, dtype=dtype)
     beta_atk = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     beta = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
@@ -215,7 +218,7 @@ def test_chunk(
     g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
     g = g / gate_logit_normalizer
     g = g * (torch.rand_like(g) > mask_p)
-    h0 = torch.zeros(B, H, D, D, dtype=torch.float32)
+    h0 = torch.zeros(B, H, D, V, dtype=torch.float32)
 
     log_atk_scale = torch.rand(H, dtype=torch.float32) - 1.0
 
@@ -292,9 +295,9 @@ def test_chunk(
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'mask_p', 'cu_seqlens'),
+    ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id=f"H{test[0]}-D{test[1]}-mask{test[2]}-seqs{len(test[3])-1}")
+        pytest.param(*test, torch.float16, id=f"H{test[0]}-D{test[1]}-mask{test[2]}-seqs{len(test[3])-1}")
         for test in [
             (4, 60, 0, [0, 15]),
             (4, 64, 0, [0, 256, 500, 1000]),
@@ -303,6 +306,10 @@ def test_chunk(
             (1, 129, 0, [0, 75, 110]),
             (1, 256, 0, [0, 75, 110]),
         ]
+    ] + [
+        pytest.param(4, 128, 0, cu_seqlens, dtype, id=f"packed-{layout}-{dtype}")
+        for layout, cu_seqlens in [('aligned', [0, 64, 128]), ('segment-tails', [0, 63, 128])]
+        for dtype in (torch.float16, torch.bfloat16)
     ],
 )
 @pytest.mark.smoke
@@ -311,10 +318,10 @@ def test_chunk_varlen(
     D: int,
     mask_p: float,
     cu_seqlens: list[int],
+    dtype: torch.dtype,
 ):
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    dtype = torch.float16
     x = 1.5
 
     cu_seqlens_t = torch.LongTensor(cu_seqlens).to(device)

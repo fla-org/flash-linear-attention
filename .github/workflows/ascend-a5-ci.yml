@@ -223,6 +223,7 @@ jobs:
             tests/ops/test_lightning_attn.py \
             tests/ops/test_oja.py \
             tests/ops/test_delta.py \
+            tests/ops/test_precond_gated_delta.py \
             tests/ops/test_gdn2.py \
             tests/ops/test_kda.py \
             tests/ops/test_parallax.py \
