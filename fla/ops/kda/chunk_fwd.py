@@ -18,7 +18,7 @@ from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.kda.chunk_fwd_h import chunk_kda_fwd_h_o
 from fla.ops.kda.chunk_fwd_intra import chunk_kda_fwd_intra
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_intra_wy, chunk_kda_fwd_intra_wy_safe
-from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
+from fla.ops.utils.constant import RCP_LN2
 from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 FWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
@@ -125,7 +125,6 @@ def chunk_kda_fwd(
             chunk_indices=chunk_indices,
             use_gate=use_gate_in_kernel,
             use_graph=use_graph,
-            min_value=None if use_gate_in_kernel else GATE_LOG_MIN,
         )
         if fuse_intra_wy:
             w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_intra_wy(
