@@ -59,20 +59,22 @@ def naive_recurrent_rwkv6_fp64(r, k, v, w, u, scale, initial_state, reverse, cu_
 
 
 @pytest.mark.parametrize(
-    ('T', 'reverse', 'use_do', 'use_h0', 'varlen', 'dtype'),
+    ('T', 'K', 'V', 'reverse', 'use_do', 'use_h0', 'varlen', 'dtype'),
     [
-        pytest.param(*test, id="T{}-reverse{}-do{}-h0{}-varlen{}-{}".format(*test))
+        pytest.param(*test, id="T{}-K{}-V{}-reverse{}-do{}-h0{}-varlen{}-{}".format(*test))
         for test in [
-            (1, False, False, True, False, torch.float32),
-            (130, True, True, True, False, torch.float32),
-            (64, False, False, True, True, torch.float32),
-            (64, True, True, False, True, torch.float32),
-            (33, False, True, False, False, torch.bfloat16),
+            (1, 32, 32, False, False, True, False, torch.float32),
+            (130, 60, 100, True, True, True, False, torch.float32),
+            (64, 60, 100, False, False, True, True, torch.float32),
+            (64, 32, 32, True, True, False, True, torch.float32),
+            (33, 60, 100, False, True, True, False, torch.bfloat16),
         ]
     ],
 )
 def test_fused_recurrent_final_state_gradient(
     T: int,
+    K: int,
+    V: int,
     reverse: bool,
     use_do: bool,
     use_h0: bool,
@@ -80,17 +82,19 @@ def test_fused_recurrent_final_state_gradient(
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
-    B, H, K, V = 1 if varlen else 2, 3, 32, 32
-    cu_seqlens = torch.tensor([0, 1, 18, 51, T], dtype=torch.long, device=device) if varlen else None
+    B, H = 1 if varlen else 2, 3
+    cu_seqlens = torch.tensor([0, 0, 1, 18, 18, 51, T], dtype=torch.long, device=device) if varlen else None
     N = len(cu_seqlens) - 1 if varlen else B
     r = torch.randn(B, T, H, K, device=device) * 0.5
     k = torch.randn(B, T, H, K, device=device) * 0.5
     v = torch.randn(B, T, H, V, device=device) * 0.5
     w = F.logsigmoid(torch.randn(B, T, H, K, device=device)) * 0.5
     u = torch.randn(H, K, device=device) * 0.5
-    h0 = torch.randn(N, H, K, V, device=device) * 0.5 if use_h0 else None
+    h0 = (torch.randn(N, H, K, V, device=device) * 0.5).to(dtype) if use_h0 else None
     do = torch.randn(B, T, H, V, device=device) * 0.5
-    dht = torch.randn(N, H, K, V, device=device) * 0.5
+    # Exercise non-contiguous dht on multi-tile cases to cover dht.contiguous().
+    dht_raw = torch.randn(N, H, V, K, device=device) * 0.5
+    dht = dht_raw.transpose(-1, -2) if V > 64 else dht_raw.transpose(-1, -2).contiguous()
     inputs = [x.to(dtype) for x in (r, k, v, w, u)] + ([h0] if use_h0 else [])
 
     tri_inputs = [x.clone().requires_grad_() for x in inputs]
@@ -145,6 +149,67 @@ def test_fused_recurrent_t1_no_initial_state_dw_zero(K: int, V: int):
     _, ht = fused_recurrent_rwkv6(r, k, v, w, u, output_final_state=True)
     dw, = torch.autograd.grad(ht.sum(), w)
     torch.testing.assert_close(dw, torch.zeros_like(dw), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ('T', 'use_h0', 'reverse'),
+    [
+        pytest.param(*test, id="T{}-h0{}-reverse{}".format(*test))
+        for test in [
+            (1, True, False),
+            (1, True, True),
+            (2, False, False),
+            (2, False, True),
+        ]
+    ],
+)
+def test_fused_recurrent_strong_decay_final_state_dw(T: int, use_h0: bool, reverse: bool):
+    B, H, K, V = 1, 1, 60, 100
+    r = torch.ones(B, T, H, K, device=device, dtype=torch.float32)
+    k = torch.ones(B, T, H, K, device=device, dtype=torch.float32)
+    v = torch.ones(B, T, H, V, device=device, dtype=torch.float32)
+    w = torch.full((B, T, H, K), -17.0, device=device, dtype=torch.float32, requires_grad=True)
+    u = torch.zeros(H, K, device=device, dtype=torch.float32)
+    h0 = torch.ones(B, H, K, V, device=device, dtype=torch.float32) if use_h0 else None
+    _, ht = fused_recurrent_rwkv6(
+        r,
+        k,
+        v,
+        w,
+        u,
+        scale=1.0,
+        initial_state=h0,
+        output_final_state=True,
+        reverse=reverse,
+    )
+    dw, = torch.autograd.grad(ht.sum(), w)
+    expected = torch.zeros_like(dw)
+    last = 0 if reverse else T - 1
+    expected[:, last] = V * torch.exp(torch.tensor(-17.0, device=device, dtype=torch.float32))
+    torch.testing.assert_close(dw, expected, rtol=1e-4, atol=1e-9)
+
+
+def test_fused_recurrent_final_state_inplace_mutation_safe():
+    torch.manual_seed(42)
+    B, T, H, K, V = 1, 8, 2, 32, 32
+    base = [
+        torch.randn(B, T, H, K, device=device, dtype=torch.float32),
+        torch.randn(B, T, H, K, device=device, dtype=torch.float32),
+        torch.randn(B, T, H, V, device=device, dtype=torch.float32),
+        F.logsigmoid(torch.randn(B, T, H, K, device=device, dtype=torch.float32)),
+        torch.randn(H, K, device=device, dtype=torch.float32),
+    ]
+    ref_in = [x.clone().requires_grad_(True) for x in base]
+    ref_o, _ = fused_recurrent_rwkv6(*ref_in, output_final_state=True)
+    ref_grads = torch.autograd.grad(ref_o.sum(), ref_in)
+
+    mut_in = [x.clone().requires_grad_(True) for x in base]
+    mut_o, mut_ht = fused_recurrent_rwkv6(*mut_in, output_final_state=True)
+    mut_ht.zero_()
+    mut_grads = torch.autograd.grad(mut_o.sum(), mut_in)
+
+    for g, ref_g in zip(mut_grads, ref_grads):
+        torch.testing.assert_close(g, ref_g, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
