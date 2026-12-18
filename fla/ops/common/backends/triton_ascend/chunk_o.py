@@ -95,8 +95,7 @@ def _get_bc(BT: int, K: int, V: int) -> int:
         peak_bytes = n_sub * BC * BC * 4 + 2 * BC * BV * 2 + 2 * BC * BK * 2 + 2 * BC * 4
         if peak_bytes <= ub_budget:
             return BC
-    # BT // BC must include at least one sub-block for chunks smaller than 16.
-    return min(BT, 16) if is_ascend_950 else 16
+    return 16
 
 
 def _dv_full_peak_bytes(BT: int, BK: int, BV: int) -> int:

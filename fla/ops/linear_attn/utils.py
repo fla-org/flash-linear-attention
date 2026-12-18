@@ -8,7 +8,6 @@
 import torch
 
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.utils import is_ascend_950
 
 
 class StatefulNormalizeFunction(torch.autograd.Function):
@@ -42,9 +41,6 @@ class StatefulNormalizeFunction(torch.autograd.Function):
         else:
             z_state_out = (k_cum[:, :1] if reverse else k_cum[:, -1:]).contiguous()
 
-        if is_ascend_950:
-            # avoid scattering a zero gradient for an unused normalizer state
-            ctx.set_materialize_grads(False)
         ctx.save_for_backward(o, q, k_cum, denom)
         ctx.scale = scale
         ctx.reverse = reverse
@@ -63,18 +59,11 @@ class StatefulNormalizeFunction(torch.autograd.Function):
         reverse = ctx.reverse
         cu_seqlens = ctx.cu_seqlens
 
-        if is_ascend_950 and do is None:
-            do = torch.zeros_like(o)
         d_o_in = (do.float() / denom).to(ctx.o_dtype)
         ddenom = -(do.float() * o.float()).sum(-1, keepdim=True) / (denom * denom)
 
-        if is_ascend_950:
-            ddenom = ddenom * scale
-            dq = (ddenom * k_cum).to(ctx.q_dtype)
-            dk_cum = ddenom * q.float()
-        else:
-            dq = (ddenom * scale * k_cum).to(ctx.q_dtype)
-            dk_cum = ddenom * scale * q.float()
+        dq = (ddenom * scale * k_cum).to(ctx.q_dtype)
+        dk_cum = ddenom * scale * q.float()
 
         if dz_state is not None:
             if cu_seqlens is not None:

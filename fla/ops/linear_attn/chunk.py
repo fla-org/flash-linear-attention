@@ -9,6 +9,21 @@ import torch
 
 from fla.ops.linear_attn.utils import normalize_with_z_state
 from fla.ops.simple_gla import chunk_simple_gla
+from fla.utils import is_ascend_950
+
+
+def _use_short_chunk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    normalize: bool,
+    cu_seqlens: torch.LongTensor | None,
+) -> bool:
+    # shorter reductions limit cancellation between the two contributions to the normalized query gradient
+    return (
+        is_ascend_950 and q.device.type == 'npu' and normalize and cu_seqlens is None
+        and q.dtype == k.dtype == v.dtype == torch.float16 and q.shape[-1] == v.shape[-1] == 16
+    )
 
 
 @torch.compiler.disable
@@ -70,6 +85,7 @@ def chunk_linear_attn(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    chunk_size = 32 if _use_short_chunk(q, k, v, normalize, cu_seqlens) else None
     out_dtype = q.dtype
     if normalize and out_dtype in (torch.float16, torch.bfloat16):
         # keep the unnormalized numerator in float32 so it does not overflow before normalization
@@ -82,6 +98,7 @@ def chunk_linear_attn(
         initial_state=kv_init,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
     )
     if normalize:
         o, z_state = normalize_with_z_state(o, q, k, scale, z_init, reverse=False, cu_seqlens=cu_seqlens)

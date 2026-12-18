@@ -399,9 +399,6 @@ def chunk_fwd_h_npu(
         h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
-            # A single chunk only reads its zero boundary state.
-            if is_ascend_950 and n_i == 1 and BS == BT and h0 is None and not output_final_state:
-                continue
             if eos <= bos or n_i <= 0:
                 if ht is not None and h0 is not None:
                     ht[i_n].copy_(h0[i_n])
@@ -533,9 +530,6 @@ def chunk_bwd_dh_npu(
         dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
-            # A single chunk only reads its zero boundary state.
-            if is_ascend_950 and n_i == 1 and BS == BT and h0 is None and dht is None:
-                continue
             if eos <= bos or n_i <= 0:
                 if dh0 is not None and dht is not None:
                     dh0[i_n].copy_(dht[i_n])
