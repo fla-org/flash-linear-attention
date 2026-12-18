@@ -75,9 +75,14 @@ def grpo_fwd_kernel(
             logits = tl.load(logits_ptr+cols, mask=mask, other=-float('inf')).to(tl.float32)
             m_ij = tl.max(logits)
             new_m_i = tl.maximum(m_i, m_ij)
-            l_i = l_i * exp(m_i - new_m_i) + tl.sum(exp(logits - new_m_i))
+            new_m_safe = tl.where(new_m_i == -float("inf"), 0.0, new_m_i)
+            l_i = tl.where(
+                new_m_i == -float("inf"),
+                0.0,
+                l_i * exp(m_i - new_m_safe) + tl.sum(exp(logits - new_m_safe)),
+            )
             m_i = new_m_i
-        lse = log(l_i) + m_i
+        lse = tl.where(m_i == -float("inf"), -float("inf"), log(l_i) + m_i)
 
         idx = tl.load(input_ids_ptr)
         x = tl.load(logits_ptr+idx).to(tl.float32)

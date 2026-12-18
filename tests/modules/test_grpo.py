@@ -242,3 +242,54 @@ def test_fused_grpos(B: int, T: int, V: int, dtype: torch.dtype, inplace: bool, 
         y2.backward(dy.float())
         assert (y1-y2).abs().max() < 1e-3
         assert_close(" dlogits", gold_logits.grad, logits.grad, 3e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["leading_neginf_block", "single_finite_tail"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_fused_grpo_all_neginf_vocab_blocks(dtype: torch.dtype, pattern: str, inplace: bool):
+    device_torch_lib.manual_seed(42)
+    B, T, V = 2, 4, 16384
+    logits = torch.full((B, T + 1, V), float("-inf"), device=device, dtype=dtype)
+    if pattern == "leading_neginf_block":
+        logits[:, :, 8192:] = torch.randn((B, T + 1, V - 8192), device=device, dtype=dtype)
+        input_ids = torch.randint(8192, V, (B, T + 2), device=device)
+    else:
+        target_id = V - 1
+        logits[:, :, target_id] = torch.randn((B, T + 1), device=device, dtype=dtype)
+        input_ids = torch.full((B, T + 2), target_id, device=device, dtype=torch.long)
+
+    ref_logp = -torch.rand(B, T, device=device, dtype=torch.float32)
+    advantages = torch.randn(B, device=device, dtype=torch.float32)
+    completion_mask = torch.ones(B, T, device=device, dtype=torch.int32)
+    completion_mask[0, -1] = 0
+    loss_upstream = torch.randn(B, T, device=device, dtype=torch.float32)
+    kl_upstream = torch.randn(B, T, device=device, dtype=torch.float32)
+
+    ref_logits = logits.detach().clone().float().requires_grad_(True)
+    ref_loss, ref_kl = grpo_loss_torch(
+        ref_logits, ref_logp, input_ids, advantages, beta=0.04, completion_mask=completion_mask, save_kl=True,
+    )
+    ((ref_loss * loss_upstream).sum() + (ref_kl * kl_upstream).sum()).backward()
+
+    tri_logits = logits.detach().clone().requires_grad_(True)
+    tri_loss, tri_kl = fused_grpo_loss(
+        tri_logits,
+        ref_logp,
+        input_ids,
+        advantages,
+        beta=0.04,
+        completion_mask=completion_mask,
+        save_kl=True,
+        inplace=inplace,
+    )
+    ((tri_loss * loss_upstream).sum() + (tri_kl * kl_upstream).sum()).backward()
+
+    assert torch.isfinite(tri_loss).all()
+    assert torch.isfinite(tri_kl).all()
+    assert torch.isfinite(tri_logits.grad).all()
+
+    tol = 1e-4 if dtype == torch.float32 else 3e-3
+    assert_close("loss", ref_loss, tri_loss, tol)
+    assert_close("kl", ref_kl, tri_kl, tol)
+    assert_close("dlogits", ref_logits.grad, tri_logits.grad, tol)
