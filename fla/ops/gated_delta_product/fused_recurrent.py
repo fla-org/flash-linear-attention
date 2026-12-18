@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
+from fla.utils import assert_inference_only, input_guard
 
 
 @triton.heuristics({
@@ -186,11 +186,7 @@ def fused_recurrent_gated_delta_product_fwd(
     if beta is None:
         beta = torch.ones_like(v[..., 0])
     BK = triton.next_power_of_2(K)
-    if IS_NVIDIA_HOPPER and not state_v_first:
-        # [K, V] state on H100/H200: BV=16 halves per-head program count and repeated q/k loads
-        BV = min(16, triton.next_power_of_2(V))
-    else:
-        BV = min(8, triton.next_power_of_2(V))
+    BV = min(8, triton.next_power_of_2(V))
     NV = triton.cdiv(V, BV)
 
     if out is None:
@@ -319,6 +315,9 @@ def fused_recurrent_gated_delta_product(
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""
+    Forward-only fused recurrent Triton kernel for Gated Delta Product inference.
+    Backward is not supported (`NotImplementedError`); use `chunk_gated_delta_product` for training.
+
     Args:
         q (torch.Tensor):
             Queries of shape `[B, T, H, K]`.
@@ -334,11 +333,11 @@ def fused_recurrent_gated_delta_product(
             `-exp(A_log) * softplus(g + dt_bias)` per token.
         beta (torch.Tensor, Optional):
             Betas of shape `[B, T * num_householder, HV]` or `[B, T * num_householder, HV, V]`.
-            Defaults to ones when `None`. Default: `None`.
+            Uses all-ones when `None`. Default: `None`.
         num_householder (int, Optional):
             Number of Householder transformations applied per token. Default: 1.
         scale (float, Optional):
-            Scale factor for the queries. Defaults to `1 / sqrt(K)` when `None`. Default: `None`.
+            Scale factor for the queries (`1 / sqrt(K)` when `None`). Default: `None`.
         initial_state (torch.Tensor, Optional):
             Initial state of shape `[N, HV, K, V]` (or `[N, HV, V, K]` when `state_v_first=True`) for `N` sequences.
             Default: `None`.
@@ -372,12 +371,16 @@ def fused_recurrent_gated_delta_product(
     """
     if num_householder < 1:
         raise ValueError(f'`num_householder` must be >= 1, got {num_householder}.')
+    if q.ndim != 4:
+        raise ValueError(f'Expected 4D `q` of shape `[B, T, H, K]`, got {tuple(q.shape)}.')
+    if v.ndim != 4:
+        raise ValueError(f'Expected 4D `v` of shape `[B, T * num_householder, HV, V]`, got {tuple(v.shape)}.')
 
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
     if k.shape != (B, T * num_householder, H, K):
         raise ValueError(f'Expected `k` of shape {(B, T * num_householder, H, K)}, got {tuple(k.shape)}.')
-    if v.ndim != 4 or v.shape[:2] != (B, T * num_householder):
+    if v.shape[:2] != (B, T * num_householder):
         raise ValueError(f'Expected `v` of shape {(B, T * num_householder, HV, V)}, got {tuple(v.shape)}.')
     if HV % H != 0:
         raise ValueError(

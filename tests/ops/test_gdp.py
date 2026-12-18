@@ -646,6 +646,8 @@ def test_fused_recurrent_beta_vectorwise_and_validation():
 
     with pytest.raises(ValueError, match='num_householder'):
         fused_recurrent_gated_delta_product(q=q, k=k, v=v, num_householder=0)
+    with pytest.raises(ValueError, match='4D `v`'):
+        fused_recurrent_gated_delta_product(q=q, k=k, v=torch.empty(B, T * n, V, device=device), num_householder=n)
     with pytest.raises(ValueError, match='divisible'):
         fused_recurrent_gated_delta_product(q=q, k=k, v=torch.empty(B, T * n, 3, V, device=device), num_householder=n)
     with pytest.raises(ValueError, match='A_log'):
