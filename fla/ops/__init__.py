@@ -46,6 +46,7 @@ from fla.ops.rwkv6 import chunk_rwkv6, fused_recurrent_rwkv6
 from fla.ops.rwkv7 import chunk_rwkv7, fused_recurrent_rwkv7
 from fla.ops.simple_gla import chunk_simple_gla, fused_chunk_simple_gla, fused_recurrent_simple_gla, parallel_simple_gla
 from fla.ops.stickbreaking_attn import parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding
+from fla.ops.swila import fused_recurrent_swila, naive_recurrent_swila
 from fla.ops.triadic_gdn import chunk_triadic_gdn, fused_recurrent_triadic_gdn
 from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decoding
 
@@ -108,7 +109,9 @@ __all__ = [
     'fused_recurrent_rwkv6',
     'fused_recurrent_rwkv7',
     'fused_recurrent_simple_gla',
+    'fused_recurrent_swila',
     'fused_recurrent_triadic_gdn',
+    'naive_recurrent_swila',
     'parallel_attn',
     'parallel_based',
     'parallel_forgetting_attn',
