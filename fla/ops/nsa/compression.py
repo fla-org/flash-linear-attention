@@ -496,7 +496,7 @@ def parallel_nsa_compression_bwd(
         BK=BK,
         BV=BV,
     )
-    dq = dq.sum(0)
+    dq = dq[0] if NV == 1 else dq.sum(0)
 
     dk = torch.empty(NV, *k.shape, dtype=k.dtype if NV == 1 else torch.float, device=q.device)
     dv = torch.empty(v.shape, dtype=v.dtype, device=q.device)
@@ -530,7 +530,7 @@ def parallel_nsa_compression_bwd(
         T_BUCKET=T_BUCKET,
         LAYOUT=LAYOUT,
     )
-    dk = dk.sum(0)
+    dk = dk[0] if NV == 1 else dk.sum(0)
     return dq, dk, dv
 
 

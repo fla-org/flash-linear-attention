@@ -82,3 +82,78 @@ def test_left_padded_cache_matches_unpadded():
 
     assert_close("prefill", torch.cat(expected, dim=0), torch.cat([actual[0, 1:], actual[1]], dim=0), 0.005)
     assert_close("decode", torch.cat(expected_next, dim=0), actual_next, 0.005)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("q_len", [4, 20], ids=["q_le_W", "q_gt_W"])
+@torch.no_grad()
+def test_left_padded_sliding_window_chunked_continuation(dtype: torch.dtype, q_len: int):
+    """Left-padded cached multi-token continuation with window_size must preserve
+    window_size + q_len - 1 context and match unpadded full-sequence Parallax."""
+    torch.manual_seed(42)
+    B, T_prefill, H, D, W = 3, 20, 2, 64, 16
+    tol = 0.005 if dtype == torch.float16 else 0.02
+    layer = Parallax(
+        hidden_size=H * D,
+        num_heads=H,
+        window_size=W,
+        layer_idx=0,
+    ).to(device=device, dtype=dtype).eval()
+
+    chunk1 = torch.randn(B, T_prefill, H * D, device=device, dtype=dtype)
+    chunk2 = torch.randn(B, q_len, H * D, device=device, dtype=dtype)
+    step3 = torch.randn(B, 1, H * D, device=device, dtype=dtype)
+
+    # Batch 0: pad=3 (all padding evicted before window),
+    # Batch 1: pad=10 (padding extends inside retained W + q_len - 1 window),
+    # Batch 2: pad=0 (unpadded).
+    pads = (3, 10, 0)
+    mask1 = torch.ones((B, T_prefill), device=device, dtype=torch.long)
+    for b, p in enumerate(pads):
+        if p > 0:
+            mask1[b, :p] = 0
+    mask2 = torch.cat([mask1, torch.ones((B, q_len), device=device, dtype=torch.long)], dim=1)
+    mask3 = torch.cat([mask2, torch.ones((B, 1), device=device, dtype=torch.long)], dim=1)
+
+    cache = Cache()
+    out1, _, _ = layer(hidden_states=chunk1, attention_mask=mask1, past_key_values=cache, use_cache=True)
+    out2, _, _ = layer(hidden_states=chunk2, attention_mask=mask2, past_key_values=cache, use_cache=True)
+    out3, _, _ = layer(hidden_states=step3, attention_mask=mask3, past_key_values=cache, use_cache=True)
+
+    assert torch.isfinite(out1).all()
+    assert torch.isfinite(out2).all()
+    assert torch.isfinite(out3).all()
+    cached_k, cached_v = cache[0]['attn_state']
+    assert cached_k.shape == cached_v.shape == (B, W, H * D)
+    assert cache.get_seq_length(0) == T_prefill + q_len + 1
+
+    # Compare every valid token against unpadded full-sequence Parallax (no cache).
+    for b, p in enumerate(pads):
+        full_unpadded = torch.cat([chunk1[b:b+1, p:], chunk2[b:b+1], step3[b:b+1]], dim=1)
+        ref_full, _, _ = layer(hidden_states=full_unpadded)
+        valid_prefill = T_prefill - p
+        assert_close(f"b{b} prefill", ref_full[:, :valid_prefill], out1[b:b+1, p:], tol)
+        assert_close(f"b{b} chunk2", ref_full[:, valid_prefill:valid_prefill + q_len], out2[b:b+1], tol)
+        assert_close(f"b{b} step3", ref_full[:, -1:], out3[b:b+1], tol)
+
+
+@torch.no_grad()
+def test_short_attention_mask_raises_value_error():
+    """Passing an attention_mask shorter than cached KV length must fail explicitly."""
+    torch.manual_seed(42)
+    B, T_prefill, q_len, H, D, W = 2, 20, 4, 2, 64, 16
+    layer = Parallax(
+        hidden_size=H * D,
+        num_heads=H,
+        window_size=W,
+        layer_idx=0,
+    ).to(device=device, dtype=torch.float16).eval()
+
+    chunk1 = torch.randn(B, T_prefill, H * D, device=device, dtype=torch.float16)
+    chunk2 = torch.randn(B, q_len, H * D, device=device, dtype=torch.float16)
+    cache = Cache()
+    layer(hidden_states=chunk1, past_key_values=cache, use_cache=True)
+
+    short_mask = torch.ones((B, q_len), device=device, dtype=torch.long)
+    with pytest.raises(ValueError, match="attention_mask length"):
+        layer(hidden_states=chunk2, attention_mask=short_mask, past_key_values=cache, use_cache=True)

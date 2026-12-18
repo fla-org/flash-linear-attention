@@ -439,6 +439,7 @@ def chunk_precond_gated_delta_rule(
         v (torch.Tensor):
             values of shape `[B, T, HV, V]`.
             GVA (Grouped Value Attention) is applied if `HV > H`, where `HV` must be divisible by `H`.
+            For 16-bit inputs (`float16`/`bfloat16`), `K` and `V` must be even.
         g_atk (torch.Tensor):
             ATK gates (decays) in log space of shape `[B, T, H]`.
         g (torch.Tensor):
@@ -528,6 +529,12 @@ def chunk_precond_gated_delta_rule(
         raise ValueError(
             f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
             f"num_heads (H={H}), but got HV % H = {HV % H}"
+        )
+
+    K, V = q.shape[-1], v.shape[-1]
+    if q.dtype in (torch.float16, torch.bfloat16) and (K % 2 != 0 or V % 2 != 0):
+        raise ValueError(
+            f"chunk_precond_gated_delta_rule requires even head dims for {q.dtype}, but got K={K} and V={V}."
         )
 
     if cp_context is not None:
