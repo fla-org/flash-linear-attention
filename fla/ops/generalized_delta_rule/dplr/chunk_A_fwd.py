@@ -10,10 +10,29 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
+from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather
 from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs
 
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
+
+# Anchor shift used when no `lower_bound` is given: the same 15 nats as the
+# default GDN-2/KDA safe-gate anchor.
+DEFAULT_ANCHOR_SHIFT = 15.0
+
+
+def safe_gate_anchor_shift(lower_bound: float | None, chunk_size: int) -> float:
+    """Log2 shift subtracted from a chunk's first cumulative gate to get its anchor.
+
+    The safe-gate tensor-core kernels factor exp2(gi[i] - gi[j]) as
+    exp2(gi[i] - anchor) * exp2(anchor - gi[j]). The anchor must not depend on
+    later rows: otherwise rounding lets future gates change earlier outputs.
+    It is the first row's gate minus half the largest span `lower_bound`
+    allows, which centers every exponent within that span.
+    """
+    if lower_bound is None:
+        return DEFAULT_ANCHOR_SHIFT * RCP_LN2
+    return 0.5 * (chunk_size - 1) * -lower_bound * RCP_LN2
 
 
 @triton.heuristics({
@@ -183,6 +202,7 @@ def chunk_dplr_fwd_A_kernel_intra_tensorcore(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     GATHER_SUPPORTED: tl.constexpr,
+    ANCHOR_SHIFT: tl.constexpr,
 ):
     i_t, i_b, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
@@ -219,15 +239,11 @@ def chunk_dplr_fwd_A_kernel_intra_tensorcore(
     b_gi_val = tl.load(p_gi, mask=m_kb, other=0.0).to(tl.float32)
     b_ge_val = tl.load(p_ge, mask=m_kb, other=0.0).to(tl.float32)
 
-    # Calculate the index of the middle element of the valid part of the chunk
-    valid_len = min(T_len - i_t * BT, BT)
-    mid_idx = valid_len // 2
-
-    # Load the offset vector from Global Memory
-    # p_offset points to gi[i_t*BT + mid_idx, :]
+    # Anchor at the first row minus a fixed shift: unlike a midpoint, it cannot
+    # depend on later rows, so future gates cannot change earlier outputs
     m_k = tl.arange(0, BK) < K
-    p_offset = gi + offset_base + (i_t * BT + mid_idx) * H * K + tl.arange(0, BK)
-    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32)
+    p_offset = gi + offset_base + (i_t * BT) * H * K + tl.arange(0, BK)
+    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32) - ANCHOR_SHIFT
 
     # Apply offset to gate values
     # These operations broadcast [BK] to [BT, BK]
@@ -326,6 +342,7 @@ def chunk_dplr_fwd_intra(
     safe_gate: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    lower_bound: float | None = None,
 ):
     B, T, H, K = k.shape
     BT = chunk_size
@@ -346,8 +363,10 @@ def chunk_dplr_fwd_intra(
     kg = torch.empty_like(k, dtype=q.dtype)
     ag = torch.empty_like(a, dtype=q.dtype)
     bg = torch.empty_like(b, dtype=q.dtype)
+    extra_kwargs = {}
     if safe_gate:
         chunk_dplr_fwd_A_kernel_intra_func = chunk_dplr_fwd_A_kernel_intra_tensorcore
+        extra_kwargs['ANCHOR_SHIFT'] = safe_gate_anchor_shift(lower_bound, BT)
     else:
         chunk_dplr_fwd_A_kernel_intra_func = chunk_dplr_fwd_A_kernel_intra_sub_intra
     chunk_dplr_fwd_A_kernel_intra_func[grid](
@@ -375,5 +394,6 @@ def chunk_dplr_fwd_intra(
         BC=BT,
         BK=BK,
         GATHER_SUPPORTED=IS_GATHER_SUPPORTED,
+        **extra_kwargs,
     )
     return Aab, Aqk, Aak, Aqb, qg, kg, ag, bg

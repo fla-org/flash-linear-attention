@@ -61,6 +61,7 @@ def chunk_dplr_fwd(
     chunk_indices: torch.LongTensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    lower_bound: float | None = None,
 ):
     gi, ge = chunk_rwkv6_fwd_cumsum(
         gk,
@@ -80,6 +81,7 @@ def chunk_dplr_fwd(
         scale=scale,
         cu_seqlens=cu_seqlens,
         safe_gate=safe_gate,
+        lower_bound=lower_bound,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
@@ -209,6 +211,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             disable_recompute=disable_recompute,
             cp_context=cp_context,
+            lower_bound=lower_bound,
         )
 
         if disable_recompute:
@@ -242,6 +245,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.chunk_indices = chunk_indices
         ctx.safe_gate = safe_gate
+        ctx.lower_bound = lower_bound
         ctx.disable_recompute = disable_recompute
         ctx.cp_context = cp_context
         return o.to(q.dtype), final_state
@@ -308,6 +312,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
                 scale=scale,
                 cu_seqlens=cu_seqlens,
                 safe_gate=ctx.safe_gate,
+                lower_bound=ctx.lower_bound,
                 chunk_size=chunk_size,
                 chunk_indices=ctx.chunk_indices,
             )
@@ -445,6 +450,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             safe_gate=ctx.safe_gate,
             chunk_indices=ctx.chunk_indices,
+            lower_bound=ctx.lower_bound,
         )
 
         return (
