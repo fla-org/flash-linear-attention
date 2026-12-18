@@ -183,6 +183,7 @@ def chunk_oja_fwd_intra(
     o_i = tl.arange(0, BC)
     o_A = (bos + i_t * BT + i_i * BC + tl.arange(0, BC)) * HQ*BT + i_hq * BT + i_i * BC
     m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
+    b_o_d = tl.zeros_like(b_o)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         p_vj = v + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
         p_gvj = gv + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
@@ -194,7 +195,8 @@ def chunk_oja_fwd_intra(
         # [BC, BV]
         b_vg = b_v[None, :] * exp(b_g - b_gv[None, :])
         # avoid 0 * inf = inf
-        b_o += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
+        b_o_d += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
+    b_o += b_o_d
     p_o = o + (bos*HQ + i_hq) * V + o_r[:, None] * (HQ*V) + o_v[None, :]
     b_o += tl.load(p_o, mask=m_rv, other=0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_rv)

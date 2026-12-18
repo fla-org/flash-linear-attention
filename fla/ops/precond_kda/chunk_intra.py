@@ -797,6 +797,8 @@ def chunk_precond_kda_bwd_kernel_intra(
         b_dq2 += tl.dot(b_dAqk_diag_qk, b_kp_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
         b_dk2 += tl.dot(b_dAkk_diag_qk, b_kp_exp_diag_qk, input_precision=SAFE_GATE_DOT_PRECISION) * exp_b_g_diag_qk
     else:
+        b_dq2_d = tl.zeros_like(b_dq2)
+        b_dk2_d = tl.zeros_like(b_dk2)
         for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
             b_dAqk_val = tl.load(dAqk + o_dA + j, mask=m_dA, other=0).to(tl.float32)
             b_dAkk_val = tl.load(dAkk + o_dA + j, mask=m_dA, other=0).to(tl.float32)
@@ -806,11 +808,13 @@ def chunk_precond_kda_bwd_kernel_intra(
 
             m_ij = o_i[:, None] >= j
             b_kpgj = b_kpj[None, :] * exp2(b_g - b_gkj[None, :])
-            b_dq2 += tl.where(m_ij, b_dAqk_val[:, None] * b_kpgj, 0.)
-            b_dk2 += tl.where(m_ij, b_dAkk_val[:, None] * b_kpgj, 0.)
+            b_dq2_d += tl.where(m_ij, b_dAqk_val[:, None] * b_kpgj, 0.)
+            b_dk2_d += tl.where(m_ij, b_dAkk_val[:, None] * b_kpgj, 0.)
 
             p_kpj += H*K
             p_gkj += H*K
+        b_dq2 += b_dq2_d
+        b_dk2 += b_dk2_d
 
     b_db = tl.sum(b_dk2 * b_k, 1)
     p_db = db + o_ti*H
@@ -908,6 +912,7 @@ def chunk_precond_kda_bwd_kernel_intra(
         p_gkj_t = g + i_ti * H*K + o_k
         p_bj = beta + i_ti * H
 
+        b_dkt_d = tl.zeros_like(b_dkt)
         for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
             # [BC]
             b_dAqk_t = tl.load(dAqk + o_dA_t + j * H*BT).to(tl.float32)
@@ -921,13 +926,14 @@ def chunk_precond_kda_bwd_kernel_intra(
             m_ij = o_i[:, None] <= j
             b_gkq_t = exp2(b_gkj_t[None, :] - b_g)
             # k with beta from ROW position, q without beta (Aqk has no beta)
-            b_dkt += tl.where(m_ij, (b_dAkk_t[:, None] * b_kj[None, :] * b_bj +
-                              b_dAqk_t[:, None] * b_qj[None, :]) * b_gkq_t, 0.)
+            b_dkt_d += tl.where(m_ij, (b_dAkk_t[:, None] * b_kj[None, :] * b_bj +
+                                b_dAqk_t[:, None] * b_qj[None, :]) * b_gkq_t, 0.)
 
             p_qj += H*K
             p_kj += H*K
             p_gkj_t += H*K
             p_bj += H
+        b_dkt += b_dkt_d
 
     p_kp_local = k_precond + o_ti[:, None] * (H*K) + o_k[None, :]
     b_kp_local = tl.load(p_kp_local, mask=m_tik, other=0.0).to(tl.float32)
