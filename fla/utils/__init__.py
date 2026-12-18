@@ -33,7 +33,6 @@ from fla.utils.env import (
     check_environments,
     check_pytorch_version,
     check_transformers_version,
-    check_triton_ascend_version,
     find_spec_cached,
     has_usable_nvcc,
     restore_cuda_stack,
