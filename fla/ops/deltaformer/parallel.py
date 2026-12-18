@@ -9,12 +9,13 @@ import math
 import warnings
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from fla.ops.deltaformer import invcum
 from fla.ops.utils.padding import pad_input, unpad_input
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, ascend_disable_dynamiccv, autotune_cache_kwargs, input_guard
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -98,6 +99,8 @@ def parallel_deltaformer_bwd_qk(
         grad_q, grad_k, q, k, grad_v, u, lse, beta, row_dot_sum,
         H, T, triton.next_power_of_2(T), D, BD,
         fa_scale, qk_scale,
+        RELOAD_DIAG_TRANS=IS_NPU,
+        **ascend_disable_dynamiccv(),
     )
     return grad_q, grad_k, row_dot_sum
 
@@ -367,6 +370,7 @@ def parallel_deltaformer_bwd_kernel_qk(
     fa_scale: tl.constexpr,
     qk_scale: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    RELOAD_DIAG_TRANS: tl.constexpr = False,
 ):
     pid_c = tl.program_id(axis=0).to(tl.int64)
     pid_h = tl.program_id(axis=1).to(tl.int64)
@@ -403,9 +407,16 @@ def parallel_deltaformer_bwd_kernel_qk(
         k = tl.trans(kt, 1, 0)
         acc = tl.dot(da.to(k.dtype), k, acc)
 
-    k_row_blk_ptr = k_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    k_row_true = tl.load(k_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
-    qk = tl.dot(k_row, tl.trans(k_row_true, 1, 0)) * fa_scale
+    if RELOAD_DIAG_TRANS:
+        # load transposed for diagonal qk dot to avoid nested tl.trans() inside tl.dot(),
+        # which miscompiles on triton-ascend (Ascend 950) for wide BD tiles
+        k_row_t_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_c[None, :] * (H * D)
+        k_row_true_t = tl.load(k_row_t_blk_ptr, mask=m_d[:, None] & m_c[None, :], other=0.0)
+        qk = tl.dot(k_row, k_row_true_t) * fa_scale
+    else:
+        k_row_blk_ptr = k_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
+        k_row_true = tl.load(k_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
+        qk = tl.dot(k_row, tl.trans(k_row_true, 1, 0)) * fa_scale
     p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
     u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_c[None, :] * (H * D)
     ut = tl.load(u_blk_ptr, mask=m_d[:, None] & m_c[None, :], other=0.0)
@@ -416,6 +427,9 @@ def parallel_deltaformer_bwd_kernel_qk(
     dpm = tl.where(mask, dpm, 0.)
     da = p * dpm
     daat = da
+    if RELOAD_DIAG_TRANS:
+        k_row_blk_ptr = k_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
+        k_row_true = tl.load(k_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
     acc = tl.dot(daat.to(k_row.dtype), k_row_true, acc)
 
     grad_q_blk_ptr = grad_q_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
@@ -425,7 +439,11 @@ def parallel_deltaformer_bwd_kernel_qk(
     daat = tl.trans(da, 1, 0)
     acc = tl.dot(daat.to(k_row.dtype), k_row)
     k_row = k_row_true
-    nu = -tl.trans(ut, 1, 0)
+    if RELOAD_DIAG_TRANS:
+        u_row_blk_ptr = u_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
+        nu = -tl.load(u_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
+    else:
+        nu = -tl.trans(ut, 1, 0)
     for kv_i in range((pid_c + 1) * BLOCK_C, T, BLOCK_C):
         o_kv = kv_i.to(tl.int64) + block_i
         m_kv = o_kv < T
@@ -468,24 +486,36 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C = min(C, T)
         ctx.C = C
         ctx.cu_seqlens = cu_seqlens
+        ctx.D = D
 
+        need_aux = True
         if cu_seqlens is not None:
             need_aux = qo.requires_grad or ko.requires_grad or vo.requires_grad or (betao is not None and betao.requires_grad)
+
+        # zero-pad non-power-of-two head dims on Ascend so in-kernel head-dim masks fold,
+        # avoiding triton-ascend masked head-dim DMA/Cube miscompilations (keep qk_scale on D)
+        pad_d = max(16, triton.next_power_of_2(D)) - D if IS_NPU else 0
+        if pad_d:
+            qo = F.pad(qo, (0, pad_d))
+            ko = F.pad(ko, (0, pad_d))
+            vo = F.pad(vo, (0, pad_d))
+
+        if cu_seqlens is not None:
             u, ws, lses = ParallelDeltaformerFunction._forward_impl(
-                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens)
+                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens, scale_dim=D)
             saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
             ctx.beta_is_none = betao is None
             if need_aux:
                 ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
             else:
                 ctx.save_for_backward()
-            return u
+            return u[..., :D].contiguous() if pad_d else u
 
-        u, ws, lses = ParallelDeltaformerFunction._forward_impl(qo, ko, vo, betao, C, need_aux=True)
+        u, ws, lses = ParallelDeltaformerFunction._forward_impl(qo, ko, vo, betao, C, need_aux=True, scale_dim=D)
         saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
         ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
         ctx.beta_is_none = betao is None
-        return u
+        return u[..., :D].contiguous() if pad_d else u
 
     @staticmethod
     @input_guard
@@ -493,11 +523,15 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         ctx,
         grad_u: torch.Tensor,
     ):
+        D_orig = ctx.D
         if getattr(ctx, 'cu_seqlens', None) is not None:
             cu = ctx.cu_seqlens
             qo, ko, vo, u_full, ws, lses, betao = ctx.saved_tensors
             B, T_max, H, D = ko.size()
-            qk_scale = 1.0 / math.sqrt(D)
+            pad_d = D - D_orig
+            if pad_d:
+                grad_u = F.pad(grad_u, (0, pad_d))
+            qk_scale = 1.0 / math.sqrt(D_orig)
             fa_scale = qk_scale / math.log(2)
 
             dq = torch.zeros_like(qo)
@@ -559,17 +593,24 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
                 if dbeta is not None:
                     dbeta[0, seq_start:seq_end, :].copy_(gbeta)
 
+            if pad_d:
+                dq = dq[..., :D_orig].contiguous()
+                dk = dk[..., :D_orig].contiguous()
+                dv = dv[..., :D_orig].contiguous()
             return dq, dk, dv, dbeta, None, None
         qo, ko, vo, u, ws, lses, betao = ctx.saved_tensors
         C = ctx.C
         B, T, H, D = ko.size()
+        pad_d = D - D_orig
+        if pad_d:
+            grad_u = F.pad(grad_u, (0, pad_d))
 
         grad_q = torch.zeros_like(qo)
         grad_k = torch.zeros_like(ko)
         grad_v = torch.zeros_like(vo)
         grad_beta_out = None if ctx.beta_is_none else torch.zeros_like(betao)
 
-        qk_scale = 1.0 / math.sqrt(D)
+        qk_scale = 1.0 / math.sqrt(D_orig)
         fa_scale = qk_scale / math.log(2)
 
         chunk_base = 0
@@ -612,6 +653,10 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
 
             chunk_base += (T + C - 1) // C
 
+        if pad_d:
+            grad_q = grad_q[..., :D_orig].contiguous()
+            grad_k = grad_k[..., :D_orig].contiguous()
+            grad_v = grad_v[..., :D_orig].contiguous()
         return grad_q, grad_k, grad_v, grad_beta_out, None, None
 
     @staticmethod
@@ -623,10 +668,11 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C: int,
         need_aux: bool,
         cu_seqlens: torch.LongTensor | None = None,
+        scale_dim: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         B, T_max, H, D = ko.size()
         C = min(C, T_max)
-        qk_scale = 1.0 / math.sqrt(D)
+        qk_scale = 1.0 / math.sqrt(D if scale_dim is None else scale_dim)
         fa_scale = qk_scale / math.log(2)
 
         if cu_seqlens is None:
