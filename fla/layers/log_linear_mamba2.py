@@ -17,7 +17,7 @@ from transformers.activations import ACT2FN
 from transformers.utils import logging
 
 from fla.layers.mamba2 import apply_mask_to_padding_states, causal_conv1d_fn, causal_conv1d_update, is_fast_path_available
-from fla.layers.utils import get_layer_cache, update_layer_cache
+from fla.layers.utils import get_layer_cache, get_unpad_indices_and_cu, index_first_axis, pad_input, update_layer_cache
 from fla.modules.norm.layernorm_gated import RMSNormGated, rmsnorm_fn
 from fla.ops.log_linear_attn.chunk import LogLinearAttentionState, chunk_log_linear_attn
 
@@ -58,10 +58,9 @@ def hmamba_chunk_scan_combined(
     dt_softplus: bool = False,
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     return_final_states: bool = False,
+    attention_mask: torch.Tensor | None = None,
 ):
     if seq_idx is not None:
-        raise NotImplementedError
-    if cu_seqlens is not None:
         raise NotImplementedError
     if dt_softplus is not True:
         raise NotImplementedError
@@ -104,6 +103,25 @@ def hmamba_chunk_scan_combined(
 
     L = torch.nn.functional.softplus(rearrange(L, "h ell -> 1 1 h ell") * dl).to(L.dtype)
 
+    batch_size, seq_len = x.shape[:2]
+    indices = None
+    packed_decode = (
+        squeeze_seqlen and batch_size > 1 and initial_states is not None
+        and not torch.equal(initial_states.offsets[1:], initial_states.offsets[:-1])
+    )
+    if packed_decode:
+        # Dense decoding requires a shared offset. Each sequence here appends one token.
+        C, B, x, A, L = (t.transpose(0, 1) for t in (C, B, x, A, L))
+        cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device=x.device)
+    elif attention_mask is not None and attention_mask.shape == (batch_size, seq_len):
+        valid_indices, cu = get_unpad_indices_and_cu(attention_mask)
+        if valid_indices.numel() == 0:
+            return x * 0, None
+        if valid_indices.numel() < batch_size * seq_len:
+            # The binary hierarchy uses token positions, so zeroing padding alone shifts the levels.
+            indices, cu_seqlens = valid_indices, cu
+            C, B, x, A, L = (index_first_axis(t.flatten(0, 1), indices).unsqueeze(0) for t in (C, B, x, A, L))
+
     y, state = chunk_log_linear_attn(
         q=C,
         k=B,
@@ -116,10 +134,14 @@ def hmamba_chunk_scan_combined(
         scale=1.0,
     )
 
+    if packed_decode:
+        y = y.transpose(0, 1)
+    elif indices is not None:
+        y = pad_input(y.squeeze(0), indices, batch_size, seq_len)
     if D is not None:
         y = y + D_residual
     if z is not None:
-        if z.shape != x.shape:
+        if z.shape != y.shape:
             raise ValueError("z must match x shape")
         y = y * torch.nn.functional.silu(z)
     if squeeze_seqlen:
@@ -263,7 +285,7 @@ def hmamba_split_conv1d_scan_combined(
         dt_bias=dt_bias,
         dt_softplus=True,
         seq_idx=seq_idx,
-        cu_seqlens=None,
+        attention_mask=attention_mask,
         dt_limit=dt_limit,
         return_final_states=return_final_states,
     )
@@ -724,6 +746,7 @@ class LogLinearMamba2(nn.Module):
                     D=self._get_D(),
                     z=None if self.rmsnorm else rearrange(gate, "b l (h p) -> b l h p", h=self.num_heads, p=self.head_dim),
                     seq_idx=None,
+                    attention_mask=attention_mask,
                     return_final_states=True,
                     dt_bias=self.dt_bias,
                     dt_softplus=True,
