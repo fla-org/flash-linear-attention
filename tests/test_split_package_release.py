@@ -52,9 +52,15 @@ def split_wheels(tmp_path_factory):
     wheel_dir.mkdir()
 
     cmd = [
-        sys.executable, "-m", "pip", "wheel",
-        "--no-index", "--no-deps", "--no-build-isolation",
-        "--wheel-dir", str(wheel_dir),
+        sys.executable,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-index",
+        "--no-deps",
+        "--no-build-isolation",
+        "--wheel-dir",
+        str(wheel_dir),
         str(dist_dir / "fla-core"),
         str(dist_dir / "flash-linear-attention"),
     ]
@@ -108,6 +114,20 @@ def test_split_wheels(split_wheels):
 
     assert not violations, f"fla-core must not import extension packages: {violations}"
 
+    backend_dir = ROOT / "fla/ops/gated_delta_rule/backends/qla_cuda"
+    expected_assets = {
+        str(path.relative_to(ROOT))
+        for path in backend_dir.rglob("*")
+        if path.is_file() and path.suffix in (".cu", ".cpp", ".json")
+    }
+    expected_assets.update(
+        {"fla/ops/gated_delta_rule/backends/qla_cuda/LICENSE", "fla/ops/gated_delta_rule/backends/qla_cuda/NOTICE"}
+    )
+    assert expected_assets <= core_files
+    with zipfile.ZipFile(core_wheel) as zf:
+        for filename in expected_assets:
+            assert zf.read(filename) == (ROOT / filename).read_bytes()
+
     expected_modules = {path.relative_to(ROOT).as_posix() for path in (ROOT / "fla/modules").rglob("*.py")}
     assert expected_modules <= core_files
     assert {
@@ -147,6 +167,7 @@ def test_split_wheels(split_wheels):
     assert core_extras["tilelang"] == {"tilelang": ">=0.1.9"}
     assert core_extras["conv1d"] == {"causal-conv1d": ">=1.7.0"}
     assert {"benchmark", "test"}.isdisjoint(core_extras)
+    assert core_extras["qla-cuda"] == {"cuda-bindings": "<14,>=13.2", "apache-tvm-ffi": "==0.1.16"}
 
     ext_reqs = [Requirement(value) for value in ext_meta.get_all("Requires-Dist") or []]
     ext_base = {req.name: str(req.specifier) for req in ext_reqs if req.marker is None}
@@ -158,6 +179,7 @@ def test_split_wheels(split_wheels):
     assert ext_base == {"fla-core": f"=={version}", "transformers": "<6,>=5.6.2"}
     for extra in ("cuda", "rocm", "xpu", "npu", "cpu", "tilelang", "conv1d"):
         assert ext_extras[extra] == [("fla-core", {extra}, f"=={version}")]
+    assert ext_extras["qla-cuda"] == [("fla-core", {"qla-cuda"}, f"=={version}")]
 
 
 def test_source_wheel(tmp_path):
@@ -175,9 +197,15 @@ def test_source_wheel(tmp_path):
     build_env = python_env()
     build_env.update({"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
     cmd = [
-        sys.executable, "-m", "pip", "wheel",
-        "--no-index", "--no-deps", "--no-build-isolation",
-        "--wheel-dir", str(wheel_dir),
+        sys.executable,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-index",
+        "--no-deps",
+        "--no-build-isolation",
+        "--wheel-dir",
+        str(wheel_dir),
         str(src_dir),
     ]
     result = subprocess.run(cmd, cwd=tmp_path, env=build_env, capture_output=True, text=True)
@@ -367,4 +395,31 @@ def test_full_import(split_wheels, make_venv, run_venv):
         assert isinstance(AutoModel.from_config(config), ModelsGLAModel)
         assert isinstance(AutoModelForCausalLM.from_config(config), GLAForCausalLM)
         """,
+    )
+
+
+def test_backend_from_installed_core(split_wheels, make_venv, run_venv):
+    torch = pytest.importorskip("torch")
+    triton = pytest.importorskip("triton")
+    python = make_venv(system_site_packages=True)
+    install_wheel(python, split_wheels[0], with_deps=False)
+    dependencies = list(
+        dict.fromkeys((str(Path(triton.__file__).resolve().parents[1]), str(Path(torch.__file__).resolve().parents[1])))
+    )
+    run_venv(
+        python,
+        f"import sys; sys.path.extend({dependencies!r})",
+        """
+        import hashlib
+        from fla.ops.gated_delta_rule.backends.qla_cuda import _runtime
+        import sys
+        from pathlib import Path
+        assert _runtime.ROOT.is_relative_to(Path(sys.prefix))
+        records = _runtime.records()
+        assert len(records) == 123
+        for record in records.values():
+            for field in ("cuda", "shim"):
+                path = _runtime.ROOT / record[field]
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == record[field + "_sha256"]
+    """,
     )
