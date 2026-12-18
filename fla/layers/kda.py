@@ -17,12 +17,159 @@ from torch.nn import functional as F
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, ShortConvolution
+from fla.modules.norm.fused_norm_gate import layer_norm_gated_bwd, layer_norm_gated_fwd, rms_norm_gated_linear
 from fla.ops.kda import chunk_kda, fused_recurrent_kda
+from fla.utils import input_guard
+
+try:
+    from torch.distributed.tensor import DTensor
+except (ImportError, AttributeError):
+    DTensor = None
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
 
     from fla.models.cache_utils import Cache
+
+
+def _is_plain_module(module: nn.Module | None, expected_cls: type[nn.Module]) -> bool:
+    if type(module) is not expected_cls:
+        return False
+    if module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return False
+    return DTensor is None or not any(isinstance(p, DTensor) for p in module.parameters(recurse=False))
+
+
+def _cast_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor:
+    x_c = x.to(dtype) if x.dtype != dtype else x
+    w_c = weight.to(dtype) if weight.dtype != dtype else weight
+    b_c = bias.to(dtype) if (bias is not None and bias.dtype != dtype) else bias
+    return F.linear(x_c, w_c, b_c)
+
+
+class KDAGateNormLinearFunction(torch.autograd.Function):
+    """Decoupled KDA output path that recomputes `g_proj[1]` and gated RMSNorm output in backward."""
+
+    @staticmethod
+    @input_guard
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        g_mid: torch.Tensor,
+        gate_weight: torch.Tensor,
+        gate_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor | None,
+        linear_weight: torch.Tensor,
+        linear_bias: torch.Tensor | None,
+        eps: float,
+        activation: str,
+    ):
+        B, T, HV, V = x.shape
+        if g_mid.shape[:-1] != (B, T) or gate_weight.shape[0] != HV * V:
+            raise ValueError(
+                f"Incompatible shapes for KDA output gate + norm + linear: x.shape={tuple(x.shape)}, "
+                f"g_mid.shape={tuple(g_mid.shape)}, gate_weight.shape={tuple(gate_weight.shape)}."
+            )
+        device_type = x.device.type
+        autocast_on = torch.is_autocast_enabled(device_type)
+        gate_dtype = torch.get_autocast_dtype(device_type) if autocast_on else g_mid.dtype
+        g_full = _cast_linear(g_mid, gate_weight, gate_bias, gate_dtype).reshape(-1, V)
+        y, _, rstd, residual_out = layer_norm_gated_fwd(
+            x=x.reshape(-1, V),
+            g=g_full,
+            weight=norm_weight,
+            bias=None,
+            activation=activation,
+            eps=eps,
+            is_rms_norm=True,
+        )
+        del g_full
+        lin_dtype = torch.get_autocast_dtype(device_type) if autocast_on else y.dtype
+        out = _cast_linear(y.reshape(-1, HV * V), linear_weight, linear_bias, lin_dtype).reshape(B, T, -1)
+
+        # save raw parameter references so FSDP2 does not pin cast copies across forward/backward
+        ctx.save_for_backward(
+            residual_out, g_mid, gate_weight, gate_bias, norm_weight, linear_weight, linear_bias, rstd,
+        )
+        ctx.x_shape_og = x.shape
+        ctx.g_mid_shape_og = g_mid.shape
+        ctx.eps = eps
+        ctx.activation = activation
+        ctx.x_dtype = x.dtype
+        ctx.gate_dtype = gate_dtype
+        return out
+
+    @staticmethod
+    @input_guard
+    def backward(ctx, dout):
+        x, g_mid, gate_weight, gate_bias, norm_weight, linear_weight, linear_bias, rstd = ctx.saved_tensors
+        dout = dout.reshape(-1, dout.shape[-1])
+        _, _, HV, V = ctx.x_shape_og
+        in_features = HV * V
+
+        need_dgate = any(ctx.needs_input_grad[1:4])
+        need_dnorm = ctx.needs_input_grad[0] or ctx.needs_input_grad[4] or need_dgate
+        need_dlinear_w = ctx.needs_input_grad[5]
+        dlinear_bias = dout.sum(0).to(linear_bias.dtype) if (linear_bias is not None and ctx.needs_input_grad[6]) else None
+
+        dx = dg_mid = dgate_weight = dgate_bias = dnorm_weight = dlinear_weight = y = dg_full = None
+        if need_dnorm or need_dlinear_w:
+            g_full = _cast_linear(g_mid, gate_weight, gate_bias, ctx.gate_dtype).reshape(-1, V)
+            if need_dnorm:
+                lw_c = linear_weight.to(dout.dtype) if linear_weight.dtype != dout.dtype else linear_weight
+                dy = F.linear(dout, lw_c.t()).reshape_as(x)
+                bwd_out = layer_norm_gated_bwd(
+                    dy=dy,
+                    x=x,
+                    g=g_full,
+                    weight=norm_weight,
+                    bias=None,
+                    activation=ctx.activation,
+                    eps=ctx.eps,
+                    rstd=rstd,
+                    is_rms_norm=True,
+                    x_dtype=ctx.x_dtype,
+                    recompute_output=need_dlinear_w,
+                )
+                if need_dlinear_w:
+                    dx, dg_full, dnorm_weight, _, _, y = bwd_out
+                else:
+                    dx, dg_full, dnorm_weight, _, _ = bwd_out
+            else:
+                y, _, _, _ = layer_norm_gated_fwd(
+                    x=x,
+                    g=g_full,
+                    weight=norm_weight,
+                    bias=None,
+                    activation=ctx.activation,
+                    eps=ctx.eps,
+                    out_dtype=dout.dtype,
+                    is_rms_norm=True,
+                )
+            del g_full
+
+        if need_dlinear_w:
+            y_2d = y.reshape(-1, in_features)
+            y_c = y_2d.to(dout.dtype) if y_2d.dtype != dout.dtype else y_2d
+            dlinear_weight = torch.matmul(dout.t(), y_c).to(linear_weight.dtype)
+
+        if need_dgate:
+            dg_2d = dg_full.reshape(-1, in_features)
+            gw_c = gate_weight.to(dg_2d.dtype) if gate_weight.dtype != dg_2d.dtype else gate_weight
+            if ctx.needs_input_grad[1]:
+                dg_mid = F.linear(dg_2d, gw_c.t()).reshape(ctx.g_mid_shape_og).to(g_mid.dtype)
+            if ctx.needs_input_grad[2]:
+                g_mid_2d = g_mid.reshape(-1, g_mid.shape[-1]).to(dg_2d.dtype)
+                dgate_weight = torch.matmul(dg_2d.t(), g_mid_2d).to(gate_weight.dtype)
+            if gate_bias is not None and ctx.needs_input_grad[3]:
+                dgate_bias = dg_2d.sum(0).to(gate_bias.dtype)
+
+        return (
+            dx.reshape(ctx.x_shape_og) if (dx is not None and ctx.needs_input_grad[0]) else None,
+            dg_mid, dgate_weight, dgate_bias,
+            dnorm_weight if (dnorm_weight is not None and ctx.needs_input_grad[4]) else None,
+            dlinear_weight, dlinear_bias, None, None,
+        )
 
 
 class KimiDeltaAttention(nn.Module):
@@ -78,6 +225,9 @@ class KimiDeltaAttention(nn.Module):
             The index of the layer. Default: None.
         norm_eps (float, Optional):
             The epsilon value for the normalization layer. Default: 1e-5.
+        recompute_activations (bool, Optional):
+            Whether to recompute gated output RMSNorm and low-rank output gate expansion activations during backward
+            without recomputing the output projection. Default: `False`.
     """
 
     def __init__(
@@ -96,6 +246,7 @@ class KimiDeltaAttention(nn.Module):
         conv_bias: bool = False,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        recompute_activations: bool = False,
         **kwargs,
     ) -> KimiDeltaAttention:
         super().__init__()
@@ -104,6 +255,7 @@ class KimiDeltaAttention(nn.Module):
         self.allow_neg_eigval = allow_neg_eigval
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
+        self.recompute_activations = recompute_activations
         self.hidden_size = hidden_size
         self.expand_v = expand_v
 
@@ -190,6 +342,48 @@ class KimiDeltaAttention(nn.Module):
         )
         self.o_norm = FusedRMSNormGated(self.head_v_dim, activation="sigmoid", eps=norm_eps)
         self.o_proj = nn.Linear(self.value_dim, hidden_size, bias=False)
+
+    def _apply_output_norm_proj(self, o: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            self.recompute_activations
+            and torch.is_grad_enabled()
+            and o.numel() > 0
+            and _is_plain_module(self.o_norm, FusedRMSNormGated)
+            and self.o_norm.hidden_size == self.head_v_dim
+            and self.o_norm.bias is None
+            and _is_plain_module(self.o_proj, nn.Linear)
+            and self.o_proj.in_features == self.value_dim
+        ):
+            if (
+                _is_plain_module(self.g_proj, nn.Sequential)
+                and len(self.g_proj) == 2
+                and _is_plain_module(self.g_proj[1], nn.Linear)
+                and self.g_proj[1].out_features == self.value_dim
+            ):
+                return KDAGateNormLinearFunction.apply(
+                    o,
+                    self.g_proj[0](hidden_states),
+                    self.g_proj[1].weight,
+                    self.g_proj[1].bias,
+                    self.o_norm.weight,
+                    self.o_proj.weight,
+                    self.o_proj.bias,
+                    self.o_norm.eps,
+                    self.o_norm.activation,
+                )
+            return rms_norm_gated_linear(
+                x=o,
+                g=rearrange(self.g_proj(hidden_states), "... (h d) -> ... h d", d=self.head_v_dim),
+                norm_weight=self.o_norm.weight,
+                norm_bias=self.o_norm.bias,
+                linear_weight=self.o_proj.weight,
+                linear_bias=self.o_proj.bias,
+                activation=self.o_norm.activation,
+                eps=self.o_norm.eps,
+            )
+        o = self.o_norm(o, rearrange(self.g_proj(hidden_states), "... (h d) -> ... h d", d=self.head_v_dim))
+        o = rearrange(o, "b t h d -> b t (h d)")
+        return self.o_proj(o)
 
     def forward(
         self,
@@ -308,9 +502,7 @@ class KimiDeltaAttention(nn.Module):
             offset=q_len,
         )
 
-        o = self.o_norm(o, rearrange(self.g_proj(hidden_states), "... (h d) -> ... h d", d=self.head_v_dim))
-        o = rearrange(o, "b t h d -> b t (h d)")
-        o = self.o_proj(o)
+        o = self._apply_output_norm_proj(o=o, hidden_states=hidden_states)
         o = repad_hidden_states(o, indices, batch_size, q_len)
 
         return o, None, past_key_values
