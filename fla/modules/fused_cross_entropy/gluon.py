@@ -72,7 +72,8 @@ def cross_entropy_fwd_kernel_gluon(
     if label_smoothing > 0:
         b_sum = gl.sum(gl.where(m_v, b_logits, 0.0), 0)
     b_max = gl.max(b_logits, 0)
-    b_lse = log(gl.sum(exp(b_logits - b_max), 0)) + b_max
+    b_max_safe = gl.where(b_max == -float('inf'), 0.0, b_max)
+    b_lse = gl.where(b_max == -float('inf'), -float('inf'), log(gl.sum(exp(b_logits - b_max_safe), 0)) + b_max)
 
     b_target = gl.load(target + i_n).to(gl.int64)
     b_loss = 0.0
@@ -132,7 +133,10 @@ def cross_entropy_bwd_kernel_gluon(
     p_dlogits = dlogits + i_n * s_dlogits + o_v
 
     b_target = gl.load(target + i_n).to(gl.int64)
-    b_dloss = gl.load(dloss + i_n * s_dloss, mask=b_target != ignore_index, other=0).to(gl.float32)
+    if b_target == ignore_index:
+        gl.store(p_dlogits, gl.zeros([BV], dtype=dlogits.dtype.element_ty, layout=layout), mask=m_v)
+        return
+    b_dloss = gl.load(dloss + i_n * s_dloss).to(gl.float32)
     # [BV]
     b_logits = gl.load(p_logits, mask=m_v, other=0).to(gl.float32) * logit_scale
     if logit_softcapping is not None:
@@ -184,7 +188,12 @@ def cross_entropy_fwd_kernel_reduce_gluon(
     mask = (o_s[:, None] < NV) & (o_n[None, :] < N)
     b_lse = gl.load(partial_lse + offsets, mask=mask, other=-float('inf')).to(gl.float32)
     b_max = gl.max(b_lse, 0)
-    b_lse = b_max + log(gl.sum(exp(b_lse - b_max[None, :]), 0))
+    b_max_safe = gl.where(b_max == -float('inf'), 0.0, b_max)
+    b_lse = gl.where(
+        b_max == -float('inf'),
+        -float('inf'),
+        b_max + log(gl.sum(exp(b_lse - b_max_safe[None, :]), 0)),
+    )
     if REDUCE_LOSS:
         b_loss = gl.sum(gl.load(partial_loss + offsets, mask=mask, other=0).to(gl.float32), 0)
     else:
