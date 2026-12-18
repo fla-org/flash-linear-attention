@@ -182,6 +182,10 @@ def naive_deltaformer_u(q, k, v, beta):
             # packed and transposed views exercise the contiguity guard on Q/K/V/beta
             (2, 192, 2, 64, 48, torch.float16, 'packed'),
             (2, 200, 2, 64, 64, torch.float16, 'transposed'),
+            # non-power-of-two head dims exercise padded BD tiles and head-boundary masking
+            (2, 130, 2, 96, 64, torch.float16, 'contiguous'),
+            (2, 128, 2, 48, 64, torch.float16, 'contiguous'),
+            (2, 128, 2, 12, 64, torch.float16, 'contiguous'),
         ]
     ],
 )
