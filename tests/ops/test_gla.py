@@ -114,7 +114,7 @@ def test_fused_recurrent(
     pytest.param(torch.float16, False, 48, 35, None, id='dense-fp16-value-tail'),
     pytest.param(torch.float32, True, 48, 35, [0, 0, 1, 17, 65], id='packed-fp32-empty-sequence'),
 ])
-def test_chunk_asymmetric_tail(dtype, state_v_first, K, V, cu_seqlens=None):
+def test_chunk_asymmetric_tail(dtype, state_v_first, K, V, cu_seqlens):
     """Check all gradients with a one-token tail and different key/value widths."""
     torch.manual_seed(42)
     B, T, H = (2 if cu_seqlens is None else 1), 65, 2
