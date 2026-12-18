@@ -495,7 +495,8 @@ def copy_input_kernel(
 
     NT = tl.cdiv(T, BT)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     for i_t in range(NT):
@@ -591,7 +592,8 @@ def copy_last_chunk_kernel(
 
     seq_offset = (T // BT) * BT
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     o_t = seq_offset.to(tl.int64) + o_i
@@ -766,7 +768,8 @@ def chunkwise_bwd_kernel_hdqgl(
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    b_h = tl.zeros([V, K], dtype=tl.float32)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    b_h = tl.zeros([V, BK], dtype=tl.float32)
     chunk_start = i_interval * (2 << ell)
     chunk_end = tl.minimum(chunk_start + (2 << ell), tl.cdiv(T, BT))
     # each interval inherits only the preceding reset-and-decay boundary.
@@ -776,7 +779,7 @@ def chunkwise_bwd_kernel_hdqgl(
 
     num_intra_levels = (tl.log2(float(BT))).to(tl.int32) + 1
 
-    o_k = tl.arange(0, K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -818,7 +821,7 @@ def chunkwise_bwd_kernel_hdqgl(
                 p_dg, b_dg.to(p_dg.dtype.element_ty) + b_dg_old, mask=m_t,
             )
             if ((i_t + 1) & (1 << ell)) == 0:
-                b_h = tl.zeros([V, K], dtype=tl.float32)
+                b_h = tl.zeros([V, BK], dtype=tl.float32)
 
         last_idx = min((i_t + 1) * BT, T) - 1
         b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
@@ -883,7 +886,8 @@ def chunkwise_bwd_kernel_dkg(
     o_t = i_t * BT + o_i
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
@@ -964,7 +968,8 @@ def chunkwise_bwd_kernel_dv(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
@@ -1051,7 +1056,8 @@ def chunkwise_bwd_kernel_diag(
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_t = i_t * BT + o_i
     m_t = o_t < T
