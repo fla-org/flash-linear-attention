@@ -13,6 +13,11 @@ from fla.ops.comba import chunk_comba, fused_recurrent_comba
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.delta_rule import chunk_delta_rule, fused_chunk_delta_rule, fused_recurrent_delta_rule
 from fla.ops.forgetting_attn import parallel_forgetting_attn
+from fla.ops.gated_delta_product import (
+    chunk_gated_delta_product,
+    fused_recurrent_gated_delta_product,
+    fused_recurrent_gdp,
+)
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, chunk_gdn, fused_recurrent_gated_delta_rule, fused_recurrent_gdn
 from fla.ops.gated_oja_rule2 import chunk_gated_oja_rule2, fused_recurrent_gated_oja_rule2
 from fla.ops.generalized_delta_rule import (
@@ -55,6 +60,7 @@ __all__ = [
     'chunk_cyfa',
     'chunk_delta_rule',
     'chunk_dplr_delta_rule',
+    'chunk_gated_delta_product',
     'chunk_gated_delta_rule',
     'chunk_gated_oja_rule2',
     'chunk_gdn',
@@ -89,9 +95,11 @@ __all__ = [
     'fused_recurrent_cyfa',
     'fused_recurrent_delta_rule',
     'fused_recurrent_dplr_delta_rule',
+    'fused_recurrent_gated_delta_product',
     'fused_recurrent_gated_delta_rule',
     'fused_recurrent_gated_oja_rule2',
     'fused_recurrent_gdn',
+    'fused_recurrent_gdp',
     'fused_recurrent_gka',
     'fused_recurrent_gla',
     'fused_recurrent_gsa',
