@@ -217,18 +217,26 @@ class ABCAttention(nn.Module):
         s = rearrange(self.s_proj(hidden_states), '... (h m) -> ... h m', m=self.num_slots)
         s = s.clamp_(self.clamp_min, self.clamp_max)
         if valid is not None:
-            # keep a finite first score on empty rows, where zero keys and values preserve the incoming state
+            # keep the first score finite even on empty rows to avoid an undefined normalization.
             s[:, 1:].masked_fill_(~valid[:, 1:, None, None], -torch.inf)
 
-        recurrent_state = last_state['recurrent_state'] if last_state is not None else None
+        initial_state = last_state['recurrent_state'] if last_state is not None else None
         o, recurrent_state = chunk_abc(
             q=q,
             k=k,
             v=v,
             s=s,
-            initial_state=recurrent_state,
+            initial_state=initial_state,
             output_final_state=use_cache,
+            output_normalizer=use_cache,
         )
+        if use_cache and valid is not None:
+            # the dummy score on an empty row must not count towards the next call.
+            has_tokens = valid[:, :1, None, None]
+            if initial_state is not None and len(initial_state) == 3:
+                recurrent_state = tuple(torch.where(has_tokens, new, old) for new, old in zip(recurrent_state, initial_state))
+            else:
+                recurrent_state[2].masked_fill_(~has_tokens, -torch.inf)
         update_layer_cache(
             self,
             past_key_values,
@@ -251,7 +259,7 @@ class ABCAttention(nn.Module):
         return o, None, past_key_values
 
     def state_size(self, seq_len: int = 2048) -> int:
-        state_size = self.num_slots * (self.key_dim + self.value_dim)
+        state_size = self.num_slots * (self.key_dim + self.value_dim + self.num_heads)
         for module in self.children():
             if isinstance(module, ShortConvolution):
                 state_size += module.state_size
