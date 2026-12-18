@@ -33,12 +33,14 @@ from fla.utils import (
     ascend_disable_dynamiccv,
     autotune_cache_kwargs,
     input_guard,
+    is_ascend_950,
 )
 from fla.utils.ascend_ub_manager import (
     ASCEND_LAUNCH_BLOCK_BUDGET,
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
     get_npu_properties,
+    get_ub_manager,
     iter_axis_launch_chunks,
     launch_grid_chunked,
 )
@@ -136,7 +138,13 @@ def _dqkwg_full_peak_bytes(BT: int, BK: int, BV: int, use_dw: bool) -> int:
     return max(ds_pass, k_vloop, epilogue)
 
 
-def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, int] | None:
+def _get_dqkwg_full_tiles(
+    BT: int,
+    K: int,
+    V: int,
+    use_dw: bool,
+    allow_wide_key_tiles: bool = False,
+) -> tuple[int, int] | None:
     """Return (BK, BV) for the full-BT dqkwg path, or None if it cannot fit UB."""
     ub_budget = int(_UB_BYTES * _SAFETY_MARGIN)
     k_cap = min(_MAX_BK, triton.next_power_of_2(K))
@@ -148,8 +156,18 @@ def _get_dqkwg_full_tiles(BT: int, K: int, V: int, use_dw: bool) -> tuple[int, i
             if v_cap < BV:
                 continue
             if _dqkwg_full_peak_bytes(BT=BT, BK=BK, BV=BV, use_dw=use_dw) <= ub_budget:
+                if allow_wide_key_tiles and 128 <= K <= 256 and V <= 256:
+                    capacity = get_ub_manager().ub_capacity_bytes
+                    wide_peak = _dqkwg_full_peak_bytes(BT=BT, BK=128, BV=BV, use_dw=use_dw)
+                    if capacity > _UB_BYTES and wide_peak <= int(capacity * _SAFETY_MARGIN):
+                        return 128, BV
                 return BK, BV
     return None
+
+
+def _use_portable_lowering() -> bool:
+    """Whether the current target requires conservative dot lowering."""
+    return is_ascend_950
 
 
 _HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)
@@ -355,7 +373,7 @@ def chunk_o_fwd_kernel(
         b_v = mload(p_v, m_p_v, MASK_DMA)
         # to fix mma -> mma layout conversion
         # already solved by triton v3.2 or higher
-        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
         mstore(p_o, b_o.to(p_o.dtype.element_ty), m_p_v, MASK_DMA)
 
 
@@ -970,6 +988,8 @@ def chunk_dqkwg_bwd_kernel(
         elif USE_G_GAMMA:
             b_gr = b_gamma * (r * BC + o_i + 1).to(tl.float32)
             b_dq_r = b_dq_r * exp2(b_gr)[:, None] * scale
+        else:
+            b_dq_r = b_dq_r * scale
 
         o_t = i_tc_r + tl.arange(0, BC)
         m_t = (o_t >= 0) & (o_t < T)
@@ -1005,6 +1025,8 @@ def chunk_dqkwg_bwd_kernel(
             elif USE_G_GAMMA:
                 b_gc = b_gamma * (c * BC + o_i + 1).to(tl.float32)
                 b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
+            else:
+                b_ds = b_ds * scale
 
             if r == c:
                 m_blk = (o_i[:, None] >= o_i[None, :]) & (m_r[:, None] & m_c)
@@ -1021,13 +1043,8 @@ def chunk_dqkwg_bwd_kernel(
             p_dk_acc = dk_f32 + o_t_2[:, None] * (HV * K) + o_k[None, :]
             b_dk_acc = tl.load(p_dk_acc, mask=m_p_k_c, other=0)
             b_ds_dk = tl.dot(tl.trans(b_ds), b_q_r, allow_tf32=False)
-            if not USE_G and not USE_G_GAMMA:
-                b_ds_dk = b_ds_dk * scale
             b_dk_acc += b_ds_dk
             tl.store(p_dk_acc, b_dk_acc, mask=m_p_k_c)
-
-        if not USE_G and not USE_G_GAMMA:
-            b_dq_r *= scale
 
         p_dq_r = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         p_dq_f32_r = dq_f32 + o_t[:, None] * (HV * K) + o_k[None, :]
@@ -1333,7 +1350,10 @@ def chunk_dg_bwd_kernel_hdh(
             g_base = g + bos * HV + i_h
             b_g_last = tl.load(g_base + tl.cast(last_idx, tl.int64) * HV).to(tl.float32)
 
-        acc = 0.0
+        if STATE_V_FIRST:
+            b_acc = tl.zeros((BV, BK), tl.float32)
+        else:
+            b_acc = tl.zeros((BK, BV), tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
             for i_v in range(tl.cdiv(V, BV)):
                 if STATE_V_FIRST:
@@ -1358,7 +1378,8 @@ def chunk_dg_bwd_kernel_hdh(
                 if MASK_DMA:
                     b_h = tl.where(m_p_h, b_h, 0)
                     b_dh = tl.where(m_p_h, b_dh, 0)
-                acc += tl.sum(b_h * b_dh)
+                b_acc += b_h * b_dh
+        acc = tl.sum(b_acc)
 
         dg_ptr = dg + bos * HV + i_h
         p_last = dg_ptr + tl.cast(last_idx, tl.int64) * HV
@@ -1720,9 +1741,22 @@ def chunk_bwd_dqkwg_npu(
 
     use_dw = w is not None
     # ungated full-BT fails on a Cube-to-Cube tl.trans copy; gated paths flush ds through vector exp2.
+    use_portable_lowering = g is None and g_gamma is not None and _use_portable_lowering()
     masked_launch = time_axis_needs_mask(T, BT, cu_seqlens)
-    full_tiles = _get_dqkwg_full_tiles(BT=BT, K=K, V=V, use_dw=use_dw)
-    if masked_launch and max(K, V) > 64 and full_tiles is not None:
+    # wider tiles require the unmasked, uniform 16-bit live set.
+    allow_wide_key_tiles = (
+        K >= 128
+        and BT == 64
+        and not masked_launch
+        and g is not None
+        and g_gamma is None
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and all(tensor is None or tensor.dtype == q.dtype for tensor in (k, v, do, h, dh, w, dv))
+    )
+    full_tiles = None if use_portable_lowering else _get_dqkwg_full_tiles(
+        BT=BT, K=K, V=V, use_dw=use_dw, allow_wide_key_tiles=allow_wide_key_tiles,
+    )
+    if not use_portable_lowering and masked_launch and max(K, V) > 64 and full_tiles is not None:
         full_tiles = min(full_tiles[0], 32), min(full_tiles[1], 32)
     use_full = full_tiles is not None and (g is not None or g_gamma is not None)
     if use_full:
@@ -1737,6 +1771,8 @@ def chunk_bwd_dqkwg_npu(
         BC = _get_bc(BT=BT, K=K, V=V)
         BK = _get_bk(K=K, BC=BC)
         BV = _get_bv(V=V, BC=BC)
+        if use_portable_lowering:
+            BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel
         dq_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
         dk_f32 = torch.empty(B, T, HV, K, dtype=torch.float32, device=q.device)
@@ -2058,22 +2094,23 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
-    dv_compile_kwargs = {}
+    compile_kwargs = ascend_compile_kwargs(
+        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
     if (
         IS_ASCEND_950PR and g_gamma is not None
         and TRITON_ASCEND_ABOVE_3_2_2 and not TRITON_ASCEND_ABOVE_3_2_2_POST2
     ):
         # automatic sub-block binding miscompiles scalar gates on 3.2.2; post2 passes the reproducer.
         # https://github.com/triton-lang/triton-ascend/issues/3692
-        dv_compile_kwargs['enable_auto_bind_sub_block'] = False
+        compile_kwargs['enable_auto_bind_sub_block'] = False
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
             grid=grid,
             offset_keys=('PID_OFFSET', 'BH_OFFSET'),
             kernel_kwargs=dv_kwargs,
-            compile_kwargs=dv_compile_kwargs,
+            compile_kwargs=compile_kwargs,
         )
     else:
-        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs, **dv_compile_kwargs)
+        chunk_bwd_kernel_dv_npu[grid](**dv_kwargs, **compile_kwargs)
     return dv
