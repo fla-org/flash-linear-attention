@@ -19,7 +19,7 @@ from fla.ops.path_attn.parallel import parallel_path_attention
 from fla.ops.path_attn.parallel_path_bwd_inter_dkv import parallel_path_bwd_dkv_kernel
 from fla.ops.path_attn.parallel_path_bwd_inter_dqh import parallel_path_bwd_dq_kernel
 from fla.ops.path_attn.transform_q import transform_q_fwd_kernel
-from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
+from fla.utils import IS_INTEL_ALCHEMIST, assert_close, check_shared_mem, device
 
 
 @pytest.mark.parametrize(
@@ -33,6 +33,8 @@ from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
             (3, 1024, 2, 8, 64, True, torch.bfloat16),
             (2, 2000, 1, 4, 64, False, torch.bfloat16),
             (1, 4000, 1, 2, 128, False, torch.bfloat16),
+            (2, 600, 2, 4, 64, True, torch.float32),
+            (1, 600, 2, 4, 128, False, torch.float32),
         ]
     ],
 )
@@ -49,6 +51,8 @@ def test_parallel(
     use_forget_gate: bool,
     dtype: torch.dtype,
 ):
+    if dtype == torch.float32 and D > 64 and not check_shared_mem('ampere'):
+        pytest.skip("FP32 path attention with D > 64 requires Ampere or newer shared memory")
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
 
@@ -104,6 +108,7 @@ def test_parallel(
             (2, 4, 64, True, [0, 841, 889, 4096], torch.float16),
             (2, 4, 64, False, [0, 841, 889, 2000, 3000, 4096], torch.float16),
             (2, 16, 128, True, [0, 500, 1023, 2000, 3000, 4096], torch.float16),
+            (2, 4, 64, True, [0, 15, 333, 1024], torch.float32),
         ]
     ],
 )
