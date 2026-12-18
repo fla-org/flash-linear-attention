@@ -12,6 +12,9 @@ from fla.ops.utils.op import exp, log
 from fla.utils import autotune_cache_kwargs
 
 
+@triton.heuristics({
+    'BS': lambda args: max(triton.next_power_of_2(args['S']), 16),
+})
 @triton.autotune(
     configs=[
         triton.Config({'BT': BT}, num_warps=num_warps)
@@ -28,33 +31,37 @@ def logcumsumexp_fwd_kernel(
     T,
     S: tl.constexpr,
     BT: tl.constexpr,
+    BS: tl.constexpr,
 ):
     i_bh = tl.program_id(0).to(tl.int64)
     o_i = tl.arange(0, BT)
     m_s = tl.where(o_i[:, None] >= o_i[None, :], 1., 0.)
 
-    b_mp = tl.full([S], float('-inf'), dtype=tl.float32)
-    b_zp = tl.zeros([S], dtype=tl.float32)
+    o_d = tl.arange(0, BS)
+    m_d = o_d < S
+    b_mp = tl.full([BS], float('-inf'), dtype=tl.float32)
+    b_zp = tl.zeros([BS], dtype=tl.float32)
     for i_t in range(tl.cdiv(T, BT)):
         o_t = i_t * BT + tl.arange(0, BT)
         m_t = o_t < T
-        p_s = s + i_bh * T*S + o_t[:, None] * S + tl.arange(0, S)[None, :]
-        p_z = z + i_bh * T*S + o_t[:, None] * S + tl.arange(0, S)[None, :]
+        m_td = m_t[:, None] & m_d[None, :]
+        p_s = s + i_bh * T*S + o_t[:, None] * S + o_d[None, :]
+        p_z = z + i_bh * T*S + o_t[:, None] * S + o_d[None, :]
 
-        # [BT, S]
-        b_s = tl.load(p_s, mask=m_t[:, None], other=0.0).to(tl.float32)
-        # [S,]
+        # [BT, BS]
+        b_s = tl.load(p_s, mask=m_td, other=0.0).to(tl.float32)
+        # [BS,]
         b_mc = tl.max(b_s, 0)
         b_mc = tl.maximum(b_mp, b_mc)
         b_zp = b_zp * exp(b_mp - b_mc)
-        # [BT, S]
+        # [BT, BS]
         b_s = exp(b_s - b_mc)
         b_z = tl.dot(m_s, b_s, allow_tf32=False) + b_zp
-        # [S,]
+        # [BS,]
         b_zc = tl.max(b_z, 0)
         b_mp = b_mc
         b_zp = b_zc
         # [BT, BS]
         # small eps to prevent underflows
         b_z = log(tl.where(b_z != 0, b_z, 1e-20)) + b_mc
-        tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=m_t[:, None])
+        tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=m_td)

@@ -6,12 +6,13 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from fla.ops.retention import chunk_retention, fused_chunk_retention, fused_recurrent_retention, parallel_retention
-from fla.utils import assert_close, device
+from fla.utils import IS_ASCEND_950, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -468,6 +469,70 @@ def test_no_host_sync(fn):
         fn(q, k, v)
     finally:
         torch.cuda.set_sync_debug_mode('default')
+
+
+@pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
+@pytest.mark.parametrize(
+    ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens', 'expected_flags'),
+    [
+        pytest.param(64, 64, 64, 64, None, None, None, id='default'),
+        pytest.param(16, 64, 64, 16, True, None, (True, True), id='manual-dot'),
+        pytest.param(256, 64, 128, 64, True, None, (False, True), id='safe-dot'),
+        pytest.param(256, 64, 128, 64, True, [0, 128, 256], (False, True), id='safe-dot-varlen'),
+        pytest.param(128, 64, 64, 64, True, [0, 63, 128], (False, True), id='bc-dqkwg-varlen'),
+    ],
+)
+def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, K, V, chunk_size, portable, cu_seqlens, expected_flags):
+    """Run the public chunk path with each guarded dot lowering enabled."""
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+    if portable is not None:
+        from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+        monkeypatch.setattr(chunk_h, '_use_portable_lowering', lambda: portable)
+        monkeypatch.setattr(chunk_o, '_use_portable_lowering', lambda: portable)
+
+    from fla.ops.common.backends.triton_ascend.chunk_o import chunk_dqkwg_bwd_kernel
+
+    B, H = 1, 1
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(B, T, H, V, dtype=torch.float16, device=device)
+    h0 = torch.randn(N, H, K, V, dtype=torch.float16, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+
+    def run(fn, **kwargs):
+        q_, k_, v_, h0_ = (x.detach().clone().requires_grad_() for x in (q, k, v, h0))
+        o, ht = fn(
+            q=q_,
+            k=k_,
+            v=v_,
+            initial_state=h0_,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            **kwargs,
+        )
+        ((o * do).sum() + (ht * dht).sum()).backward()
+        return o, ht, q_.grad, k_.grad, v_.grad, h0_.grad
+
+    ref_o, ref_ht, ref_dq, ref_dk, ref_dv, ref_dh0 = run(fused_recurrent_retention)
+    with patch.object(chunk_dqkwg_bwd_kernel, 'run', wraps=chunk_dqkwg_bwd_kernel.run) as bc_launch:
+        tri_o, tri_ht, tri_dq, tri_dk, tri_dv, tri_dh0 = run(chunk_retention, chunk_size=chunk_size)
+    if expected_flags is None:
+        expected_flags = (False, IS_ASCEND_950)
+    check_ascend_dot_flags(expected_flags)
+    if expected_flags[1]:
+        bc_launch.assert_called()
+
+    assert_close('o', ref_o, tri_o, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ from einops import rearrange
 from fla.ops.generalized_delta_rule.dplr import chunk_dplr_delta_rule, fused_recurrent_dplr_delta_rule
 from fla.ops.generalized_delta_rule.dplr.chunk_A_bwd import chunk_dplr_bwd_dqk_intra
 from fla.ops.generalized_delta_rule.dplr.chunk_A_fwd import chunk_dplr_fwd_intra
+from fla.ops.generalized_delta_rule.dplr.chunk_o_bwd import chunk_dplr_bwd_o
 from fla.ops.rwkv6.chunk import chunk_rwkv6_fwd_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import assert_close, device, device_platform
@@ -611,3 +612,71 @@ def test_chunk_varlen(
     assert_close('db', ref_db, tri_db, 0.008)
     assert_close('dg', ref_dg, tri_dg, 0.008)
     assert_close('dh0', ref_dh0, tri_dh0, 0.008)
+
+
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+@pytest.mark.parametrize(
+    'dtype',
+    [
+        pytest.param(torch.float16, id='fp16-overflow'),
+        pytest.param(torch.bfloat16, id='bf16-reduction'),
+    ],
+)
+def test_chunk_bwd_o_gate_reduction_fp32(dtype: torch.dtype):
+    """Gate reduction in chunk_dplr_bwd_o must multiply h * dh in FP32 to avoid FP16 overflow and BF16 rounding."""
+    torch.manual_seed(42)
+    B, T, H, K, V, BT = 1, 128, 2, 64, 128, 16
+    NT = T // BT
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    b = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    v_new = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    do = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    dv = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    w = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    gk = -torch.rand(B, T, H, K, dtype=torch.float32, device=device) * 0.05
+    # large chunk states overflow FP16 products and expose BF16 product rounding before the FP32 reduction
+    h = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 128).to(dtype)
+    dh = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 128).to(dtype)
+
+    dq, dk, dw, db, dgk_last = chunk_dplr_bwd_o(
+        k=k,
+        b=b,
+        v=v,
+        v_new=v_new,
+        gk=gk,
+        do=do,
+        h=h,
+        dh=dh,
+        dv=dv,
+        w=w,
+        chunk_size=BT,
+    )
+
+    # compute the FP64 reference on CPU to avoid accelerator FP64 limitations
+    h64, dh64 = h.cpu().double(), dh.cpu().double()
+    v64, v_new64 = v.cpu().double(), v_new.cpu().double()
+    do64, dv64 = do.cpu().double(), dv.cpu().double()
+    k64 = k.cpu().double().view(B, NT, BT, H, K)
+    b64 = b.cpu().double().view(B, NT, BT, H, K)
+    gk_last = gk.cpu().double().view(B, NT, BT, H, K)[:, :, -1]
+
+    dq_ref = torch.einsum('bnthv,bnhkv->bnthk', do64.view(B, NT, BT, H, V), h64).reshape(B, T, H, K).float().to(device)
+    dk_ref = torch.einsum('bnthv,bnhkv->bnthk', v64.view(B, NT, BT, H, V), dh64)
+    dw_ref = torch.einsum('bnthv,bnhkv->bnthk', dv64.view(B, NT, BT, H, V), h64).reshape(B, T, H, K).float().to(device)
+    db_ref = torch.einsum('bnthv,bnhkv->bnthk', v_new64.view(B, NT, BT, H, V), dh64)
+    dgk_last_ref = (
+        (h64 * dh64).sum(-1) * torch.exp2(gk_last)
+        + (k64 * dk_ref).sum(2)
+        + (b64 * db_ref).sum(2)
+    ).float().to(device)
+
+    assert torch.isfinite(dgk_last).all(), 'dgk_last contains non-finite values'
+    torch.testing.assert_close(dgk_last, dgk_last_ref, rtol=1e-3, atol=0.1)
+    assert_close('dq', dq_ref, dq, 0.006)
+    assert_close('dk', dk_ref.reshape(B, T, H, K).float().to(device), dk, 0.006)
+    assert_close('dw', dw_ref, dw, 0.006)
+    assert_close('db', db_ref.reshape(B, T, H, K).float().to(device), db, 0.006)

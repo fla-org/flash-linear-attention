@@ -169,6 +169,62 @@ def test_chunk_bwd(
     assert_close("dl", ref_dl, tri_dl, 0.015)
 
 
+@pytest.mark.skipif(device_platform == "intel", reason="Intel Triton Failure")
+def test_chunk_non_power_of_two_k():
+    """K divisible by 64 but not a power of two must work for state I/O and backward."""
+    torch.manual_seed(42)
+    os.environ["TRITON_F32_DEFAULT"] = "ieee"
+
+    B, T, G, H, K, V = 1, 130, 1, 2, 192, 32
+    L = max(7, int(np.ceil(np.log2(T))) + 1)
+    dtype = torch.float32
+    x = torch.randn(B, T, H, V, dtype=dtype, device=device)
+    dt = torch.nn.functional.softplus(
+        torch.randn(B, T, H, dtype=torch.float32, device=device) - 4,
+    )
+    a = -torch.exp(torch.rand(H, dtype=torch.float32, device=device))
+    q = torch.randn(B, T, G, K, dtype=dtype, device=device)
+    k = torch.randn(B, T, G, K, dtype=dtype, device=device)
+    level_scales = torch.randn(B, T, H, L, dtype=dtype, device=device)
+    v = (x * dt.unsqueeze(-1)).to(dtype=dtype)
+    g = a * dt
+
+    out_final, _ = chunk_log_linear_attn(q, k, v, g, level_scales, output_final_state=True)
+    ref_o = naive_log_linear_attn(q, k, v, g, level_scales)
+    assert_close("o_final", ref_o, out_final, 0.004)
+
+    prefix_len = 70
+    _, state = chunk_log_linear_attn(
+        q[:, :prefix_len], k[:, :prefix_len], v[:, :prefix_len],
+        g[:, :prefix_len], level_scales[:, :prefix_len],
+        output_final_state=True,
+    )
+    suffix, _ = chunk_log_linear_attn(
+        q[:, prefix_len:], k[:, prefix_len:], v[:, prefix_len:],
+        g[:, prefix_len:], level_scales[:, prefix_len:],
+        initial_state=state,
+    )
+    assert_close("suffix", ref_o[:, prefix_len:], suffix, 0.004)
+
+    q, k, v, g, level_scales = map(lambda x: x.requires_grad_(), (q, k, v, g, level_scales))
+    do = torch.randn_like(v)
+    out, _ = chunk_log_linear_attn(q, k, v, g, level_scales)
+    (out * do).sum().backward()
+    tri_dq, tri_dk, tri_dv, tri_dg, tri_dl = q.grad, k.grad, v.grad, g.grad, level_scales.grad
+    q.grad = k.grad = v.grad = g.grad = level_scales.grad = None
+
+    ref = naive_log_linear_attn(q.float(), k.float(), v.float(), g, level_scales.float())
+    (ref * do).sum().backward()
+    ref_dq, ref_dk, ref_dv, ref_dg, ref_dl = q.grad, k.grad, v.grad, g.grad, level_scales.grad
+
+    assert_close("o", ref, out, 0.004)
+    assert_close("dq", ref_dq, tri_dq, 0.007)
+    assert_close("dk", ref_dk, tri_dk, 0.008)
+    assert_close("dv", ref_dv, tri_dv, 0.007)
+    assert_close("dg", ref_dg, tri_dg, 0.015)
+    assert_close("dl", ref_dl, tri_dl, 0.015)
+
+
 @pytest.mark.parametrize(
     ("G", "H", "D", "cu_seqlens", "dtype", "scale"),
     [

@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.grpo.ops import fused_grpo_loss
-from fla.ops.utils.op import exp, log
+from fla.ops.utils.op import exp, expm1, log
 from fla.utils import input_guard
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_vocab_block_size, iter_axis_launch_chunks
 
@@ -80,7 +80,7 @@ def grpo_fwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
         diff = ref_logp - logp
-        kl = exp(diff) - diff - 1
+        kl = expm1(diff) - diff
         loss = kl * beta - advantage
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
@@ -137,10 +137,10 @@ def grpo_bwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
 
-        dlogp = (beta * (-1.0 * exp(ref_logp - logp) + 1) - advantage) * dloss
+        dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
         if save_kl:
             dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += (-1.0 * exp(ref_logp - logp) + 1) * dkl
+            dlogp += -expm1(ref_logp - logp) * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols

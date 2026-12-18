@@ -14,6 +14,7 @@ import torch.nn as nn
 from einops import rearrange
 
 from fla.layers.utils import (
+    get_layer_cache,
     get_unpad_indices_and_cu,
     index_first_axis,
     repad_hidden_states,
@@ -126,13 +127,19 @@ class StickBreakingAttention(nn.Module):
         if self.qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
         if past_key_values is not None:
-            k, v = past_key_values.update(
-                attn_state=(k.flatten(-2), v.flatten(-2)),
+            last_state = get_layer_cache(self, past_key_values) if past_len > 0 else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            k, v = k.flatten(-2), v.flatten(-2)
+            k_cached, v_cached = past_key_values.update(
+                attn_state=(k, v),
                 layer_idx=self.layer_idx,
                 offset=q_len,
             )['attn_state']
+            if cached_attn_state is not None:
+                k, v = k_cached, v_cached
             indices, cu_seqlens_k = None, cu_seqlens
             if cu_seqlens is None and attention_mask is not None:
+                attention_mask = attention_mask[:, -k.shape[1]:]
                 # the queries are the unmasked new tokens and the keys every unmasked token so far,
                 # so the rows can differ in both lengths
                 indices, cu_seqlens = get_unpad_indices_and_cu(attention_mask, q_len)

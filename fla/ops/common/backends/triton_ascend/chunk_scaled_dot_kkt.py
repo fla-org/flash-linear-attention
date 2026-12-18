@@ -104,9 +104,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
                 m_p_k = m_t[:, None] & m_k[None, :]
                 p_k = k + (bos * H + i_h // (HV // H)) * K + o_t[:, None] * (H * K) + o_k[None, :]
                 b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
-                # ascend tl.dot may clobber lhs; keep rhs on the original tile.
-                b_k_lhs = b_k + 0.0
-                b_A = tl.dot(b_k_lhs, tl.trans(b_k), b_A, allow_tf32=False)
+                b_A = tl.dot(b_k, tl.trans(b_k), b_A, allow_tf32=False)
 
             if USE_G:
                 # mask first so upper-triangle g_i-g_j cannot overflow to inf.

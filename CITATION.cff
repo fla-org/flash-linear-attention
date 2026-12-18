@@ -7,6 +7,8 @@ authors:
 - family-names: "Zhang"
   given-names: "Yu"
   orcid: "https://orcid.org/0000-0002-8345-3835"
+- family-names: "Li"
+  given-names: "Zhiyuan"
 title: "FLA: A Triton-Based Library for Hardware-Efficient Implementations of Linear Attention Mechanism"
 version: 0.1
 date-released: 2024-01-18

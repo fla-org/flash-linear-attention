@@ -63,9 +63,10 @@ def logsumexp_fwd_kernel(
             b_x = tl.where(o < D, b_x, float('-inf'))
             blk_max = tl.max(b_x, 0)
             new_m = tl.maximum(m, blk_max)
-            d = d * exp(m - new_m) + tl.sum(exp(b_x - new_m), 0)
+            new_m_safe = tl.where(new_m == float('-inf'), 0.0, new_m)
+            d = d * exp(m - new_m_safe) + tl.sum(exp(b_x - new_m_safe), 0)
             m = new_m
-        tl.store(z + i_n, m + log(d))
+        tl.store(z + i_n, tl.where(m == float('-inf'), float('-inf'), m + log(d)))
     else:
         i_d = tl.program_id(1).to(tl.int64)
         o_d = i_d * B + tl.arange(0, B)
@@ -78,7 +79,8 @@ def logsumexp_fwd_kernel(
             b_x = softcapping * tanh(b_x / softcapping)
         b_x = tl.where(m_d, b_x, -float('inf'))
         b_m = tl.max(b_x, 0)
-        b_z = log(tl.sum(exp(b_x - b_m), 0)) + b_m
+        b_m_safe = tl.where(b_m == -float('inf'), 0.0, b_m)
+        b_z = tl.where(b_m == -float('inf'), -float('inf'), log(tl.sum(exp(b_x - b_m_safe), 0)) + b_m)
         tl.store(z + i_n * tl.cdiv(D, B) + i_d, b_z)
 
 

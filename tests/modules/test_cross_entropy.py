@@ -438,8 +438,14 @@ def test_fused_linear_cross_entropy(
     err_atol = 0 if confident_target else 1e-6
     assert_close("loss", ref, tri, ratio=1e-2, err_atol=err_atol)
     multipliers = (1, 2, 0, -3) if gradient_mode in ('input', 'weight', 'bias') else (1,)
+    returned_grads = []
     for multiplier in multipliers:
         tri_grads = torch.autograd.grad(tri * do * multiplier, inputs, retain_graph=True) if inputs else ()
+        for grad, snapshot in returned_grads:
+            if not torch.equal(grad, snapshot):
+                pytest.fail(f'Backward with multiplier {multiplier} changed a previously returned gradient')
+        if multiplier != multipliers[-1]:
+            returned_grads.extend((grad, grad.clone()) for grad in tri_grads)
         for name, expected, actual in zip(gradient_names, ref_grads, tri_grads):
             assert_close(name, expected * multiplier, actual, ratio=1e-2, err_atol=err_atol)
     if ignore_all:
@@ -531,6 +537,110 @@ def test_logsumexp_row_tail_zero_scale():
     ref = (x * 0.0).logsumexp(-1)
     tri = logsumexp_fwd(x, scale=0.0)
     assert_close("lse", ref, tri, ratio=1e-2)
+
+
+@pytest.mark.parametrize(
+    ('backend', 'V', 'mask_slice', 'target_offset', 'z_scale'),
+    [
+        pytest.param('triton', 65600, slice(65536, None), 0, 0.0, id='triton_tail_neginf'),
+        pytest.param('triton', 65600, slice(0, 65536), 65536, 0.01, id='triton_leading_neginf_zloss'),
+        pytest.param('gluon', 65600, slice(65536, None), 0, 0.0, id='gluon_tail_neginf'),
+        pytest.param('gluon', 65600, slice(0, 65536), 65536, 0.01, id='gluon_leading_neginf_zloss'),
+        pytest.param('gluon', 16448, slice(16384, None), 0, 0.0, id='gluon_split_tail_neginf'),
+    ],
+)
+@pytest.mark.skipif(IS_INTEL, reason="Intel Triton Failure")
+def test_fused_cross_entropy_all_neginf_partition(
+    backend: str,
+    V: int,
+    mask_slice: slice,
+    target_offset: int,
+    z_scale: float,
+    monkeypatch,
+):
+    """An all--inf vocabulary partition must contribute -inf LSE rather than NaN."""
+    from fla.backends import _DISPATCH_DISABLED, GluonBackend
+
+    if backend == 'gluon' and (not GluonBackend.is_available() or _DISPATCH_DISABLED):
+        pytest.skip("Gluon dispatch is unavailable")
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CE_GLUON', '1' if backend == 'gluon' else '0')
+
+    torch.manual_seed(42)
+    N = 5
+    logits = torch.randn(N, V, device=device, dtype=torch.bfloat16)
+    logits[:, mask_slice] = float('-inf')
+    # also include an ignored row whose entire vocabulary is -inf
+    logits[-1, :] = float('-inf')
+    logits = logits.detach().requires_grad_()
+    target = torch.tensor([target_offset + i for i in range(N - 1)] + [-100], device=device, dtype=torch.long)
+
+    ref_logits = logits[:-1].detach().float().requires_grad_()
+    ref_loss = F.cross_entropy(ref_logits, target[:-1], reduction='mean')
+    if z_scale > 0:
+        ref_z_loss = (z_scale * ref_logits.logsumexp(-1).square()).mean()
+        ref_loss = ref_loss + ref_z_loss
+    ref_grad, = torch.autograd.grad(ref_loss, ref_logits)
+
+    criterion = FusedCrossEntropyLoss(lse_square_scale=z_scale, return_z_loss=z_scale > 0)
+    out = criterion(logits, target)
+    loss, tri_z_loss = out if z_scale > 0 else (out, None)
+    tri_grad, = torch.autograd.grad(loss, logits)
+
+    assert torch.isfinite(loss).all()
+    assert torch.isfinite(tri_grad).all()
+    assert torch.count_nonzero(tri_grad[-1]).item() == 0
+    assert_close("loss", ref_loss, loss, ratio=1e-2)
+    assert_close("dlogits", ref_grad.to(logits.dtype), tri_grad[:-1], ratio=1e-2)
+    if z_scale > 0:
+        assert_close("z_loss", ref_z_loss, tri_z_loss, ratio=1e-2)
+
+
+@pytest.mark.parametrize('backend', ['triton', 'gluon'])
+@pytest.mark.skipif(IS_INTEL, reason="Intel Triton Failure")
+def test_fused_linear_cross_entropy_all_neginf_partition(backend: str, monkeypatch):
+    """FusedLinearCrossEntropyLoss stays finite when a vocab partition bias is all -inf."""
+    from fla.backends import _DISPATCH_DISABLED, GluonBackend
+
+    if backend == 'gluon' and (not GluonBackend.is_available() or _DISPATCH_DISABLED):
+        pytest.skip("Gluon dispatch is unavailable")
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CE_GLUON', '1' if backend == 'gluon' else '0')
+
+    torch.manual_seed(42)
+    B, H, V = 4, 128, 65600
+    target = torch.tensor([10, 20, 30, 40], device=device, dtype=torch.long)
+    x = torch.randn(B, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(V, H, device=device) / H ** 0.5).to(torch.bfloat16).requires_grad_()
+    b = torch.zeros(V, device=device, dtype=torch.bfloat16)
+    b[65536:] = float('-inf')
+    b.requires_grad_()
+
+    ref_logits = F.linear(x, w, b)
+    ref_loss = F.cross_entropy(ref_logits.float(), target)
+    ref_dx, ref_dw, ref_db = torch.autograd.grad(ref_loss, (x, w, b))
+
+    loss = FusedLinearCrossEntropyLoss()(x, target, w, b)
+    dx, dw, db = torch.autograd.grad(loss, (x, w, b))
+
+    assert torch.isfinite(loss).all()
+    assert torch.isfinite(dx).all() and torch.isfinite(dw).all() and torch.isfinite(db).all()
+    assert_close("loss", ref_loss, loss, ratio=1e-2)
+    assert_close("dx", ref_dx, dx, ratio=1e-2)
+    assert_close("dw", ref_dw, dw, ratio=1e-2)
+    assert_close("db", ref_db, db, ratio=1e-2)
+
+
+def test_fused_linear_logsumexp_all_neginf_partition():
+    """logsumexp_fwd returns finite LSE when one partition is all -inf and -inf for an all--inf row."""
+    torch.manual_seed(42)
+    x = torch.randn(2, 65600, device=device, dtype=torch.float32)
+    x[0, 65536:] = float('-inf')
+    x[1, :] = float('-inf')
+    ref = x.logsumexp(-1)
+    tri = fused_linear_logsumexp_fwd(x)
+    assert_close("lse_finite", ref[0], tri[0], ratio=1e-4)
+    assert tri[1].item() == float('-inf')
 
 
 def _check_parallel_linear_cross_entropy(rank, world_size, local_vocab, dtype, option, reduction, gradient_mode="all"):
