@@ -644,6 +644,31 @@ def test_attn_decoding_one_step(HQ, V, lengths, use_sink, use_g, do_gate_scale, 
     assert_close('o', ref, tri, 0.01)
 
 
+@pytest.mark.parametrize(
+    ('query', 'first_key'),
+    [
+        pytest.param([6.] * 64, [5.3359375, -5.33203125] * 32, id='cancellation'),
+        pytest.param([1024.] + [6.] * 63, [1024.] + [0.] * 63, id='product-overflow'),
+        pytest.param([100.] * 64, [100.] * 64, id='sum-overflow'),
+        pytest.param([2.875, 2.9375] * 64, [2.9375, -2.875] * 64, id='query-scaling'),
+    ],
+)
+def test_attn_decoding_one_step_fp16_scores(query, first_key):
+    torch.manual_seed(42)
+    q = torch.tensor(query, dtype=torch.float16, device=device).view(1, 1, 1, -1)
+    k = q.new_zeros((1, 2, 1, q.shape[-1]))
+    k[:, 0] = q.new_tensor(first_key)
+    # Equal attention weights give a nonzero reference for the relative error check.
+    v = q.new_full((1, 2, 1, 64), -31.)
+    v[:, 0] = 32.
+    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32, device=device)
+
+    ref = naive_attn_decoding(q.float(), k.float(), v.float(), cu_seqlens=cu_seqlens).to(q.dtype)
+    tri = attn_decoding_one_step(q, k, v, cu_seqlens=cu_seqlens)
+    assert torch.isfinite(tri).all()
+    assert_close('o', ref, tri, 0.01)
+
+
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 @pytest.mark.parametrize('entry', [parallel_attn_fwd, parallel_attn_bwd])
 def test_parallel_tilelang_backend(entry):
