@@ -80,6 +80,9 @@ class TritonVersionWarningTest(unittest.TestCase):
 
 
 class TritonAscendVersionTest(unittest.TestCase):
+    def tearDown(self):
+        env.check_triton_ascend_version.cache_clear()
+
     def test_distribution_version_boundaries(self):
         for installed, lower, upper in [
             ('3.2.1', False, False),
@@ -93,20 +96,21 @@ class TritonAscendVersionTest(unittest.TestCase):
                 mock.patch.object(env.importlib.metadata, 'version', return_value=installed),
                 mock.patch.object(env.triton, '__version__', '3.2.0'),
             ):
-                version_env = importlib.util.module_from_spec(SPEC)
-                SPEC.loader.exec_module(version_env)
-                self.assertEqual(version_env.TRITON_ASCEND_ABOVE_3_2_2, lower)
-                self.assertEqual(version_env.TRITON_ASCEND_ABOVE_3_2_2_POST2, upper)
+                env.check_triton_ascend_version.cache_clear()
+                actual_lower = env.check_triton_ascend_version('3.2.2')
+                actual_upper = env.check_triton_ascend_version('3.2.2.post2')
+                self.assertEqual(actual_lower, lower)
+                self.assertEqual(actual_upper, upper)
+                self.assertEqual(actual_lower and not actual_upper, lower and not upper)
 
     def test_missing_distribution_does_not_use_module_version(self):
         with (
             mock.patch.object(env.importlib.metadata, 'version', side_effect=env.importlib.metadata.PackageNotFoundError),
             mock.patch.object(env.triton, '__version__', '3.2.2'),
         ):
-            version_env = importlib.util.module_from_spec(SPEC)
-            SPEC.loader.exec_module(version_env)
-        self.assertFalse(version_env.TRITON_ASCEND_ABOVE_3_2_2)
-        self.assertFalse(version_env.TRITON_ASCEND_ABOVE_3_2_2_POST2)
+            env.check_triton_ascend_version.cache_clear()
+            self.assertFalse(env.check_triton_ascend_version('3.2.2'))
+            self.assertFalse(env.check_triton_ascend_version('3.2.2.post2'))
 
 
 if __name__ == '__main__':
