@@ -66,14 +66,16 @@ WALL_BWD_AUTOTUNE_CONFIGS = [
 
 
 def _prune_wall_fwd_configs(configs, nargs, **kwargs):
-    # The per-program fp32 accumulator tile is BT x BV. Drop configs that exceed
-    # the tile budget: they spill registers massively, can never win the
-    # benchmark, and each takes minutes to compile under IEEE fp32 dots, which
-    # reads as a multi-minute stall per autotune key. BV never exceeds the fwd
-    # cap, so BT=64 always survives and the pruned set is non-empty.
+    # The per-program fp32 accumulator tile is BT x BV and the score tile is
+    # BT x BS. Large BT*BV tiles take minutes to compile under IEEE fp32 dots,
+    # but BV is capped at 64 on Ascend so BT*BV <= 16384 never drops anything.
+    # Also require BT*BS <= 4096 to bound UB for the score pipeline: (BT=128,
+    # BS=64) needs ~218 KiB at fp32 BK=BV=64, exceeding the 192 KiB A2 UB and
+    # failing BiShengIR compilation. BT=64 configs satisfy BT*BS <= 4096 for
+    # BS <= 64 and BT*BV <= 16384 for BV <= 64, so the result is non-empty.
     nargs = {**(nargs or {}), **kwargs}  # keyword launches leave nargs empty
     BV = nargs.get('BV') or 128
-    return [c for c in configs if c.kwargs['BT'] * BV <= 16384]
+    return [c for c in configs if c.kwargs['BT'] * BV <= 16384 and c.kwargs['BT'] * c.kwargs['BS'] <= 4096]
 
 
 @triton.jit(do_not_specialize=['N'])

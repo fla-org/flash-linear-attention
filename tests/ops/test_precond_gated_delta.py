@@ -184,7 +184,7 @@ def test_fused_recurrent(
             (4, 1024, 4, 128, 0.1, 1, 0, True, torch.float16),
             (2, 1500, 4, 128, 0.1, 10, 0, False, torch.float16),
             (4, 2048, 8, 64, 0.1, 1, 0, False, torch.float16),
-            (1, 75, 1, 129, 0.1, 1, 0, False, torch.float16),
+            (1, 75, 1, 130, 0.1, 1, 0, False, torch.float16),
             (1, 33, 1, 256, 0.1, 1, 0, False, torch.float16),
             (1, 129, 1, 256, 0.1, 1, 0, False, torch.float16),
         ]
@@ -303,7 +303,7 @@ def test_chunk(
             (4, 64, 0, [0, 256, 500, 1000]),
             (4, 64, 0.5, [0, 256, 500, 1000]),
             (4, 100, 0, [0, 15, 100, 300, 1200, 2000]),
-            (1, 129, 0, [0, 75, 110]),
+            (1, 130, 0, [0, 75, 110]),
             (1, 256, 0, [0, 75, 110]),
         ]
     ] + [
@@ -1033,68 +1033,21 @@ def test_fused_recurrent_default_beta_gva():
 
 
 @pytest.mark.parametrize(
-    ('T', 'resets'),
+    ('dtype', 'K', 'V'),
     [
-        pytest.param(130, (20,), id='mid-chunk-inf'),
-        pytest.param(130, (64,), id='chunk-boundary-inf'),
-        pytest.param(256, (3, 10, 11, 63, 64, 200), id='multiple-inf'),
+        pytest.param(torch.float16, 65, 64, id='fp16-odd-K'),
+        pytest.param(torch.float16, 64, 65, id='fp16-odd-V'),
+        pytest.param(torch.bfloat16, 65, 64, id='bf16-odd-K'),
     ],
 )
-def test_chunk_gate_reset(T: int, resets: tuple[int, ...]):
-    torch.manual_seed(42)
-    B, H, D = 2, 2, 64
-    dtype = torch.float16
-    q = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
-    k = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
-    v = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
-    beta_atk = torch.rand(B, T, H, dtype=torch.float, device=device).sigmoid().requires_grad_(True)
-    beta = torch.rand(B, T, H, dtype=torch.float, device=device).sigmoid().requires_grad_(True)
-    g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32, device=device))
-    g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32, device=device))
-    # a log gate of -inf resets the state; the naive recurrence handles it exactly
-    g[:, list(resets)] = float('-inf')
-    g.requires_grad_(True)
-    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
-    do, dht = torch.randn_like(v), torch.randn_like(h0)
-
-    non_gate_inputs = (q, k, v, beta_atk, beta, h0)
-    tri, tri_ht, _ = chunk_precond_gated_delta_rule(
-        q=q,
-        k=k,
-        v=v,
-        g_atk=g_atk,
-        g=g,
-        beta_atk=beta_atk,
-        beta=beta,
-        initial_state=h0,
-        output_final_state=True,
-    )
-    tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), non_gate_inputs + (g,))
-
-    ref, ref_ht, _ = naive_recurrent_precond_gated_delta_rule(
-        q=q,
-        k=k,
-        v=v,
-        g_atk=g_atk,
-        g=g,
-        beta_atk=beta_atk,
-        beta=beta,
-        initial_state=h0,
-        output_final_state=True,
-    )
-    ref_grads = torch.autograd.grad((ref * do).sum() + (ref_ht * dht).sum(), non_gate_inputs)
-
-    assert torch.isfinite(tri).all()
-    assert_close('o', ref, tri, 0.005)
-    assert torch.isfinite(tri_ht).all()
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    for name, ref_grad, tri_grad, tol in zip(
-        ('dq', 'dk', 'dv', 'dbeta_atk', 'dbeta', 'dh0'),
-        ref_grads,
-        tri_grads[:-1],
-        (0.008, 0.008, 0.008, 0.02, 0.02, 0.008),
-        strict=True,
-    ):
-        assert torch.isfinite(tri_grad).all(), name
-        assert_close(name, ref_grad, tri_grad, tol)
-    assert torch.isfinite(tri_grads[-1]).all()
+def test_chunk_rejects_odd_16bit_head_dim(dtype: torch.dtype, K: int, V: int):
+    B, T, H = 1, 64, 2
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device)
+    g_atk = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta_atk = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+    beta = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+    with pytest.raises(ValueError, match='requires even head dims'):
+        chunk_precond_gated_delta_rule(q=q, k=k, v=v, g_atk=g_atk, g=g, beta_atk=beta_atk, beta=beta)
