@@ -18,6 +18,10 @@ from fla.utils import assert_close, device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
+            (2, 32, 3, 16, torch.float16),
+            (2, 65, 3, 16, torch.bfloat16),
+            (1, 129, 2, 16, torch.float16),
+            (1, 33, 2, 32, torch.float16),
             (1, 65, 2, 16, torch.float16),
             (1, 65, 2, 24, torch.float16),
             (1, 65, 2, 257, torch.float16),
