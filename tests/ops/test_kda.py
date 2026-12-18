@@ -27,6 +27,7 @@ from fla.ops.kda import (
     naive_recurrent_kda,
 )
 from fla.ops.kda.backends.flash_kda import FlashKDABackend
+from fla.ops.kda.backends.flash_kda_train import ChunkKDACUDAFunction, FlashKDATrainBackend
 from fla.ops.kda.chunk import ChunkKDAFunction
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.utils.cache import FLA_CACHE_MODE
@@ -1529,6 +1530,161 @@ def test_flash_kda_chunk_varlen(
     assert_close('ht', ref_ht, tri_ht, FLASH_KDA_RTOL)
 
 
+_SKIP_FLASH_KDA_TRAIN = pytest.mark.skipif(
+    not IS_NVIDIA or not FlashKDATrainBackend.is_available() or backends._DISPATCH_DISABLED,
+    reason="FlashKDA training tests require NVIDIA GPU, flash_kda_train_C, and backend dispatch",
+)
+
+
+def _flash_kda_train_fwd_bwd(
+    monkeypatch, use_cuda_backend, q, k, v, g, beta, A_log, dt_bias, h0, scale,
+    use_gate_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval, safe_gate, lower_bound, state_v_first,
+    do, dht, cu_seqlens=None,
+):
+    import flash_kda.train as flash_kda_train
+
+    if use_cuda_backend:
+        monkeypatch.setenv("FLA_FLASH_KDA_TRAIN", "1")
+    else:
+        monkeypatch.delenv("FLA_FLASH_KDA_TRAIN", raising=False)
+    fwd_calls, bwd_calls = [], []
+    orig_fwd, orig_bwd = flash_kda_train.chunk_kda_train_fwd, flash_kda_train.chunk_kda_train_bwd
+
+    def tracked_fwd(*args, **kwargs):
+        fwd_calls.append(True)
+        return orig_fwd(*args, **kwargs)
+
+    def tracked_bwd(*args, **kwargs):
+        bwd_calls.append(True)
+        return orig_bwd(*args, **kwargs)
+
+    leaves = tuple(x for x in (q, k, v, g, beta, h0, A_log, dt_bias) if x is not None and x.requires_grad)
+    for x in leaves:
+        x.grad = None
+    kwargs = {"cu_seqlens": cu_seqlens} if cu_seqlens is not None else {}
+    with monkeypatch.context() as patch:
+        patch.setattr(flash_kda_train, "chunk_kda_train_fwd", tracked_fwd)
+        patch.setattr(flash_kda_train, "chunk_kda_train_bwd", tracked_bwd)
+        o, ht = chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=allow_neg_eigval,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            state_v_first=state_v_first,
+            **kwargs,
+        )
+        ((o * do).sum() + (ht * dht).sum()).backward()
+    expected_cuda = use_cuda_backend and (not use_gate_in_kernel or A_log is not None)
+    assert bool(fwd_calls) == expected_cuda and bool(bwd_calls) == expected_cuda
+    return o, ht, [x.grad.clone() for x in leaves]
+
+
+@_SKIP_FLASH_KDA_TRAIN
+@pytest.mark.parametrize(
+    ("B", "T", "H", "D", "use_gate_in_kernel", "use_beta_sigmoid", "allow_neg_eigval", "safe_gate", "has_A", "has_bias"),
+    [
+        pytest.param(2, 512, 4, 128, False, False, False, False, False, False, id="pre-gated-unsafe"),
+        pytest.param(2, 1000, 4, 128, False, False, False, True, False, False, id="pre-gated-safe"),
+        pytest.param(1, 1024, 4, 128, True, True, False, True, True, True, id="production-safe"),
+        pytest.param(1, 1024, 4, 128, True, True, True, True, True, False, id="neg-eigval-no-bias"),
+        pytest.param(1, 1024, 4, 128, True, True, False, True, False, True, id="no-A-fallback"),
+    ],
+)
+def test_flash_kda_train_chunk(
+    B, T, H, D, use_gate_in_kernel, use_beta_sigmoid, allow_neg_eigval, safe_gate, has_A, has_bias, monkeypatch,
+):
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    lower_bound = -5.0 if safe_gate else None
+    q = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    k = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    v = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    g = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+    if not use_gate_in_kernel:
+        # non-positive log-decay, as in test_chunk; raw randn gates overflow exp2(cumsum)
+        g = F.logsigmoid(g)
+        if safe_gate:
+            g = g.clamp(-5, 0)
+    g = g.to(dtype).requires_grad_(True)
+    beta = torch.randn(B, T, H, dtype=dtype, device=device)
+    beta = (beta if use_beta_sigmoid else beta.sigmoid()).requires_grad_(True)
+    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
+    A_log = (
+        torch.log(torch.empty(H, dtype=torch.float32, device=device).uniform_(1, 16)).requires_grad_(True)
+        if (use_gate_in_kernel and has_A) else None
+    )
+    dt_bias = (
+        torch.randn(H * D, dtype=torch.float32, device=device).requires_grad_(True)
+        if (use_gate_in_kernel and has_bias) else None
+    )
+    scale = D ** -0.5
+
+    args = (
+        q, k, v, g, beta, A_log, dt_bias, h0, scale,
+        use_gate_in_kernel, use_beta_sigmoid, allow_neg_eigval, safe_gate, lower_bound, use_gate_in_kernel,
+    )
+    do = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    dht = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+    ref_o, ref_ht, ref_grads = _flash_kda_train_fwd_bwd(monkeypatch, False, *args, do, dht)
+    cuda_o, cuda_ht, cuda_grads = _flash_kda_train_fwd_bwd(monkeypatch, True, *args, do, dht)
+
+    # the CUDA kernels replicate the Triton math but differ in bf16 storage order
+    # of Aqk (~4e-3), which propagates into o/ht; dA/dbias are full-T reductions
+    # with cancellation so their relative error is amplified
+    assert_close("o", ref_o, cuda_o, 0.008)
+    assert_close("ht", ref_ht, cuda_ht, 0.008)
+    names = ["dq", "dk", "dv", "dg", "db", "dh0"] + (["dA"] if A_log is not None else []) + (["dbias"] if dt_bias is not None else [])
+    ratios = [0.008, 0.008, 0.008, 0.02, 0.02, 0.008] + ([0.02] * (len(names) - 6))
+    for name, ref_d, cuda_d, ratio in zip(names, ref_grads, cuda_grads, ratios):
+        assert_close(name, ref_d, cuda_d, ratio)
+
+
+@_SKIP_FLASH_KDA_TRAIN
+@pytest.mark.parametrize(
+    ("H", "D", "cu_seqlens"),
+    [pytest.param(H, D, cu, id=f"H{H}-D{D}-cu{cu}") for (H, D, cu) in [(4, 128, [0, 256, 500, 1000]), (8, 128, [0, 100, 300, 1200, 2000])]],
+)
+def test_flash_kda_train_chunk_varlen(H, D, cu_seqlens, monkeypatch):
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    cu_seqlens_t = torch.LongTensor(cu_seqlens).to(device)
+    T, N = cu_seqlens[-1], len(cu_seqlens) - 1
+
+    q = torch.rand(1, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    k = torch.rand(1, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    v = torch.rand(1, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    g = torch.randn(1, T, H, D, dtype=dtype, device=device).clamp(-5, 0).requires_grad_(True)
+    beta = torch.randn(1, T, H, dtype=dtype, device=device).requires_grad_(True)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
+    A_log = torch.log(torch.empty(H, dtype=torch.float32, device=device).uniform_(1, 16)).requires_grad_(True)
+    dt_bias = torch.randn(H * D, dtype=torch.float32, device=device).requires_grad_(True)
+
+    args = (q, k, v, g, beta, A_log, dt_bias, h0, D ** -0.5, True, True, False, True, -5.0, True)
+    do = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    dht = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+    ref_o, ref_ht, ref_grads = _flash_kda_train_fwd_bwd(monkeypatch, False, *args, do, dht, cu_seqlens=cu_seqlens_t)
+    cuda_o, cuda_ht, cuda_grads = _flash_kda_train_fwd_bwd(monkeypatch, True, *args, do, dht, cu_seqlens=cu_seqlens_t)
+
+    assert_close("o", ref_o, cuda_o, 0.008)
+    assert_close("ht", ref_ht, cuda_ht, 0.008)
+    for name, ref_d, cuda_d, ratio in zip(
+        ["dq", "dk", "dv", "dg", "db", "dh0", "dA", "dbias"], ref_grads, cuda_grads, [0.008, 0.008, 0.008, 0.02, 0.02, 0.008, 0.02, 0.02],
+    ):
+        assert_close(name, ref_d, cuda_d, ratio)
+
+
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend KDA backend routing is only exercised on NPU')
 def test_triton_ascend_backend_routing(monkeypatch):
     """Verify KDA operations dispatch to Triton-Ascend on NPU."""
@@ -1675,6 +1831,69 @@ def test_flash_kda_dispatch(monkeypatch, route: str):
     assert result[0] is q
     assert result[1] is None
     assert calls == ['flash_kda' if route == 'accepted' else 'triton']
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    'route',
+    ['accepted', 'positional', 'default-off', 'disabled', 'unavailable',
+     'inference', 'no-A', 'use-graph', 'invalid-neg-eigval', 'invalid-lower-bound'],
+)
+def test_flash_kda_train_dispatch(monkeypatch, route):
+    monkeypatch.setenv('FLA_FLASH_KDA', '0')
+    if route == 'default-off':
+        monkeypatch.delenv('FLA_FLASH_KDA_TRAIN', raising=False)
+    else:
+        monkeypatch.setenv('FLA_FLASH_KDA_TRAIN', '0' if route == 'disabled' else '1')
+    monkeypatch.setattr(FlashKDABackend, 'is_available', classmethod(lambda cls: False))
+    monkeypatch.setattr(FlashKDATrainBackend, 'is_available', classmethod(lambda cls: route != 'unavailable'))
+    calls = []
+
+    def train_forward(*args):
+        calls.append('flash_kda_train')
+        return args[2], None
+
+    def triton_forward(*args):
+        calls.append('triton')
+        return args[2], None
+
+    monkeypatch.setattr(ChunkKDACUDAFunction, 'apply', train_forward)
+    monkeypatch.setattr(ChunkKDAFunction, 'apply', triton_forward)
+    q = torch.ones(1, 2, 1, 128, dtype=torch.bfloat16)
+    beta = torch.ones(1, 2, 1, dtype=torch.bfloat16)
+    kwargs = dict(
+        q=q,
+        k=q,
+        v=q,
+        g=q,
+        beta=beta,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=route != 'invalid-neg-eigval',
+        allow_neg_eigval=route == 'invalid-neg-eigval',
+        safe_gate=True,
+        lower_bound=None if route == 'invalid-lower-bound' else -5.0,
+        state_v_first=True,
+        use_graph=route == 'use-graph',
+        cu_seqlens=torch.tensor([0, 2], dtype=torch.long) if route == 'use-graph' else None,
+        A_log=None if route == 'no-A' else torch.ones(1),
+        dt_bias=torch.ones(128),
+    )
+    with torch.set_grad_enabled(route != 'inference'):
+        if route in ('invalid-neg-eigval', 'invalid-lower-bound'):
+            with pytest.raises(ValueError):
+                chunk_kda(**kwargs)
+            assert calls == []
+            return
+        if route == 'positional':
+            bound = inspect.signature(chunk_kda).bind(**kwargs)
+            bound.apply_defaults()
+            result = chunk_kda(*bound.args, **bound.kwargs)
+        else:
+            result = chunk_kda(**kwargs)
+    assert result[0] is q
+    assert result[1] is None
+    assert calls == ['flash_kda_train' if route in ('accepted', 'positional') else 'triton']
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
