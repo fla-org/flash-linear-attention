@@ -28,6 +28,7 @@ from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
 from fla.utils import (
     IS_ASCEND_950PR,
     ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
     autotune_cache_kwargs,
     input_guard,
 )
@@ -49,8 +50,8 @@ SAFETY_MARGIN = 0.80
 GLA_COMPILE_KWARGS = ascend_compile_kwargs()
 # legacy DynamicCV compilation stalls on 950PR; newer builds retain compiler defaults.
 # https://github.com/triton-lang/triton-ascend/issues/3809
-GLA_DQK_INTRA_COMPILE_KWARGS = ascend_compile_kwargs(
-    disable_dynamic_cv=IS_ASCEND_950PR and TRITON_ASCEND_LEGACY_DYNAMIC_CV,
+GLA_DQK_INTRA_COMPILE_KWARGS = (
+    ascend_disable_dynamiccv() if IS_ASCEND_950PR and TRITON_ASCEND_LEGACY_DYNAMIC_CV else None
 )
 
 

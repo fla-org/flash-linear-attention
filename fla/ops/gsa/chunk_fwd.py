@@ -23,7 +23,11 @@ GSA_ASCEND = tl.constexpr(IS_NPU)
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[triton.Config({'BK': 32, 'BV': 32})] if IS_NPU else [
+    configs=[
+        triton.Config({'BK': BK, 'BV': BV})
+        for BK in [32, 64]
+        for BV in [32, 64]
+    ] if IS_NPU else [
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
         for BV in [32, 64]
@@ -98,16 +102,10 @@ def chunk_gsa_fwd_kernel_inter(
         b_k = tl.load(p_k, mask=m_kt, other=0.0)
         # [BK, BV]
         b_h = tl.load(p_h, mask=m_kv, other=0.0)
-        if GSA_ASCEND:
-            # preserve the query tile before Ascend dot reuses its UB storage
-            b_q_A = b_q + 0.0
         # [BT, BV]
         b_o = tl.dot(b_q, b_h, b_o)
         # [BT, BT]
-        if GSA_ASCEND:
-            b_A = tl.dot(b_q_A, b_k, b_A)
-        else:
-            b_A = tl.dot(b_q, b_k, b_A)
+        b_A = tl.dot(b_q, b_k, b_A)
     m_A = m_t[:, None] & (o_i[None, :] < BT)
     p_g = g + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
     p_o = o + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
@@ -228,7 +226,7 @@ def chunk_gsa_fwd_k(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
     BC = min(16, BT)
-    BV = min(32 if IS_NPU else 64, triton.next_power_of_2(V))
+    BV = min(64, triton.next_power_of_2(V))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)

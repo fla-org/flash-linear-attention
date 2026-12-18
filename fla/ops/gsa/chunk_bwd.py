@@ -209,13 +209,8 @@ def chunk_gsa_bwd_kernel_dqkvg(
     # [BT, BK]
     b_q = tl.load(p_q, mask=m_qk, other=0.0)
     b_k = tl.load(p_k, mask=m_qk, other=0.0)
-    if GSA_ASCEND:
-        b_q_A = b_q + 0.0
     # [BT, BT]
-    if GSA_ASCEND:
-        b_A = tl.dot((b_q_A * scale).to(b_q.dtype), tl.trans(b_k))
-    else:
-        b_A = tl.dot((b_q * scale).to(b_q.dtype), tl.trans(b_k))
+    b_A = tl.dot((b_q * scale).to(b_q.dtype), tl.trans(b_k))
     b_A = tl.where(m_s, b_A, 0.)
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_A)
 
@@ -260,11 +255,6 @@ def chunk_gsa_bwd_kernel_dqkvg(
             b_dg = tl.sum(tl.trans(b_h) * b_dh, 0) * exp2(b_gn)
 
         b_dh = b_dh.to(b_k.dtype)
-        if GSA_ASCEND:
-            # each value tile consumes a private key tile on Ascend
-            b_k_dv = b_k + 0.0
-        else:
-            b_k_dv = b_k
         # [BT, BK]
         if GSA_ASCEND:
             # keep the fp32 dot accumulator across value tiles.
@@ -273,10 +263,10 @@ def chunk_gsa_bwd_kernel_dqkvg(
             b_dq += tl.dot(b_do, b_h.to(b_k.dtype)) * scale
         if STATE_V_FIRST:
             b_dk = tl.dot((b_v * b_gv).to(b_v.dtype), b_dh, b_dk)
-            b_dv = tl.dot(b_k_dv, tl.trans(b_dh)) * b_gv
+            b_dv = tl.dot(b_k, tl.trans(b_dh)) * b_gv
         else:
             b_dk = tl.dot((b_v * b_gv).to(b_v.dtype), tl.trans(b_dh), b_dk)
-            b_dv = tl.dot(b_k_dv, b_dh) * b_gv
+            b_dv = tl.dot(b_k, b_dh) * b_gv
         # [BV]
         b_dg += tl.sum(b_dv * b_v, 0)
 
@@ -294,13 +284,9 @@ def chunk_gsa_bwd_kernel_dqkvg(
     p_dk = dk + (bos*H + i_h) * K + o_q[:, None] * (H*K) + o_k[None, :]
     # [BT, BT]
     b_dA = tl.load(p_dA, mask=m_A, other=0.0)
-    if GSA_ASCEND:
-        b_dA_dk = b_dA + 0.0
-    else:
-        b_dA_dk = b_dA
     # [BT, BK]
     b_dq = tl.dot(b_dA, b_k, b_dq)
-    b_dk = tl.dot(tl.trans(b_dA_dk).to(b_k.dtype), b_q, b_dk)
+    b_dk = tl.dot(tl.trans(b_dA).to(b_k.dtype), b_q, b_dk)
 
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
@@ -432,8 +418,8 @@ def chunk_gsa_bwd_k(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(32 if IS_NPU else 64, triton.next_power_of_2(K))
-    BV = min(32 if IS_NPU else 64, triton.next_power_of_2(V))
+    BK = min(64, triton.next_power_of_2(K))
+    BV = min(64, triton.next_power_of_2(V))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)

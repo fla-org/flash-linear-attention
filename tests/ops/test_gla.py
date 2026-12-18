@@ -106,17 +106,19 @@ def test_fused_recurrent(
     assert_close('ht_out', ref_ht, ht_out, 0.005)
 
 
-@pytest.mark.skipif(device != 'npu', reason='Ascend asymmetric value-tile regression')
-@pytest.mark.parametrize(('dtype', 'state_v_first', 'K', 'V'), [
-    (torch.float32, False, 32, 48),
-    (torch.float16, True, 32, 48),
-    (torch.float32, True, 48, 35),
-    (torch.float16, False, 48, 35),
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+@pytest.mark.parametrize(('dtype', 'state_v_first', 'K', 'V', 'cu_seqlens'), [
+    pytest.param(torch.float32, False, 32, 48, None, id='dense-fp32-key-first'),
+    pytest.param(torch.float16, True, 32, 48, None, id='dense-fp16-value-first'),
+    pytest.param(torch.float32, True, 48, 35, None, id='dense-fp32-value-tail'),
+    pytest.param(torch.float16, False, 48, 35, None, id='dense-fp16-value-tail'),
+    pytest.param(torch.float32, True, 48, 35, [0, 0, 1, 17, 65], id='packed-fp32-empty-sequence'),
 ])
-def test_chunk_asymmetric_tail(dtype, state_v_first, K, V):
+def test_chunk_asymmetric_tail(dtype, state_v_first, K, V, cu_seqlens=None):
     """Check all gradients with a one-token tail and different key/value widths."""
     torch.manual_seed(42)
-    B, T, H = 2, 65, 2
+    B, T, H = (2 if cu_seqlens is None else 1), 65, 2
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
     logits = torch.randn(B, T, H, K)
     z = logits.logcumsumexp(1)
     normalized = (logits - z).exp()
@@ -128,12 +130,25 @@ def test_chunk_asymmetric_tail(dtype, state_v_first, K, V):
     k = normalized.to(device=device, dtype=dtype).requires_grad_()
     v = torch.randn(B, T, H, V, device=device, dtype=dtype).requires_grad_()
     g = gates.to(device=device).requires_grad_()
-    h0 = torch.randn(B, H, K, V, device=device, requires_grad=True)
+    h0 = torch.randn(N, H, K, V, device=device, requires_grad=True)
     inputs = (q, k, v, g, h0)
     cpu_inputs = tuple(value.detach().float().cpu().requires_grad_() for value in inputs)
-    ref, ref_ht = naive_recurrent_gla(
-        *cpu_inputs[:3], gk=cpu_inputs[3], initial_state=cpu_inputs[4], output_final_state=True,
-    )
+    if cu_seqlens is None:
+        ref, ref_ht = naive_recurrent_gla(
+            *cpu_inputs[:3], gk=cpu_inputs[3], initial_state=cpu_inputs[4], output_final_state=True,
+        )
+    else:
+        sequences = [
+            naive_recurrent_gla(
+                *(x[:, bos:eos] for x in cpu_inputs[:3]),
+                gk=cpu_inputs[3][:, bos:eos],
+                initial_state=cpu_inputs[4][i:i+1],
+                output_final_state=True,
+            )
+            for i, (bos, eos) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:]))
+        ]
+        ref = torch.cat([out for out, _ in sequences], dim=1)
+        ref_ht = torch.cat([ht for _, ht in sequences], dim=0)
     do = torch.randn_like(v)
     dht = torch.randn_like(h0)
     ref_grads = torch.autograd.grad((ref * do.float().cpu()).sum() + (ref_ht * dht.cpu()).sum(), cpu_inputs)
@@ -141,6 +156,7 @@ def test_chunk_asymmetric_tail(dtype, state_v_first, K, V):
     saved = tuple(value.detach().clone() for value in (*inputs, initial))
     tri, tri_ht = chunk_gla(
         q, k, v, g, initial_state=initial, output_final_state=True, state_v_first=state_v_first,
+        cu_seqlens=torch.tensor(cu_seqlens, device=device, dtype=torch.int32) if cu_seqlens is not None else None,
     )
     tri_ht = tri_ht.transpose(-1, -2) if state_v_first else tri_ht
     tri_grads = torch.autograd.grad((tri * do).sum() + (tri_ht * dht).sum(), inputs)
