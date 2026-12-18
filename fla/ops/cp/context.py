@@ -60,6 +60,7 @@ class FLACPContext:
     post_num_ranks_dev: torch.Tensor | None = None
     # zigzag rank r holds chain slots r and 2 * world_size - 1 - r; metadata is per part
     layout: str = 'contiguous'
+    state_method: str = 'summary'
     part_len: int | None = None
     front_num_seqs: int | None = None
     pre_num_ranks_by_part: tuple[int, int] | None = None
@@ -90,9 +91,15 @@ class FLACPContext:
         is_first_by_part: tuple[bool, bool] | None = None,
         is_last_by_part: tuple[bool, bool] | None = None,
         pre_num_conv_tokens_by_part: tuple[int, int] | None = None,
+        state_method: str = 'summary',
         **kwargs,
     ):
         _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
+        if state_method not in ('summary', 'recursive_doubling'):
+            raise ValueError("state_method must be 'summary' or 'recursive_doubling'.")
+        if state_method != 'summary' and layout != 'contiguous':
+            raise NotImplementedError("Recursive doubling currently requires contiguous CP partitions.")
+        self.state_method = state_method
         self.group = group
         self.cu_seqlens = cu_seqlens
         self.cu_seqlens_cpu = cu_seqlens_cpu
@@ -181,6 +188,7 @@ def get_cp_cu_seqlens(
     conv1d_kernel_size: int | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    state_method: str = 'summary',
     **kwargs,
 ) -> FLACPContext:
     _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -225,6 +233,7 @@ def get_cp_cu_seqlens(
             post_num_ranks=post_num_ranks,
             conv1d_kernel_size=conv1d_kernel_size,
             pre_num_conv_tokens=pre_num_conv_tokens,
+            state_method=state_method,
         )
 
     # zigzag: local buffer = [front part; back part], each part_len tokens
@@ -264,6 +273,7 @@ def get_cp_cu_seqlens(
         cu_seqlens_cpu=cu_seqlens_local,
         conv1d_kernel_size=conv1d_kernel_size,
         layout='zigzag',
+        state_method=state_method,
         part_len=part_len,
         front_num_seqs=len(cu_seqlens_front) - 1,
         pre_num_ranks_by_part=(front_pre_num_ranks, back_pre_num_ranks),
@@ -281,6 +291,7 @@ def build_cp_context(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    state_method: str = 'summary',
     **kwargs,
 ) -> FLACPContext:
     """Build sequence partitions and rank metadata for a CP process group.
@@ -301,6 +312,12 @@ def build_cp_context(
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
 
+        state_method (str, Optional):
+            'summary' uses the existing AllGather scan. 'recursive_doubling' composes
+            ordered summaries on Ascend, pruning edges at actual document resets.
+            Default: 'summary'. All ranks must use the same configuration.
+            Only contiguous eager CP is supported by recursive doubling.
+
     Returns:
         FLACPContext:
             Local sequence boundaries and communication metadata.
@@ -312,5 +329,6 @@ def build_cp_context(
         conv1d_kernel_size=conv1d_kernel_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+        state_method=state_method,
         **kwargs,
     )
