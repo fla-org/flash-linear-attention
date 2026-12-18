@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
 from fla.ops.based.single_tile import SingleTileBasedFunction, fits_single_tile
-from fla.utils import IS_ASCEND_950, autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 
 
 @triton.jit(do_not_specialize=['T'])
@@ -373,7 +373,7 @@ class FusedChunkBasedFunction(torch.autograd.Function):
             q, k, v, do, dz, dq, dk, dv,
             scale,
             T=T, B=B, H=H, K=K, V=V, BT=BT, BK=BK, BV=BV,
-            MASK_TAIL=IS_ASCEND_950 and T % BT != 0,
+            MASK_TAIL=is_ascend_950 and T % BT != 0,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -393,7 +393,7 @@ def fused_chunk_based(
     assert q.shape[-1] <= 16, 'only support feature dimension up to 16.'
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    if IS_ASCEND_950 and use_norm and fits_single_tile(q, k, v):
+    if is_ascend_950 and use_norm and fits_single_tile(q, k, v):
         return SingleTileBasedFunction.apply(q, k, v, scale)
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = FusedChunkBasedFunction.apply(q, k, v, scale)
