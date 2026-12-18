@@ -21,6 +21,43 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.utils import IS_NPU, assert_close, check_shared_mem, device, device_platform
 
 
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+@pytest.mark.parametrize('packed', [
+    pytest.param(False, id='dense'),
+    pytest.param(True, id='packed-empty-sequence'),
+])
+def test_chunk_fp16_cancellation(packed):
+    torch.manual_seed(42)
+    T = 2 if packed else 1
+    q = torch.full((1, T, 1, 64), 150., device=device, dtype=torch.float16).requires_grad_()
+    k = torch.cat((torch.full_like(q[..., :32], 150.), torch.full_like(q[..., :32], -150.)), dim=-1).requires_grad_()
+    v = torch.ones((1, T, 1, 32), device=device, dtype=torch.float16).requires_grad_()
+    s = torch.ones_like(v).requires_grad_()
+    g = torch.zeros_like(s).requires_grad_()
+    inputs = (q, k, v, s, g)
+    offsets = [0, 0, 1, 2] if packed else [0, T]
+    reference = torch.cat([
+        naive_recurrent_gsa(q=q[:, bos:eos], k=k[:, bos:eos], v=v[:, bos:eos], s=s[:, bos:eos], g=g[:, bos:eos])[0]
+        for bos, eos in zip(offsets[:-1], offsets[1:]) if bos < eos
+    ], dim=1)
+    expected = torch.autograd.grad(reference.sum(), inputs)
+    actual, _ = chunk_gsa(
+        q=q,
+        k=k,
+        v=v,
+        s=s,
+        g=g,
+        state_v_first=packed,
+        cu_seqlens=torch.tensor(offsets, device=device, dtype=torch.int32) if packed else None,
+    )
+    gradients = torch.autograd.grad(actual.sum(), inputs)
+    assert torch.isfinite(actual).all()
+    assert_close('o', reference, actual, 0.005)
+    for name, ref, tri in zip(('dq', 'dk', 'dv', 'ds', 'dg'), expected, gradients):
+        assert torch.isfinite(tri).all(), f'nonfinite {name}'
+        assert_close(name, ref, tri, 0.005)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'V', 'M', 'gate_logit_normalizer', 'dtype', 'state_v_first'),
     [
