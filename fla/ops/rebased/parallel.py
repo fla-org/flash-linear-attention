@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.based.parallel import _value_block_size, _value_dot
 from fla.ops.utils.op import unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -74,7 +75,7 @@ def parallel_rebased_fwd_kernel(
         b_z += tl.sum(b_s, axis=1)
 
         # [BQ, BD]
-        b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o, allow_tf32=False)
+        b_o = _value_dot(b_s, b_v, b_q.dtype, b_o)
 
     # # rescale interchunk output
     tl.debug_barrier()
@@ -101,13 +102,14 @@ def parallel_rebased_fwd_kernel(
         b_s = tl.where(m_s, b_s, 0)
         b_z += tl.sum(b_s, axis=1)
         # [BTL, BV]
-        b_o = tl.dot(b_s.to(b_q.dtype), b_v, b_o, allow_tf32=False)
+        b_o = _value_dot(b_s, b_v, b_q.dtype, b_o)
         o_k += BTS
 
     p_o = o + (i_bh + B * H * i_k) * T*V + o_t[:, None] * V + o_vv[None, :]
     p_z = z + (i_bh + B * H * i_k) * T + i_c*BTL + tl.arange(0, BTL)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
-    tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=((i_c*BTL + tl.arange(0, BTL)) < T))
+    if i_v == 0:
+        tl.store(p_z, b_z.to(p_z.dtype.element_ty), mask=m_t)
 
 
 @triton.jit(do_not_specialize=['T'])
@@ -143,7 +145,7 @@ def _parallel_rebased_bwd_dq(
     p_do = do + i_bh * T*V + o_t[:, None] * V + o_vv[None, :]
     p_q = q + (i_bh) * T*K + o_t[:, None] * K + o_kk[None, :]
     b_q = tl.load(p_q, mask=m_q, other=0.0)
-    b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
+    b_do = tl.load(p_do, mask=m_o, other=0.0)
     b_q = (b_q * scale).to(b_q.dtype)
     b_dq = tl.zeros([BTL, BK], dtype=tl.float32)
     p_dz = dz + i_bh * T + i_c*BTL + tl.arange(0, BTL)
@@ -160,7 +162,7 @@ def _parallel_rebased_bwd_dq(
         # [BV, BTS]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         # [BTL, BTS]
-        b_ds = tl.dot(b_do, b_v, allow_tf32=False)
+        b_ds = _value_dot(b_do, b_v, b_q.dtype)
         if i_v == 0:
             b_ds += b_dz[:, None]
         else:
@@ -185,7 +187,7 @@ def _parallel_rebased_bwd_dq(
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         # [BTL, BTS]
         m_s = o_q[:, None] >= o_k[None, :]
-        b_ds = tl.dot(b_do, b_v, allow_tf32=False)
+        b_ds = _value_dot(b_do, b_v, b_q.dtype)
         if i_v == 0:
             b_ds += b_dz[:, None]
         else:
@@ -250,13 +252,13 @@ def _parallel_rebased_bwd_dkv(
         # [BK, BTS]
         b_q = tl.load(p_q, mask=m_q, other=0.0)
         # [BV, BTS]
-        b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
+        b_do = tl.load(p_do, mask=m_o, other=0.0)
         b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         # [BTL, BTS]
         b_s = tl.dot(b_k.to(b_q.dtype), b_q, allow_tf32=False) * scale
         b_s2 = b_s * b_s
-        b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
-        b_ds = tl.dot(b_v, b_do, allow_tf32=False) * scale
+        b_dv = _value_dot(b_s2, tl.trans(b_do), b_q.dtype, b_dv)
+        b_ds = _value_dot(b_v, b_do, b_q.dtype) * scale
         if i_v == 0:
             b_ds += b_dz[None, :] * scale
         else:
@@ -273,7 +275,7 @@ def _parallel_rebased_bwd_dkv(
         p_do = do + i_bh * T*V + o_vv[:, None] + o_s[None, :] * V
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BD, BQ]
-        b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
+        b_do = tl.load(p_do, mask=m_o, other=0.0)
         b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         # [BK, BQ]
         m_s = o_k[:, None] <= o_q[None, :]
@@ -282,14 +284,14 @@ def _parallel_rebased_bwd_dkv(
         b_s = tl.where(m_s, b_s, 0)
         b_s2 = tl.where(m_s, b_s2, 0)
 
-        b_ds = tl.dot(b_v, b_do, allow_tf32=False)
+        b_ds = _value_dot(b_v, b_do, b_q.dtype)
         if i_v == 0:
             b_ds += b_dz[None, :]
         else:
             b_ds = b_ds
         b_ds = tl.where(m_s, b_ds, 0) * scale
         # [BK, BD]
-        b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
+        b_dv = _value_dot(b_s2, tl.trans(b_do), b_q.dtype, b_dv)
         b_dk = tl.dot((2 * b_ds * b_s).to(b_q.dtype), tl.trans(b_q), b_dk, allow_tf32=False)
         o_q += BTS
 
@@ -387,7 +389,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         assert BTL % BTS == 0
         # assert q.shape[-1] % 16 == 0
         BK = min(128, max(triton.next_power_of_2(k.shape[-1]), 16))
-        BV = min(128, max(triton.next_power_of_2(v.shape[-1]), 16))
+        BV = _value_block_size(v, backward=False)
         B, H, T, K, V = *k.shape, v.shape[-1]
         num_stages = 2
         num_warps = 4
@@ -431,7 +433,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         BTL, BTS = 64, 32
         assert BTL % BTS == 0
         BK = min(128, max(triton.next_power_of_2(k.shape[-1]), 16))
-        BV = min(128, max(triton.next_power_of_2(v.shape[-1]), 16))
+        BV = _value_block_size(v, backward=True)
         B, H, T, K, V = *k.shape, v.shape[-1]
         num_stages = 2
         num_warps = 4
