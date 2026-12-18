@@ -254,6 +254,19 @@ jobs:
             tests/ops/test_gka.py
 
       # Phases run in order. Each pytest in a phase sees a disjoint device set.
+      - name: Run GSA and shared Ascend regressions
+        id: pytest-gsa
+        shell: bash
+        env:
+          FLA_CI_ENV: "0"
+          FLA_NPU_XDIST: "1"
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          pytest -s -v --exitfirst -n 8 --dist load \
+            tests/ops/test_gsa.py \
+            tests/ops/test_gla.py \
+            tests/ops/common/test_chunk_h.py
+
       - name: Run CP tests on disjoint device groups
         id: pytest-cp
         if: github.event_name != 'schedule' || steps.triton-cache.outputs.cache-hit != 'true'
@@ -291,6 +304,7 @@ jobs:
         if: |
           steps.pytest.outcome == 'success' &&
           steps.pytest-cp.outcome == 'success' &&
+          steps.pytest-gsa.outcome == 'success' &&
           steps.triton-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

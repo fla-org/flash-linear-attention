@@ -250,7 +250,8 @@ def chunk_gsa_fwd_k(
         chunk_indices=chunk_indices,
     )
     o = v.new_empty(B, T, H, V)
-    # preserve fp32 accumulation across launches until the final BF16 store.
+    # Ascend BF16 precision improvement approved in https://github.com/fla-org/flash-linear-attention/issues/1984
+    # preserve the inter contribution until the final BF16 store.
     inter_o = torch.empty_like(o, dtype=torch.float32) if IS_NPU and v.dtype == torch.bfloat16 else o
     A = q.new_empty(B, T, H, BT)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
