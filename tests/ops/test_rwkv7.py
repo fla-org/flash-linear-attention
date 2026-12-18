@@ -367,6 +367,43 @@ def test_fused_k_update(
     assert_close("dka", ref_dka, ka.grad, ratio=ratio)
 
 
+def test_fused_k_update_varlen_long_grid(monkeypatch):
+    """Long varlen fused_k_rwkv7 must launch grid_y=1 (not N) to avoid N-way duplicate stores."""
+    from fla.ops.rwkv7.fused_k_update import k_update_bwd_kernel_long, k_update_fwd_kernel_long
+
+    torch.manual_seed(42)
+    T, D = 1024, 64
+    cu_seqlens = torch.tensor([0, 200, 500, 750, 1024], dtype=torch.int32, device=device)
+    k = torch.randn(1, T, D, device=device, dtype=torch.float32, requires_grad=True)
+    a = torch.randn(1, T, D, device=device, dtype=torch.float32, requires_grad=True)
+    ka = torch.randn(D, device=device, dtype=torch.float32, requires_grad=True)
+
+    ref = k_update_ref(k.float(), a.float(), ka.float())
+    ref.sum().backward()
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_da, a.grad = a.grad.clone(), None
+    ref_dka, ka.grad = ka.grad.clone(), None
+
+    launched_grid_y = []
+    orig_getitem = type(k_update_fwd_kernel_long).__getitem__
+
+    def _spy_getitem(self, grid):
+        if self is k_update_fwd_kernel_long or self is k_update_bwd_kernel_long:
+            g = grid({'BD': D}) if callable(grid) else grid
+            launched_grid_y.append(g[1])
+        return orig_getitem(self, grid)
+
+    monkeypatch.setattr(type(k_update_fwd_kernel_long), '__getitem__', _spy_getitem)
+    tri = fused_k_rwkv7(k, a, ka, cu_seqlens=cu_seqlens)
+    tri.sum().backward()
+
+    assert launched_grid_y == [1, 1], f"Expected grid_y=1 for long varlen fwd/bwd, got {launched_grid_y}"
+    assert_close("  o", tri, ref, ratio=5e-5)
+    assert_close(" dk", ref_dk, k.grad, ratio=5e-5)
+    assert_close(" da", ref_da, a.grad, ratio=5e-5)
+    assert_close("dka", ref_dka, ka.grad, ratio=5e-5)
+
+
 @pytest.mark.parametrize(
     ("B", "T", "H", "K", "V", "dtype"),
     [
