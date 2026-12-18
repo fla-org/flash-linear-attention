@@ -2094,8 +2094,7 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
-    compile_kwargs = ascend_compile_kwargs(
-        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
+    compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=g_gamma is not None and q.dtype == torch.float32)
     if (
         IS_ASCEND_950PR and g_gamma is not None
         and TRITON_ASCEND_ABOVE_3_2_2 and not TRITON_ASCEND_ABOVE_3_2_2_POST2
