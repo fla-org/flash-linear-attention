@@ -23,6 +23,8 @@ from fla.ops.common.chunk_h_parallel import (
 from fla.ops.common.chunk_h_parallel import (
     chunk_fwd_h as chunk_fwd_h_parallel,
 )
+from fla.ops.common.chunk_h_split import chunk_bwd_dh as chunk_bwd_dh_split
+from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import assert_close, device
 
@@ -200,3 +202,145 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
     assert_close('ht', ref_ht, cold_ht, ratio=1e-3)
     assert_close('dh', ref_dh, cold_dh, ratio=1e-3)
     assert_close('dh0', ref_dh0, cold_dh0, ratio=1e-3)
+
+
+@pytest.mark.parametrize(
+    ('state_v_first', 'varlen', 'state_heads'),
+    [
+        pytest.param(False, False, 'kv', id='dense-kv'),
+        pytest.param(False, True, 'q', id='varlen-q'),
+        pytest.param(True, False, 'q', id='dense-vfirst-q'),
+        pytest.param(True, True, 'kv', id='varlen-vfirst-kv'),
+    ],
+)
+def test_chunk_bwd_dh_gqa_matches_expanded_reference(
+    state_v_first: bool,
+    varlen: bool,
+    state_heads: str,
+):
+    torch.manual_seed(42)
+    B, T, H, HQ, K, V = (1, 96, 2, 6, 32, 32) if varlen else (3, 64, 2, 6, 32, 32)
+    NG = HQ // H
+    BT = 16
+    cu_seqlens = torch.tensor([0, 32, 64, T], dtype=torch.long, device=device) if varlen else None
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    state_shape = (V, K) if state_v_first else (K, V)
+
+    q = torch.randn(B, T, HQ, K, device=device, dtype=torch.float32) * 0.1
+    k = torch.randn(B, T, H, K, device=device, dtype=torch.float32) * 0.1
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.float32) * 0.1
+    do = torch.randn(B, T, HQ, V, device=device, dtype=torch.float32) * 0.1
+    g = -torch.rand(B, T, H, device=device, dtype=torch.float32) * 0.1
+    scale = K ** -0.5
+
+    n_state_heads = H if state_heads == 'kv' else HQ
+    h0 = torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+    dht = torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+
+    # Build exact HQ == H reference by expanding KV/gate heads and placing per-KV dht in slot 0.
+    k_exp = k.repeat_interleave(NG, dim=2)
+    v_exp = v.repeat_interleave(NG, dim=2)
+    g_exp = g.repeat_interleave(NG, dim=2)
+    h0_exp = h0.repeat_interleave(NG, dim=1) if state_heads == 'kv' else h0
+    if state_heads == 'kv':
+        dht_exp = dht.new_zeros(N, H, NG, *state_shape)
+        dht_exp[:, :, 0] = dht
+        dht_exp = dht_exp.view(N, HQ, *state_shape)
+    else:
+        dht_exp = dht
+
+    ref_dh, ref_dh0_hq = chunk_bwd_dh_ref(
+        q=q,
+        k=k_exp,
+        v=v_exp,
+        do=do,
+        h0=h0_exp,
+        dht=dht_exp,
+        scale=scale,
+        g=g_exp * RCP_LN2,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+        states_in_fp32=True,
+    )
+    ref_dh0 = ref_dh0_hq.view(N, H, NG, *state_shape).sum(dim=2) if state_heads == 'kv' else ref_dh0_hq
+
+    got_dh, got_dh0 = chunk_bwd_dh_ref(
+        q=q,
+        k=k,
+        v=v,
+        do=do,
+        h0=h0,
+        dht=dht,
+        scale=scale,
+        g=g * RCP_LN2,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+        states_in_fp32=True,
+    )
+    assert_close('chunk_h gqa dh', ref_dh, got_dh, ratio=1e-5)
+    assert_close('chunk_h gqa dh0', ref_dh0, got_dh0, ratio=1e-5)
+
+    if not state_v_first:
+        got_dh_p, got_dh0_p = chunk_bwd_dh_parallel(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            gk=None,
+            gv=None,
+            do=do,
+            h0=h0,
+            dht=dht,
+            scale=scale,
+            states_in_fp32=True,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+        )
+        assert_close('chunk_h_parallel gqa dh', ref_dh, got_dh_p, ratio=1e-3)
+        assert_close('chunk_h_parallel gqa dh0', ref_dh0, got_dh0_p, ratio=1e-3)
+
+        split_size = 32
+        split_offsets = prepare_chunk_offsets(cu_seqlens, split_size) if cu_seqlens is not None else None
+        split_indices = prepare_chunk_indices(cu_seqlens, split_size) if cu_seqlens is not None else None
+        got_dhr_s, got_dh0_s = chunk_bwd_dh_split(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            gk=None,
+            gv=None,
+            do=do,
+            h0=h0,
+            dht=dht,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            split_offsets=split_offsets,
+            split_indices=split_indices,
+            chunk_size=BT,
+            split_size=split_size,
+            states_in_fp32=True,
+        )
+        ref_dhr_s, ref_dh0_s_hq = chunk_bwd_dh_split(
+            q=q,
+            k=k_exp,
+            v=v_exp,
+            g=g_exp,
+            gk=None,
+            gv=None,
+            do=do,
+            h0=h0_exp,
+            dht=dht_exp,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            split_offsets=split_offsets,
+            split_indices=split_indices,
+            chunk_size=BT,
+            split_size=split_size,
+            states_in_fp32=True,
+        )
+        ref_dh0_s = ref_dh0_s_hq.view(N, H, NG, K, V).sum(dim=2) if state_heads == 'kv' else ref_dh0_s_hq
+        assert_close('chunk_h_split gqa dhr', ref_dhr_s, got_dhr_s, ratio=1e-5)
+        assert_close('chunk_h_split gqa dh0', ref_dh0_s, got_dh0_s, ratio=1e-5)
+        assert_close('chunk_h_split vs chunk_h dh0', ref_dh0, got_dh0_s, ratio=1e-3)
