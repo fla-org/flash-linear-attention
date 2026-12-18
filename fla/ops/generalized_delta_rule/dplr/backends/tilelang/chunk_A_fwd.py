@@ -46,6 +46,7 @@ def _select_a_fwd_threads(major: int, BT: int) -> int:
 def _chunk_dplr_fwd_intra_tensorcore_kernel_impl(
     H, K, BT, in_dtype,
     scale_value: float,
+    anchor_shift: float,
     threads: int = 128,
 ):
     acc_dtype = "float32"
@@ -106,10 +107,10 @@ def _chunk_dplr_fwd_intra_tensorcore_kernel_impl(
                     g_last[c] = gi[last_idx, i_h, c]
                 else:
                     g_last[c] = 0.0
-            mid = valid_len // 2
+            # a first-row anchor keeps earlier outputs independent of later gates
             for c in T.Parallel(K):
                 if bos < eos:
-                    gate_offset[c] = gi[bos + mid, i_h, c]
+                    gate_offset[c] = gi[bos, i_h, c] - T.Cast(acc_dtype, anchor_shift)
                 else:
                     gate_offset[c] = 0.0
 
@@ -202,9 +203,10 @@ def _chunk_dplr_fwd_intra_tensorcore_kernel_impl(
 def _chunk_dplr_fwd_intra_tensorcore_kernel_vec(
     H, K, BT, in_dtype,
     scale_value: float,
+    anchor_shift: float,
     threads: int = 128,
 ):
-    return _chunk_dplr_fwd_intra_tensorcore_kernel_impl(H, K, BT, in_dtype, scale_value, threads)
+    return _chunk_dplr_fwd_intra_tensorcore_kernel_impl(H, K, BT, in_dtype, scale_value, anchor_shift, threads)
 
 
 @tilelang.jit(
@@ -217,22 +219,24 @@ def _chunk_dplr_fwd_intra_tensorcore_kernel_vec(
 def _chunk_dplr_fwd_intra_tensorcore_kernel_novec(
     H, K, BT, in_dtype,
     scale_value: float,
+    anchor_shift: float,
     threads: int = 128,
 ):
-    return _chunk_dplr_fwd_intra_tensorcore_kernel_impl(H, K, BT, in_dtype, scale_value, threads)
+    return _chunk_dplr_fwd_intra_tensorcore_kernel_impl(H, K, BT, in_dtype, scale_value, anchor_shift, threads)
 
 
 def _chunk_dplr_fwd_intra_tensorcore_kernel(
     H, K, BT, in_dtype,
     scale_value: float,
+    anchor_shift: float,
     threads: int = 128,
 ):
     # At BT <= 16 the vectorized plan leaves the intra GEMMs without a valid
     # warp partition (M=16 tiles need each warp to own >= 16 rows); compile
     # that shape without vectorization.
     if BT <= 16:
-        return _chunk_dplr_fwd_intra_tensorcore_kernel_novec(H, K, BT, in_dtype, scale_value, threads)
-    return _chunk_dplr_fwd_intra_tensorcore_kernel_vec(H, K, BT, in_dtype, scale_value, threads)
+        return _chunk_dplr_fwd_intra_tensorcore_kernel_novec(H, K, BT, in_dtype, scale_value, anchor_shift, threads)
+    return _chunk_dplr_fwd_intra_tensorcore_kernel_vec(H, K, BT, in_dtype, scale_value, anchor_shift, threads)
 
 
 def chunk_dplr_fwd_intra(
@@ -244,6 +248,7 @@ def chunk_dplr_fwd_intra(
     ge: torch.Tensor,
     scale: float,
     chunk_size: int,
+    anchor_shift: float,
     cu_seqlens: torch.Tensor | None = None,
     chunk_layout: ChunkLayout | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -272,7 +277,7 @@ def chunk_dplr_fwd_intra(
     major = get_device_capability(q.device.index)[0] if q.is_cuda else 0
     threads = _select_a_fwd_threads(major, BT)
     kernel = _chunk_dplr_fwd_intra_tensorcore_kernel(
-        H, K, BT, in_dtype, float(scale), threads=threads,
+        H, K, BT, in_dtype, float(scale), float(anchor_shift), threads=threads,
     )
 
     qg_f = torch.empty((N_tokens, H, K), dtype=q.dtype, device=q.device)
@@ -310,6 +315,7 @@ def _chunk_dplr_fwd_intra_from_gk_tensorcore_kernel(
     H, K, BT, in_dtype,
     scale_value: float,
     cumsum_scale_value: float,
+    anchor_shift: float,
     threads: int = 128,
     gk_dtype: str | None = None,
 ):
@@ -408,10 +414,10 @@ def _chunk_dplr_fwd_intra_from_gk_tensorcore_kernel(
                 else:
                     g_last[c] = T.Cast(acc_dtype, 0.0)
 
-            mid = valid_len // 2
+            # a first-row anchor keeps earlier outputs independent of later gates
             for c in T.Parallel(K):
                 if bos < eos:
-                    gate_offset[c] = gi_mat[mid, c]
+                    gate_offset[c] = gi_mat[0, c] - T.Cast(acc_dtype, anchor_shift)
                 else:
                     gate_offset[c] = T.Cast(acc_dtype, 0.0)
 
@@ -496,6 +502,7 @@ def chunk_dplr_fwd_intra_from_gk(
     gk: torch.Tensor,
     scale: float,
     chunk_size: int,
+    anchor_shift: float,
     cu_seqlens: torch.Tensor | None = None,
     chunk_layout: ChunkLayout | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -522,7 +529,7 @@ def chunk_dplr_fwd_intra_from_gk(
     major = get_device_capability(q.device.index)[0] if q.is_cuda else 0
     threads = _select_a_fwd_threads(major, BT)
     kernel = _chunk_dplr_fwd_intra_from_gk_tensorcore_kernel(
-        H, K, BT, in_dtype, float(scale), float(RCP_LN2),
+        H, K, BT, in_dtype, float(scale), float(RCP_LN2), float(anchor_shift),
         threads=threads,
         gk_dtype=str(gk.dtype).split(".")[-1],
     )

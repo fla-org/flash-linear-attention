@@ -16,7 +16,7 @@ from fla.ops.generalized_delta_rule.dplr import chunk_dplr_delta_rule
 from fla.ops.generalized_delta_rule.dplr.backends import tilelang
 from fla.ops.generalized_delta_rule.dplr.backends.tilelang import DPLRTileLangBackend
 from fla.ops.generalized_delta_rule.dplr.backends.tilelang.schedules import chunk64_schedule_or_none
-from fla.ops.generalized_delta_rule.dplr.chunk import gate_bound_is_safe
+from fla.ops.generalized_delta_rule.dplr.chunk import gate_bound_is_safe, safe_gate_anchor_shift
 from fla.ops.generalized_delta_rule.dplr.naive import dplr_recurrence
 from fla.utils import assert_close, device, get_device_capability, get_device_smem_optin
 
@@ -913,7 +913,7 @@ def test_chunk_tilelang_fwd_opcheck():
 
     torch.library.opcheck(
         torch.ops.fla.chunk_dplr_delta_rule_fwd,
-        (q, k, v, a, b, gk, h0, cu, 1.0, True, True, False, 32),
+        (q, k, v, a, b, gk, h0, cu, 1.0, True, True, False, 32, safe_gate_anchor_shift(None, 32)),
     )
 
 
@@ -1009,3 +1009,67 @@ def test_chunk_tilelang_checkpoint_elision(monkeypatch):
     assert elided_calls, 'checkpoint forward did not take the ctx-elided route'
     for name, r, t in zip(('o', 'ht', 'dq', 'dk', 'dv', 'da', 'db', 'dgk', 'dh0'), ref, tri):
         assert_close(name, r, t, 0.01)
+
+
+@requires_cuda
+@pytest.mark.skipif(not _TILELANG_USABLE, reason='TileLang backend not available')
+@pytest.mark.parametrize(
+    ('T', 'P', 'K', 'chunk_size', 'lower_bound', 'cu_seqlens'),
+    [
+        pytest.param(100, 70, 64, 16, None, None, id='T100-P70-K64-BT16-nobound-dense'),
+        pytest.param(300, 250, 128, 32, None, [0, 100, 300], id='T300-P250-K128-BT32-nobound-varlen'),
+        pytest.param(256, 200, 64, 64, -0.6065306597126334, None, id='T256-P200-K64-BT64-bound-dense'),
+        pytest.param(300, 250, 128, 64, -0.6065306597126334, [0, 100, 300], id='T300-P250-K128-BT64-bound-varlen'),
+    ],
+)
+def test_chunk_tilelang_safe_gate_causality(
+    T: int,
+    P: int,
+    K: int,
+    chunk_size: int,
+    lower_bound: float | None,
+    cu_seqlens: list[int] | None,
+):
+    """Future gates must leave prefix outputs and prefix-loss gradients unchanged."""
+    from fla.ops.generalized_delta_rule.dplr.backends.tilelang.chunk import chunk_dplr_delta_rule_tilelang
+
+    torch.manual_seed(42)
+    H, dtype = 2, torch.bfloat16
+    bound = -5.0 if lower_bound is None else lower_bound
+    shape = (1, T, H, K)
+    q = torch.randn(shape, dtype=dtype, device=device)
+    k = torch.randn(shape, dtype=dtype, device=device)
+    v = torch.randn(shape, dtype=dtype, device=device)
+    u = F.normalize(torch.randn(shape, device=device), dim=-1)
+    a = (-u).to(dtype)
+    b = (u * torch.sigmoid(torch.randn(shape, device=device))).to(dtype)
+    gk = bound * torch.sigmoid(torch.randn(shape, device=device))
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.int64, device=device) if cu_seqlens is not None else None
+    do = torch.randn(1, P, H, K, device=device)
+
+    # strongest allowed decay after the prefix: the old midpoint anchor moved the most
+    gk_edited = gk.clone()
+    gk_edited[:, P:] = bound
+
+    outputs, grads = [], []
+    for gk_i in (gk, gk_edited):
+        inputs = [x.detach().clone().requires_grad_(True) for x in (q, k, v, a, b, gk_i)]
+        o, _ = chunk_dplr_delta_rule_tilelang(
+            *inputs,
+            scale=1.0,
+            cu_seqlens=cu_seqlens_t,
+            safe_gate=lower_bound is None,
+            lower_bound=lower_bound,
+            chunk_size=chunk_size,
+        )
+        prefix = o[:, :P]
+        outputs.append(prefix.detach())
+        grads.append(torch.autograd.grad((prefix.float() * do).sum(), inputs))
+
+    ref, tri = outputs
+    assert torch.isfinite(ref).all() and torch.isfinite(tri).all()
+    assert torch.equal(ref, tri), 'future gates changed prefix outputs'
+    for name, ref_grad, tri_grad in zip(('dq', 'dk', 'dv', 'da', 'db', 'dgk'), *grads):
+        ref_grad, tri_grad = ref_grad[:, :P], tri_grad[:, :P]
+        assert torch.isfinite(ref_grad).all() and torch.isfinite(tri_grad).all(), name
+        assert torch.equal(ref_grad, tri_grad), f'future gates changed {name} from a prefix-only loss'

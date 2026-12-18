@@ -58,6 +58,7 @@ def _a_bwd_config(K: int, BT: int, in_dtype: str, device: torch.device) -> dict[
 def _chunk_dplr_bwd_kernel_intra(
     H, K, BT, in_dtype, out_dtype,
     scale_value: float,
+    anchor_shift: float,
     FUSE_QSIDE_DA: bool = False,
     V: int = 64,
     BV: int = 32,
@@ -252,12 +253,10 @@ def _chunk_dplr_bwd_kernel_intra(
                     dA1_shared[r, c] = T.float32(0.0)
                     dA2_shared[r, c] = T.float32(0.0)
 
-            # Compute stabilization offset from gi at mid-point of valid tokens
-            valid_len = T.min(eos - bos, BT)
-            mid = valid_len // 2
+            # same causal anchor as the forward: first row minus a fixed shift
             offset = T.alloc_shared((BK,), acc_dtype)
             for c in T.Parallel(BK):
-                offset[c] = gi_shared[mid, c]
+                offset[c] = gi_shared[0, c] - T.Cast(acc_dtype, anchor_shift)
 
             # Compute stabilized ops
             q_ops = T.alloc_shared((BT, BK), acc_dtype)
@@ -445,6 +444,7 @@ def chunk_dplr_bwd_dqk_intra_fused_qside_into(
     da_out: torch.Tensor,
     db_out: torch.Tensor,
     dgk_out: torch.Tensor,
+    anchor_shift: float,
     gk: torch.Tensor | None = None,
     scale: float = 1.0,
     cu_seqlens: torch.Tensor | None = None,
@@ -514,7 +514,7 @@ def chunk_dplr_bwd_dqk_intra_fused_qside_into(
         config["threads"] = min(config["threads"], 32)
 
     kernel = _chunk_dplr_bwd_kernel_intra(
-        H, K, BT, in_dtype, dgk_out_dtype, float(scale),
+        H, K, BT, in_dtype, dgk_out_dtype, float(scale), float(anchor_shift),
         FUSE_QSIDE_DA=True, V=V, BV=bv,
         DERIVE_GE=derive_ge,
         gk_dtype=str(gk.dtype).split(".")[-1] if derive_ge else None,

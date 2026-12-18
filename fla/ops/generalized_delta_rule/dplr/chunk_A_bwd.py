@@ -9,7 +9,6 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.generalized_delta_rule.dplr.chunk_A_fwd import safe_gate_anchor_shift
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs, check_shared_mem, maxnreg_kwargs
@@ -518,6 +517,7 @@ def chunk_dplr_bwd_dqk_intra(
     grid = (NK * NT, B * H)
     extra_kwargs = {}
     if safe_gate:
+        from fla.ops.generalized_delta_rule.dplr.chunk import safe_gate_anchor_shift
         chunk_dplr_bwd_kernel_intra_func = chunk_dplr_bwd_kernel_intra_tensorcore
         extra_kwargs['ANCHOR_SHIFT'] = safe_gate_anchor_shift(lower_bound, BT)
     else:
