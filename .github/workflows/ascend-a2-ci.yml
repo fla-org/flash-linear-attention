@@ -253,7 +253,6 @@ jobs:
             tests/ops/test_triadic_gdn.py \
             tests/ops/test_gka.py
 
-      # Phases run in order. Each pytest in a phase sees a disjoint device set.
       - name: Run GSA and shared Ascend regressions
         id: pytest-gsa
         shell: bash
@@ -267,6 +266,7 @@ jobs:
             tests/ops/test_gla.py \
             tests/ops/common/test_chunk_h.py
 
+      # Phases run in order. Each pytest in a phase sees a disjoint device set.
       - name: Run CP tests on disjoint device groups
         id: pytest-cp
         if: github.event_name != 'schedule' || steps.triton-cache.outputs.cache-hit != 'true'
