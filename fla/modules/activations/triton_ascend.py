@@ -627,13 +627,16 @@ def powglu_fwdbwd_kernel(
     b_xp = tl.where(b_pos, b_x, 1.0)
     b_sqrt = tl.sqrt(b_xp)
     b_ln = log(b_xp)
-    b_p = m / (b_sqrt + 1.0)
+    b_inv_sp1 = 1.0 / (b_sqrt + 1.0)
+    b_p = m * b_inv_sp1
     b_pow = exp(b_p * b_ln)
+    b_pow_m1 = exp((b_p - 1.0) * b_ln)
 
     b_gate_pos = b_pow * b_s
-    # d/dx of the exponent term: p' = -m / (2*sqrt(x)*(sqrt(x)+1)**2)
-    b_pprime = -m / (2.0 * b_sqrt * (b_sqrt + 1.0) * (b_sqrt + 1.0))
-    b_dgate_pos = b_gate_pos * (b_pprime * b_ln + b_p / b_xp + 1.0 - b_s)
+    # Factor 1/x into x^(p - 1) so subnormal inputs never divide by 0 or x:
+    # d/dx (x^p) = x^(p - 1) * (p - m * sqrt(x) * ln(x) / (2 * (sqrt(x) + 1)^2))
+    b_dpow_factor = b_p - 0.5 * b_p * (b_sqrt * b_inv_sp1) * b_ln
+    b_dgate_pos = b_pow_m1 * b_s * b_dpow_factor + b_gate_pos * (1.0 - b_s)
     b_gate_neg = b_x * b_s
     b_dgate_neg = b_s * (1.0 + b_x * (1.0 - b_s))
 
