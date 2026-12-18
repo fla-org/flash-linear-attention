@@ -218,7 +218,7 @@ def test_naive_router_mi_loss():
         pytest.param(2, 1, None, False, False, torch.float32, id='single-expert'),
         pytest.param(1, 2, [0, 1, 6, 17], False, False, torch.float16, id='packed-zero-probability'),
         pytest.param(2, 4, None, True, True, torch.bfloat16, id='dense-bf16-normalized'),
-        pytest.param(1, 4, [0, 1, 6, 17], True, False, torch.float32, id='packed-fp32'),
+        pytest.param(1, 4, [0, 0, 1, 6, 6, 17, 17], True, False, torch.float32, id='packed-fp32-empty-sequences'),
         pytest.param(2, 8, None, False, False, torch.float32, id='eight-expert'),
     ],
 )

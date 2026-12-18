@@ -67,7 +67,7 @@ def naive_recurrent_swila(
         output_final_state (bool, Optional):
             Whether to return the final state. Default: `False`.
         cu_seqlens (torch.Tensor, Optional):
-            Strictly increasing offsets from 0 to `T` of shape `[N + 1]` for packed inputs with `B = 1`.
+            Nondecreasing offsets from 0 to `T` of shape `[N + 1]` for packed inputs with `B = 1`.
             Default: `None` (dense, `N = B`).
 
     Returns:
@@ -106,13 +106,15 @@ def naive_router_mi_loss(
     rho: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Negative normalized mutual information, weighted equally per sequence and per router."""
+    """Negative normalized mutual information, weighted equally per nonempty sequence and per router."""
     # the entropy epsilon rounds to zero in FP16, making log(0) possible
     r = r.float() if r.dtype in (torch.float16, torch.bfloat16) else r
     rho = rho.float() if rho.dtype in (torch.float16, torch.bfloat16) else rho
     experts = r.shape[-1]
     if experts == 1:
         return (r.sum() + rho.sum()) * 0
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.unique_consecutive()
 
     def sequence_mean(p):
         # accumulate in FP64 to resolve small entropy differences on long sequences

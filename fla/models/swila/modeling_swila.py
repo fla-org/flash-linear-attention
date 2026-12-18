@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.nn import functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -144,7 +145,11 @@ class SwiLAPreTrainedModel(FLAPreTrainedModel):
 
                 up = module.b_proj.up.weight
                 if not getattr(up, '_is_hf_initialized', False):
-                    up.copy_(F.normalize(torch.randn_like(up), dim=-1, eps=1e-6))
+                    value = torch.randn(up.shape, device=up.device, dtype=up.dtype)
+                    value = F.normalize(value, dim=-1, eps=1e-6)
+                    if isinstance(up, DTensor):
+                        value = distribute_tensor(value, device_mesh=up.device_mesh, placements=up.placements)
+                    up.copy_(value)
         super()._init_weights(module, prenorm_residual_strategy, num_residuals_per_layer)
 
 
@@ -303,8 +308,9 @@ class SwiLAForCausalLM(SwiLAPreTrainedModel, FLAForCausalLM, FLAUnsupportedCache
         cu_seqlens = kwargs.get('cu_seqlens')
         if labels is not None and cu_seqlens is not None and len(cu_seqlens) > 2:
             ignore_index = self.criterion.ignore_index if self.criterion is not None else -100
-            # the shared loss shifts labels left, so mask each internal sequence start
             starts = cu_seqlens[1:-1].to(device=labels.device, dtype=torch.long)
+            # the left shift drops label 0, so trailing empty sequences can safely mask it
+            starts = starts.masked_fill(starts == labels.shape[-1], 0)
             labels = labels.index_fill(-1, starts, ignore_index)
 
         loss, logits = self._compute_logits_and_loss(

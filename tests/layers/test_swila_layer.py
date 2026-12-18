@@ -86,6 +86,29 @@ def test_swila_padded_router_loss(use_gate: bool):
 
 
 @pytest.mark.skipif(device == 'cpu', reason='SwiLA kernels require an accelerator.')
+@pytest.mark.parametrize('use_short_conv', [False, True], ids=['no-conv', 'short-conv'])
+def test_swila_fully_padded_rows(use_short_conv: bool):
+    torch.manual_seed(42)
+    layer = SwitchingLinearAttention(
+        hidden_size=32,
+        num_heads=2,
+        use_short_conv=use_short_conv,
+        mi_loss_weight=0.25,
+    ).to(device).train()
+    x = torch.randn(3, 7, 32, device=device, requires_grad=True)
+    attention_mask = torch.arange(7, device=device) >= torch.tensor([[2], [7], [0]], device=device)
+    ref, _, _, ref_loss = layer(x[::2], attention_mask=attention_mask[::2])
+    tri, _, _, tri_loss = layer(x, attention_mask=attention_mask)
+    assert torch.count_nonzero(tri[~attention_mask]) == 0
+    assert_close('o', ref, tri[::2], 1e-5)
+    assert_close('mi', ref_loss, tri_loss, 1e-5, err_atol=2e-7)
+    ref_dx, = torch.autograd.grad(ref_loss, x)
+    tri_dx, = torch.autograd.grad(tri_loss, x)
+    assert torch.count_nonzero(tri_dx[~attention_mask]) == 0
+    assert_close('dx', ref_dx, tri_dx, 5e-5, err_atol=0)
+
+
+@pytest.mark.skipif(device == 'cpu', reason='SwiLA kernels require an accelerator.')
 def test_swila_packed_short_conv():
     torch.manual_seed(42)
     layer = SwitchingLinearAttention(hidden_size=32, num_heads=2, use_short_conv=True, mi_loss_weight=0.25).to(device).train()

@@ -199,12 +199,12 @@ def test_checkpointed_packed_loss(use_gate: bool):
     )
     model.train()
     input_ids = torch.tensor([[1, 7, 3, 1, 9, 2, 8]], device=device)
-    cu_seqlens = torch.tensor([0, 3, 7], device=device, dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, 3, 7, 7], device=device, dtype=torch.int32)
     labels = input_ids.clone()
     hidden_states = model.model.embeddings(input_ids)
     aux_losses = []
     for block in model.model.layers:
-        hidden_states, _, _, aux_loss = block(hidden_states, output_aux_loss=True, cu_seqlens=cu_seqlens)
+        hidden_states, _, _, aux_loss = block(hidden_states, output_aux_loss=True, cu_seqlens=cu_seqlens[:-1])
         assert aux_loss < 0
         aux_losses.append(aux_loss)
     ref_logits = model.lm_head(model.model.norm(hidden_states))

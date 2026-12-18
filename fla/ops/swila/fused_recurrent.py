@@ -29,6 +29,7 @@ from fla.ops.swila.common import (
     prune_bwd_configs,
     update_mi_stats,
 )
+from fla.ops.utils import prepare_lens
 from fla.ops.utils.op import unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
@@ -248,8 +249,7 @@ def fused_recurrent_swila_bwd_kernel(
     o_h = ((i_nh * V + o_v[:, None, None]) * E + o_e[None, :, None]) * K + o_k[None, None, :]
 
     if USE_MI:
-        # each sequence contributes equally, regardless of its packed length
-        mi_factor = tl.load(d_mi).to(tl.float32) * mi_scale / T.to(tl.float32)
+        mi_factor = tl.load(d_mi).to(tl.float32) * mi_scale / tl.maximum(T.to(tl.float32), 1.0)
         o_mean = (i_nh * V + o_v[:, None]) * E + o_e[None, :]
         b_r_mean = tl.load(r_mean + o_mean, mask=m_ve, other=0.0)
 
@@ -472,7 +472,7 @@ def fused_recurrent_swila_fwd(
 
     mi_loss = None
     if use_mi:
-        mi_loss = mi_terms.sum() * (0.5 / (N * H * V * math.log(E)))
+        mi_loss = mi_terms.sum() * (0.5 / (B * H * V * math.log(E)))
     elif output_mi_loss:
         mi_loss = q.new_zeros((), dtype=torch.float32)
     return o, final_state, u, mi_loss, r_mean, rho_mean
@@ -549,7 +549,7 @@ def fused_recurrent_swila_bwd(
         dh0=dh0,
         cu_seqlens=cu_seqlens,
         scale=scale,
-        mi_scale=0.5 / (N * H * V * math.log(E)) if use_mi else 0.0,
+        mi_scale=0.5 / (B * H * V * math.log(E)) if use_mi else 0.0,
         T=T,
         B=B,
         H=H,
@@ -705,7 +705,7 @@ def fused_recurrent_swila(
             Whether to apply sigmoid to beta logits in the kernel. Default: `False`.
         cu_seqlens (torch.Tensor, Optional):
             Cumulative sequence lengths of shape `[N + 1]` in int32 or int64 for packed inputs with `B = 1`.
-            Offsets increase strictly from 0 to `T`. Default: `None` (dense, `N = B`).
+            Nondecreasing offsets from 0 to `T`. Default: `None` (dense, `N = B`).
         output_mi_loss (bool, Optional):
             Whether to return the router mutual information loss. Default: `False`.
 
@@ -715,7 +715,7 @@ def fused_recurrent_swila(
         final_state (torch.Tensor, Optional):
             FP32 state of shape `[N, H, V, E, K]` if `output_final_state=True` else `None`.
         mi_loss (torch.Tensor, Optional):
-            Unweighted negative normalized MI, averaged equally over sequences and both routers.
+            Unweighted negative normalized MI, averaged equally over nonempty sequences and both routers.
             An FP32 scalar if `output_mi_loss=True` else `None`.
 
     Examples::
@@ -803,4 +803,7 @@ def fused_recurrent_swila(
         output_mi_loss,
         torch.is_grad_enabled(),
     )
+    if cu_seqlens is not None and output_mi_loss and E > 1:
+        # packed inputs have B=1, so let autograd apply the nonempty sequence count to both loss and d_mi
+        mi_loss = mi_loss / prepare_lens(cu_seqlens).count_nonzero()
     return o, final_state, mi_loss

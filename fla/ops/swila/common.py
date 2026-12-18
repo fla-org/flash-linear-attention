@@ -76,6 +76,8 @@ def update_mi_stats(p, stats):
 @triton.jit
 def compute_mean_and_negative_mi(stats, length):
     p_sum, entropy_sum, _, _ = stats
+    # fully padded rows have zero sums and contribute zero MI
+    length = tl.maximum(length, 1.0)
     mean = p_sum / length
     return mean, entropy_sum / length - router_entropy(mean)
 
