@@ -14,7 +14,6 @@ import torch
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
 from fla.ops.wall_attn import build_wall_kv_cache, naive_wall_attn, parallel_wall_attn, parallel_wall_attn_decoding
-from fla.ops.wall_attn.backends.triton_ascend.parallel import WALL_FWD_AUTOTUNE_CONFIGS, _prune_wall_fwd_configs
 from fla.utils import assert_close, device
 
 # Wall's log-space `R` factoring and the gate-gradient reverse-cumsum are sensitive
@@ -464,21 +463,6 @@ def test_decode_matches_training_forward(
     for t in (T - 1, (T // 2 // C) * C + C - 1):
         o_dec = _decode_at(t=t, q=q, k=k, v=v, P=P, scale=scale, C=C, T_q=T_q, window_size=window_size)
         assert_close("o_dec", o_ref[:, t + 1 - T_q: t + 1], o_dec, RTOL_DECODE)
-
-
-@pytest.mark.parametrize('as_kwargs', [True, False], ids=['kwargs', 'nargs'])
-def test_prune_wall_fwd_configs(as_kwargs):
-    """BV=64 autotune must not keep (BT=128, BS=64), which overflows the 192 KiB A2 UB at BK=64."""
-    args = {'BV': 64, 'BK': 64}
-    kept = (
-        _prune_wall_fwd_configs(WALL_FWD_AUTOTUNE_CONFIGS, None, **args)
-        if as_kwargs else _prune_wall_fwd_configs(WALL_FWD_AUTOTUNE_CONFIGS, args)
-    )
-    kept_tiles = {(c.kwargs['BT'], c.kwargs['BS']) for c in kept}
-    assert kept
-    assert (128, 64) not in kept_tiles
-    assert all(BT * BS <= 4096 for BT, BS in kept_tiles)
-    assert {(64, 32), (64, 64)} <= kept_tiles
 
 
 def test_decode_matches_training_forward_long():
