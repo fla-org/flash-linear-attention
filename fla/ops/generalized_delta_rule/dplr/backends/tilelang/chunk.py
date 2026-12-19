@@ -138,6 +138,7 @@ def _chunk_dplr_delta_rule_bwd_core(
     has_initial_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
     saved_h: Tensor | None = None,
     saved_v_new: Tensor | None = None,
     saved_wy: tuple[Tensor, ...] | None = None,
@@ -181,6 +182,7 @@ def _chunk_dplr_delta_rule_bwd_core(
             gk=gk,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -212,6 +214,7 @@ def _chunk_dplr_delta_rule_bwd_core(
             ge=ge,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -397,6 +400,7 @@ def _chunk_dplr_delta_rule_bwd_core(
         dgk_out=dgk_out,
         cu_seqlens=cu,
         chunk_size=chunk_size,
+        anchor_shift=anchor_shift,
         scale=scale,
         chunk_layout=layout,
         dgk_dtype=gk.dtype,
@@ -427,6 +431,7 @@ def _chunk_dplr_delta_rule_bwd_op(
     has_initial_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     return _chunk_dplr_delta_rule_bwd_core(
         do,
@@ -445,6 +450,7 @@ def _chunk_dplr_delta_rule_bwd_op(
         has_initial_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
     )
 
 
@@ -466,6 +472,7 @@ def _chunk_dplr_delta_rule_bwd_fake(
     has_initial_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ):
     dh0 = h0.new_empty(h0.shape) if has_initial_state else h0.new_empty((0,))
     return (
@@ -511,6 +518,7 @@ def _chunk_dplr_delta_rule_bwd_ctx_op(
     has_initial_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     return _chunk_dplr_delta_rule_bwd_core(
         do,
@@ -529,6 +537,7 @@ def _chunk_dplr_delta_rule_bwd_ctx_op(
         has_initial_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
         saved_h=h_ctx,
         saved_v_new=v_new_ctx,
         saved_wy=(
@@ -567,6 +576,7 @@ def _chunk_dplr_delta_rule_bwd_ctx_fake(
     has_initial_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ):
     del h_ctx, v_new_ctx, qg_ctx, kg_ctx, ag_ctx, bg_ctx, w_ctx
     del A_ab_inv_ctx, A_ak_ctx, A_qk_ctx, A_qb_ctx
@@ -587,6 +597,7 @@ def _chunk_dplr_delta_rule_bwd_ctx_fake(
         has_initial_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
     )
 
 
@@ -608,6 +619,7 @@ def _chunk_dplr_delta_rule_fwd_op(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     cu = cu_seqlens if is_varlen else None
     layout = (
@@ -634,6 +646,7 @@ def _chunk_dplr_delta_rule_fwd_op(
             gk=gk,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -654,6 +667,7 @@ def _chunk_dplr_delta_rule_fwd_op(
             ge=ge,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -724,6 +738,7 @@ def _chunk_dplr_delta_rule_fwd_fake(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ):
     batch, tokens, heads, key_dim = q.shape
     value_dim = v.shape[-1]
@@ -767,6 +782,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_core(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
     store_context: bool,
 ) -> tuple[Tensor, ...]:
     cu = cu_seqlens if is_varlen else None
@@ -793,6 +809,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_core(
             gk=gk,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -813,6 +830,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_core(
             ge=ge,
             scale=scale,
             chunk_size=chunk_size,
+            anchor_shift=anchor_shift,
             cu_seqlens=cu,
             chunk_layout=layout,
         )
@@ -893,6 +911,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_op(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ) -> tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
@@ -911,6 +930,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_op(
         output_final_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
         store_context=True,
     )
 
@@ -930,6 +950,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_fake(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ):
     del k, a, b, gk, scale, has_initial_state
     batch, tokens, heads, key_dim = q.shape
@@ -991,6 +1012,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_elided_op(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ) -> tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
@@ -1009,6 +1031,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_elided_op(
         output_final_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
         store_context=False,
     )
 
@@ -1028,6 +1051,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_elided_fake(
     output_final_state: bool,
     is_varlen: bool,
     chunk_size: int,
+    anchor_shift: float,
 ):
     outputs = _chunk_dplr_delta_rule_fwd_ctx_fake(
         q,
@@ -1043,6 +1067,7 @@ def _chunk_dplr_delta_rule_fwd_ctx_elided_fake(
         output_final_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
     )
     return (
         *outputs[:4],
@@ -1067,6 +1092,7 @@ def _chunk_dplr_setup_context(ctx, inputs, output):
         output_final_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
     ) = inputs
     _, final_state, chunk_indices, chunk_offsets = output
     if not output_final_state:
@@ -1091,6 +1117,7 @@ def _chunk_dplr_setup_context(ctx, inputs, output):
     ctx.has_initial_state = bool(has_initial_state)
     ctx.is_varlen = bool(is_varlen)
     ctx.chunk_size = int(chunk_size)
+    ctx.anchor_shift = float(anchor_shift)
     ctx.cp_context = _DPLR_CP_CONTEXT.get()
 
 
@@ -1133,6 +1160,7 @@ def _chunk_dplr_backward(
             ctx.has_initial_state,
             ctx.is_varlen,
             ctx.chunk_size,
+            ctx.anchor_shift,
         )
     finally:
         _DPLR_CP_CONTEXT.reset(token)
@@ -1144,6 +1172,7 @@ def _chunk_dplr_backward(
         db,
         dgk,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1174,6 +1203,7 @@ def _chunk_dplr_ctx_setup_context(ctx, inputs, output):
         output_final_state,
         is_varlen,
         chunk_size,
+        anchor_shift,
     ) = inputs
     _, final_state, chunk_indices, chunk_offsets, h_ctx, v_new_ctx = output[:6]
     wy_ctx = output[6:]
@@ -1203,6 +1233,7 @@ def _chunk_dplr_ctx_setup_context(ctx, inputs, output):
     ctx.has_initial_state = bool(has_initial_state)
     ctx.is_varlen = bool(is_varlen)
     ctx.chunk_size = int(chunk_size)
+    ctx.anchor_shift = float(anchor_shift)
     ctx.cp_context = _DPLR_CP_CONTEXT.get()
 
 
@@ -1250,6 +1281,7 @@ def _chunk_dplr_ctx_backward_from_saved(
             ctx.has_initial_state,
             ctx.is_varlen,
             ctx.chunk_size,
+            ctx.anchor_shift,
         )
     finally:
         _DPLR_CP_CONTEXT.reset(token)
@@ -1261,6 +1293,7 @@ def _chunk_dplr_ctx_backward_from_saved(
         db,
         dgk,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1363,10 +1396,11 @@ def chunk_dplr_delta_rule_tilelang(
         assert output_final_state is False, "Output final state is not supported for CP"
         assert cp_context.cu_seqlens is not None, "cu_seqlens is required for CP"
         cu_seqlens = cp_context.cu_seqlens
+    from fla.ops.generalized_delta_rule.dplr.chunk import gate_bound_is_safe, safe_gate_anchor_shift
     if chunk_size is None:
-        from fla.ops.generalized_delta_rule.dplr.chunk import gate_bound_is_safe
         chunk_size = 64 if lower_bound is not None and gate_bound_is_safe(lower_bound, 64) else 16
     scale_f = float(q.shape[-1] ** -0.5 if scale is None else scale)
+    anchor_shift = safe_gate_anchor_shift(lower_bound, chunk_size)
     n_seqs = len(cu_seqlens) - 1 if cu_seqlens is not None else q.shape[0]
     if initial_state is not None:
         # the kernels read h0 with dense strides; the Triton path gets this
@@ -1399,6 +1433,7 @@ def chunk_dplr_delta_rule_tilelang(
         output_final_state,
         cu_seqlens is not None,
         chunk_size,
+        anchor_shift,
     )
 
     def call_fwd_op():
