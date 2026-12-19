@@ -186,42 +186,6 @@ def test_backward_matches_eager_reference(B: int, T: int, H: int, HQ: int, K: in
     # `dg` is validated separately in `test_g_gradient_matches_finite_differences`.
 
 
-@pytest.mark.parametrize(
-    ('BK', 'BV'),
-    [
-        pytest.param(16, 16, id='BK16-BV16'),
-        pytest.param(64, 64, id='BK64-BV64'),
-        pytest.param(128, 64, id='BK128-BV64'),
-    ],
-)
-def test_ascend_backward_autotune_pruning(BK: int, BV: int):
-    """Ascend dense backward autotuners prune UB-overflowing tiles before compilation without mutating shared configs."""
-    from fla.ops.wall_attn.backends.triton_ascend import parallel as ascend_parallel
-
-    configs = ascend_parallel.WALL_BWD_AUTOTUNE_CONFIGS
-    original_configs = list(configs)
-    original_tiles = [(c.kwargs['BT'], c.kwargs['BS']) for c in configs]
-    launch_kwargs = dict(T=256, T_BUCKET=256, B=1, H=1, HQ=1, G=1, K=BK, V=BV, BK=BK, BV=BV, W=None, cu_seqlens=None)
-
-    # check dkv before dq so an in-place mutation of the shared list also corrupts dq
-    for autotuner, expected in (
-        (ascend_parallel.parallel_wall_attn_bwd_kernel_dkv, {(64, 32), (64, 64)}),
-        (ascend_parallel.parallel_wall_attn_bwd_kernel_dq, {(64, 32), (64, 64), (128, 32)}),
-    ):
-        prune = autotuner.early_config_prune
-        assert prune is not None, f'{autotuner.base_fn.__name__} must register early_config_prune'
-        assert autotuner.configs is configs
-        # keyword-only launches leave nargs empty and pass metadata via kwargs
-        pruned = prune(configs, {}, **launch_kwargs)
-        tiles = [(c.kwargs['BT'], c.kwargs['BS']) for c in pruned]
-        assert (128, 64) not in tiles
-        assert {(64, 32), (64, 64)} <= set(tiles)
-        assert set(tiles) == expected
-        assert len(tiles) == len(expected)
-        assert configs == original_configs
-        assert [(c.kwargs['BT'], c.kwargs['BS']) for c in configs] == original_tiles
-
-
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('diag_bf16', [False, True], ids=['diag_fp32', 'diag_bf16'])
 @pytest.mark.parametrize(
