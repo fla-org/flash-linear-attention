@@ -845,6 +845,7 @@ def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T, _, K = k.shape
     HV = v.shape[2]
