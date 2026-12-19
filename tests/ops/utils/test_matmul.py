@@ -64,7 +64,14 @@ def test_matmul_activation(shape, n, dtype, activation):
     ('shape', 'n', 'dtype', 'bias_shape'),
     [
         pytest.param((65, 33), 17, torch.float32, (17,), id='vector-bias'),
+        pytest.param((65, 33), 17, torch.float32, (1, 17), id='broadcast-2d-row'),
+        pytest.param((65, 33), 17, torch.float32, (65, 1), id='broadcast-2d-col'),
+        pytest.param((65, 33), 17, torch.float32, (), id='scalar-bias'),
         pytest.param((2, 63, 65), 33, torch.bfloat16, (63, 33), id='batched-matrix-bias'),
+        pytest.param((2, 63, 32), 33, torch.float32, (2, 63, 33), id='batched-3d-bias'),
+        pytest.param((2, 63, 32), 33, torch.bfloat16, (2, 1, 33), id='batched-3d-broadcast-row'),
+        pytest.param((2, 63, 32), 33, torch.float16, (1, 63, 33), id='batched-3d-broadcast-batch'),
+        pytest.param((2, 63, 32), 33, torch.float32, (2, 63, 1), id='batched-3d-broadcast-col'),
     ],
 )
 def test_addmm(shape, n, dtype, bias_shape):
@@ -75,3 +82,15 @@ def test_addmm(shape, n, dtype, bias_shape):
     ref = (a.float() @ b.float() + x.float()).to(dtype)
     tri = addmm(x=x, a=a, b=b)
     assert_close('addmm', ref, tri, 0.006)
+
+
+def test_addmm_broadcast_2d_no_oob_read():
+    """Broadcast [1, N] bias backed by a larger buffer must not read past row 0 (#2012)."""
+    m, n, k = 32, 32, 32
+    a = torch.zeros(m, k, device=device, dtype=torch.float32)
+    b = torch.zeros(k, n, device=device, dtype=torch.float32)
+    buf = torch.full((64, n), 42.0, device=device, dtype=torch.float32)
+    buf[0] = 1.0
+    x = buf[:1]  # contiguous [1, n] with sentinel 42.0 immediately after it
+    out = addmm(x=x, a=a, b=b)
+    assert_close('addmm-broadcast-2d', torch.ones(m, n, device=device, dtype=torch.float32), out, 1e-6)
