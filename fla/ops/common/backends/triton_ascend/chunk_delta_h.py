@@ -1492,10 +1492,11 @@ def chunk_gated_delta_rule_fwd_h_npu(
             state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
         )
     dense_tail = tail_tiles is not None
-    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # only the first K slab uses the linear tail load, so D128 must fit in one slab.
     if use_graph and K == 128:
         BK, BV = 128, 128
+    else:
+        BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
@@ -1505,8 +1506,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
     v_pad = triton.cdiv(V, BV) * BV
     if (
         not state_v_first
-        and not use_graph
-        and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+        and not masked
         and k_pad <= 256
         and (k_pad != K or v_pad != V)
     ):
@@ -1599,9 +1599,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
                 "chunk_offsets": chunk_offsets,
                 "STATE_V_FIRST": state_v_first,
                 "USE_GRAPH": use_graph,
-                "MASK_DMA": use_graph or need_dma_mask(
-                    T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens, cu_seqlens_cpu,
-                ),
+                "MASK_DMA": masked or need_kv_dma_mask(K, BK, V, BV),
                 "FP32_DOT": not is_ascend_950,
             },
             **_FWD_H_COMPILE,
@@ -2251,7 +2249,8 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # masked image still overflows (D=100 / two slabs). Pad onto the power-of-two
     # tile the aligned kernel already compiles and slice the gradients back.
     K_orig, V_orig = K, V
-    if not use_graph and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
+    masked = use_graph or time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+    if not masked:
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
@@ -2277,7 +2276,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             K, V = k_pad, v_pad
 
     if state_v_first:
-        dh = (q.new_zeros if use_graph else q.new_empty)(B, NT, HV, V, K)
+        dh = q.new_empty(B, NT, HV, V, K)
     else:
         dh = (q.new_zeros if use_graph else q.new_empty)(B, NT, HV, K, V)
     dh0 = (torch.zeros_like if use_graph else torch.empty_like)(h0, dtype=torch.float32) if h0 is not None else None
@@ -2292,7 +2291,6 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         cu_seqlens=cu_seqlens,
     )
     gate_inline = g is not None and not use_g_precomp
-    masked = use_graph or time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     min_nv = triton.cdiv(get_npu_properties()["num_aicore"], N * HV)
     # fp32 stays on 64-wide slabs. fp16 D256 stops at 128; only bf16 may use 256.
     wide_k = (

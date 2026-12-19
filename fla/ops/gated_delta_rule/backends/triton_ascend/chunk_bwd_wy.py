@@ -23,7 +23,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     clamp_token_rows,
     mload,
     mstore,
-    need_dma_mask,
+    need_kv_dma_mask,
     time_axis_needs_mask,
 )
 from fla.ops.common.backends.triton_ascend.chunk_o import chunk_bwd_dqkwg_npu, sum_chunk_gradients
@@ -747,8 +747,9 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     dA_mid = torch.empty_like(A, dtype=torch.float32)
     dA_out = dA_scr if use_graph else torch.empty_like(A, dtype=torch.float32)
 
-    mask_dma = use_graph or need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
-    mask_fin = use_graph or need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
+    feature_mask_fin = need_kv_dma_mask(K, BK_FIN, K, BK_FIN)
+    mask_dma = mask_time or need_kv_dma_mask(K, BK, V, BV)
+    mask_fin = mask_time or feature_mask_fin
     base = dict(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -852,9 +853,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             MASK_T=mask_time,
             **core_base,
         ),
-        feature_mask=need_dma_mask(
-            T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens, time_dma=False,
-        ),
+        feature_mask=feature_mask_fin,
     )
     if use_g:
         # Repeated writes of a tile must read its original gradient contribution.
@@ -879,9 +878,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
                 MASK_T=mask_time,
                 **base,
             ),
-            feature_mask=need_dma_mask(
-                T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens, time_dma=False,
-            ),
+            feature_mask=feature_mask_fin,
             compile_kwargs=ascend_compile_kwargs(),
         )
         dg = dg_out

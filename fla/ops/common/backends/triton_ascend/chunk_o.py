@@ -1867,7 +1867,7 @@ def chunk_bwd_dqkwg_npu(
         # gamma and masked loads keep extra buffers beyond the unmasked scalar-gate estimate.
         if g_gamma is not None:
             BK, BV = min(BK, 32), min(BV, 32)
-        elif use_graph or need_dma_mask(T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens):
+        elif masked_launch or need_kv_dma_mask(K, BK, V, BV):
             BV = min(BV, 32)
         dqkwg_kernel = chunk_dqkwg_bwd_kernel_full
     else:
@@ -2035,7 +2035,7 @@ def chunk_bwd_dqkwg_npu(
                 STATE_V_FIRST=state_v_first,
                 IS_VARLEN=cu_seqlens is not None,
                 USE_GRAPH=use_graph,
-                MASK_DMA=use_graph or need_dma_mask(T, BT, K, hdh_bk, V, hdh_bv, cu_seqlens is not None, cu_seqlens),
+                MASK_DMA=masked_launch or need_kv_dma_mask(K, hdh_bk, V, hdh_bv),
             )
     if K_orig != K:
         dq = dq[..., :K_orig].contiguous()
