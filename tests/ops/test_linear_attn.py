@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -12,7 +14,9 @@ from fla.layers.linear_attn import LinearAttention
 from fla.models.cache_utils import Cache
 from fla.ops.linear_attn import chunk_linear_attn, fused_chunk_linear_attn, fused_recurrent_linear_attn
 from fla.ops.linear_attn.naive import naive_chunk_linear_attn, naive_recurrent_linear_attn
-from fla.utils import assert_close, device
+from fla.ops.simple_gla import chunk_simple_gla
+from fla.ops.simple_gla.chunk import chunk_simple_gla_fwd
+from fla.utils import assert_close, device, is_ascend_950
 
 
 @pytest.mark.parametrize(
@@ -392,6 +396,19 @@ def test_normalize_fp16_grad_normalizer_overflow(fn):
 
     assert_close('dq', ref_dq.to(torch.float16).to(device), dq, 0.005)
     assert_close('dk', ref_dk.to(torch.float16).to(device), dk, 0.005)
+
+
+@pytest.mark.skipif(not is_ascend_950, reason="Ascend 950 chunk selection")
+def test_ascend_950_normalized_chunk_size():
+    torch.manual_seed(42)
+    q, k, v = (torch.rand(1, 73, 1, 16, dtype=torch.float16, device=device) for _ in range(3))
+    with patch('fla.ops.simple_gla.chunk.chunk_simple_gla_fwd', wraps=chunk_simple_gla_fwd) as fwd:
+        for fn in (chunk_linear_attn, fused_chunk_linear_attn):
+            fn(q, k, v, normalize=True)
+            fn(q.float(), k.float(), v.float(), normalize=False)
+        chunk_simple_gla(q.float(), k.float(), v.float())
+        chunk_simple_gla(q.float(), k.float(), v.float(), chunk_size=16)
+    assert [call.kwargs['chunk_size'] for call in fwd.call_args_list] == [32, 64, 32, 64, 64, 16]
 
 
 @pytest.mark.parametrize(

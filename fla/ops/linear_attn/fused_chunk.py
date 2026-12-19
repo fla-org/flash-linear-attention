@@ -7,6 +7,7 @@
 
 import torch
 
+from fla.ops.linear_attn.chunk import _use_short_chunk, chunk_linear_attn
 from fla.ops.linear_attn.utils import normalize_with_z_state
 from fla.ops.simple_gla import fused_chunk_simple_gla
 
@@ -53,6 +54,11 @@ def fused_chunk_linear_attn(
             `(kv_state, z_state)` tuple when `normalize=True`, or `None` when
             `output_final_state=False`.
     """
+    if _use_short_chunk(q, k, v, normalize, cu_seqlens):
+        # Ascend already implements fused chunk via chunk_simple_gla
+        return chunk_linear_attn(
+            q, k, v, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
+        )
     if normalize and isinstance(initial_state, tuple):
         kv_init, z_init = initial_state
     else:
