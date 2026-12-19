@@ -96,17 +96,22 @@ def test_chunk_abc_initial_state(B: int, T: int, H: int, D: int, M: int):
 
 
 @pytest.mark.parametrize(
-    ('T', 'dtype', 's_shift'),
+    ('T', 'M', 'dtype', 's_shift'),
     [
-        pytest.param(10, torch.float16, 12.0, id='T10-fp16-shift12'),
-        pytest.param(70, torch.float16, 12.0, id='T70-fp16-shift12'),
-        pytest.param(70, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
-        pytest.param(85, torch.float32, 100.0, id='T85-fp32-shift100'),
+        pytest.param(10, 16, torch.float16, 12.0, id='T10-fp16-shift12'),
+        pytest.param(70, 16, torch.float16, 12.0, id='T70-fp16-shift12'),
+        pytest.param(70, 16, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
+        pytest.param(85, 16, torch.float32, 100.0, id='T85-fp32-shift100'),
+        # Non-power-of-two M pads slot tiles to BM > M; large logits overflow wrapped slot-lane loads
+        pytest.param(70, 24, torch.bfloat16, 100.0, id='T70-M24-bf16-shift100'),
+        pytest.param(85, 24, torch.float32, 100.0, id='T85-M24-fp32-shift100'),
+        pytest.param(70, 48, torch.bfloat16, 100.0, id='T70-M48-bf16-shift100'),
+        pytest.param(85, 48, torch.float32, 100.0, id='T85-M48-fp32-shift100'),
     ],
 )
-def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s_shift: float):
+def test_chunk_abc_partial_last_chunk_large_logits(T: int, M: int, dtype: torch.dtype, s_shift: float):
     torch.manual_seed(42)
-    B, H, D, M = 1, 2, 32, 16
+    B, H, D = 1, 2, 32
     q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
