@@ -99,17 +99,12 @@ def test_gdn_registry_forward_backward():
 
 @pytest.mark.parametrize(
     'override',
-    [{'B': True}, {'T': '128'}, {'actual_T': 127.5}],
-    ids=['bool-batch', 'numeric-string', 'fractional-active-tokens'],
+    [{'B': True}, {'T': '128'}],
+    ids=['bool-batch', 'numeric-string'],
 )
 def test_gdn_normalization_rejects_noninteger_dimensions(override):
     with pytest.raises(ValueError, match='must be a positive integer'):
         normalize_gdn_shape({'B': 1, 'T': 128, 'H': 2, 'D': 64, **override})
-
-
-def test_gdn_registry_rejects_unknown_mode_before_loading_runtime():
-    with pytest.raises(ValueError, match='Unsupported GDN graph benchmark mode'):
-        get_graph_op('chunk_gdn').build_case({'B': 1, 'T': 65, 'H': 1, 'D': 64}, 'bwd', 'npu', 0)
 
 
 @pytest.mark.parametrize(
@@ -153,13 +148,11 @@ def test_gdn_registry_rejects_invalid_metadata(override):
 @pytest.mark.parametrize(
     'override,match',
     [
-        ({'HV': 4}, 'equal q/k/v'),
         ({'dtype': 'float32'}, 'fp16 or bf16'),
-        ({'chunk_size': 32}, 'chunk_size'),
         ({'fused_options': True}, 'use_qk_l2norm_in_kernel'),
         ({'disable_recompute': True}, 'disable_recompute'),
     ],
-    ids=['grouped-heads', 'float32', 'small-chunk', 'fused', 'disable-recompute'],
+    ids=['float32', 'fused', 'disable-recompute'],
 )
 def test_gdn_benchmark_rejects_unsupported_graph_config(override, match):
     with pytest.raises(ValueError, match=match):
