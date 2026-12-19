@@ -198,7 +198,7 @@ def chunk_dplr_bwd_o_kernel(
         # [BV, BK]
         b_h = tl.load(p_h, mask=m_hv, other=0.0)
         b_dh = tl.load(p_dh, mask=m_hv, other=0.0)
-        b_dgk_last += tl.sum((b_h * b_dh).to(tl.float32), axis=0)
+        b_dgk_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
 
         # [BT, BV] @ [BV, BK] -> [BT, BK]
         b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)

@@ -87,15 +87,21 @@ def test_elu_p1(shape: tuple[int, ...]):
 def test_sigmoid(shape: tuple[int, ...], noncontiguous: bool, grad_stride: int, compile: bool):
     torch.manual_seed(42)
     (x,) = make_inputs(shape=shape, n=1, noncontiguous=noncontiguous)
-    y_ref = torch.sigmoid(x)
+    saturated = len(shape) == 1
+    if saturated:
+        # fp32 and NPU fp64 torch.sigmoid also cancel in backward at +18, so use a CPU fp64 reference.
+        with torch.no_grad():
+            x.add_(18.)
+    ref_x = x.detach().cpu().double().requires_grad_() if saturated else x
+    y_ref = torch.sigmoid(ref_x)
     y_tri = sigmoid(x) if not compile else torch.compile(sigmoid)(x)
 
     g = torch.randn(*y_ref.shape, grad_stride, device=device)[..., 0]
-    dx_ref, = torch.autograd.grad(y_ref, (x,), g)
+    dx_ref, = torch.autograd.grad(y_ref, (ref_x,), g.to(device=y_ref.device, dtype=y_ref.dtype))
     dx_tri, = torch.autograd.grad(y_tri, (x,), g)
 
-    assert_close('sigmoid fwd', y_ref, y_tri, 1e-3)
-    assert_close('sigmoid dx ', dx_ref, dx_tri, 1e-3)
+    assert_close('sigmoid fwd', y_ref.to(device), y_tri, 1e-3, err_atol=0)
+    assert_close('sigmoid dx ', dx_ref.to(device), dx_tri, 1e-3, err_atol=0)
 
 
 @pytest.mark.parametrize(
@@ -120,6 +126,10 @@ def test_sigmoid(shape: tuple[int, ...], noncontiguous: bool, grad_stride: int, 
 def test_logsigmoid(shape: tuple[int, ...], temperature: float, noncontiguous: bool, grad_stride: int, compile: bool):
     torch.manual_seed(42)
     (x,) = make_inputs(shape=shape, n=1, noncontiguous=noncontiguous)
+    if len(shape) == 1:
+        # Every entry is in the positive tail, so ordinary values cannot hide cancellation.
+        with torch.no_grad():
+            x.add_(18.)
     y_ref = F.logsigmoid(x) / temperature
     y_tri = logsigmoid(x, temperature) if not compile else torch.compile(logsigmoid)(x, temperature)
 
@@ -127,8 +137,8 @@ def test_logsigmoid(shape: tuple[int, ...], temperature: float, noncontiguous: b
     dx_ref, = torch.autograd.grad(y_ref, (x,), g)
     dx_tri, = torch.autograd.grad(y_tri, (x,), g)
 
-    assert_close('logsigmoid fwd', y_ref, y_tri, 1e-3)
-    assert_close('logsigmoid dx ', dx_ref, dx_tri, 1e-3)
+    assert_close('logsigmoid fwd', y_ref, y_tri, 1e-3, err_atol=0)
+    assert_close('logsigmoid dx ', dx_ref, dx_tri, 1e-3, err_atol=0)
 
 
 @pytest.mark.parametrize(
@@ -340,17 +350,23 @@ def test_swiglu_linear(
 def test_sigmoidglu(shape: tuple[int, ...], noncontiguous: bool, grad_stride: int, compile: bool):
     torch.manual_seed(42)
     x, y = make_inputs(shape=shape, n=2, noncontiguous=noncontiguous)
-
-    y_ref = torch.sigmoid(x) * y
+    saturated = len(shape) == 1
+    if saturated:
+        # fp32 and NPU fp64 torch.sigmoid also cancel in backward at +18, so use a CPU fp64 reference.
+        with torch.no_grad():
+            x.add_(18.)
+    ref_x = x.detach().cpu().double().requires_grad_() if saturated else x
+    ref_y = y.detach().cpu().double().requires_grad_() if saturated else y
+    y_ref = torch.sigmoid(ref_x) * ref_y
     y_tri = sigmoidglu(x, y) if not compile else torch.compile(sigmoidglu)(x, y)
 
     g = torch.randn(*y_ref.shape, grad_stride, device=device)[..., 0]
-    dx_ref, dy_ref = torch.autograd.grad(y_ref, (x, y), g)
+    dx_ref, dy_ref = torch.autograd.grad(y_ref, (ref_x, ref_y), g.to(device=y_ref.device, dtype=y_ref.dtype))
     dx_tri, dy_tri = torch.autograd.grad(y_tri, (x, y), g)
 
-    assert_close('sigmoidglu fwd', y_ref, y_tri, 1e-3)
-    assert_close('sigmoidglu dx ', dx_ref, dx_tri, 1e-3)
-    assert_close('sigmoidglu dy ', dy_ref, dy_tri, 1e-3)
+    assert_close('sigmoidglu fwd', y_ref.to(device), y_tri, 1e-3, err_atol=0)
+    assert_close('sigmoidglu dx ', dx_ref.to(device), dx_tri, 1e-3, err_atol=0)
+    assert_close('sigmoidglu dy ', dy_ref.to(device), dy_tri, 1e-3, err_atol=0)
 
 
 @pytest.mark.parametrize(

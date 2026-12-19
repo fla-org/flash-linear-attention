@@ -14,7 +14,6 @@ import torch
 import torch.nn.functional as F
 
 from fla import utils
-from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
 from fla.ops.simple_gla.chunk import chunk_simple_gla
 from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
@@ -321,6 +320,7 @@ def test_chunk(
         initial_state=h0,
         output_final_state=True,
     )
+    forward_ht = tri_ht.detach().clone()
     ((tri * do).sum() + (dht * tri_ht).sum()).backward()
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
@@ -329,7 +329,8 @@ def test_chunk(
     tri_dh0, h0.grad = h0.grad.clone(), None
 
     assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('ht before backward', ref_ht, forward_ht, 0.005)
+    assert torch.equal(tri_ht, forward_ht), 'backward modified the returned final state'
     assert_close('dq', ref_dq, tri_dq, 0.005)
     assert_close('dk', ref_dk, tri_dk, 0.005)
     assert_close('dv', ref_dv, tri_dv, 0.005)
@@ -459,6 +460,76 @@ def test_chunk_with_chunk_size(
     assert_close(f'dv@{chunk_size}', ref_dv, tri_dv, 0.005)
     assert_close(f'dg@{chunk_size}', ref_dg, tri_dg, 0.005)
     assert_close(f'dh0@{chunk_size}', ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
+@pytest.mark.parametrize(
+    ('T', 'D', 'chunk_size', 'g_gamma_value', 'portable', 'cu_seqlens', 'expected_flags'),
+    [
+        pytest.param(64, 64, 64, None, False, None, (False, False), id='native'),
+        pytest.param(16, 64, 16, -0.25, True, None, (True, True), id='manual-dot'),
+        pytest.param(17, 64, 16, -10.0, True, None, (True, True), id='manual-dot-partial-tail'),
+        pytest.param(256, 128, 64, None, True, None, (False, False), id='token-gate-native'),
+        pytest.param(192, 64, 64, None, True, [0, 63, 192], (False, False), id='token-gate-native-varlen'),
+    ],
+)
+def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, D, chunk_size, g_gamma_value, portable, cu_seqlens, expected_flags):
+    """Check gamma-only and token-gated dispatch through the public SimpleGLA chunk path."""
+    from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+
+    monkeypatch.setattr(chunk_h, '_use_portable_lowering', lambda: portable)
+    monkeypatch.setattr(chunk_o, '_use_portable_lowering', lambda: portable)
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+
+    B, H = 1, 1
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(B, T, H, D, dtype=torch.float16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+    if g_gamma_value is not None:
+        g = None
+        g_gamma = torch.full((H,), g_gamma_value, dtype=torch.float32, device=device)
+    else:
+        g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+        g_gamma = None
+
+    def run(fn, **kwargs):
+        q_, k_, v_, h0_ = (x.detach().clone().requires_grad_() for x in (q, k, v, h0))
+        g_ = None if g is None else g.detach().clone().requires_grad_()
+        o, ht = fn(
+            q=q_,
+            k=k_,
+            v=v_,
+            g=g_,
+            g_gamma=g_gamma,
+            initial_state=h0_,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            **kwargs,
+        )
+        ((o * do).sum() + (ht * dht).sum()).backward()
+        return o, ht, q_.grad, k_.grad, v_.grad, None if g_ is None else g_.grad, h0_.grad
+
+    ref = run(fused_recurrent_simple_gla)
+    tri = run(chunk_simple_gla, chunk_size=chunk_size)
+    check_ascend_dot_flags(expected_flags)
+
+    for name, expected, actual in zip(
+        ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'dh0'),
+        ref,
+        tri,
+        strict=True,
+    ):
+        if expected is not None:
+            assert_close(name, expected, actual, 0.005)
+    assert (ref[5] is None) is (g_gamma_value is not None)
+    assert (tri[5] is None) is (g_gamma_value is not None)
 
 
 @pytest.mark.parametrize(
@@ -989,6 +1060,8 @@ def test_simple_gla_to_mamba2(vary_A, dtype):
     ids=['off-npu', 'cpu-input', 'missing-input', 'npu-input'],
 )
 def test_simple_gla_ascend_verifier(monkeypatch, is_npu, device, accepted, reason):
+    from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
+
     monkeypatch.setattr(utils, 'IS_NPU', is_npu)
     q = SimpleNamespace(device=SimpleNamespace(type=device)) if device is not None else None
     assert simple_gla_verifier(q=q, k=q, v=q) == (accepted, reason)
@@ -1032,3 +1105,48 @@ def test_retention_ascend_registration_import_order(run_python):
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )
+
+
+def test_chunk_simple_gla_fp16_prescale_no_overflow():
+    """Regression test: avoid premature FP16 downcast of b_A and b_ds before applying scale."""
+    torch.manual_seed(42)
+    B, T, H, K, V = 1, 128, 2, 64, 64
+    dtype = torch.float16
+    scale = K ** -0.5
+    g_zero = torch.zeros((B, T, H), dtype=dtype, device=device)
+
+    # unscaled q @ k^T = 64 * 32 * 32 = 65536 > FP16 max (65504), while b_A * scale = 8192 fits in FP16
+    q = torch.full((B, T, H, K), 32.0, dtype=dtype, device=device)
+    k = torch.full((B, T, H, K), 32.0, dtype=dtype, device=device)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device) * 1e-3
+    # trigger (+inf) * 0.0 = NaN if b_A overflows before scaling
+    v[:, 0, :, :] = 0.0
+
+    tri, _ = chunk_simple_gla(q, k, v, scale=scale)
+    ref, _ = naive_recurrent_simple_gla(q, k, v, g_zero, scale=scale)
+    assert torch.isfinite(tri).all(), f"chunk_simple_gla produced non-finite values: {(~torch.isfinite(tri)).sum().item()}"
+    assert_close("o", ref, tri, 0.005)
+
+    # backward else-branch: unscaled do @ v^T = 65536 > 65504, while b_ds * scale = 8192 fits in FP16
+    q_bwd = torch.randn((B, T, H, K), dtype=dtype, device=device) * 1e-3
+    k_bwd = torch.randn((B, T, H, K), dtype=dtype, device=device) * 1e-3
+    q_bwd[:, 0, :, :] = 0.0
+    k_bwd[:, 0, :, :] = 0.0
+    q_bwd = q_bwd.detach().requires_grad_()
+    k_bwd = k_bwd.detach().requires_grad_()
+    v_bwd = torch.full((B, T, H, V), 32.0, dtype=dtype, device=device, requires_grad=True)
+    do = torch.full((B, T, H, V), 32.0, dtype=dtype, device=device)
+
+    tri_o, _ = chunk_simple_gla(q_bwd, k_bwd, v_bwd, scale=scale)
+    (tri_o * do).sum().backward()
+    tri_dq, q_bwd.grad = q_bwd.grad.clone(), None
+    tri_dk, k_bwd.grad = k_bwd.grad.clone(), None
+    v_bwd.grad = None
+
+    ref_o, _ = naive_recurrent_simple_gla(q_bwd, k_bwd, v_bwd, g_zero, scale=scale)
+    (ref_o * do).sum().backward()
+    ref_dq, ref_dk = q_bwd.grad.clone(), k_bwd.grad.clone()
+
+    assert torch.isfinite(tri_dq).all() and torch.isfinite(tri_dk).all()
+    assert_close("dq", ref_dq, tri_dq, 0.005)
+    assert_close("dk", ref_dk, tri_dk, 0.005)
