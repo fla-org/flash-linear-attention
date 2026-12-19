@@ -403,3 +403,89 @@ def test_chunkwise_bwd_dkg_last_chunk_fold(T: int, H: int, D: int):
     ref = torch.zeros_like(dg)
     ref[:, T - 1] = dg_last[:, NT - 1] * torch.exp(g[:, T - 1])
     assert_close("dg", ref, dg, 0.002)
+
+
+@pytest.mark.parametrize(
+    ("B", "T", "G", "H", "D", "varlen"),
+    [
+        pytest.param(*test, id="B{}-T{}-G{}-H{}-D{}-varlen{}".format(*test))
+        for test in [
+            (2, 256, 1, 4, 64, False),
+            (1, 512, 2, 4, 64, False),
+            (1, 210, 2, 4, 64, True),
+        ]
+    ],
+)
+@pytest.mark.skipif(device_platform == "intel", reason="Intel Triton Failure")
+def test_chunk_bf16_fp32_level_scales(
+    B: int,
+    T: int,
+    G: int,
+    H: int,
+    D: int,
+    varlen: bool,
+):
+    """BF16 q/k/v with FP32 level_scales (as produced under BF16 autocast) must compile and match reference."""
+    torch.manual_seed(42)
+    os.environ["TRITON_F32_DEFAULT"] = "ieee"
+
+    L = max(7, int(np.ceil(np.log2(T))) + 1)
+    cu_seqlens = torch.LongTensor([0, 70, T]).to(device) if varlen else None
+    x = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    dt = torch.nn.functional.softplus(
+        torch.randn(B, T, H, dtype=torch.float32, device=device) - 4,
+    )
+    a = -torch.exp(torch.rand(H, dtype=torch.float32, device=device))
+    q = torch.randn(B, T, G, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, G, D, dtype=torch.bfloat16, device=device)
+    level_scales = torch.randn(B, T, H, L, dtype=torch.float32, device=device)
+    v = (x * dt.unsqueeze(-1)).to(dtype=torch.bfloat16)
+    g = a * dt
+    do = torch.randn_like(v)
+
+    if not varlen:
+        prefix_len = 130
+        _, state = chunk_log_linear_attn(
+            q[:, :prefix_len], k[:, :prefix_len], v[:, :prefix_len],
+            g[:, :prefix_len], level_scales[:, :prefix_len],
+            output_final_state=True,
+        )
+        suffix, _ = chunk_log_linear_attn(
+            q[:, prefix_len:], k[:, prefix_len:], v[:, prefix_len:],
+            g[:, prefix_len:], level_scales[:, prefix_len:],
+            initial_state=state,
+        )
+        ref_full = naive_log_linear_attn(q.float(), k.float(), v.float(), g, level_scales.float())
+        assert_close("suffix", ref_full[:, prefix_len:], suffix, 0.004)
+
+    q, k, v, g, level_scales = map(lambda t: t.requires_grad_(), (q, k, v, g, level_scales))
+    out, _ = chunk_log_linear_attn(q, k, v, g, level_scales, cu_seqlens=cu_seqlens)
+    (out * do).sum().backward()
+    tri_dq, tri_dk, tri_dv, tri_dg, tri_dl = q.grad, k.grad, v.grad, g.grad, level_scales.grad
+    assert tri_dl.dtype == torch.float32
+    q.grad = k.grad = v.grad = g.grad = level_scales.grad = None
+
+    if varlen:
+        ref_parts = []
+        for i in range(cu_seqlens.shape[0] - 1):
+            bos, eos = cu_seqlens[i], cu_seqlens[i + 1]
+            ref_parts.append(
+                naive_log_linear_attn(
+                    q[:, bos:eos].float(),
+                    k[:, bos:eos].float(),
+                    v[:, bos:eos].float(),
+                    g[:, bos:eos],
+                    level_scales[:, bos:eos].float(),
+                ),
+            )
+        ref = torch.cat(ref_parts, dim=1)
+    else:
+        ref = naive_log_linear_attn(q.float(), k.float(), v.float(), g, level_scales.float())
+    (ref * do.float()).sum().backward()
+
+    assert_close("o", ref, out, 0.004)
+    assert_close("dq", q.grad, tri_dq, 0.007)
+    assert_close("dk", k.grad, tri_dk, 0.008)
+    assert_close("dv", v.grad, tri_dv, 0.007)
+    assert_close("dg", g.grad, tri_dg, 0.015)
+    assert_close("dl", level_scales.grad, tri_dl, 0.015)
