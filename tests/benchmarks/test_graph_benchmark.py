@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import json
 import sys
 
 import pytest
@@ -13,9 +14,11 @@ import torch
 from benchmarks.ops.graph_benchmark import benchmark_case, print_results
 from benchmarks.ops.graph_registry import (
     GraphBenchmarkCase,
+    _check_gdn_error,
     get_graph_op,
     list_graph_ops,
     make_cu_seqlens,
+    normalize_gdn_shape,
     normalize_kda_shape,
 )
 
@@ -62,6 +65,134 @@ def test_kda_shape_rejects_dense_batch_and_invalid_fused_options():
         normalize_kda_shape({"B": 2, "T": 128, "H": 2, "D": 64})
     with pytest.raises(ValueError, match="require fused_options"):
         normalize_kda_shape({"B": 1, "T": 128, "H": 2, "D": 64, "safe_gate": True})
+
+
+def test_gdn_registry_forward_backward():
+    config = get_graph_op('chunk_gdn')
+    assert config.supported_modes == ('fwd', 'fwdbwd')
+    dtypes = set()
+    aligned = []
+    partial_ragged = False
+    for raw in config.default_shapes.values():
+        shape = normalize_gdn_shape(raw)
+        assert shape['T'] == raw['T']
+        assert shape['actual_T'] == raw.get('actual_T', raw['T'])
+        assert shape['N'] == raw.get('N', raw['B'])
+        assert shape['B'] == 1
+        assert shape['H'] == shape['HV']
+        assert shape['D'] == shape['DV'] and shape['D'] in (64, 128)
+        assert shape['chunk_size'] == 64
+        dtypes.add(shape['dtype'])
+        offsets = make_cu_seqlens(shape['actual_T'], shape['N'], shape['sequence_profile'])
+        lengths = {end - start for start, end in zip(offsets, offsets[1:])}
+        if shape['actual_T'] == shape['T'] and shape['sequence_profile'] == 'balanced':
+            if len(lengths) == 1 and offsets[1] % shape['chunk_size'] == 0:
+                aligned.append(shape)
+        elif shape['actual_T'] < shape['T'] and shape['sequence_profile'] == 'ragged' and len(lengths) > 1:
+            partial_ragged = True
+    assert dtypes == {'float16', 'bfloat16'}
+    assert {s['D'] for s in aligned} == {64, 128}
+    # The state-backward regression needs multiple full chunks per sequence.
+    assert any(s['D'] == 128 and s['T'] > s['N'] * s['chunk_size'] for s in aligned)
+    assert partial_ragged
+
+
+@pytest.mark.parametrize(
+    'override',
+    [{'B': True}, {'T': '128'}],
+    ids=['bool-batch', 'numeric-string'],
+)
+def test_gdn_normalization_rejects_noninteger_dimensions(override):
+    with pytest.raises(ValueError, match='must be a positive integer'):
+        normalize_gdn_shape({'B': 1, 'T': 128, 'H': 2, 'D': 64, **override})
+
+
+@pytest.mark.parametrize(
+    'ref,delta,tolerance,passes',
+    [
+        (0.01, 1e-4, 0.003, False),
+        (1.0, 0.02, 0.015, False),
+        (1.0, 0.014, 0.015, True),
+        (0.0, 5e-7, 0.003, True),
+    ],
+    ids=['fp16-rms-underflow', 'above-budget', 'below-budget', 'absolute-shortcut'],
+)
+def test_gdn_error_budget_is_strict(ref, delta, tolerance, passes):
+    reference = torch.full((4096,), ref, dtype=torch.float16)
+    actual = reference + delta
+    if passes:
+        _check_gdn_error('o', reference, actual, tolerance)
+    else:
+        with pytest.raises(AssertionError, match='GDN o'):
+            _check_gdn_error('o', reference, actual, tolerance)
+
+
+@pytest.mark.parametrize('value', [float('nan'), float('inf')], ids=['nan', 'infinity'])
+def test_gdn_error_budget_rejects_nonfinite_values(value):
+    with pytest.raises(AssertionError, match='Non-finite'):
+        _check_gdn_error('dg', torch.zeros(1), torch.tensor([value]), 0.015)
+
+
+@pytest.mark.parametrize(
+    'override',
+    [
+        {'N': 0}, {'dtype': None}, {'actual_T': 257}, {'sequence_profile': 'unknown'}, {'fused_options': 1},
+    ],
+    ids=['zero-sequences', 'null-dtype', 'active-over-capacity', 'unknown-profile', 'integer-option'],
+)
+def test_gdn_registry_rejects_invalid_metadata(override):
+    with pytest.raises(ValueError):
+        normalize_gdn_shape({'B': 1, 'T': 256, 'H': 2, 'D': 64, **override})
+
+
+@pytest.mark.parametrize(
+    'override,match',
+    [
+        ({'dtype': 'float32'}, 'fp16 or bf16'),
+        ({'fused_options': True}, 'use_qk_l2norm_in_kernel'),
+        ({'disable_recompute': True}, 'disable_recompute'),
+    ],
+    ids=['float32', 'fused', 'disable-recompute'],
+)
+def test_gdn_benchmark_rejects_unsupported_graph_config(override, match):
+    with pytest.raises(ValueError, match=match):
+        get_graph_op('chunk_gdn').build_case(
+            shape={'B': 1, 'T': 128, 'H': 2, 'D': 64, **override},
+            mode='fwd',
+            device='npu:0',
+            seed=42,
+        )
+
+
+@pytest.mark.parametrize('mode', ['fwd', 'fwdbwd'])
+def test_gdn_benchmark_partial_capacity(mode):
+    from fla.utils import IS_NPU, device
+
+    if not IS_NPU:
+        pytest.skip("GDN graph benchmarks require Ascend NPU")
+    torch.manual_seed(42)
+    case = get_graph_op('chunk_gdn').build_case(
+        shape={'B': 1, 'T': 128, 'actual_T': 65, 'H': 1, 'D': 64, 'N': 2},
+        mode=mode,
+        device=device,
+        seed=42,
+    )
+    assert case.eager_args[0].shape == (1, 65, 1, 64)
+    assert case.graph_args[0].shape == (1, 128, 1, 64)
+    with torch.set_grad_enabled(mode == 'fwdbwd'):
+        reference = case.run_once(case.eager_step, case.eager_args, True)
+        actual = case.run_once(case.graph_step, case.graph_args, True)
+        case.assert_close(actual, reference)
+    if mode == 'fwdbwd':
+        assert actual.keys() == {'o', 'ht', 'dq', 'dk', 'dv', 'dg', 'dbeta', 'dh0'}
+    else:
+        def poisoned_step(*args):
+            o, ht = case.graph_step(*args)
+            o[:, 65:] = float('nan')
+            return o, ht
+
+        with pytest.raises(AssertionError, match='Nonzero GDN inactive o'):
+            case.run_once(poisoned_step, case.graph_args, True)
 
 
 @pytest.mark.parametrize("mode", ["fwd", "fwdbwd"])
@@ -188,6 +319,82 @@ def test_benchmark_case_rejects_reusing_capture_tensor_as_live_input():
         )
 
 
+def test_graph_worker_imports_target_checkout(tmp_path, monkeypatch):
+    from benchmarks.ops.graph_benchmark import _run_subprocess
+
+    for checkout in ('head', 'base'):
+        root = tmp_path / checkout
+        root.mkdir()
+        (root / 'fla.py').write_text(f'origin = {checkout!r}')
+    # The copied runner lives outside both source trees.
+    runner = tmp_path / 'runner.py'
+    runner.write_text("from pathlib import Path\nimport fla\nPath('result').write_text(fla.origin)\n")
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'head'))
+    _run_subprocess(cwd=str(tmp_path / 'base'), command=[sys.executable, str(runner)])
+    assert (tmp_path / 'base' / 'result').read_text() == 'base'
+
+
+@pytest.mark.parametrize('selection', ['default', 'kda-only', 'shared', 'mixed'])
+def test_graph_all_uses_supported_shapes(monkeypatch, capsys, selection):
+    from benchmarks.ops import graph_benchmark
+
+    workloads = {}
+
+    def benchmark(op_name, shapes, **kwargs):
+        workloads[op_name] = shapes
+        return []
+
+    def run_worker(cwd, command):
+        graph_benchmark.run_graph_benchmark(command[command.index('--worker'):])
+
+    monkeypatch.setattr(graph_benchmark, '_run_subprocess', run_worker)
+    monkeypatch.setattr(graph_benchmark, '_machine_info', lambda _: {})
+    monkeypatch.setattr(graph_benchmark, 'benchmark_graph_op', benchmark)
+    monkeypatch.setattr(graph_benchmark, 'print_results', lambda *args: None)
+    args = ['--op', 'all', '--no-base']
+    if selection == 'default':
+        expected = {name: get_graph_op(name).default_shapes for name in list_graph_ops()}
+    else:
+        shapes = {}
+        if selection in ('kda-only', 'mixed'):
+            shapes['k32'] = {'B': 1, 'T': 128, 'H': 2, 'D': 64, 'chunk_size': 32}
+            shapes['grouped'] = {'B': 1, 'T': 128, 'H': 2, 'HV': 4, 'D': 64}
+        if selection in ('shared', 'mixed'):
+            shapes['common'] = {'B': 1, 'T': 128, 'H': 2, 'D': 64}
+        args.extend(['--custom-shapes', json.dumps(shapes)])
+        expected = {'chunk_kda': shapes}
+        if 'common' in shapes:
+            expected['chunk_gdn'] = {'common': shapes['common']}
+    graph_benchmark.run_graph_benchmark(args)
+    assert workloads == expected
+    if selection in ('kda-only', 'mixed'):
+        output = capsys.readouterr().out
+        assert 'Skipping chunk_gdn for k32' in output
+        assert 'Skipping chunk_gdn for grouped' in output
+
+
+@pytest.mark.parametrize(
+    ('override', 'match'),
+    [
+        ({'chunk_size': 16}, 'chunk_size'),
+        ({'op': 'chunk_gdn'}, 'Unknown graph benchmark fields'),
+        ({'mode': 'fwdbwd'}, 'Unknown graph benchmark fields'),
+        ({'shape': 'other'}, 'Unknown graph benchmark fields'),
+        ({'actual_T': 2.5}, 'must be a positive integer'),
+    ],
+)
+def test_graph_all_rejects_invalid_shapes_before_execution(monkeypatch, override, match):
+    from benchmarks.ops import graph_benchmark
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("invalid graph workloads must be rejected before starting a worker")
+
+    monkeypatch.setattr(graph_benchmark, '_run_subprocess', unexpected_worker)
+    shapes = {'invalid': {'B': 1, 'T': 128, 'H': 2, 'D': 64, **override}}
+    with pytest.raises(ValueError, match=match):
+        graph_benchmark.run_graph_benchmark(['--op', 'all', '--custom-shapes', json.dumps(shapes), '--no-base'])
+
+
 def test_result_table_reports_base_and_graph_speedups(capsys):
     current = [{
         "op": "chunk_kda",
@@ -218,6 +425,12 @@ def test_result_table_reports_base_and_graph_speedups(capsys):
     assert header.endswith("config")
     assert output.count("1.50x") == 2
     assert output.count("2.00x") == 2
+    assert "chunk_kda/small" not in output
+
+    print_results([*current, {**current[0], "op": "chunk_gdn"}], info)
+    mixed = capsys.readouterr().out
+    assert mixed.count("chunk_kda/small") == 2
+    assert mixed.count("chunk_gdn/small") == 2
 
 
 @pytest.mark.parametrize("extra_dimensions", [False, True])

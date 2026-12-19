@@ -47,12 +47,14 @@ def chunk_gated_delta_rule_fwd_intra_npu(
         chunk_indices=chunk_indices,
         chunk_size=BT,
         output_dtype=torch.float32,
+        use_graph=use_graph,
     )
     A = solve_tril(
         A=A,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         output_dtype=k.dtype,
+        use_graph=use_graph,
     )
     w, u = chunk_gated_delta_rule_fwd_wy(
         k=k,
@@ -62,5 +64,6 @@ def chunk_gated_delta_rule_fwd_intra_npu(
         g=g,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     return w, u, A

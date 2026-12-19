@@ -589,3 +589,24 @@ jobs:
         with:
           path: ${{ env.KDA_TRITON_CACHE_DIR }}
           key: ${{ steps.triton-cache.outputs.cache-primary-key }}
+
+      - name: Benchmark GDN graph replay
+        shell: bash
+        env:
+          ASCEND_RT_VISIBLE_DEVICES: "0"
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          set -o pipefail
+          python -m benchmarks.ops.run --graph --op chunk_gdn --no-base --modes fwd fwdbwd \
+            --warmup 3 --iterations 10 --json benchmark_gdn_graph.json 2>&1 | tee chunk_gdn_graph.log
+
+      - name: Upload GDN graph benchmark
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ascend-a2-gdn-graph-benchmark
+          path: |
+            benchmark_gdn_graph.json
+            chunk_gdn_graph.log
+          if-no-files-found: ignore
+          retention-days: 10
