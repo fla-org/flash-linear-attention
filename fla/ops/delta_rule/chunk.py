@@ -277,7 +277,7 @@ def chunk_delta_rule(
         >>> from einops import rearrange
         >>> from fla.ops.delta_rule import chunk_delta_rule
         # inputs with equal lengths
-        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
+        >>> B, T, H, K, V = 4, 2048, 4, 128, 128
         >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> k = F.normalize(torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda'), p=2, dim=-1)
         >>> v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device='cuda')

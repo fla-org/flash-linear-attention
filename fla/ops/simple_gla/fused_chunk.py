@@ -71,7 +71,7 @@ def fused_chunk_simple_gla(
         >>> h0 = torch.randn(B, H, K, V, device='cuda')
         >>> o, ht = fused_chunk_simple_gla(q=q, k=k, v=v, g=g, initial_state=h0, output_final_state=True)
         # for variable-length inputs, the batch size `B` is expected to be 1 and `cu_seqlens` is required
-        >>> q, k, v, g = map(lambda x: rearrange(x, 'b t h d -> 1 (b t) h d'), (q, k, v, g))
+        >>> q, k, v, g = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, g))
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
         >>> o, ht = fused_chunk_simple_gla(
