@@ -1188,3 +1188,55 @@ def test_parallel_zero_selected_blocks_varlen():
     assert torch.count_nonzero(tri_grads[3][:, zero_pos]) == 0
     for name, r, t in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (ref, *ref_grads), (tri, *tri_grads)):
         assert_close(f'varlen {name}', r, t, 0.02)
+
+
+@pytest.mark.parametrize('use_tensor_counts', [False, True])
+def test_parallel_block_counts_ne_s(use_tensor_counts: bool):
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    B, T, H, HQ, K, V, BS, S = 1, 64, 2, 32, 32, 32, 16, 4
+    scale = K**-0.5
+
+    q = torch.randn((B, T, HQ, K), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device, requires_grad=True)
+    g_slc = torch.randn((B, T, HQ), dtype=dtype, device=device, requires_grad=True)
+    do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
+
+    # populate all S=4 slots with valid causal block indices where available (e.g. t >= 48 has 4 blocks [0, 1, 2, 3])
+    block_indices = torch.full((B, T, H, S), -1, dtype=torch.int32, device=device)
+    for t in range(T):
+        num_causal = t // BS + 1
+        for s_i in range(min(num_causal, S)):
+            block_indices[:, t, :, s_i] = s_i
+
+    if not use_tensor_counts:
+        # scalar block_counts < S (non-power-of-2 int 3 with S=4): only first 3 slots should be active
+        block_counts = 3
+        ref_indices = block_indices.clone()
+        ref_indices[..., 3:] = -1
+    else:
+        # tensor block_counts mixing < S (2, 3) and > S (6 > S=4, clamped to S=4)
+        block_counts = torch.full((B, T, H), 6, dtype=torch.int32, device=device)
+        block_counts[:, :32, :] = 2
+        block_counts[:, 32:48, :] = 3
+        slot_idx = torch.arange(S, device=device).view(1, 1, 1, S)
+        ref_indices = torch.where(slot_idx < block_counts.unsqueeze(-1), block_indices, -1)
+
+    ref = naive_nsa_selection(
+        q, k, v, ref_indices.long(), block_size=BS, scale=scale,
+    ) * g_slc.unsqueeze(-1)
+    ref.backward(do)
+    ref_grads = (q.grad.clone(), k.grad.clone(), v.grad.clone(), g_slc.grad.clone())
+    q.grad = k.grad = v.grad = g_slc.grad = None
+
+    tri = parallel_nsa(
+        q, k, v, g_slc=g_slc, block_indices=block_indices, block_counts=block_counts,
+        block_size=BS, scale=scale,
+    )
+    tri.backward(do)
+    tri_grads = (q.grad.clone(), k.grad.clone(), v.grad.clone(), g_slc.grad.clone())
+
+    for name, r, t_out in zip(('o', 'dq', 'dk', 'dv', 'dg_slc'), (ref, *ref_grads), (tri, *tri_grads)):
+        assert torch.isfinite(t_out).all(), f'{name} contains non-finite values'
+        assert_close(name, r, t_out, 0.02)

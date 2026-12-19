@@ -234,9 +234,9 @@ def parallel_nsa_fwd_kernel(
 
     # block_counts: [B, TQ, H]
     if USE_BLOCK_COUNTS:
-        NS = tl.load(block_counts + (bos_q + i_t) * H + i_h)
+        NS = tl.minimum(tl.load(block_counts + (bos_q + i_t) * H + i_h), S)
     else:
-        NS = S
+        NS = tl.minimum(block_counts, S)
 
     o_g = i_h * G + tl.arange(0, G)
     o_d = tl.arange(0, BK)
@@ -350,9 +350,9 @@ def parallel_nsa_bwd_kernel_dq(
     block_indices += (bos + i_t) * H*S + i_h * S
 
     if USE_BLOCK_COUNTS:
-        NS = tl.load(block_counts + (bos + i_t) * H + i_h)
+        NS = tl.minimum(tl.load(block_counts + (bos + i_t) * H + i_h), S)
     else:
-        NS = S
+        NS = tl.minimum(block_counts, S)
 
     k += (bos * H + i_h) * K
     v += (bos * H + i_h) * V
