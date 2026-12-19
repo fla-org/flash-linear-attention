@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from fla.layers.mom import MomAttention
-from fla.utils import assert_close, device
+from fla.utils import IS_NVIDIA, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -41,6 +41,30 @@ def test_train_no_grad(T: int, shared_mem: bool):
         actual = layer(hidden_states.detach())[0]
     assert torch.isfinite(actual).all()
     assert_close('o', reference.detach(), actual, 0.006)
+
+
+@pytest.mark.skipif(
+    not IS_NVIDIA or not torch.cuda.is_bf16_supported(including_emulation=False),
+    reason='requires NVIDIA BF16 support',
+)
+def test_train_bf16_shared_memory():
+    torch.manual_seed(42)
+    layer = MomAttention(
+        hidden_size=256,
+        head_dim=128,
+        num_heads=2,
+        expand_v=1,
+        num_memories=2,
+        topk=1,
+        shared_mem=True,
+    ).to(device=device, dtype=torch.bfloat16).train()
+    hidden_states = torch.randn(2, 65, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+    output = layer(hidden_states)[0]
+    (output * torch.randn_like(output)).sum().backward()
+    assert torch.isfinite(output).all()
+    for tensor in (hidden_states, *layer.parameters()):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
 
 
 @pytest.mark.parametrize(
