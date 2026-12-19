@@ -1738,3 +1738,22 @@ def test_bwd_wy_dqkg_sm75_smem_budget():
         "    assert compiled.metadata.shared <= 65536, (dt, compiled.metadata.shared)\n"
     )
     subprocess.run([sys.executable, '-c', script], check=True)
+
+
+@pytest.mark.parametrize(('chunk_size', 'T'), [(32, 2), (64, 2), (64, 33)])
+def test_chunk_bf16_value_cancellation(chunk_size: int, T: int):
+    """The last query isolates a small update after two nearly equal values cancel."""
+    k = torch.zeros(1, T, 1, 128, device=device, dtype=torch.bfloat16)
+    k[:, 0, :, 0] = 1
+    k[:, -1, :, :2] = 1
+    q = torch.zeros_like(k)
+    q[:, -1, :, 1] = 1
+    v = torch.zeros_like(k)
+    v[:, 0] = 1
+    v[:, -1] = 0.5
+    beta = torch.full((1, T, 1), 0.5, device=device)
+    beta[:, 0] += 2**-10
+    g = torch.zeros_like(beta)
+    o, _ = chunk_gated_delta_rule(q, k, v, g, beta, scale=1., chunk_size=chunk_size)
+    # The second component is 0.5 * (0.5 - (0.5 + 2^-10)).
+    torch.testing.assert_close(o[:, -1], torch.full_like(o[:, -1], -(2**-11)), atol=0, rtol=0)
