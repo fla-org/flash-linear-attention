@@ -184,7 +184,6 @@ class SwiLAModel(SwiLAPreTrainedModel, FLAModel):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
-        output_aux_loss: bool = False,
         **kwargs: Unpack[dict],
     ) -> tuple | SwiLAOutputWithPast:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -220,7 +219,6 @@ class SwiLAModel(SwiLAPreTrainedModel, FLAModel):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 output_attentions=output_attentions,
-                output_aux_loss=output_aux_loss,
                 **kwargs,
             )
 
@@ -280,16 +278,15 @@ class SwiLAForCausalLM(SwiLAPreTrainedModel, FLAForCausalLM, FLAUnsupportedCache
         num_items_in_batch: int | torch.Tensor | None = None,
         **kwargs: Unpack[dict],
     ) -> tuple | SwiLACausalLMOutputWithPast:
-        """Training with labels adds `aux_loss` to cross-entropy when `mi_loss_weight` is positive.
+        """During training, `aux_loss` sums the weighted negative normalized router MI across layers.
 
-        Each layer contributes its weighted negative normalized router MI. Set `output_aux_loss=False` to skip this term.
+        With labels, the model adds `aux_loss` to cross-entropy. Set `mi_loss_weight=0.0` to disable MI.
         With `cu_seqlens`, cross-entropy excludes predictions across sequence boundaries.
         """
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
-        output_aux_loss = kwargs.pop('output_aux_loss', True) and labels is not None
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -299,7 +296,6 @@ class SwiLAForCausalLM(SwiLAPreTrainedModel, FLAForCausalLM, FLAUnsupportedCache
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=True,
-            output_aux_loss=output_aux_loss,
             **kwargs,
         )
 

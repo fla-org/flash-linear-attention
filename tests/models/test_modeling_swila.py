@@ -204,7 +204,7 @@ def test_checkpointed_packed_loss(use_gate: bool):
     hidden_states = model.model.embeddings(input_ids)
     aux_losses = []
     for block in model.model.layers:
-        hidden_states, _, _, aux_loss = block(hidden_states, output_aux_loss=True, cu_seqlens=cu_seqlens[:-1])
+        hidden_states, _, _, aux_loss = block(hidden_states, cu_seqlens=cu_seqlens[:-1])
         assert aux_loss < 0
         aux_losses.append(aux_loss)
     ref_logits = model.lm_head(model.model.norm(hidden_states))
@@ -238,8 +238,13 @@ def test_checkpointed_packed_loss(use_gate: bool):
     with torch.no_grad():
         values = model(input_ids, labels=labels, return_dict=False, cu_seqlens=cu_seqlens)
         torch.testing.assert_close(values, outputs.to_tuple(), rtol=1e-5, atol=0)
+        unlabeled = model(input_ids, cu_seqlens=cu_seqlens)
+        assert unlabeled.loss is None
+        assert_close('aux_loss', ref_aux_loss, unlabeled.aux_loss, 1e-5, err_atol=0)
 
-    outputs = model(input_ids, labels=labels, cu_seqlens=cu_seqlens, output_aux_loss=False)
+    for block in model.model.layers:
+        block.attn.mi_loss_weight = 0.0
+    outputs = model(input_ids, labels=labels, cu_seqlens=cu_seqlens)
     assert outputs.aux_loss is None
     assert_close('CE only', ref_ce, outputs.loss, 1e-5)
     ce_grad, = torch.autograd.grad(outputs.loss, router)
@@ -259,6 +264,7 @@ def test_read_only_cache(use_short_conv: bool):
         seen = cache.get_seq_length()
         saved = deepcopy(cache[0])
         actual = model(chunk, past_key_values=cache, use_cache=False)
+        assert actual.aux_loss is None
         assert actual.past_key_values is None
         assert cache.get_seq_length() == seen
         torch.testing.assert_close(cache[0], saved, rtol=0, atol=0)

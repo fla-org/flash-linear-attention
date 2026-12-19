@@ -277,7 +277,6 @@ class SwitchingLinearAttention(nn.Module):
             rearrange(x, '... (h d e) -> ... h d e', d=self.head_v_dim, e=self.num_experts) for x in (pi_q, pi_k)
         )
 
-        output_mi_loss = self.training and kwargs.get('output_aux_loss', True) and self.mi_loss_weight > 0
         o, recurrent_state, mi_loss = fused_recurrent_swila(
             q=q,
             k=k,
@@ -291,7 +290,7 @@ class SwitchingLinearAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
             cu_seqlens=cu_seqlens,
-            output_mi_loss=output_mi_loss,
+            output_mi_loss=self.training and self.mi_loss_weight > 0,
         )
         aux_loss = self.mi_loss_weight * mi_loss if mi_loss is not None else None
 
