@@ -226,7 +226,7 @@ def chunk_ttt_linear_fwd_kernel_o(
     p_v = v + o_t[:, None] * stride_vo + o_v[None, :]
     p_o = o + o_t[:, None] * stride_vo + o_v[None, :]
     b_v = tl.load(p_v, mask=m_v, other=0.0)
-    b_o = (b_o - tl.dot(b_eta[:, None] * b_A.to(b_v.dtype), b_v, allow_tf32=False)) * scale
+    b_o = (b_o - tl.dot((b_eta[:, None] * b_A).to(b_v.dtype), b_v, allow_tf32=False)) * scale
     b_o += b_hb[None, :] - tl.dot(b_Ae.to(b_v.dtype), b_v, allow_tf32=False)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 
