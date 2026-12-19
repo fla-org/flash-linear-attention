@@ -78,6 +78,20 @@ def _prune_wall_fwd_configs(configs, nargs, **kwargs):
     return [c for c in configs if c.kwargs['BT'] * BV <= 16384 and c.kwargs['BT'] * c.kwargs['BS'] <= 4096]
 
 
+def _prune_wall_bwd_dq_configs(configs, nargs, **kwargs):
+    # bound the score/gradient [BT, BS] tiles as in the forward: (BT=128, BS=64)
+    # overflows the 192 KiB A2 UB at fp32 BK=BV=64. Both BT=64 fallbacks satisfy
+    # BT*BS <= 4096 for BS <= 64, so the result is non-empty.
+    return [c for c in configs if c.kwargs['BT'] * c.kwargs['BS'] <= 4096]
+
+
+def _prune_wall_bwd_dkv_configs(configs, nargs, **kwargs):
+    # at BT=128, five persistent fp32 [128, 64] tiles already take 160 KiB before
+    # score/gradient tiles, overflowing the 192 KiB A2 UB. Restrict to BT <= 64
+    # as in the varlen path; both BT=64 fallbacks survive.
+    return [c for c in configs if c.kwargs['BT'] <= 64]
+
+
 @triton.jit(do_not_specialize=['N'])
 def parallel_wall_attn_bwd_kernel_preprocess(
     o,
@@ -280,6 +294,7 @@ def parallel_wall_attn_fwd_kernel(
 @triton.autotune(
     configs=WALL_BWD_AUTOTUNE_CONFIGS,
     key=['T_BUCKET', 'K', 'V', 'HQ', 'H'],
+    prune_configs_by={'early_config_prune': _prune_wall_bwd_dq_configs},
     **autotune_cache_kwargs,
 )
 @triton.heuristics({
@@ -475,6 +490,7 @@ def parallel_wall_attn_bwd_kernel_dq(
 @triton.autotune(
     configs=WALL_BWD_AUTOTUNE_CONFIGS,
     key=['T_BUCKET', 'K', 'V', 'HQ', 'H'],
+    prune_configs_by={'early_config_prune': _prune_wall_bwd_dkv_configs},
     **autotune_cache_kwargs,
 )
 @triton.heuristics({
