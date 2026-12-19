@@ -17,6 +17,7 @@ from fla import utils
 from fla.ops.utils.index import (
     get_max_num_splits,
     prepare_chunk_indices,
+    prepare_chunk_indices_static,
     prepare_chunk_offsets,
     prepare_position_ids,
     prepare_sequence_ids,
@@ -180,6 +181,19 @@ def test_split_cu_seqlens_correctness(batch_size, seq_len, split_size):
     ref = ref_prepare_split_cu_seqlens(batch_size, seq_len, split_size, cu_seqlens=cu_seqlens)
     opt = prepare_split_cu_seqlens(batch_size, seq_len, split_size, cu_seqlens=cu_seqlens, device=device)
     torch.testing.assert_close(ref, opt, msg="Split cu_seqlens (var len) mismatch")
+
+
+def test_chunk_counts_near_int32_limit():
+    length = torch.iinfo(torch.int32).max
+    cu = torch.tensor([0, length, length], dtype=torch.int32, device=device)
+    assert prepare_chunk_offsets(cu, 64).tolist() == [0, 1 << 25, 1 << 25]
+
+    # Keep the index tensors tiny even at the int32 limit.
+    chunk_size = 1 << 30
+    assert prepare_chunk_indices(cu, chunk_size).tolist() == [[0, 0], [0, 1]]
+    indices, offsets = prepare_chunk_indices_static(cu, chunk_size, nt_max=3)
+    assert indices.tolist() == [[0, 0], [0, 1], [-1, 0]]
+    assert offsets.tolist() == [0, 2, 2]
 
 
 def test_edge_cases():
