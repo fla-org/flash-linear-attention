@@ -20,6 +20,7 @@ from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg, chunk_kda_bwd_wy_dqk
 from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
+from fla.ops.utils.grouped_heads import sum_grouped_heads
 from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
@@ -64,7 +65,6 @@ def chunk_kda_bwd(
 ):
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[-1]
-    G = HV // H
     N = B if cu_seqlens is None else max(1, len(cu_seqlens) - 1)
     NT = (
         triton.cdiv(T, chunk_size)
@@ -295,8 +295,8 @@ def chunk_kda_bwd(
 
     # For GVA, reduce dq and dk from [B, T, HV, K] back to [B, T, H, K]
     if HV > H:
-        dq = dq.view(*dq.shape[:2], H, G, dq.shape[-1]).sum(dim=3)
-        dk = dk.view(*dk.shape[:2], H, G, dk.shape[-1]).sum(dim=3)
+        dq = sum_grouped_heads(x=dq, H=H)
+        dk = sum_grouped_heads(x=dk, H=H)
 
     if use_qk_l2norm:
         dq = l2norm_bwd(q, q_rstd, dq)
