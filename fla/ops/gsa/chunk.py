@@ -9,7 +9,7 @@ import torch
 
 from fla.ops.gsa.chunk_bwd import chunk_gsa_bwd
 from fla.ops.gsa.chunk_fwd import chunk_gsa_fwd
-from fla.ops.gsa.gate import fused_additive_gate
+from fla.ops.gsa.gate import prepare_gsa_gate
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import input_guard
@@ -159,14 +159,16 @@ def chunk_gsa(
     s: torch.Tensor,
     g: torch.Tensor | None = None,
     scale: float | None = None,
-    initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    initial_state: tuple[torch.Tensor, ...] | None = None,
     output_final_state: bool = False,
     state_v_first: bool = False,
     checkpoint_level: int = 2,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
+    *,
+    output_normalizer: bool = False,
     **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
     r"""
     Args:
         q (torch.Tensor):
@@ -184,7 +186,7 @@ def chunk_gsa(
         scale (Optional[float]):
             Scale factor for attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
-        initial_state (Optional[Tuple[torch.Tensor]]):
+        initial_state (Optional[Tuple[torch.Tensor, ...]]):
             Initial states of shape `[N, H, K, M]` and `[N, H, M, V]` for `N` input sequences,
             or `[N, H, M, K]` and `[N, H, V, M]` if `state_v_first=True`.
             For equal-length input sequences, `N` equals the batch size `B`.
@@ -206,11 +208,15 @@ def chunk_gsa(
             consistent with the FlashAttention API.
         cu_seqlens_cpu (torch.LongTensor):
             CPU copy of `cu_seqlens` to avoid unnecessary device synchronization. Default: `None`.
+        output_normalizer (bool):
+            Append the FP32 slot log-normalizer of shape `[N, 1, H, M]`. Default: `False`.
+            Requires forward traversal with `g=None` and `output_final_state=True`.
+            Pass all three tensors as `initial_state` to continue normalization across calls.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, HQ, V]`.
-        final_state (Tuple[torch.Tensor]):
+        final_state (list):
             Final states of shape `[N, H, K, M]` and `[N, H, M, V]`,
             or `[N, H, M, K]` and `[N, H, V, M]` if `state_v_first=True`.
             Both entries are `None` if `output_final_state=False`.
@@ -266,13 +272,9 @@ def chunk_gsa(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state[0].shape[0]}.",
             )
     assert checkpoint_level in [0, 1, 2]
-    if g is None:
-        s, g, _ = fused_additive_gate(
-            x=s,
-            cu_seqlens=cu_seqlens,
-            output_dtype=k.dtype,
-            gate_dtype=torch.float32,
-        )
+    s, g, initial_state, z = prepare_gsa_gate(
+        s, g, initial_state, output_final_state, output_normalizer, cu_seqlens, k.dtype,
+    )
     if scale is None:
         scale = q.shape[-1] ** -0.5
 
@@ -304,4 +306,6 @@ def chunk_gsa(
     )
     if NG > 1 and output_final_state:
         final_state = [x[:, ::NG].contiguous() for x in final_state]
+    if output_normalizer:
+        final_state.append(z)
     return o, final_state

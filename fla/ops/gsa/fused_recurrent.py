@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.common.fused_recurrent import fused_recurrent_bwd, fused_recurrent_fwd
-from fla.ops.gsa.gate import fused_additive_gate
+from fla.ops.gsa.gate import prepare_gsa_gate
 from fla.ops.utils import softmax_bwd
 from fla.ops.utils.op import exp
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
@@ -351,12 +351,14 @@ def fused_recurrent_gsa(
     s: torch.Tensor,
     g: torch.Tensor | None = None,
     scale: float | None = None,
-    initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    initial_state: tuple[torch.Tensor, ...] | None = None,
     output_final_state: bool = False,
     reverse: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    output_normalizer: bool = False,
+) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
     r"""
     Args:
         q (torch.Tensor):
@@ -373,7 +375,7 @@ def fused_recurrent_gsa(
         scale (Optional[float]):
             Scale factor for the attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
-        initial_state (Optional[Tuple[torch.Tensor]]):
+        initial_state (Optional[Tuple[torch.Tensor, ...]]):
             Initial states of shape `[N, H, K, M]` and `[N, H, M, V]` for `N` input sequences,
             or `[N, H, M, K]` and `[N, H, V, M]` if `state_v_first=True`.
             For equal-length input sequences, `N` equals the batch size `B`.
@@ -389,11 +391,15 @@ def fused_recurrent_gsa(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        output_normalizer (bool):
+            Append the FP32 slot log-normalizer of shape `[N, 1, H, M]`. Default: `False`.
+            Requires forward traversal with `g=None` and `output_final_state=True`.
+            Pass all three tensors as `initial_state` to continue normalization across calls.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]`.
-        final_state (Tuple[torch.Tensor]):
+        final_state (list):
             Final states of shape `[N, H, K, M]` and `[N, H, M, V]`,
             or `[N, H, M, K]` and `[N, H, V, M]` if `state_v_first=True`.
             Both entries are `None` if `output_final_state=False`.
@@ -441,13 +447,9 @@ def fused_recurrent_gsa(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state[0].shape[0]}.",
             )
-    if g is None:
-        s, g, _ = fused_additive_gate(
-            x=s,
-            cu_seqlens=cu_seqlens,
-            output_dtype=k.dtype,
-            gate_dtype=torch.float32,
-        )
+    s, g, initial_state, z = prepare_gsa_gate(
+        s, g, initial_state, output_final_state, output_normalizer, cu_seqlens, k.dtype, reverse=reverse,
+    )
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if initial_state is None:
@@ -465,4 +467,6 @@ def fused_recurrent_gsa(
         state_v_first,
         cu_seqlens,
     )
+    if output_normalizer:
+        final_state.append(z)
     return o, final_state

@@ -603,3 +603,61 @@ def test_fused_recurrent_inference(
         if output_final_state:
             assert ht[0].data_ptr() != hk0.data_ptr()
             assert ht[1].data_ptr() != hv0.data_ptr()
+
+
+@pytest.mark.parametrize("op", [chunk_gsa, fused_recurrent_gsa])
+def test_implicit_gsa_continuation(op):
+    torch.manual_seed(42)
+    x = [torch.randn(1, 65, 1, 16, device=device, requires_grad=True) for _ in range(4)]
+    ref, (hk, hv) = naive_recurrent_gsa(*x, output_final_state=True)
+    z = x[3].logsumexp(1, keepdim=True)
+    _, state = op(*(t[:, :31] for t in x), output_final_state=True, output_normalizer=True)
+    o, (hkt, hvt, zt) = op(
+        *(t[:, 31:] for t in x),
+        initial_state=state,
+        output_final_state=True,
+        output_normalizer=True,
+    )
+    expected, actual = (ref[:, 31:], hk, hv, z), (o, hkt, hvt, zt)
+    for name, a, b in zip(('o', 'hk', 'hv', 'z'), expected, actual):
+        assert_close(name, a, b, 0.005)
+    grads = tuple(torch.randn_like(t) for t in expected)
+    ref_grad = torch.autograd.grad(expected, x, grads)
+    grad = torch.autograd.grad(actual, x, grads)
+    for name, a, b in zip(('dq', 'dk', 'dv', 'ds'), ref_grad, grad):
+        assert_close(name, a, b, 0.005)
+
+
+@pytest.mark.parametrize("op", [chunk_gsa, fused_recurrent_gsa])
+def test_implicit_gsa_packed_continuation(op):
+    torch.manual_seed(42)
+    prefix = [torch.randn(1, 31, 1, 16, device=device) for _ in range(4)]
+    suffix = [torch.randn(1, 34, 1, 16, device=device) for _ in range(4)]
+    _, state = op(
+        *prefix,
+        cu_seqlens=torch.tensor([0, 12, 31], device=device),
+        output_final_state=True,
+        output_normalizer=True,
+    )
+    o, (hk, hv, z) = op(
+        *suffix,
+        cu_seqlens=torch.tensor([0, 20, 34], device=device),
+        initial_state=state,
+        output_final_state=True,
+        output_normalizer=True,
+    )
+    for i, (left, right) in enumerate([(slice(0, 12), slice(0, 20)), (slice(12, 31), slice(20, 34))]):
+        seq = [torch.cat([a[:, left], b[:, right]], dim=1) for a, b in zip(prefix, suffix)]
+        ref, (ref_hk, ref_hv) = naive_recurrent_gsa(*seq, output_final_state=True)
+        tail = o[:, right]
+        assert_close('o', ref[:, -tail.shape[1]:], tail, 0.005)
+        assert_close('hk', ref_hk[0], hk[i], 0.005)
+        assert_close('hv', ref_hv[0], hv[i], 0.005)
+        torch.testing.assert_close(z[i], seq[3].logsumexp(1))
+
+
+@pytest.mark.parametrize("op", [chunk_gsa, fused_recurrent_gsa])
+def test_gsa_normalizer_requires_implicit_gate(op):
+    x = torch.zeros(1, 1, 1, 16, device=device)
+    with pytest.raises(ValueError, match="g=None"):
+        op(x, x, x, x, g=x, output_final_state=True, output_normalizer=True)

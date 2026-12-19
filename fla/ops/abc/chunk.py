@@ -20,6 +20,7 @@ def chunk_abc_fwd_kernel_h(
     k,
     v,
     z,
+    z0,
     h,
     h0,
     ht,
@@ -43,12 +44,19 @@ def chunk_abc_fwd_kernel_h(
     if USE_INITIAL_STATE:
         p_h0 = h0 + i_bh * K * V + o_k[:, None] * V + o_v[None, :]
         b_h += tl.load(p_h0, mask=m_kv, other=0.0).to(tl.float32)
+    # rescale the prefix state to the first token's normalizer before storing the first tile.
     if NORMK:
         p_z0 = z + i_bh * T*K + o_k
         b_zp = tl.load(p_z0, mask=o_k < K, other=0.0).to(tl.float32)
+        if z0 is not None:
+            b_prev = tl.load(z0 + i_bh * K + o_k, mask=o_k < K, other=0.0)
+            b_h *= exp(b_prev - b_zp)[:, None]
     else:
         p_z0 = z + i_bh * T*V + o_v
         b_zp = tl.load(p_z0, mask=o_v < V, other=0.0).to(tl.float32)
+        if z0 is not None:
+            b_prev = tl.load(z0 + i_bh * V + o_v, mask=o_v < V, other=0.0)
+            b_h *= exp(b_prev - b_zp)[None, :]
     for i_t in range(NT):
         o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_kt = (o_k[:, None] < K) & (o_t[None, :] < T)
@@ -969,7 +977,7 @@ class ChunkABCFunction(torch.autograd.Function):
 
     @staticmethod
     @input_guard
-    def forward(ctx, q, k, v, s, initial_state, output_final_state):
+    def forward(ctx, q, k, v, s, initial_state, output_final_state, output_normalizer):
         B, H, T, K, V, M = *q.shape, v.shape[-1], s.shape[-1]
         BT, BC = 64, 16
         BK = min(64, triton.next_power_of_2(K))
@@ -977,6 +985,7 @@ class ChunkABCFunction(torch.autograd.Function):
         BM = min(64, triton.next_power_of_2(M))
         NT, NC = triton.cdiv(T, BT), triton.cdiv(BT, BC)
         NV, NM = triton.cdiv(V, BV), triton.cdiv(M, BM)
+        z0 = initial_state[2].contiguous() if initial_state is not None and len(initial_state) == 3 else None
         num_warps = 4 if BK == 64 else 2
         num_stages = 1
 
@@ -985,7 +994,7 @@ class ChunkABCFunction(torch.autograd.Function):
             z = torch.empty_like(s, dtype=torch.float)
             grid = (B * H,)
             logcumsumexp_fwd_kernel[grid](
-                s, z,
+                s, z, z0,
                 T=T, S=S,
             )
             return z
@@ -995,7 +1004,7 @@ class ChunkABCFunction(torch.autograd.Function):
             h = q.new_empty(B, H, NT * K, V)
             grid = (NV, NK, B * H)
             chunk_abc_fwd_kernel_h[grid](
-                k, v, z, h, h0, ht,
+                k, v, z, z0, h, h0, ht,
                 T=T, K=K, V=V, BT=BT, BK=BK, BV=BV, NT=NT,
                 NORMK=normk,
                 USE_INITIAL_STATE=h0 is not None,
@@ -1011,6 +1020,9 @@ class ChunkABCFunction(torch.autograd.Function):
                            q.new_empty(B, H, M, V, dtype=torch.float))
 
         z = fwd_pre(s, B, H, T, M)
+        if output_normalizer:
+            # a view would keep the entire prefill allocation alive during decode.
+            final_state += (z[:, :, -1].unsqueeze(1).clone(memory_format=torch.contiguous_format),)
         scale = K ** -0.5
         hk = fwd_inner(
             q=q, k=k, v=s, z=z,
@@ -1207,7 +1219,7 @@ class ChunkABCFunction(torch.autograd.Function):
         ds = dsv.add_(dsk1.add_(dsk0))
         ds -= bwd_post(s, z, ok * dok + p * dp, B, H, T, M, BT, BC, BM, NT, NC, NM)
         ds = ds.to(s.dtype)
-        return dq, dk, dv, ds, None, None
+        return dq, dk, dv, ds, None, None, None
 
 
 @torch.compiler.disable
@@ -1216,9 +1228,11 @@ def chunk_abc(
     k: torch.Tensor,
     v: torch.Tensor,
     s: torch.Tensor,
-    initial_state: tuple[torch.Tensor] | None = None,
+    initial_state: tuple[torch.Tensor, ...] | None = None,
     output_final_state: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    output_normalizer: bool = False,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
     r"""
     Args:
         q (torch.Tensor):
@@ -1229,18 +1243,31 @@ def chunk_abc(
             values of shape `[B, T, H, V]`.
         s (torch.Tensor):
             slot representations of shape `[B, T, H, M]`.
-        initial_state (Optional[Tuple[torch.Tensor, torch.Tensor]]):
+        initial_state (Optional[Tuple[torch.Tensor, ...]]):
             Initial states of shape `[B, H, K, M]` and `[B, H, M, V]`. Default: `None`.
+            For inference across calls, pass the three tensors returned with `output_normalizer=True`.
+            Gradients through the cache are unsupported.
         output_final_state (Optional[bool]):
             Whether to output the final state of shape `[B, H, K, M]` and `[B, H, M, V]`. Default: `False`.
+        output_normalizer (bool):
+            Append the FP32 slot log-normalizer of shape `[B, 1, H, M]`. Default: `False`.
+            Requires `output_final_state=True`. The default two tensors alone cannot recover a prefix's total weight.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]`.
-        final_state (torch.Tensor):
-            Final state of shape `[B, H, K, M]` and `[B, H, M, V]` if `output_final_state=True` else `None`.
+        final_state (tuple):
+            `(hk, hv)` or `(hk, hv, z)` if `output_final_state=True`, else `None`.
     """
+    if output_normalizer and not output_final_state:
+        raise ValueError("output_normalizer requires output_final_state=True.")
+    if initial_state is not None and len(initial_state) not in (2, 3):
+        raise ValueError("Expected (hk, hv) or (hk, hv, z) for initial_state.")
+    if initial_state is not None and len(initial_state) == 3:
+        z0 = initial_state[2]
+        if z0.shape != (s.shape[0], 1, *s.shape[2:]) or z0.dtype != torch.float32 or z0.device != s.device:
+            raise ValueError("Expected an FP32 log-normalizer of shape [B, 1, H, M] on the same device as s.")
     q, k, v, s = map(lambda x: x.transpose(1, 2), (q, k, v, s))
-    o, final_state = ChunkABCFunction.apply(q, k, v, s, initial_state, output_final_state)
+    o, final_state = ChunkABCFunction.apply(q, k, v, s, initial_state, output_final_state, output_normalizer)
     o = o.transpose(1, 2)
     return o, final_state
