@@ -18,8 +18,7 @@ from torch.nn import functional as F
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, ShortConvolution
-from fla.ops.gated_delta_product import chunk_gated_delta_product
-from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+from fla.ops.gated_delta_product import chunk_gated_delta_product, fused_recurrent_gated_delta_product
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -223,21 +222,20 @@ class GatedDeltaProduct(nn.Module):
         k = rearrange(k, '... t (n h d) -> ... (t n) h d', n=self.num_householder, d=self.head_k_dim)
         v = rearrange(v, '... t (n h d) -> ... (t n) h d', n=self.num_householder, d=self.head_v_dim)
 
-        if self.num_v_heads > self.num_heads:
-            q, k = map(lambda x: repeat(x, '... h d -> ... (h g) d', g=self.num_v_heads // self.num_heads), (q, k))
-
-        beta = self.b_proj(hidden_states).sigmoid()
-        if self.allow_neg_eigval:
-            beta = beta * 2.
-
-        beta = rearrange(beta, '... t (n h) -> ... (t n) h', n=self.num_householder)
-        if self.use_forget_gate:
-            g = -self.A_log.float().exp() * F.softplus(self.a_proj(hidden_states).float() + self.dt_bias)
-        else:
-            g = None
-
         recurrent_state = last_state['recurrent_state'] if last_state is not None else None
         if mode == 'chunk':
+            if self.num_v_heads > self.num_heads:
+                q, k = map(lambda x: repeat(x, '... h d -> ... (h g) d', g=self.num_v_heads // self.num_heads), (q, k))
+
+            beta = self.b_proj(hidden_states).sigmoid()
+            if self.allow_neg_eigval:
+                beta = beta * 2.
+
+            beta = rearrange(beta, '... t (n h) -> ... (t n) h', n=self.num_householder)
+            if self.use_forget_gate:
+                g = -self.A_log.float().exp() * F.softplus(self.a_proj(hidden_states).float() + self.dt_bias)
+            else:
+                g = None
             o, recurrent_state = chunk_gated_delta_product(
                 q=q,
                 k=k,
@@ -252,26 +250,24 @@ class GatedDeltaProduct(nn.Module):
             )
 
         elif mode == 'fused_recurrent':
-            if self.use_forget_gate:
-                g_new = g.new_zeros(g.shape[0], g.shape[1], self.num_householder, g.shape[2])
-                g_new[:, :, 0] = g
-                g = rearrange(g_new, '... t n h -> ... (t n) h')
-
-            q_new = q.new_zeros(q.shape[0], q.shape[1], self.num_householder, q.shape[2], q.shape[3])
-            q_new[:, :, -1] = q
-            q = rearrange(q_new, '... t n h d-> ... (t n) h d')
-            o, recurrent_state = fused_recurrent_gated_delta_rule(
+            beta = rearrange(self.b_proj(hidden_states), '... t (n h) -> ... (t n) h', n=self.num_householder)
+            o, recurrent_state = fused_recurrent_gated_delta_product(
                 q=q,
                 k=k,
                 v=v,
-                g=g,
+                g=self.a_proj(hidden_states) if self.use_forget_gate else None,
                 beta=beta,
+                num_householder=self.num_householder,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                cu_seqlens=cu_seqlens * self.num_householder if cu_seqlens is not None else None,
                 use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=self.use_forget_gate,
+                A_log=self.A_log if self.use_forget_gate else None,
+                dt_bias=self.dt_bias if self.use_forget_gate else None,
+                use_beta_sigmoid_in_kernel=True,
+                allow_neg_eigval=self.allow_neg_eigval,
+                cu_seqlens=cu_seqlens,
             )
-            o = rearrange(o, '... (t n) h d -> ... t n h d', n=self.num_householder)[..., -1, :, :].contiguous()
 
         update_layer_cache(
             self,
