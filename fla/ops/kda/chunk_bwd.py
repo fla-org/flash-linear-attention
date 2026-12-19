@@ -5,11 +5,14 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from functools import cache
+
 import torch
 import triton
 
 from fla.modules.norm.l2norm import l2norm_bwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+from fla.ops.common.chunk_o import chunk_bwd_dv_local
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
@@ -23,6 +26,11 @@ from fla.ops.utils.graph import get_static_buffer
 from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 BWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
+
+
+@cache
+def _cp_bwd_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
 
 
 def chunk_kda_bwd(
@@ -105,6 +113,7 @@ def chunk_kda_bwd(
         # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
         initial_state = expand_h0(initial_state, context=cp_context)
 
+    cp_stream = None
     if not disable_recompute:
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
@@ -130,6 +139,36 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             use_graph=use_graph,
         )
+        if (
+            cp_context is not None and cp_context.group is not None and not use_graph
+            and IS_TF32_SUPPORTED and q.is_cuda and q.dtype == k.dtype == v.dtype == do.dtype == torch.bfloat16
+            and K == V == 128 and chunk_size == 64 and T >= 2048
+        ):
+            current_stream = torch.cuda.current_stream(q.device)
+            cp_stream = _cp_bwd_stream(q.device)
+            cp_stream.wait_stream(current_stream)
+            with torch.cuda.stream(cp_stream):
+                boundary_dv = chunk_bwd_dv_local(
+                    q=q, k=k, do=do, A=Aqk, scale=scale, cu_seqlens=cu_seqlens,
+                    chunk_size=chunk_size, chunk_indices=chunk_indices,
+                )
+                dht, _ = chunk_gated_delta_rule_bwd_dhu_pre_process(
+                    q=qg,
+                    k=kg,
+                    w=w,
+                    do=do,
+                    dv=boundary_dv,
+                    gk=g,
+                    scale=scale,
+                    state_v_first=state_v_first,
+                    cu_seqlens=cu_seqlens,
+                    dht=dht,
+                    initial_state=initial_state,
+                    context=cp_context,
+                    chunk_size=chunk_size,
+                    use_graph=use_graph,
+                )
+                del boundary_dv
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
             w=w,
@@ -214,7 +253,11 @@ def chunk_kda_bwd(
             use_graph=use_graph,
         )
 
-        if cp_context is not None:
+        if cp_stream is not None:
+            current_stream.wait_stream(cp_stream)
+            dht.record_stream(current_stream)
+            initial_state = None
+        elif cp_context is not None:
             # initial_state is None in the CP mode
             # We only need to compute dht of current rank and pass it to the backward kernel
             dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
