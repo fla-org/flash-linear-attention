@@ -9,8 +9,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from fla import backends
 from fla.modules.norm.l2norm import l2_norm, l2norm_bwd, l2norm_fwd
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -113,3 +114,109 @@ def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
     dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
     assert dx_out.shape == y_out.shape
     assert_close('dx', dx_ref, dx_out, 0.005)
+
+
+requires_ascend = pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend L2Norm dispatch')
+
+
+def _check_parallel_dx(x, dy, eps, dx):
+    # the radial eigenvalue is eps * rstd**3, even when the rounded output has unit length.
+    expected = dy.double() * eps / (x.double().square().sum(-1, keepdim=True) + eps).pow(1.5)
+    expected = expected.to(x.dtype)
+    assert dx.dtype == x.dtype
+    assert torch.isfinite(dx).all()
+    assert not ((expected != 0) & (dx == 0)).any()
+    # the absolute shortcut and denominator smoothing in assert_close can hide the entire gradient.
+    error = (dx.double() - expected.double()).norm(dim=-1)
+    assert (error < 0.005 * expected.double().norm(dim=-1)).all()
+
+
+@requires_ascend
+def test_l2norm_bf16_parallel():
+    x = torch.full((1, 64), 0.0056625, dtype=torch.bfloat16, device=device, requires_grad=True)
+    y = l2_norm(x)
+    dy = torch.full_like(y, 0.5)
+    dx, = torch.autograd.grad(y, x, dy)
+    _check_parallel_dx(x.detach().cpu(), dy.cpu(), 1e-6, dx.cpu())
+
+
+@requires_ascend
+@pytest.mark.parametrize(
+    ('dtype', 'output_dtype', 'scale'),
+    [
+        pytest.param(torch.bfloat16, torch.float32, 12., id='bf16-large-norm'),
+        pytest.param(torch.float32, torch.bfloat16, 1531 / 32768, id='fp32-mixed'),
+        pytest.param(torch.float16, torch.float16, 3 / 64, id='fp16-subnormal'),
+    ],
+)
+def test_l2norm_parallel_input(dtype, output_dtype, scale):
+    """Both operands are representable, but their ratio has no finite binary representation."""
+    torch.manual_seed(42)
+    z = torch.randint(-43, 44, (64, 127))
+    x = (z * scale).to(dtype)
+    dy = (-8 * z).to(output_dtype)
+    inputs = x.to(device).requires_grad_()
+    y = l2_norm(inputs, output_dtype=output_dtype)
+    assert y.dtype == output_dtype
+    dx, = torch.autograd.grad(y, inputs, dy.to(device))
+    _check_parallel_dx(x, dy, 1e-6, dx.cpu())
+
+
+@requires_ascend
+def test_l2norm_fp16_projection():
+    """Exercise the output-only projection on zero rows and across the FP16 norm-cube range."""
+    eps = 1e-5
+    x = torch.tensor([0., 1e-5, 0.005, 0.125, 0.5, 2.], dtype=torch.float16)[:, None].expand(-1, 64)
+    dy = torch.tensor([1., 0.5, 1.4e-4, -64., 1000., 4096.], dtype=torch.float16)[:, None].expand_as(x)
+    y, rstd = l2norm_fwd(x.to(device), eps)
+    dx = l2norm_bwd(y, rstd, dy.to(device), eps)
+    _check_parallel_dx(x, dy, eps, dx.cpu())
+
+
+@requires_ascend
+def test_l2norm_fp32_parallel_replay():
+    """Replay with a new input and a non-binary ratio between the input and its gradient."""
+    torch.manual_seed(42)
+    eps = 1e-12
+    x = torch.ones(128, 127, dtype=torch.float32, device=device, requires_grad=True)
+    dy = torch.full_like(x, 32.)
+
+    def step():
+        return torch.autograd.grad(l2_norm(x, eps=eps), x, dy)[0]
+
+    for _ in range(3):
+        step()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        dx = step()
+
+    base = torch.randn(x.shape)
+    # keep both integer multiples within 24 significant bits.
+    limit = (2**24 - 1) // 3
+    z = torch.randint(-limit, limit, x.shape).float() * 2**-23
+    for direction, upstream in ((base, base * 32.), (z * 3, z * 2), (base, base * -16.)):
+        with torch.no_grad():
+            x.copy_(direction)
+            dy.copy_(upstream)
+        graph.replay()
+        _check_parallel_dx(direction, upstream, eps, dx.cpu())
+
+
+@requires_ascend
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16], ids=['bf16', 'fp16'])
+def test_l2norm_near_parallel(dtype):
+    torch.manual_seed(42)
+    x = torch.randn(64, 65).to(dtype)
+    dy = (x.float() + torch.randn_like(x.float()) * 0.005).to(dtype)
+    ref = x.double().requires_grad_()
+    y_ref = ref * torch.rsqrt(ref.square().sum(-1, keepdim=True) + 1e-6)
+    dx_ref, = torch.autograd.grad(y_ref, ref, dy.double())
+    inputs = x.to(device).requires_grad_()
+    y = l2_norm(inputs)
+    dx, = torch.autograd.grad(y, inputs, dy.to(device))
+    torch.testing.assert_close(y.cpu().double(), y_ref, rtol=0.005, atol=0.)
+    actual = dx.cpu().double()
+    assert torch.isfinite(actual).all()
+    assert not ((dx_ref.to(dtype) != 0) & (actual == 0)).any()
+    assert ((actual - dx_ref).norm(dim=-1) < 0.005 * dx_ref.norm(dim=-1)).all()
