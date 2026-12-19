@@ -162,6 +162,12 @@ def validate_loss_config(*, fuse_cross_entropy: bool, fuse_linear_cross_entropy:
         )
 
 
+def merge_residual_config_overrides(config_dict: dict, kwargs: dict) -> dict:
+    """Consume residual overrides before the config constructor selects a residual type."""
+    overrides = {name: kwargs.pop(name) for name in ('attnres_block_size', 'residual_type') if name in kwargs}
+    return config_dict | overrides
+
+
 def validate_attnres_config(attnres_block_size: int | None) -> None:
     if attnres_block_size is not None and attnres_block_size != 1:
         if attnres_block_size < 2 or attnres_block_size % 2 != 0:
