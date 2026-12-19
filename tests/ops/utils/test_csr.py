@@ -24,15 +24,20 @@ def ref_block_csr(block_indices, block_counts, cu_seqlens, num_blocks, block_siz
     h = torch.arange(H, device=dev).view(1, 1, H, 1)
     slot = torch.arange(S, device=dev).view(1, 1, 1, S)
     quota = block_counts.unsqueeze(-1) if torch.is_tensor(block_counts) else block_counts
-    valid = (bi >= 0) & (bi < num_blocks) & (bi * BS <= t) & (slot < quota)
-    b, t, h, bi = (x.expand_as(block_indices)[valid] for x in (b, t, h, bi))
     if cu_seqlens is None:
+        valid = (bi >= 0) & (bi < num_blocks) & (bi * BS <= t) & (slot < quota)
+        b, t, h, bi = (x.expand_as(block_indices)[valid] for x in (b, t, h, bi))
         block_id = (b * H + h) * num_blocks + bi
         q_pos = b * T + t
         n_blocks = B * H * num_blocks
     else:
         lens = cu_seqlens[1:] - cu_seqlens[:-1]
         chunk_offsets = torch.cat([cu_seqlens.new_zeros(1), ((lens + BS - 1) // BS).cumsum(0)])
+        seq_1d = torch.searchsorted(cu_seqlens[1:].contiguous(), t.view(-1), right=True)
+        t_local = (t.view(-1) - cu_seqlens[seq_1d]).view(1, T, 1, 1)
+        seq_blocks = (chunk_offsets[seq_1d + 1] - chunk_offsets[seq_1d]).view(1, T, 1, 1)
+        valid = (bi >= 0) & (bi < num_blocks) & (bi < seq_blocks) & (bi * BS <= t_local) & (slot < quota)
+        b, t, h, bi = (x.expand_as(block_indices)[valid] for x in (b, t, h, bi))
         seq = torch.searchsorted(cu_seqlens[1:].contiguous(), t, right=True)
         block_id = (chunk_offsets[seq] + bi) * H + h
         q_pos = t
@@ -92,7 +97,7 @@ def test_block_csr(B, T, H, S, block_size, counts_kind):
 
 
 @pytest.mark.parametrize("counts_kind", ["int", "tensor"])
-@pytest.mark.parametrize("seqlens", [[15, 49], [30, 1, 33, 64], [100]])
+@pytest.mark.parametrize("seqlens", [[15, 49], [30, 1, 33, 64], [64, 16, 16], [64, 16], [100]])
 @pytest.mark.parametrize(("H", "S", "block_size"), [(1, 8, 16), (4, 8, 16)])
 def test_block_csr_varlen(seqlens, H, S, block_size, counts_kind):
     cu_seqlens = torch.tensor([0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int32, device=device)
@@ -104,3 +109,25 @@ def test_block_csr_varlen(seqlens, H, S, block_size, counts_kind):
     out = prepare_block_csr(block_indices, block_counts, cu_seqlens, chunk_indices, num_blocks, block_size)
     ref = ref_block_csr(block_indices, block_counts, cu_seqlens, num_blocks, block_size)
     assert_csr_match(out, ref)
+
+
+@pytest.mark.parametrize("seqlens", [[64, 16, 16], [64, 16]])
+def test_block_csr_varlen_filters_by_sequence_local_bounds(seqlens):
+    """Out-of-sequence block_indices in shorter varlen sequences must not leak or write OOB."""
+    BS, H, S = 16, 1, 2
+    cu_seqlens = torch.tensor([0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int32, device=device)
+    T = int(cu_seqlens[-1])
+    num_blocks = (max(seqlens) + BS - 1) // BS
+    block_indices = torch.full((1, T, H, S), -1, dtype=torch.int32, device=device)
+    block_indices[0, :, 0, 0] = 0
+    # seq 1 starts at global token 64 (local t=0) and has only 1 block (0);
+    # b_i=1 (and b_i=2) are globally <= 64 and < num_blocks=4, but invalid locally.
+    block_indices[0, 64, 0, 1] = 1 if len(seqlens) == 3 else 2
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BS)
+    out = prepare_block_csr(block_indices, S, cu_seqlens, chunk_indices, num_blocks, BS)
+    ref = ref_block_csr(block_indices, S, cu_seqlens, num_blocks, BS)
+    assert_csr_match(out, ref)
+    # In particular, query 64 (seq 1) must never leak into seq 2's block 0 (block 5).
+    qi, qo = out
+    if len(seqlens) == 3:
+        assert 64 not in qi[qo[5]:qo[6]].tolist()
