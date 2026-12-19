@@ -1,3 +1,5 @@
+# vendored verbatim by scripts/sync_mamba_ssm.py
+exclude: ^fla/ops/mamba2/third_party/
 repos:
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v6.0.0

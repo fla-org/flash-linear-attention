@@ -48,7 +48,7 @@ def categorize_dependencies(deps):
     return core_deps, ext_deps
 
 
-def create_pyproject_toml(package_dir, name, version, dependencies, extras=None):
+def create_pyproject_toml(package_dir, name, version, dependencies, extras=None, license_files=('LICENSE',)):
     """Create pyproject.toml for a package."""
     if extras is None:
         extras = {}
@@ -61,6 +61,7 @@ def create_pyproject_toml(package_dir, name, version, dependencies, extras=None)
             extras_content += f"{key} = [{values_str}]\n"
 
     deps_content = ', '.join(f'"{dep}"' for dep in dependencies)
+    license_files_content = ', '.join(f'"{path}"' for path in license_files)
 
     # create description text
     if name == 'fla-core':
@@ -83,7 +84,7 @@ authors = [
     {{ name = "Zhiyuan Li", email = "lizhiyuan@moonshot.ai" }},
 ]
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = [{license_files_content}]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
@@ -173,7 +174,8 @@ def build_split_packages(output_dir: str | Path | None = None):
             shutil.copy(src, core_dir / fname)
 
     # create fla-core configs
-    create_pyproject_toml(core_dir, 'fla-core', version, core_deps, core_extras)
+    create_pyproject_toml(core_dir, 'fla-core', version, core_deps, core_extras,
+                          license_files=('LICENSE', 'fla/ops/mamba2/third_party/mamba_ssm/LICENSE'))
 
     # create flash-linear-attention package
     ext_dir = output_dir / 'flash-linear-attention'

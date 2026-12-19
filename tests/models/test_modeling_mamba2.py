@@ -24,6 +24,12 @@ def set_conv_backend(monkeypatch):
     monkeypatch.setenv('FLA_CONV_BACKEND', 'cuda')
 
 
+@pytest.fixture(autouse=True)
+def use_vendored_kernels(monkeypatch):
+    # with `mamba_ssm` installed, the comparisons below then check the vendored kernels against it
+    monkeypatch.setenv('FLA_MAMBA_SSM', '0')
+
+
 @pytest.mark.parametrize(
     ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'dtype', 'conv_backend'],
     [
@@ -122,7 +128,6 @@ def test_generation(
 
 @pytest.mark.skipif(device != 'cuda', reason='Mamba2 fast path requires CUDA')
 def test_mamba2_triton_conv_prefill_and_cached_decode(monkeypatch):
-    pytest.importorskip("mamba_ssm")
     from fla.layers import mamba2
     from fla.models.cache_utils import Cache
 
