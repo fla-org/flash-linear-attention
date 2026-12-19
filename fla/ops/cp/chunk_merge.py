@@ -203,7 +203,6 @@ def chunk_cp_merge_kernel(
 
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
-    'HAS_INIT_OFFSETS': lambda args: args['init_offsets'] is not None,
 })
 @fla_cache_autotune(
     configs=_MERGE_CONFIGS,
@@ -216,7 +215,6 @@ def chunk_cp_intracard_merge_kernel(
     h,
     hm,
     seq_offsets,
-    init_offsets,
     h0_seq_ids,
     h0,
     HV: tl.constexpr,
@@ -225,18 +223,12 @@ def chunk_cp_intracard_merge_kernel(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
-    HAS_INIT_OFFSETS: tl.constexpr,
 ):
     """Prefix-compose intra-card subsequence summaries into incoming states for later subsequences."""
     i_v, i_h, i_n = unflatten_program_id(tl.cdiv(V, BV), HV)
     bos = tl.load(seq_offsets + i_n).to(tl.int64)
     eos = tl.load(seq_offsets + i_n + 1).to(tl.int64)
-    if HAS_INIT_OFFSETS:
-        out_bos = tl.load(init_offsets + i_n).to(tl.int64)
-        NS = eos - bos - 1
-    else:
-        out_bos = bos
-        NS = eos - bos
+    NS = eos - bos
     if NS <= 0:
         return
 
@@ -256,9 +248,9 @@ def chunk_cp_intracard_merge_kernel(
 
     # store the incoming loop state before the next merge so the iter_arg stays 2D on Ascend NPU
     for i_s in range(1, NS):
-        _store_state(h + (out_bos + i_s - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
+        _store_state(h + (bos + i_s - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
         b_h1, b_h2, b_h3, b_h4 = _merge_state(hm + (bos + i_s) * stride_hm_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V)
-    _store_state(h + (out_bos + NS - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
+    _store_state(h + (bos + NS - 1) * stride_h_n, b_h1, b_h2, b_h3, b_h4, o_v, K, V, STATE_V_FIRST)
 
 
 def chunk_cp_merge(
@@ -301,19 +293,16 @@ def chunk_cp_intracard_merge(
     h0_seq_ids: torch.Tensor | None = None,
     initial_state: torch.Tensor | None = None,
     state_v_first: bool = False,
-    init_offsets: torch.Tensor | None = None,
-    num_outputs: int | None = None,
 ) -> torch.Tensor:
     """Merge prefix summaries for split sequences into incoming states for later subsequences."""
     _check_cp_device(hm.device)
-    num_summaries, HV, K, VK = hm.shape
+    num_prefixes, HV, K, VK = hm.shape
     V = VK - K
     assert K <= 256, f"K={K} exceeds max supported state width 256"
-    out_count = num_summaries if num_outputs is None else num_outputs
-    shape = (out_count, HV, V, K) if state_v_first else (out_count, HV, K, V)
+    shape = (num_prefixes, HV, V, K) if state_v_first else (num_prefixes, HV, K, V)
     h = hm.new_empty(shape, dtype=torch.float32)
     num_seqs = len(seq_offsets) - 1
-    if out_count == 0 or num_seqs == 0:
+    if num_prefixes == 0 or num_seqs == 0:
         return h
     if initial_state is not None:
         assert h0_seq_ids is not None, "h0_seq_ids is required when initial_state is provided"
@@ -325,7 +314,6 @@ def chunk_cp_intracard_merge(
         h=h,
         hm=hm,
         seq_offsets=seq_offsets,
-        init_offsets=init_offsets,
         h0_seq_ids=h0_seq_ids,
         h0=initial_state,
         HV=HV,
