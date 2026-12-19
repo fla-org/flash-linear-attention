@@ -16,12 +16,12 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.gla.chunk import (
     chunk_gla_bwd_dA,
-    chunk_gla_bwd_dqk_intra,
     chunk_gla_bwd_dqkg,
     chunk_gla_bwd_dv,
-    chunk_gla_fwd_intra_gk,
     chunk_gla_fwd_o_gk,
 )
+from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra
+from fla.ops.gla.chunk_fwd_intra import chunk_gla_fwd_intra_gk
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs, input_guard
@@ -735,6 +735,8 @@ def chunk_gla_fwd_intra_gk_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
 ):
     B, T, H, K = k.shape
     BT = chunk_size
@@ -1009,6 +1011,8 @@ def chunk_gla_bwd_dqk_intra_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
 ):
     B, T, H, K = q.shape
     BT = chunk_size
@@ -1070,6 +1074,7 @@ def chunk_gla_bwd_dqkg_npu(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = None,
 ):
     B, T, H, K = k.shape
     V = v.shape[-1]
@@ -1079,8 +1084,8 @@ def chunk_gla_bwd_dqkg_npu(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK, BV = get_bwd_bk(K=K), get_bwd_bv(V=V)
     dg = torch.zeros_like(g)
-    dq2 = torch.zeros_like(dq)
-    dk2 = torch.zeros_like(dk)
+    dq2 = torch.zeros_like(dq, dtype=output_dtype if output_dtype is not None else dq.dtype)
+    dk2 = torch.zeros_like(dk, dtype=output_dtype if output_dtype is not None else dk.dtype)
     launch_grid_chunked(
         kernel=chunk_gla_bwd_kernel_inter_npu,
         grid=(triton.cdiv(K, BK), NT, B * H),

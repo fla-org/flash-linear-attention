@@ -11,12 +11,16 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
+from fla.ops.gla.chunk_bwd_intra import chunk_gla_bwd_dqk_intra
+from fla.ops.gla.chunk_fwd_intra import chunk_gla_fwd_intra_gk
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_local_cumsum
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
+    IS_BF16X3_SUPPORTED,
+    IS_NVIDIA,
     IS_NVIDIA_HOPPER,
     TRITON_ABOVE_3_6_0,
     TRITON_ABOVE_3_8_0,
@@ -25,27 +29,26 @@ from fla.utils import (
     input_guard,
 )
 
-BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
+BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
+DV_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
 
 
-def _prune_gla_bwd_configs(configs, nargs, **kwargs):
-    # Keep a tile only if it leaves headroom below its dim, or is the smallest
-    # option (so small dims still autotune); this avoids a software-pipelined
-    # block load prefetching past the tensor. K/V arrive as launch kwargs.
+def _prune_gla_kv_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     K, V = args['K'], args['V']
     min_bk = min(c.kwargs['BK'] for c in configs)
     min_bv = min(c.kwargs['BV'] for c in configs)
+    max_bk = max(min_bk, triton.next_power_of_2(K))
+    max_bv = max(min_bv, triton.next_power_of_2(V))
     return [
         c for c in configs
-        if (c.kwargs['BK'] < K or c.kwargs['BK'] == min_bk)
-        and (c.kwargs['BV'] < V or c.kwargs['BV'] == min_bv)
+        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
     ]
 
 
 def _prune_gla_bwd_inter_configs(configs, nargs, **kwargs):
-    configs = _prune_gla_bwd_configs(configs, nargs, **kwargs)
+    configs = _prune_gla_kv_configs(configs, nargs, **kwargs)
     args = {**(nargs or {}), **kwargs}
     if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_6_0 and not TRITON_ABOVE_3_8_0 and args['STATE_V_FIRST']:
         # avoid a Hopper ptxas WGMMA miscompile: https://github.com/triton-lang/triton/issues/11366
@@ -58,305 +61,15 @@ def _prune_gla_bwd_inter_configs(configs, nargs, **kwargs):
 })
 @fla_cache_autotune(
     configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64]
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
-    key=['BC'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def chunk_gla_fwd_A_kernel_intra_sub_inter(
-    q,
-    k,
-    g,
-    A,
-    cu_seqlens,
-    chunk_indices,
-    scale,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    NC: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    i_i, i_j = i_c // NC, i_c % NC
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
-    else:
-        bos, eos = i_b * T, i_b * T + T
-
-    if i_t * BT + i_i * BC >= T:
-        return
-    if i_i <= i_j:
-        return
-
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    o_i = i_t * BT + i_i * BC + tl.arange(0, BC)
-    o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
-    m_i = o_i < T
-    m_j = o_j < T
-    for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
-        m_k = o_k < K
-        m_qk = m_i[:, None] & m_k[None, :]
-        m_kj = m_k[:, None] & m_j[None, :]
-
-        p_q = q + (bos*H+i_h)*K + o_i[:, None] * (H*K) + o_k[None, :]
-        p_g = g + (bos*H+i_h)*K + o_i[:, None] * (H*K) + o_k[None, :]
-        p_k = k + (bos*H+i_h)*K + o_k[:, None] + o_j[None, :] * (H*K)
-        p_gk = g + (bos*H+i_h)*K + o_k[:, None] + o_j[None, :] * (H*K)
-        p_gn = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
-
-        # [BK,]
-        b_gn = tl.load(p_gn, mask=m_k, other=0)
-        # [BC, BK]
-        b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        b_g = tl.load(p_g, mask=m_qk, other=0.0)
-        b_qg = b_q * exp2(b_g - b_gn[None, :]) * scale
-        # [BK, BC]
-        b_k = tl.load(p_k, mask=m_kj, other=0.0)
-        b_gk = tl.load(p_gk, mask=m_kj, other=0.0)
-        b_kg = b_k * exp2(b_gn[:, None] - b_gk)
-        # [BC, BC] using tf32 to improve precision here.
-        b_A = tl.dot(b_qg, b_kg, b_A)
-
-    o_jA = i_j * BC + tl.arange(0, BC)
-    m_A = m_i[:, None] & (o_jA[None, :] < BT)
-    p_A = A + (bos*H + i_h)*BT + o_i[:, None] * (H*BT) + o_jA[None, :]
-    tl.store(p_A, b_A.to(A.dtype.element_ty), mask=m_A)
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3]
-    ],
-    key=['BK', 'BT'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def chunk_gla_fwd_A_kernel_intra_sub_intra(
-    q,
-    k,
-    g,
-    A,
-    cu_seqlens,
-    chunk_indices,
-    scale,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    i_j = i_i
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
-    else:
-        bos, eos = i_b * T, i_b * T + T
-
-    if i_t * BT + i_i * BC >= T:
-        return
-
-    o_i = tl.arange(0, BC)
-    o_k = tl.arange(0, BK)
-    o_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BT + i_j * BC
-    m_k = o_k < K
-    m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
-
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * H + i_h) * K
-    A += (bos * H + i_h) * BT
-
-    o_c = i_t * BT + i_i * BC + tl.arange(0, BC)
-    m_qk = m_A[:, None] & m_k[None, :]
-    p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
-    p_g = g + o_c[:, None] * (H*K) + o_k[None, :]
-    b_q = tl.load(p_q, mask=m_qk, other=0.0)
-    b_g = tl.load(p_g, mask=m_qk, other=0.0)
-
-    p_k = k + (i_t * BT + i_j * BC) * H*K + o_k
-    p_gk = g + (i_t * BT + i_j * BC) * H*K + o_k
-
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        b_k = tl.load(p_k, mask=m_k, other=0).to(tl.float32)
-        b_gk = tl.load(p_gk, mask=m_k, other=0).to(tl.float32)
-        b_A = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
-        tl.store(A + o_A + j, b_A, mask=m_A)
-        p_k += H*K
-        p_gk += H*K
-
-    tl.debug_barrier()
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(A + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] < o_i))
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps)
-        for num_warps in [1, 2, 4, 8]
-    ],
-    key=['BC', 'BK'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
-    q,
-    k,
-    g,
-    A,
-    cu_seqlens,
-    chunk_indices,
-    scale,
-    T,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    NC: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_k, i_tc = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    i_t, i_i = (i_tc // NC).to(tl.int64), i_tc % NC
-    i_j = i_i
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        all = T
-        T = eos - bos
-    else:
-        bos, eos = i_b * T, i_b * T + T
-        all = B * T
-
-    if i_t * BT + i_i * BC >= T:
-        return
-
-    o_i = tl.arange(0, BC)
-    o_k = i_k * BK + tl.arange(0, BK)
-    o_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BC
-    m_k = o_k < K
-    m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
-
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * H + i_h) * K
-    A += ((i_k * all + bos) * H + i_h) * BC
-
-    o_c = i_t * BT + i_i * BC + tl.arange(0, BC)
-    m_qk = m_A[:, None] & m_k[None, :]
-    p_q = q + o_c[:, None] * (H*K) + o_k[None, :]
-    p_g = g + o_c[:, None] * (H*K) + o_k[None, :]
-    b_q = tl.load(p_q, mask=m_qk, other=0.0)
-    b_g = tl.load(p_g, mask=m_qk, other=0.0)
-
-    p_k = k + (i_t * BT + i_j * BC) * H*K + o_k
-    p_gk = g + (i_t * BT + i_j * BC) * H*K + o_k
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        b_k = tl.load(p_k, mask=m_k, other=0).to(tl.float32)
-        b_gk = tl.load(p_gk, mask=m_k, other=0).to(tl.float32)
-        b_A = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
-        tl.store(A + o_A + j, b_A, mask=m_A)
-        p_k += H*K
-        p_gk += H*K
-
-    tl.debug_barrier()
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(A + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] < o_i))
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=1),
-        triton.Config({}, num_warps=2),
-        triton.Config({}, num_warps=4),
-        triton.Config({}, num_warps=8),
-    ],
-    key=['BC'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
-    A,
-    A2,
-    cu_seqlens,
-    chunk_indices,
-    T,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    NK: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        all = T
-        T = eos - bos
-    else:
-        bos, eos = i_b * T, i_b * T + T
-        all = B * T
-
-    if i_t * BT + i_c * BC >= T:
-        return
-
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    o_c = i_t * BT + i_c * BC + tl.arange(0, BC)
-    o_i = tl.arange(0, BC)
-    m_c = o_c < T
-    m_A = m_c[:, None] & (o_i[None, :] < BC)
-    m_A2 = m_c[:, None] & ((i_c * BC + o_i)[None, :] < BT)
-    for i_k in range(0, NK):
-        p_A = A + (i_k*all+bos)*H*BC+i_h*BC + o_c[:, None] * (H*BC) + o_i[None, :]
-        b_A += tl.load(p_A, mask=m_A, other=0.0)
-    p_A2 = A2 + (bos*H+i_h)*BT + o_c[:, None] * (H*BT) + (i_c * BC + o_i)[None, :]
-    tl.store(p_A2, b_A.to(A2.dtype.element_ty), mask=m_A2)
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64]
-        for BV in [64, 128]
+        for BK in BK_LIST
+        for BV in BV_LIST
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
+    prune_configs_by={'early_config_prune': _prune_gla_kv_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -421,8 +134,8 @@ def chunk_gla_fwd_kernel_o(
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
         m_qk = m_t[:, None] & m_k[None, :]
-        p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-        p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
+        p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
+        p_g = g + o_t[:, None] * (HV * K) + o_k[None, :]
         if STATE_V_FIRST:
             p_h = h + o_v[:, None] * K + o_k[None, :]
             m_h = m_v[:, None] & m_k[None, :]
@@ -432,9 +145,7 @@ def chunk_gla_fwd_kernel_o(
 
         # [BT, BK]
         b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        # [BT, BK]
         b_g = tl.load(p_g, mask=m_qk, other=0.0).to(tl.float32)
-        # [BT, BK]
         b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         if i_k >= 0:
@@ -443,12 +154,10 @@ def chunk_gla_fwd_kernel_o(
             else:
                 b_o = tl.dot(b_qg, b_h.to(b_qg.dtype), b_o)
     b_o *= scale
-    p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-    p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
-    p_A = A + o_t[:, None] * (HV*BT) + o_i[None, :]
-    # [BT, BV]
+    p_v = v + o_t[:, None] * (HV * V) + o_v[None, :]
+    p_o = o + o_t[:, None] * (HV * V) + o_v[None, :]
+    p_A = A + o_t[:, None] * (HV * BT) + o_i[None, :]
     b_v = tl.load(p_v, mask=m_tv, other=0.0)
-    # [BT, BT]
     b_A = tl.load(p_A, mask=m_A, other=0.0).to(b_v.dtype)
     b_o = tl.dot(b_A, b_v, b_o)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
@@ -460,152 +169,7 @@ def chunk_gla_fwd_kernel_o(
 @fla_cache_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
-    key=['BK', 'NC', 'BT'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def chunk_gla_bwd_kernel_intra(
-    q,
-    k,
-    g,
-    dA,
-    dq,
-    dk,
-    cu_seqlens,
-    chunk_indices,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    NC: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    i_k, i_i = i_kc // NC, i_kc % NC
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-    else:
-        bos, eos = i_b * T, i_b * T + T
-    T = eos - bos
-    if i_t * BT + i_i * BC >= T:
-        return
-
-    o_k = i_k * BK + tl.arange(0, BK)
-    m_k = o_k < K
-
-    o_c = i_t * BT + i_i * BC + tl.arange(0, BC)
-    m_c = o_c < T
-    m_ck = m_c[:, None] & m_k[None, :]
-    p_g = g + (bos*H + i_h) * K + o_c[:, None] * (H*K) + o_k[None, :]
-    # [BC, BK]
-    b_g = tl.load(p_g, mask=m_ck, other=0.0)
-
-    b_dq = tl.zeros([BC, BK], dtype=tl.float32)
-    if i_i > 0:
-        p_gn = g + (bos + i_t * BT + i_i * BC) * H*K + i_h*K + o_k
-        # [BK,]
-        b_gn = tl.load(p_gn, mask=m_k, other=0)
-        for i_j in range(0, i_i):
-            o_j = i_t * BT + i_j * BC + tl.arange(0, BC)
-            o_jA = i_j * BC + tl.arange(0, BC)
-            m_jk = (o_j[:, None] < T) & m_k[None, :]
-            m_da = m_c[:, None] & (o_jA[None, :] < BT)
-            p_k = k+(bos*H+i_h)*K + o_j[:, None] * (H*K) + o_k[None, :]
-            p_gk = g+(bos*H+i_h)*K + o_j[:, None] * (H*K) + o_k[None, :]
-            p_dA = dA+(bos*H+i_h)*BT + o_c[:, None] * (H*BT) + o_jA[None, :]
-            # [BC, BK]
-            b_k = tl.load(p_k, mask=m_jk, other=0.0)
-            b_gk = tl.load(p_gk, mask=m_jk, other=0.0)
-            b_kg = b_k * exp2(b_gn[None, :] - b_gk)
-            # [BC, BC]
-            b_dA = tl.load(p_dA, mask=m_da, other=0.0)
-
-            b_dq = tl.dot(b_dA, b_kg, b_dq)
-        b_dq *= exp2(b_g - b_gn[None, :])
-    o_i = tl.arange(0, BC)
-    m_dA = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
-    o_dA = bos*H*BT + (i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BT + i_h * BT + i_i * BC
-    p_kj = k + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
-    p_gkj = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
-    p_dq = dq + (bos*H + i_h) * K + o_c[:, None] * (H*K) + o_k[None, :]
-
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        # [BC,]
-        b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
-        # [BK,]
-        b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-        # [BC, BK]
-        m_i = o_i[:, None] >= j
-        # [BC, BK]
-        # (SY 09/17) important to not use bf16 here to have a good precision.
-        b_dq += tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp2(b_g - b_gkj[None, :]), 0.)
-        p_kj += H*K
-        p_gkj += H*K
-    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_ck)
-
-    tl.debug_barrier()
-    # [BC, BK]
-    b_dk = tl.zeros([BC, BK], dtype=tl.float32)
-
-    NC = min(NC, tl.cdiv(T - i_t * BT, BC))
-    if i_i < NC - 1:
-        p_gn = g + (bos + min(i_t * BT + i_i * BC + BC, T) - 1) * H*K + i_h * K + o_k
-
-        # [BK,]
-        b_gn = tl.load(p_gn, mask=m_k, other=0)
-        for i_j in range(i_i + 1, NC):
-            o_j = i_t * BT + i_j * BC + o_i
-            o_iA = i_i * BC + tl.arange(0, BC)
-            m_j = o_j < T
-            m_jk = m_j[:, None] & m_k[None, :]
-            m_da = (o_iA[:, None] < BT) & m_j[None, :]
-            p_q = q + (bos*H+i_h)*K + o_j[:, None] * (H*K) + o_k[None, :]
-            p_gq = g + (bos*H+i_h)*K + o_j[:, None] * (H*K) + o_k[None, :]
-            p_dA = dA + (bos*H+i_h)*BT + o_iA[:, None] + o_j[None, :] * (H*BT)
-            # [BC, BK]
-            b_q = tl.load(p_q, mask=m_jk, other=0.0)
-            b_gq = tl.load(p_gq, mask=m_jk, other=0.0)
-            b_qg = b_q * tl.where(m_j[:, None], exp2(b_gq - b_gn[None, :]), 0)
-            # [BC, BC]
-            b_dA = tl.load(p_dA, mask=m_da, other=0.0)
-            # [BC, BK]
-            # (SY 09/17) important to not use bf16 here to have a good precision.
-            b_dk = tl.dot(b_dA, b_qg, b_dk)
-        b_dk *= exp2(b_gn[None, :] - b_g)
-    o_dA = bos*H*BT + (i_t * BT + i_i * BC) * H*BT + i_h * BT + i_i * BC + tl.arange(0, BC)
-    p_qj = q + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
-    p_gqj = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
-    p_dk = dk + (bos*H+i_h)*K + o_c[:, None] * (H*K) + o_k[None, :]
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        # [BC,]
-        b_dA = tl.load(dA + o_dA + j * H*BT)
-        # [BK,]
-        b_qj = tl.load(p_qj, mask=m_k, other=0).to(tl.float32)
-        b_gqj = tl.load(p_gqj, mask=m_k, other=0).to(tl.float32)
-        # [BC, BK]
-        m_i = o_i[:, None] <= j
-        b_dk += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_g), 0.)
-        p_qj += H*K
-        p_gqj += H*K
-    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_ck)
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
+        for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
     key=['BV', 'BT'],
@@ -644,15 +208,13 @@ def chunk_gla_bwd_kernel_dA(
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
         m_tv = m_t[:, None] & m_v[None, :]
-        m_vt = m_v[:, None] & m_t[None, :]
-        p_do = do + (bos*H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
-        p_v = v + (bos*H + i_h) * V + o_v[:, None] + o_t[None, :] * (H*V)
-        b_v = tl.load(p_v, mask=m_vt, other=0.0)
+        p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
+        b_dA = tl.dot(b_do, tl.trans(b_v), b_dA)
 
-        b_dA = tl.dot(b_do, b_v, b_dA)
-
-    p_dA = dA + (bos * H + i_h) * BT + o_t[:, None] * (H*BT) + o_i[None, :]
+    p_dA = dA + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
     m_s = tl.arange(0, BT)[:, None] >= tl.arange(0, BT)[None, :]
     b_dA = tl.where(m_s, b_dA * scale, 0.)
     tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_A)
@@ -668,9 +230,13 @@ def chunk_gla_bwd_kernel_dA(
         for BV in BV_LIST
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
+    ] + [
+        triton.Config({'BK': BK, 'BV': 128}, num_warps=4, num_stages=2, maxnreg=168)
+        for BK in ([64, 128] if IS_NVIDIA and 128 in BV_LIST else [])
     ],
     key=['BT', 'STATE_V_FIRST', 'K', 'V'],
-    prune_configs_by={'early_config_prune': _prune_gla_bwd_configs},
+    prune_configs_by={'early_config_prune': _prune_gla_kv_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -712,41 +278,39 @@ def chunk_gla_bwd_kernel_dv(
     o_i = tl.arange(0, BT)
     m_t = o_t < T
     m_v = o_v < V
-    m_A = (o_i[:, None] < BT) & m_t[None, :]
     m_tv = m_t[:, None] & m_v[None, :]
-    p_A = A + (bos * H + i_h) * BT + o_i[:, None] + o_t[None, :] * (H*BT)
-    p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
-    p_dv = dv + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
-    b_A = tl.load(p_A, mask=m_A, other=0.0)
+    # load row-major A and transpose in registers so global memory reads stay coalesced
+    p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_i[None, :]
+    p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+    p_dv = dv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+    b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
     b_do = tl.load(p_do, mask=m_tv, other=0.0)
 
-    b_A = tl.where(tl.arange(0, BT)[:, None] <= tl.arange(0, BT)[None, :], b_A, 0.)
-    # (SY 09/17) important to disallow tf32 here to maintain a good precision.
-    b_dv = tl.dot(b_A, b_do.to(b_A.dtype), allow_tf32=False)
+    m_A = (o_i[:, None] >= o_i[None, :]) & (m_t[:, None] & m_t[None, :])
+    # bf16x3 matches FP32 precision for A^T @ do while executing on Tensor Cores instead of CUDA cores
+    b_dv = tl.dot(tl.trans(tl.where(m_A, b_A, 0.0)), b_do.to(tl.float32), input_precision=DV_DOT_PRECISION)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
-        m_kvd = m_k[:, None] & m_v[None, :]
 
-        p_k = k + (bos * H + i_h) * K + o_t[:, None] * (H*K) + o_k[None, :]
-        p_gk = g + (bos * H + i_h) * K + o_t[:, None] * (H*K) + o_k[None, :]
-        p_gn = g + (bos + min(i_t * BT + BT, T) - 1)*H*K + i_h * K + o_k
-        if STATE_V_FIRST:
-            # dh stored as [V, K]; read a logical [BK, BV] tile via on-the-fly transpose
-            p_dh = dh + (i_tg * H + i_h) * K*V + o_k[:, None] + o_v[None, :] * K
-        else:
-            p_dh = dh + (i_tg * H + i_h) * K*V + o_k[:, None] * V + o_v[None, :]
+        p_k = k + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+        p_gk = g + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+        p_gn = g + (bos + min(i_t * BT + BT, T) - 1) * H * K + i_h * K + o_k
 
         b_k = tl.load(p_k, mask=m_tk, other=0.0)
-        b_gk = tl.load(p_gk, mask=m_tk, other=0.0)
-        b_dh = tl.load(p_dh, mask=m_kvd, other=0.0)
+        b_gk = tl.load(p_gk, mask=m_tk, other=0.0).to(tl.float32)
+        b_gn = tl.load(p_gn, mask=m_k, other=0.0).to(tl.float32)
+        b_k = (b_k * tl.where(m_t[:, None], exp2(tl.where(m_t[:, None], b_gn[None, :] - b_gk, 0.0)), 0.0)).to(b_k.dtype)
 
-        b_gn = exp2(tl.load(p_gn, mask=m_k, other=0)[None, :] - b_gk)
-        b_k = (b_k * b_gn).to(b_k.dtype)
-        # [BT, BV]
-        # (SY 09/17) it is ok to have bf16 interchunk gradient contribution here
+        if STATE_V_FIRST:
+            p_dh = dh + (i_tg * H + i_h) * K * V + o_v[:, None] * K + o_k[None, :]
+            b_dh = tl.trans(tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0.0))
+        else:
+            p_dh = dh + (i_tg * H + i_h) * K * V + o_k[:, None] * V + o_v[None, :]
+            b_dh = tl.load(p_dh, mask=m_k[:, None] & m_v[None, :], other=0.0)
+
         b_dv = tl.dot(b_k, b_dh.to(b_k.dtype), b_dv)
 
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_tv)
@@ -762,6 +326,7 @@ def chunk_gla_bwd_kernel_dv(
         for BV in BV_LIST
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
     key=['H', 'K', 'V', 'BT', 'IS_VARLEN', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_gla_bwd_inter_configs},
@@ -814,9 +379,9 @@ def chunk_gla_bwd_kernel_inter(
     k += (bos * H + i_h) * K
     v += (bos * H + i_h) * V
     g += (bos * H + i_h) * K
-    h += (i_tg * H + i_h) * K*V
+    h += (i_tg * H + i_h) * K * V
     do += (bos * H + i_h) * V
-    dh += (i_tg * H + i_h) * K*V
+    dh += (i_tg * H + i_h) * K * V
     dq += (bos * H + i_h) * K
     dk += (bos * H + i_h) * K
     dq2 += (bos * H + i_h) * K
@@ -826,10 +391,6 @@ def chunk_gla_bwd_kernel_inter(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     m_tk = m_t[:, None] & m_k[None, :]
-    p_gk = g + o_t[:, None] * (H*K) + o_k[None, :]
-    b_gk = tl.load(p_gk, mask=m_tk, other=0.0)
-    p_gn = g + (min(T, i_t * BT + BT) - 1) * H*K + o_k
-    b_gn = tl.load(p_gn, mask=m_k, other=0)
     b_dq = tl.zeros([BT, BK], dtype=tl.float32)
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
     b_dgk = tl.zeros([BK], dtype=tl.float32)
@@ -838,151 +399,54 @@ def chunk_gla_bwd_kernel_inter(
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
         m_tv = m_t[:, None] & m_v[None, :]
-        m_vk = m_v[:, None] & m_k[None, :]
-        p_v = v + o_t[:, None] * (H*V) + o_v[None, :]
-        p_do = do + o_t[:, None] * (H*V) + o_v[None, :]
-        if STATE_V_FIRST:
-            # h / dh stored as [V, K] -- the [BV, BK] tile is now a contiguous read
-            p_h = h + o_v[:, None] * K + o_k[None, :]
-            p_dh = dh + o_v[:, None] * K + o_k[None, :]
-        else:
-            p_h = h + o_v[:, None] + o_k[None, :] * V
-            p_dh = dh + o_v[:, None] + o_k[None, :] * V
-        # [BT, BV]
+        p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
+        p_do = do + o_t[:, None] * (H * V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_do = tl.load(p_do, mask=m_tv, other=0.0)
-        # [BV, BK]
-        b_h = tl.load(p_h, mask=m_vk, other=0.0)
-        b_dh = tl.load(p_dh, mask=m_vk, other=0.0)
+        if STATE_V_FIRST:
+            m_vk = m_v[:, None] & m_k[None, :]
+            b_h = tl.load(h + o_v[:, None] * K + o_k[None, :], mask=m_vk, other=0.0)
+            b_dh = tl.load(dh + o_v[:, None] * K + o_k[None, :], mask=m_vk, other=0.0)
+            b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
+            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
+            b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk)
+        else:
+            # load [BK, BV] row-major coalesced and transpose in registers
+            m_kv = m_k[:, None] & m_v[None, :]
+            b_h = tl.load(h + o_k[:, None] * V + o_v[None, :], mask=m_kv, other=0.0)
+            b_dh = tl.load(dh + o_k[:, None] * V + o_v[None, :], mask=m_kv, other=0.0)
+            b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
+            b_dq = tl.dot(b_do, tl.trans(b_h).to(b_do.dtype), b_dq)
+            b_dk = tl.dot(b_v, tl.trans(b_dh).to(b_v.dtype), b_dk)
 
-        # [BK]
-        b_dgk += tl.sum(b_h * b_dh, axis=0)
-        # [BT, BK]
-        b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-        b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk)
-
+    # load gate tiles after the V loop so they stay out of the matmul live range
+    p_gk = g + o_t[:, None] * (H * K) + o_k[None, :]
+    b_gk = tl.load(p_gk, mask=m_tk, other=0.0).to(tl.float32)
+    p_gn = g + (min(T, i_t * BT + BT) - 1) * H * K + o_k
+    b_gn = tl.load(p_gn, mask=m_k, other=0.0).to(tl.float32)
     b_dgk *= exp2(b_gn)
-    b_dq *= scale
-    b_dq = b_dq * exp2(b_gk)
-    b_dk = b_dk * exp2(b_gn[None, :] - b_gk)
-    p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-    p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-    p_dq = dq + o_t[:, None] * (H*K) + o_k[None, :]
-    p_dk = dk + o_t[:, None] * (H*K) + o_k[None, :]
+    b_dq = b_dq * (scale * tl.where(m_t[:, None], exp2(b_gk), 0.0))
+    b_dk = b_dk * tl.where(m_t[:, None], exp2(tl.where(m_t[:, None], b_gn[None, :] - b_gk, 0.0)), 0.0)
+    p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
+    p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
+    p_dq = dq + o_t[:, None] * (H * K) + o_k[None, :]
+    p_dk = dk + o_t[:, None] * (H * K) + o_k[None, :]
     b_q = tl.load(p_q, mask=m_tk, other=0.0)
     b_k = tl.load(p_k, mask=m_tk, other=0.0)
     b_dgk += tl.sum(b_dk * b_k, axis=0)
     b_dq += tl.load(p_dq, mask=m_tk, other=0.0)
     b_dk += tl.load(p_dk, mask=m_tk, other=0.0)
+
+    # store dq2/dk2 before reverse cumsum to keep their live range out of the scan
+    p_dq2 = dq2 + o_t[:, None] * (H * K) + o_k[None, :]
+    p_dk2 = dk2 + o_t[:, None] * (H * K) + o_k[None, :]
+    tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_tk)
+    tl.store(p_dk2, b_dk.to(p_dk2.dtype.element_ty), mask=m_tk)
+
     b_dg = b_q * b_dq - b_k * b_dk
-    # tl.debug_barrier()
-    b_dg = b_dg - tl.cumsum(b_dg, axis=0) + tl.sum(b_dg, axis=0)[None, :] + b_dgk[None, :]
-    # Buggy due to strange triton compiler issue.
-    # m_s = tl.where(tl.arange(0, BT)[:, None] <= tl.arange(0, BT)[None, :], 1., 0.)
-    # b_dg = tl.dot(m_s, b_dg, allow_tf32=False) + b_dgk[None, :]
-    p_dq = dq2 + o_t[:, None] * (H*K) + o_k[None, :]
-    p_dk = dk2 + o_t[:, None] * (H*K) + o_k[None, :]
-    p_dg = dg + o_t[:, None] * (H*K) + o_k[None, :]
-    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
-    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
+    b_dg = tl.cumsum(tl.where(m_tk, b_dg, 0.0), axis=0, reverse=True) + b_dgk[None, :]
+    p_dg = dg + o_t[:, None] * (H * K) + o_k[None, :]
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
-
-
-@dispatch
-def chunk_gla_fwd_intra_gk(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    g: torch.Tensor,
-    scale: float,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
-):
-    B, T, H, K = k.shape
-    BT = chunk_size
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BC = min(16, BT)
-    NC = triton.cdiv(BT, BC)
-
-    A = q.new_empty(B, T, H, BT, dtype=torch.float)
-    grid = (NT, NC * NC, B * H)
-    chunk_gla_fwd_A_kernel_intra_sub_inter[grid](
-        q=q,
-        k=k,
-        g=g,
-        A=A,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        scale=scale,
-        T=T,
-        H=H,
-        K=K,
-        BT=BT,
-        BC=BC,
-        NC=NC,
-    )
-
-    grid = (NT, NC, B * H)
-    # load the entire [BC, K] blocks into SRAM at once
-    if K <= 256:
-        BK = max(triton.next_power_of_2(K), 16)
-        chunk_gla_fwd_A_kernel_intra_sub_intra[grid](
-            q=q,
-            k=k,
-            g=g,
-            A=A,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            scale=scale,
-            T=T,
-            H=H,
-            K=K,
-            BT=BT,
-            BC=BC,
-            BK=BK,
-        )
-    # split then merge
-    else:
-        BK = min(128, triton.next_power_of_2(K))
-        NK = triton.cdiv(K, BK)
-        A_intra = q.new_empty(NK, B, T, H, BC, dtype=torch.float)
-
-        grid = (NK * NT * NC, B * H)
-        chunk_gla_fwd_A_kernel_intra_sub_intra_split[grid](
-            q=q,
-            k=k,
-            g=g,
-            A=A_intra,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            scale=scale,
-            T=T,
-            B=B,
-            H=H,
-            K=K,
-            BT=BT,
-            BC=BC,
-            BK=BK,
-            NC=NC,
-        )
-
-        grid = (NT, NC, B * H)
-        chunk_gla_fwd_A_kernel_intra_sub_intra_merge[grid](
-            A=A_intra,
-            A2=A,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            T=T,
-            B=B,
-            H=H,
-            BT=BT,
-            BC=BC,
-            NK=NK,
-        )
-    return A
 
 
 @dispatch
@@ -1047,9 +511,11 @@ def chunk_gla_bwd_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BV = min(64, triton.next_power_of_2(V))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
+    if NT == 0:
+        return dA
     grid = (NT, B * H)
     chunk_gla_bwd_kernel_dA[grid](
         v=v,
@@ -1087,6 +553,9 @@ def chunk_gla_bwd_dv(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dv = torch.empty_like(do)
+    if NT == 0:
+        return dv
+
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
     chunk_gla_bwd_kernel_dv[grid](
         k=k,
@@ -1108,50 +577,6 @@ def chunk_gla_bwd_dv(
 
 
 @dispatch
-def chunk_gla_bwd_dqk_intra(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    g: torch.Tensor,
-    dA: torch.Tensor,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
-):
-    B, T, H, K = q.shape
-    BT = chunk_size
-    BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    NC = triton.cdiv(BT, BC)
-    NK = triton.cdiv(K, BK)
-
-    dq = torch.empty_like(q, dtype=torch.float)
-    dk = torch.empty_like(k, dtype=torch.float)
-    grid = (NK * NC * NT, B * H)
-    chunk_gla_bwd_kernel_intra[grid](
-        q=q,
-        k=k,
-        g=g,
-        dA=dA,
-        dq=dq,
-        dk=dk,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        T=T,
-        H=H,
-        K=K,
-        BT=BT,
-        BC=BC,
-        BK=BK,
-        NC=NC,
-    )
-    return dq, dk
-
-
-@dispatch
 def chunk_gla_bwd_dqkg(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1167,6 +592,7 @@ def chunk_gla_bwd_dqkg(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    output_dtype: torch.dtype | None = None,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -1176,8 +602,11 @@ def chunk_gla_bwd_dqkg(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dg = torch.empty_like(g)
-    dq2 = torch.empty_like(dq)
-    dk2 = torch.empty_like(dk)
+    dq2 = torch.empty_like(dq, dtype=output_dtype if output_dtype is not None else dq.dtype)
+    dk2 = torch.empty_like(dk, dtype=output_dtype if output_dtype is not None else dk.dtype)
+    if NT == 0:
+        return dq2, dk2, dg
+
     def grid(meta): return (triton.cdiv(K, meta['BK']) * NT, B * H)
     chunk_gla_bwd_kernel_inter[grid](
         q=q,
@@ -1218,15 +647,30 @@ def chunk_gla_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     if g_cumsum is None:
         g_cumsum = chunk_local_cumsum(
             g,
             chunk_size,
             scale=RCP_LN2,
             cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
 
+    # intra A is kept in fp32
+    A = chunk_gla_fwd_intra_gk(
+        q=q,
+        k=k,
+        g=g_cumsum,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+    )
     h, ht = chunk_fwd_h(
         k=k,
         v=v,
@@ -1239,18 +683,6 @@ def chunk_gla_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=state_v_first,
-        chunk_indices=chunk_indices,
-    )
-
-    # the intra A is kept in fp32
-    # the computation has very marginal effect on the entire throughput
-    A = chunk_gla_fwd_intra_gk(
-        q=q,
-        k=k,
-        g=g_cumsum,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
     o = chunk_gla_fwd_o_gk(
@@ -1284,6 +716,9 @@ def chunk_gla_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
+    output_dtype: torch.dtype | None = None,
 ):
     if g_cumsum is None:
         g_cumsum = chunk_local_cumsum(
@@ -1291,6 +726,7 @@ def chunk_gla_bwd(
             chunk_size,
             scale=RCP_LN2,
             cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
 
     if h is None:
@@ -1308,6 +744,7 @@ def chunk_gla_bwd(
             state_v_first=state_v_first,
             chunk_indices=chunk_indices,
         )
+
     dh, dh0 = chunk_bwd_dh(
         q=q,
         k=k,
@@ -1325,7 +762,6 @@ def chunk_gla_bwd(
         state_v_first=state_v_first,
         chunk_indices=chunk_indices,
     )
-
     dv = chunk_gla_bwd_dv(
         k=k,
         g=g_cumsum,
@@ -1337,8 +773,6 @@ def chunk_gla_bwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
-
-    # dq dk in fp32
     dA = chunk_gla_bwd_dA(
         v=v,
         do=do,
@@ -1355,6 +789,8 @@ def chunk_gla_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
     )
     dq, dk, dg = chunk_gla_bwd_dqkg(
         q=q,
@@ -1371,6 +807,7 @@ def chunk_gla_bwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
+        output_dtype=output_dtype,
     )
     return dq, dk, dv, dg, dh0
 
@@ -1392,6 +829,8 @@ class ChunkGLAFunction(torch.autograd.Function):
         cu_seqlens,
         cu_seqlens_cpu,
         return_intermediate_states,
+        safe_gate,
+        lower_bound,
     ):
         chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
         if cu_seqlens is not None:
@@ -1416,6 +855,8 @@ class ChunkGLAFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
         )
         if return_intermediate_states:
             return o, ht, h
@@ -1429,6 +870,8 @@ class ChunkGLAFunction(torch.autograd.Function):
         ctx.scale = scale
         ctx.cu_seqlens = cu_seqlens
         ctx.state_v_first = state_v_first
+        ctx.safe_gate = safe_gate
+        ctx.lower_bound = lower_bound
         return o, ht
 
     @staticmethod
@@ -1452,8 +895,11 @@ class ChunkGLAFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
+            safe_gate=ctx.safe_gate,
+            lower_bound=ctx.lower_bound,
+            output_dtype=q.dtype if q.dtype == k.dtype else None,
         )
-        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None
+        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None, None, None
 
 
 @torch.compiler.disable
@@ -1469,6 +915,8 @@ def chunk_gla(
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
     return_intermediate_states: bool = False,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     r"""
     Args:
@@ -1499,6 +947,12 @@ def chunk_gla(
         return_intermediate_states (bool, Optional):
             Return the recurrent state entering each chunk as a third output.
             Requires `torch.no_grad()` or `torch.inference_mode()`; backward is unsupported. Default: `False`.
+        safe_gate (bool, Optional):
+            Enable Tensor Core acceleration on diagonal 16x16 intra-chunk blocks for bounded log-gates
+            (e.g., ``g`` clamped to ``[lower_bound, 0]`` with ``lower_bound >= -5``). Default: `False`.
+        lower_bound (Optional[float]):
+            Optional log-space lower bound in ``[-5, 0)`` used to calibrate the causal diagonal anchor shift
+            when ``safe_gate=True``. When ``None``, a default shift of 2.0 per step is used. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -1544,6 +998,8 @@ def chunk_gla(
     """
     if return_intermediate_states:
         assert not torch.is_grad_enabled(), "return_intermediate_states requires gradients to be disabled"
+    if lower_bound is not None and not (-5 <= lower_bound < 0):
+        raise ValueError(f"`lower_bound` must be in the safe range [-5, 0), got {lower_bound}.")
     if cu_seqlens is not None:
         if q.shape[0] != 1:
             raise ValueError(
@@ -1573,4 +1029,6 @@ def chunk_gla(
         cu_seqlens,
         cu_seqlens_cpu,
         return_intermediate_states,
+        safe_gate,
+        lower_bound,
     )
