@@ -86,7 +86,7 @@ class SwitchingLinearAttention(nn.Module):
         norm_eps (float, Optional):
             The epsilon for output RMSNorm and, with short convolutions, router RMSNorm. Default: 1e-5.
         mi_loss_weight (float, Optional):
-            Training weight for the negative normalized mutual information of the two routers. Default: 0.0 (disabled).
+            Weight for the routers' negative normalized mutual information. Set to 0 to disable. Default: 0.0005.
         layer_idx (int, Optional):
             The layer index in the cache. Default: `None`.
         use_gate (bool, Optional):
@@ -107,7 +107,7 @@ class SwitchingLinearAttention(nn.Module):
         pi_proj_rank: int | None = None,
         b_proj_rank: int | None = None,
         norm_eps: float = 1e-5,
-        mi_loss_weight: float = 0.0,
+        mi_loss_weight: float = 0.0005,
         layer_idx: int | None = None,
         use_gate: bool = True,
         **kwargs,

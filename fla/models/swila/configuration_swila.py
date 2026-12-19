@@ -32,7 +32,7 @@ class SwiLAConfig(PreTrainedConfig):
         conv_bias: bool = False,
         pi_proj_rank: int | None = None,
         b_proj_rank: int | None = None,
-        mi_loss_weight: float = 0.0,
+        mi_loss_weight: float = 0.0005,
         hidden_ratio: int | None = 4,
         intermediate_size: int | None = None,
         hidden_act: str = 'swish',
