@@ -18,6 +18,7 @@ import triton
 from fla import backends
 from fla.ops.cp import FLACPContext
 from fla.ops.kda import (
+    chunk_bwd_wy,
     chunk_kda,
     fused_kda_gate,
     fused_recurrent_kda,
@@ -29,7 +30,7 @@ from fla.ops.kda import (
 from fla.ops.kda.backends.flash_kda import FlashKDABackend
 from fla.ops.kda.chunk import ChunkKDAFunction
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
-from fla.ops.utils.cache import FLA_CACHE_MODE
+from fla.ops.utils.cache import FLA_CACHE_MODE, AutotuneKey
 from fla.utils import IS_AMD, IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
 
 SKIP_FLASH_KDA = pytest.mark.skipif(
@@ -940,6 +941,8 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (4, 4, 128, 128, 0.5, False, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
             (4, 4, 100, 100, 0.0, False, True, False, False, False, False, [0, 15, 100, 300, 1200, 2000], 64, torch.float16),
             (4, 4, 256, 256, 0.0, False, False, False, False, True, True, [0, 100, 300, 1200, 3000, 4096], 64, torch.float16),
+            # asymmetric K=256, V=128 exercises Hopper BK=64 WY backward autotuning with GVA
+            (2, 4, 256, 128, 0.0, False, False, False, False, False, False, [0, 64, 192, 320], 64, torch.bfloat16),
             (2, 4, 60, 100, 0.1, False, True, False, False, False, True, [0, 31, 96, 160], 32, torch.float16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
             (8, 8, 128, 128, 0.0, True, True, True, False, True, True, [0, 1, 14, 78, 256], 64, torch.float16),
@@ -1700,3 +1703,55 @@ def test_chunk_bwd_wy_verifier():
     bound_daqk.apply_defaults()
     assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
+
+
+@pytest.mark.parametrize(
+    ('K', 'V', 'is_hopper'),
+    [
+        pytest.param(128, 128, True, id='hopper-K128-V128'),
+        pytest.param(64, 64, True, id='hopper-K64-V64'),
+        pytest.param(128, 128, False, id='non-hopper-K128-V128'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg_config_pruning(monkeypatch, K: int, V: int, is_hopper: bool):
+    """Verify Hopper WY backward pruning drops invalid BK=64 tiles for autotune and cached configs."""
+    autotuner = chunk_bwd_wy.chunk_kda_bwd_kernel_wy_dqkg.fn
+    candidates = [
+        triton.Config({'BK': 32, 'BV': 64}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=2, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=2, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=2, num_stages=4),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=2),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=1),
+        triton.Config({'BK': 64, 'BV': 128}, num_warps=4, num_stages=2),
+    ]
+    monkeypatch.setattr(chunk_bwd_wy, 'IS_NVIDIA_HOPPER', is_hopper)
+
+    kept = autotuner.early_config_prune(candidates, None, K=K, V=V)
+    expected = candidates
+    if V <= 64:
+        expected = [candidates[0], candidates[1], candidates[3], candidates[4], candidates[5]]
+    if is_hopper:
+        expected = [candidates[0], candidates[4], candidates[6], candidates[7]] if V > 64 else [
+            candidates[0], candidates[4], candidates[5]
+        ]
+    assert [c.all_kwargs() for c in kept] == [c.all_kwargs() for c in expected]
+
+    cached = triton.Config({'BK': 64, 'BV': min(128, V)}, num_warps=2, num_stages=2)
+    key = AutotuneKey(autotune_key=(64, 2, False, K, V, False))
+    monkeypatch.setattr(autotuner, 'configs', candidates)
+    monkeypatch.setattr(autotuner, 'cache', {key.autotune_key: cached})
+    monkeypatch.setattr('fla.ops.utils.cache.load_cached_config', lambda kernel_name, key: {
+        'kwargs': cached.kwargs,
+        'num_warps': cached.num_warps,
+        'num_stages': cached.num_stages,
+        'num_ctas': 1,
+    })
+
+    autotuner.maybe_load_cached_config(key=key, nargs={}, runtime_kwargs={'K': K, 'V': V})
+
+    if is_hopper:
+        assert key.autotune_key not in autotuner.cache
+    else:
+        assert autotuner.cache[key.autotune_key].all_kwargs() == cached.all_kwargs()
