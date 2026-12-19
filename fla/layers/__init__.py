@@ -40,6 +40,7 @@ from .momentum_deltanet import MomentumDeltaNet
 from .multiscale_retention import MultiScaleRetention
 from .nsa import NativeSparseAttention
 from .parallax import Parallax
+from .parattt import ParaTTT
 from .path_attn import PaTHAttention
 from .precond_gated_deltanet import PrecondGatedDeltaNet
 from .precond_kda import PrecondKDA
@@ -88,6 +89,7 @@ __all__ = [
     'MultiheadLatentAttention',
     'NativeSparseAttention',
     'PaTHAttention',
+    'ParaTTT',
     'Parallax',
     'PrecondGatedDeltaNet',
     'PrecondKDA',
