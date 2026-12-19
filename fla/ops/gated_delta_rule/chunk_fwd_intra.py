@@ -24,6 +24,7 @@ from fla.ops.utils.solve_tril import (
 )
 from fla.utils import (
     IS_AMD,
+    IS_AMD_RDNA4,
     IS_INTEL,
     IS_NPU,
     IS_TF32_SUPPORTED,
@@ -72,7 +73,8 @@ def prune_inter_solve_configs(configs, nargs, **kwargs):
     configs=[
         triton.Config({'BK': BK}, num_warps=1, num_stages=num_stages)
         for BK in [32, 64]
-        for num_stages in [2, 3]
+        # RDNA4 (64 KiB LDS) spills VGPRs/LDS at num_stages > 2 with heavy cold-JIT cost
+        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3])
     ],
     key=['H', 'HV', 'K', 'BT', 'USE_G'],
     **autotune_cache_kwargs,
@@ -228,7 +230,8 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for BK, BV in BK_BV_LIST
         for num_warps in [2, 4]
-        for num_stages in [1, 2, 3]
+        # RDNA4 (64 KiB LDS) spills VGPRs/LDS at num_stages > 2 with heavy cold-JIT cost
+        for num_stages in ([1, 2] if IS_AMD_RDNA4 else [1, 2, 3])
         if not (num_stages == 1 and not (BK == 64 and BV == 64 and num_warps == 2))
     ] + ([
         # RDNA3 has 256 VGPRs per thread: single-stage 32x32 tiles are the ones that do not spill
