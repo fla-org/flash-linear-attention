@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from fla.backends import dispatch
+from fla.ops.cp.checkpoint_state_cache import _ACTIVE_REPLAY
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_merge
@@ -21,6 +22,14 @@ from fla.ops.cp.context import _check_cp_device
 
 if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
+
+
+def _check_default_cp_options(context: FLACPContext | None) -> None:
+    if context is not None and (
+        context.summary_exchange != 'all_gather' or context.cache_local_transition or
+        (context.group is not None and _ACTIVE_REPLAY.get() is not None)
+    ):
+        raise NotImplementedError("Sparse summaries, local transition caching, and CP entry replay require Triton-Ascend CP.")
 
 
 @dispatch('cp')
@@ -38,7 +47,11 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext | None = None,
     use_graph: bool = False,
-) -> torch.Tensor | None:
+    return_local_transition: bool = False,
+) -> torch.Tensor | None | tuple[torch.Tensor | None, torch.Tensor | None]:
+    _check_default_cp_options(context)
+    if return_local_transition:
+        raise NotImplementedError("Local transition caching requires the enabled Triton-Ascend CP backend.")
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
@@ -156,7 +169,11 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     context: FLACPContext | None = None,
     chunk_size: int = 64,
     use_graph: bool = False,
+    local_transition: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    _check_default_cp_options(context)
+    if local_transition is not None:
+        raise NotImplementedError("Local transition caching requires the enabled Triton-Ascend CP backend.")
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."

@@ -7,6 +7,7 @@
 
 # Context Parallel operators and utilities
 
+from .checkpoint_state_cache import cp_recompute_context_fn
 from .context import (
     FLACPContext,
     build_cp_context,
@@ -15,4 +16,5 @@ from .context import (
 __all__ = [
     "FLACPContext",
     "build_cp_context",
+    "cp_recompute_context_fn",
 ]

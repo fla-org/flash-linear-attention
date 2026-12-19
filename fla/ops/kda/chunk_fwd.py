@@ -157,6 +157,7 @@ def chunk_kda_fwd(
                 use_graph=use_graph,
             )
 
+    local_transition = None
     if cp_context is not None:
         initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
             k=kg,
@@ -169,7 +170,10 @@ def chunk_kda_fwd(
             initial_state=initial_state,
             context=cp_context,
             use_graph=use_graph,
+            return_local_transition=cp_context.cache_local_transition,
         )
+        if cp_context.cache_local_transition:
+            initial_state, local_transition = initial_state
 
     if fuse_h_o:
         o, final_state = chunk_kda_fwd_h_o(
@@ -229,4 +233,4 @@ def chunk_kda_fwd(
             h = None
         if use_gate_in_kernel:
             g = None
-    return o, final_state, g, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state
+    return o, final_state, g, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state, local_transition
