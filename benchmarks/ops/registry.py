@@ -33,6 +33,10 @@ def shape_BTHD(B, T, H, D, **kw):
     return (B, T, H, D)
 
 
+def shape_BTHDE(B, T, H, D, E=4, **kw):
+    return (B, T, H, D, E)
+
+
 def shape_BTH(B, T, H, D, **kw):
     return (B, T, H)
 
@@ -599,6 +603,23 @@ for _name, _packed in (('fused_recurrent_triadic_gdn', False), ('fused_recurrent
         default_shapes={name: {**shape, 'packed': _packed} for name, shape in _recurrent_kda_shapes.items()},
         category='gate_beta',
     ))
+
+register_op(OpConfig(
+    name='fused_recurrent_swila',
+    import_path='fla.ops.swila',
+    inputs={
+        **_simple_qkv,
+        'beta': TensorSpec(shape_BTHD),
+        'pi_q': TensorSpec(shape_BTHDE),
+        'pi_k': TensorSpec(shape_BTHDE),
+    },
+    extra_kwargs={'use_qk_l2norm_in_kernel': True, 'use_beta_sigmoid_in_kernel': True},
+    category='gate_beta',
+    default_shapes={
+        'B2_T512_H16_D64_E4': {'B': 2, 'T': 512, 'H': 16, 'D': 64, 'E': 4},
+        'B1_T4096_H8_D64_E4': {'B': 1, 'T': 4096, 'H': 8, 'D': 64, 'E': 4},
+    },
+))
 
 register_op(OpConfig(
     name='fused_recurrent_gdn2',
