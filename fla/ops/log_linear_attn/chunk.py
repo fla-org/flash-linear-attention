@@ -220,7 +220,7 @@ def chunkwise_fwd_kernel(
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_o = tl.zeros((BT, BV), dtype=tl.float32)
         if MIN_LEVEL == 0:
-            b_o = tl.dot(b_s, b_v, b_o)
+            b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o)
 
         chunk_index = (
             first_chunk_index + i_t
@@ -230,62 +230,62 @@ def chunkwise_fwd_kernel(
             if chunk_index & 1:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 1 and MAX_LEVEL >= 1:
             if chunk_index & 2:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 1
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 1) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 2 and MAX_LEVEL >= 2:
             if chunk_index & 4:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 2
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 2) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 3 and MAX_LEVEL >= 3:
             if chunk_index & 8:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 3
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 3) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 4 and MAX_LEVEL >= 4:
             if chunk_index & 16:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 4
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 4) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 5 and MAX_LEVEL >= 5:
             if chunk_index & 32:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 5
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 5) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 6 and MAX_LEVEL >= 6:
             if chunk_index & 64:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 6
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 6) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 7 and MAX_LEVEL >= 7:
             if chunk_index & 128:  # 8192 - 16384
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 7
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 7) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 8 and MAX_LEVEL >= 8:
             if chunk_index & 256:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 8
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 8) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 9 and MAX_LEVEL >= 9:
             if chunk_index & 512:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 9
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 9) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 10 and MAX_LEVEL >= 10:
             if chunk_index & 1024:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 10
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 10) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 11 and MAX_LEVEL >= 11:
             if chunk_index & 2048:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 11
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 11) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
 
         tl.store(p_o, (b_o * SCALE).to(p_o.dtype.element_ty), mask=m_ov)
 
