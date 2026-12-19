@@ -1220,6 +1220,13 @@ def compute_dh0_kernel(
     o_d = i_d * BD + tl.arange(0, BD)
     m_d = o_d < D
 
+    if USE_FINAL_STATE:
+        # Empty sequences pass initial_state through unchanged, including slot 0.
+        if seq_len == 0:
+            p_dht0 = dht + i_n * D * W + o_d * W
+            p_dh0_0 = dh0 + i_n * D * W + o_d * W
+            tl.store(p_dh0_0, tl.load(p_dht0, mask=m_d, other=0).to(dh0.dtype.element_ty), mask=m_d)
+
     for i_w in tl.static_range(1, W):
         b_dh0 = tl.zeros([BD], dtype=tl.float32)
 
