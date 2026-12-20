@@ -953,7 +953,7 @@ def chunk_rwkv6_bwd_dqk_intra(
     B, T, H, K = q.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
+    BK = min(64, max(16, triton.next_power_of_2(K)))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)

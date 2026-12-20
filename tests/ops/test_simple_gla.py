@@ -986,6 +986,66 @@ def test_parallel_varlen(
 
 
 @pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'cu_seqlens', 'dtype'),
+    [
+        (2, 128, 2, 8, 64, None, torch.bfloat16),
+        (2, 128, 2, 64, 4, None, torch.float32),
+        (2, 128, 2, 7, 7, None, torch.bfloat16),
+        (1, 128, 2, 8, 64, [0, 35, 128], torch.bfloat16),
+        (1, 128, 2, 4, 64, [0, 35, 128], torch.float32),
+    ],
+    ids=[
+        'bf16-dense-K8-V64',
+        'fp32-dense-K64-V4',
+        'bf16-dense-K7-V7',
+        'bf16-varlen-K8-V64',
+        'fp32-varlen-K4-V64',
+    ],
+)
+def test_parallel_small_head_dim(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=device) if cu_seqlens is not None else None
+
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_()
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=dtype, device=device)).requires_grad_()
+    do = torch.randn_like(v)
+
+    if cu_seqlens_t is None:
+        ref, _ = naive_parallel_simple_gla(q=q, k=k, v=v, g=g)
+    else:
+        ref, _ = fused_recurrent_simple_gla(q=q, k=k, v=v, g=g, output_final_state=False, cu_seqlens=cu_seqlens_t)
+    (ref * do).sum().backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg, g.grad = g.grad.clone(), None
+
+    tri, _ = parallel_simple_gla(q=q, k=k, v=v, g=g, cu_seqlens=cu_seqlens_t)
+    (tri * do).sum().backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dg, g.grad = g.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dg', ref_dg, tri_dg, 0.015)
+
+
+@pytest.mark.parametrize(
     ('vary_A', 'dtype'),
     [
         pytest.param(True, torch.float, id=f'vary_A{True}-dtype{torch.float}'),

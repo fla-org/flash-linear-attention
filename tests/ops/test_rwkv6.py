@@ -450,6 +450,99 @@ def test_chunk_varlen(
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'cu_seqlens', 'dtype'),
+    [
+        (2, 64, 2, 8, 64, None, torch.bfloat16),
+        (2, 64, 2, 4, 64, None, torch.float32),
+        (2, 63, 2, 7, 64, None, torch.bfloat16),
+        (1, 64, 2, 8, 64, [0, 17, 64], torch.bfloat16),
+    ],
+    ids=[
+        'bf16-dense-K8-V64',
+        'fp32-dense-K4-V64',
+        'bf16-dense-K7-V64',
+        'bf16-varlen-K8-V64',
+    ],
+)
+def test_chunk_small_head_dim(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=device) if cu_seqlens is not None else None
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_()
+    w = F.logsigmoid(torch.randn((B, T, H, K), dtype=dtype, device=device)).requires_grad_(True)
+    u = torch.randn(H, K, dtype=dtype, device=device).requires_grad_(True)
+    h0 = torch.randn((N, H, K, V), dtype=dtype, device=device).requires_grad_()
+    do = torch.randn_like(v)
+
+    ref, ref_ht = fused_recurrent_rwkv6(
+        q.clone(),
+        k.clone(),
+        v.clone(),
+        w.clone(),
+        u.clone(),
+        initial_state=h0.clone(),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens_t,
+    )
+    ref, _ = fused_recurrent_rwkv6(
+        q.clone(),
+        k.clone(),
+        v.clone(),
+        w.clone(),
+        u.clone(),
+        initial_state=h0.clone(),
+        output_final_state=False,
+        cu_seqlens=cu_seqlens_t,
+    )
+    ((ref * do).sum()).backward()
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dw, w.grad = w.grad.clone(), None
+    ref_du, u.grad = u.grad.clone(), None
+    ref_dh0, h0.grad = h0.grad.clone(), None
+
+    tri, tri_ht = chunk_rwkv6(
+        q.clone(),
+        k.clone(),
+        v.clone(),
+        w.clone(),
+        u.clone(),
+        initial_state=h0.clone(),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens_t,
+    )
+    ((tri * do).sum()).backward()
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dw, w.grad = w.grad.clone(), None
+    tri_du, u.grad = u.grad.clone(), None
+    tri_dh0, h0.grad = h0.grad.clone(), None
+
+    assert_close('o', ref, tri, 0.004)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.005)
+    assert_close('dk', ref_dk, tri_dk, 0.005)
+    assert_close('dv', ref_dv, tri_dv, 0.005)
+    assert_close('dw', ref_dw, tri_dw, 0.005)
+    assert_close('du', ref_du, tri_du, 0.005)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_chunk_tilelang_backend():
     if not backends.TileLangBackend.is_available():

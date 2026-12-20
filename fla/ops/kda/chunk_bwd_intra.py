@@ -455,7 +455,7 @@ def chunk_kda_bwd_intra(
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64 if check_shared_mem() else 32, triton.next_power_of_2(K))
+    BK = min(64 if check_shared_mem() else 32, max(16, triton.next_power_of_2(K)))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
