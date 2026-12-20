@@ -35,7 +35,7 @@ class RWKV7Attention(nn.Module):
         self,
         mode: str = 'chunk',
         hidden_size: int = 1024,
-        head_dim: int | None = 64,
+        head_dim: int | None = None,
         num_heads: int | None = None,
         decay_low_rank_dim: int | None = None,
         gate_low_rank_dim: int | None = None,
@@ -58,12 +58,14 @@ class RWKV7Attention(nn.Module):
         self.key_dim = hidden_size
         self.value_dim = value_dim if value_dim is not None else hidden_size
         if head_dim is None and num_heads is None:
-            raise ValueError("Either `head_dim` or `num_heads` must be specified.")
-        elif head_dim is not None:
+            head_dim = 64
+        if head_dim is not None:
+            assert head_dim > 0, f"`head_dim` must be positive, got {head_dim}."
             assert hidden_size % head_dim == 0, f"`hidden_size` must be divisible by `head_dim`, got {hidden_size} and {head_dim}."
             self.head_dim = head_dim
             self.num_heads = hidden_size // head_dim
         elif num_heads is not None:
+            assert num_heads > 0, f"`num_heads` must be positive, got {num_heads}."
             assert hidden_size % num_heads == 0, f"`hidden_size` must be divisible by `num_heads`, got {hidden_size} and {num_heads}."
             self.head_dim = hidden_size // num_heads
             self.num_heads = num_heads

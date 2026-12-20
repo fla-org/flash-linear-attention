@@ -26,7 +26,7 @@ class RWKV7Config(AttentionConfigBase, PreTrainedConfig):
         hidden_ratio: int | None = 4,
         intermediate_size: int | None = None,
         num_hidden_layers: int = 24,
-        head_dim: int | None = 64,
+        head_dim: int | None = None,
         num_heads: int | None = None,
         decay_low_rank_dim: int = 64,
         gate_low_rank_dim: int = 128,
@@ -59,10 +59,17 @@ class RWKV7Config(AttentionConfigBase, PreTrainedConfig):
         self.norm_first = norm_first
         self.num_hidden_layers = num_hidden_layers
 
-        if head_dim is None and num_heads is not None:
-            head_dim = int(hidden_size // num_heads)
-        elif head_dim is not None and num_heads is None:
-            num_heads = int(hidden_size // head_dim)
+        if head_dim is None and num_heads is None:
+            head_dim = 64
+        if head_dim is not None:
+            # Some existing checkpoints store a stale head count, but their weights match head_dim.
+            if head_dim <= 0 or hidden_size % head_dim != 0:
+                raise ValueError(f"`head_dim` ({head_dim}) must be a positive divisor of `hidden_size` ({hidden_size}).")
+            num_heads = hidden_size // head_dim
+        elif num_heads is not None:
+            if num_heads <= 0 or hidden_size % num_heads != 0:
+                raise ValueError(f"`num_heads` ({num_heads}) must be a positive divisor of `hidden_size` ({hidden_size}).")
+            head_dim = hidden_size // num_heads
 
         if value_dim is None:
             value_dim = [hidden_size] * num_hidden_layers

@@ -66,6 +66,7 @@ def test_attnres(config_class, block_size):
     pytest.param(models.Mamba3Config, {'A_floor': 0}, 'A_floor', id='mamba3-state'),
     pytest.param(models.Mamba3Config, {'is_mimo': True, 'mimo_rank': 0}, 'mimo_rank', id='mamba3-mimo'),
     pytest.param(models.LogLinearMamba2Config, {'attnres_block_size': 3}, 'attnres_block_size', id='log-linear-attnres'),
+    pytest.param(models.RWKV7Config, {'hidden_size': 512, 'num_heads': 3}, 'num_heads', id='rwkv7-heads'),
 ])
 def test_model_validation(config_class, kwargs, match):
     with pytest.raises(ValueError, match=match):
