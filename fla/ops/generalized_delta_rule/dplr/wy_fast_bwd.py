@@ -10,7 +10,14 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import IS_INTEL_ALCHEMIST, autotune_cache_kwargs, check_shared_mem
+from fla.utils import (
+    IS_INTEL_ALCHEMIST,
+    IS_NVIDIA_HOPPER,
+    TRITON_ABOVE_3_6_0,
+    TRITON_ABOVE_3_8_0,
+    autotune_cache_kwargs,
+    check_shared_mem,
+)
 
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/3449
 triton_config = {'grf_mode': 'large'} if IS_INTEL_ALCHEMIST else {}
@@ -145,6 +152,9 @@ def chunk_dplr_bwd_wy(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = min(max(triton.next_power_of_2(K), 16), 64)
+    # Hopper ptxas 12.8 can miscompile the narrow WGMMA products for dag and dA_ab.
+    if BT == 64 and IS_NVIDIA_HOPPER and TRITON_ABOVE_3_6_0 and not TRITON_ABOVE_3_8_0:
+        BK = 64
     BV = min(max(triton.next_power_of_2(V), 16), 64) if check_shared_mem() else min(max(triton.next_power_of_2(V), 16), 32)
 
     dA_ab = torch.empty_like(A_ab_inv, dtype=torch.float)
