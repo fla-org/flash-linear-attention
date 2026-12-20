@@ -540,8 +540,7 @@ def test_recurrent_prefill_with_uninitialized_legacy_cache(make_layer, cache_cla
 
 
 @pytest.mark.parametrize('operation', ['reorder_cache', 'batch_repeat_interleave', 'batch_select_indices'])
-def test_batch_operations(operation):
-    cache = FLACache()
+def test_batch_operations(cache, operation):
     state = torch.arange(12, dtype=torch.float32).reshape(3, 2, 2)
     cache.update(recurrent_state=state, conv_state=(state + 20, [state + 40]), offset=5)
     cache.update(attn_state=(state[:, :, None], state[:, :, None] + 60), layer_idx=1, offset=2)
@@ -557,7 +556,7 @@ def test_batch_operations(operation):
     torch.testing.assert_close(cache[0]['conv_state'], (state[indices] + 20, [state[indices] + 40]))
     torch.testing.assert_close(cache[1]['attn_state'], (state[indices, :, None], state[indices, :, None] + 60))
     assert cache.get_seq_length(layer_idx=0) == 5
-    assert cache.get_seq_length(layer_idx=1) == 2
+    assert cache.get_seq_length(layer_idx=1) == (5 if isinstance(cache, LegacyFLACache) else 2)
 
 
 def test_log_linear_state_reorder():
