@@ -289,6 +289,86 @@ def test_layernorm_linear_quant(
         assert_close(name, expected, actual, 0.01)
 
 
+@pytest.mark.parametrize(
+    ('T', 'D', 'x_dtype', 'res_dtype', 'is_rms_norm', 'prenorm'),
+    [
+        (64, 128, torch.bfloat16, torch.bfloat16, False, False),
+        (63, 128, torch.bfloat16, torch.bfloat16, False, True),
+        (64, 128, torch.float16, torch.float16, False, False),
+        (64, 128, torch.float32, torch.bfloat16, False, True),
+        (64, 128, torch.bfloat16, torch.bfloat16, True, False),
+    ],
+    ids=[
+        'bf16-layernorm',
+        'bf16-layernorm-prenorm',
+        'fp16-layernorm',
+        'mixed-fp32-x-bf16-res',
+        'bf16-rmsnorm-guardrail',
+    ],
+)
+def test_layernorm_linear_quant_residual_precision(
+    T: int,
+    D: int,
+    x_dtype: torch.dtype,
+    res_dtype: torch.dtype,
+    is_rms_norm: bool,
+    prenorm: bool,
+):
+    torch.manual_seed(42)
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * 0.25).to(x_dtype).requires_grad_()
+    residual = (torch.randn(T, D, device=device, dtype=torch.float32) * 0.25 + 100.0).to(res_dtype).requires_grad_()
+    w = torch.randn(D, device=device, dtype=x_dtype).requires_grad_()
+    b = torch.randn(D, device=device, dtype=x_dtype).requires_grad_()
+    linear_weight = torch.randn(64, D, device=device, dtype=x_dtype).requires_grad_()
+    linear_bias = torch.randn(64, device=device, dtype=x_dtype).requires_grad_()
+    inputs = {
+        name: tensor
+        for name, tensor in zip(('dx', 'dw', 'db', 'dlw', 'dlb', 'dresidual'), (x, w, b, linear_weight, linear_bias, residual))
+        if tensor is not None
+    }
+    eps = 1e-6
+
+    ref_residual = x.float() + residual.float()
+    ref_norm = ref_residual if is_rms_norm else ref_residual - ref_residual.mean(-1, keepdim=True)
+    ref_norm = ref_norm * torch.rsqrt(ref_norm.square().mean(-1, keepdim=True) + eps)
+    ref_norm = ref_norm * w.float() + b.float()
+    ref_quant = ref_norm + (activation_quant(ref_norm) - ref_norm).detach()
+    ref_weight = linear_weight + (weight_quant(linear_weight) - linear_weight).detach()
+    ref = F.linear(
+        input=ref_quant.to(x_dtype),
+        weight=ref_weight.to(x_dtype),
+        bias=linear_bias.to(x_dtype),
+    )
+    if prenorm:
+        ref = (ref, ref_residual.to(res_dtype))
+
+    tri = layer_norm_linear_quant(
+        x=x,
+        norm_weight=w,
+        norm_bias=b,
+        linear_weight=linear_weight,
+        linear_bias=linear_bias,
+        residual=residual,
+        eps=eps,
+        prenorm=prenorm,
+        residual_in_fp32=res_dtype == torch.float32,
+        is_rms_norm=is_rms_norm,
+    )
+    ref, tri = (ref, tri) if prenorm else ((ref,), (tri,))
+    do = tuple(torch.randn_like(output) for output in ref)
+    ref_grads = torch.autograd.grad(ref, tuple(inputs.values()), do)
+    tri_grads = torch.autograd.grad(tri, tuple(inputs.values()), do)
+
+    assert tri_grads[0].dtype == x_dtype
+    assert tri_grads[5].dtype == res_dtype
+    for name, expected, actual in zip(('o', 'residual'), ref, tri, strict=False):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual, 0.01)
+    for name, expected, actual in zip(inputs, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual, 0.01)
+
+
 @pytest.mark.parametrize("N", [1, 16, 128])
 @pytest.mark.parametrize("D", [64, 128, 512])
 @pytest.mark.parametrize("G", [1, 4])
