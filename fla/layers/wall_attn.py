@@ -162,54 +162,66 @@ class WallAttention(nn.Module):
 
         cu_seqlens = kwargs.get('cu_seqlens')
 
+        last_state = get_layer_cache(module=self, past_key_values=past_key_values)
+        attn_state = last_state.get('attn_state') if last_state is not None else None
+        if attn_state is not None and (attn_state[0] is None or attn_state[0].shape[1] == 0):
+            attn_state = None
         if past_key_values is not None:
             assert cu_seqlens is None, "cu_seqlens should not be provided when past_key_values is not None"
-            last_state = get_layer_cache(module=self, past_key_values=past_key_values)
-            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
-            if cached_attn_state is not None and cached_attn_state[0] is None:
-                cached_attn_state = None
-            assert attention_mask is None or cached_attn_state is None, \
+            assert attention_mask is None or attn_state is None, \
                 "attention_mask should not be provided when past_key_values has content"
+
+        current = (k, v, g, gs) if self.use_scalar_gate else (k, v, g)
+        valid = None
+        if cu_seqlens is None and attention_mask is not None:
+            mask = attention_mask if attention_mask.shape[1] == q_len else attention_mask[:, -q_len:]
+            q_unpad, packed, indices, (_, cu), _ = unpad_input(q, current, mask, q_len, keepdim=True)
+            o = parallel_wall_attn(
+                q_unpad, *packed[:3], g_scalar=packed[3] if self.use_scalar_gate else None,
+                window_size=self.window_size, cu_seqlens=cu,
+            )
+            o = pad_input(o.squeeze(0), indices, batch_size, q_len)
+            if past_key_values is not None and use_cache and indices.numel() < batch_size * q_len:
+                valid = mask.ne(0)
+                current = tuple(pad_input(t.squeeze(0), indices, batch_size, q_len) for t in packed)
+        elif attn_state is None:
+            o = parallel_wall_attn(q, k, v, g, g_scalar=gs, window_size=self.window_size, cu_seqlens=cu_seqlens)
+
+        if past_key_values is not None and (use_cache or attn_state is not None):
             if self.window_size is None:
-                # Non-windowed: cache the *pre-rescaled* decode state and extend it one
-                # column per step, so prep is O(q_len) instead of rebuilding k_tilde/P
-                # over the whole history every token.
-                o = self._decode_incremental(q, k, v, g, gs, past_key_values, q_len)
-            else:
-                # chunk anchors track the rolling window, so rebuild from the raw cache
-                last_state = get_layer_cache(module=self, past_key_values=past_key_values)
-                attn_state = last_state['attn_state'] if last_state is not None else None
-                if attn_state is not None and attn_state[0] is None:
-                    attn_state = None
-                cached = (k, v, g, gs) if self.use_scalar_gate else (k, v, g)
+                current = self._rescale_cache(current, attn_state)
+            # Only padded prompts carry a trailing validity mask. All new decode tokens are valid.
+            if attn_state is not None and len(attn_state) > len(current):
+                valid = attn_state[-1].new_ones((batch_size, q_len))
+            if valid is not None:
+                current = (*current, valid)
+                if self.window_size is not None:
+                    # Keep original columns for cache.crop() until the first eviction.
+                    seen = past_key_values.get_seq_length(self.layer_idx)
+                    if attn_state is None and seen + q_len > self.window_size:
+                        current = self._right_align(current)
+                    elif attn_state is not None and seen <= self.window_size < seen + q_len:
+                        attn_state = self._right_align(attn_state)
+
+            if use_cache:
+                # A crop to zero or the first eviction can change the history to append to.
+                if last_state is not None and last_state.get('attn_state') is not attn_state:
+                    last_state['attn_state'] = attn_state
                 state = past_key_values.update(
-                    attn_state=cached,
+                    attn_state=current,
                     layer_idx=self.layer_idx,
                     offset=q_len,
                     cache_kwargs=dict(window_size=self.window_size),
                 )['attn_state']
-                if attn_state is not None:
-                    if q_len > 1:
-                        # earlier queries need keys that the updated cache has already evicted
-                        state = tuple(torch.cat((x, y), dim=1) for x, y in zip(attn_state, cached))
-                    k, v, g, *rest = state
-                    gs = rest[0] if self.use_scalar_gate else None
-                    o = self._decode_rebuild(q=q, k=k, v=v, g=g, gs=gs)
-                else:
-                    o = parallel_wall_attn(q=q, k=k, v=v, g=g, g_scalar=gs, window_size=self.window_size)
-        elif cu_seqlens is None and attention_mask is not None:
-            states = (k, v, g, gs) if self.use_scalar_gate else (k, v, g)
-            q, states, indices_q, cu_seqlens, max_seq_lens = unpad_input(q, states, attention_mask, q_len, keepdim=True)
-            if self.use_scalar_gate:
-                k, v, g, gs = states
-            else:
-                k, v, g = states
-            _, cu_seqlens_k = cu_seqlens
-            cu_seqlens = cu_seqlens_k
-            o = parallel_wall_attn(q, k, v, g, g_scalar=gs, window_size=self.window_size, cu_seqlens=cu_seqlens)
-            o = pad_input(o.squeeze(0), indices_q, batch_size, q_len)
-        else:
-            o = parallel_wall_attn(q, k, v, g, g_scalar=gs, window_size=self.window_size, cu_seqlens=cu_seqlens)
+            if attn_state is not None:
+                if not use_cache or (self.window_size is not None and q_len > 1):
+                    # Multi-token queries can still need keys evicted by the last query.
+                    state = tuple(torch.cat((x, y), dim=1) for x, y in zip(attn_state, current, strict=True))
+                    if self.window_size is not None and q_len == 1:
+                        state = tuple(t[:, -self.window_size:] for t in state)
+                if valid is not None:
+                    state, valid = state[:-1], state[-1]
+                o = self._decode(q, state, valid)
 
         o = rearrange(o, '... h d -> ... (h d)')
         if self.use_output_gate:
@@ -217,23 +229,24 @@ class WallAttention(nn.Module):
         o = self.o_proj(o)
         return o, None, past_key_values
 
-    def _decode_incremental(self, q, k, v, g, gs, past_key_values, q_len):
-        r"""Non-windowed decode against a *pre-rescaled* KV cache.
+    @staticmethod
+    def _right_align(state):
+        """Move padding to the front so window eviction keeps the most recent valid keys."""
+        valid = state[-1]
+        rows = torch.arange(valid.shape[0], device=valid.device)[:, None]
+        order = valid.int().argsort(dim=1, stable=True)
+        return tuple(t[rows, order] for t in state)
 
-        The cache holds ``(k_tilde, v, P[, gs_cumsum])`` rather than raw ``(k, v, g)``.
-        Each step extends it by ``q_len`` columns in ``O(q_len)`` (the new prefix ``P`` is
-        ``P_prev[-1] + cumsum(g)``, and ``k_tilde`` rescales the new keys against their chunk
-        anchor ``R_c = P[chunk_start]``) instead of rebuilding the whole cache. ``r_cache`` is
-        just ``P`` sampled at chunk starts, so it never needs to be stored.
+    def _rescale_cache(self, current, attn_state):
+        """Build or extend the non-windowed pre-rescaled KV cache.
+
+        Cache ``(k_tilde, v, P[, gs_cumsum])`` instead of the raw keys and gates.
+        Only new columns need rescaling during decode. The open chunk's anchor
+        is the cached prefix at its start, so it never needs to be stored separately.
         """
-        scale = self.head_dim ** -0.5
+        k, v, g = current[:3]
         C = WALL_DECODE_CHUNK
         G = self.num_kv_groups
-        last_state = get_layer_cache(module=self, past_key_values=past_key_values)
-        attn_state = last_state['attn_state'] if last_state is not None else None
-        if attn_state is not None and attn_state[0] is None:
-            attn_state = None
-
         # Running prefix P (base-2) for the new tokens, offset by the cached tail.
         p_offset = attn_state[2][:, -1:].float() if attn_state is not None else 0.0
         p_new = p_offset + torch.cumsum(g.float(), dim=1) * RCP_LN2  # [B, q_len, HQ, K]
@@ -247,37 +260,9 @@ class WallAttention(nn.Module):
 
         if self.use_scalar_gate:
             gs_offset = attn_state[3][:, -1:].float() if attn_state is not None else 0.0
-            gs_new = gs_offset + torch.cumsum(gs.float(), dim=1) * RCP_LN2  # [B, q_len, HQ]
-            cached = (k_tilde_new, v, p_new, gs_new)
-        else:
-            gs_new = None
-            cached = (k_tilde_new, v, p_new)
-
-        state = past_key_values.update(
-            attn_state=cached,
-            layer_idx=self.layer_idx,
-            offset=q_len,
-        )['attn_state']
-        if self.use_scalar_gate:
-            k_tilde, v_all, p_all, gs_all = state
-        else:
-            k_tilde, v_all, p_all = state
-            gs_all = None
-
-        if attn_state is None:
-            # Prefill output via the optimized full-attention kernel on raw inputs.
-            return parallel_wall_attn(q, k, v, g, g_scalar=gs, scale=scale)
-
-        r_cache = p_all[:, ::C].contiguous()           # anchors R_c = P[chunk_start]
-        p_curr = p_all[:, -q_len:].contiguous()
-        o, _ = parallel_wall_attn_decoding(
-            q, v_all, p_curr, k_tilde, r_cache,
-            sink_bias=None,
-            scale=scale,
-            cache_chunk_size=C,
-            g_scalar_cumsum=gs_all,
-        )
-        return o
+            gs_new = gs_offset + torch.cumsum(current[3].float(), dim=1) * RCP_LN2
+            return k_tilde_new, v, p_new, gs_new
+        return k_tilde_new, v, p_new
 
     @staticmethod
     def _rescale_new_keys(k, p_new, prior_p, prior_len, C, G):
@@ -299,14 +284,24 @@ class WallAttention(nn.Module):
         k_q = k.repeat_interleave(G, dim=2).float()
         return (k_q * torch.exp2(r - p_new)).to(torch.bfloat16)
 
-    def _decode_rebuild(self, q, k, v, g, gs):
-        """Decode against the previous raw window and the new tokens."""
-        scale = self.head_dim ** -0.5
-        # P carries the base-2 conversion (RCP_LN2), matching the training forward.
-        p = chunk_global_cumsum(g, scale=RCP_LN2)
-        k_tilde, r_cache = build_wall_kv_cache(k=k, g_cumsum=p, chunk_size=WALL_DECODE_CHUNK, out_dtype=torch.bfloat16)
+    def _decode(self, q, state, valid):
+        """Decode with pre-rescaled keys or rebuild the anchors of a rolling window."""
+        k, v, g = state[:3]
+        gs = state[3] if self.use_scalar_gate else None
+        if self.window_size is None:
+            k_tilde, p, gs_cumsum = k, g, gs
+            r_cache = p[:, ::WALL_DECODE_CHUNK].contiguous()
+        else:
+            p = chunk_global_cumsum(g, scale=RCP_LN2)
+            k_tilde, r_cache = build_wall_kv_cache(k=k, g_cumsum=p, chunk_size=WALL_DECODE_CHUNK, out_dtype=torch.bfloat16)
+            gs_cumsum = chunk_global_cumsum(gs, scale=RCP_LN2) if gs is not None else None
+        if valid is not None:
+            # Decode adds c_query - c_key. Only past keys can be padding, so +inf
+            # excludes them from softmax without changing the running scalar prefix.
+            if gs_cumsum is None:
+                gs_cumsum = p.new_zeros(self.num_heads)
+            gs_cumsum = torch.where(valid.unsqueeze(-1), gs_cumsum, float('inf'))
         p_curr = p[:, -q.shape[1]:].contiguous()
-        gs_cumsum = chunk_global_cumsum(gs, scale=RCP_LN2) if gs is not None else None
         o, _ = parallel_wall_attn_decoding(
             q=q,
             v=v,
@@ -314,7 +309,7 @@ class WallAttention(nn.Module):
             k_tilde=k_tilde,
             r_cache=r_cache,
             sink_bias=None,
-            scale=scale,
+            scale=self.head_dim ** -0.5,
             cache_chunk_size=WALL_DECODE_CHUNK,
             g_scalar_cumsum=gs_cumsum,
             window_size=self.window_size,
