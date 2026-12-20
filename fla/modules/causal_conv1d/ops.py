@@ -1264,7 +1264,7 @@ class ShortConvolution(nn.Conv1d):
             return y, cache
 
         # use Triton for stateful calls unsupported by the CUDA backend.
-        if self.backend == 'cuda' and cache is not None:
+        if self.backend == 'cuda' and cache is not None and T > 0:
             warnings.warn(
                 "The CUDA backend does not support both `cu_seqlens` and `cache` being provided, "
                 "or both `cu_seqlens` and `output_final_state` being provided. "
@@ -1281,7 +1281,8 @@ class ShortConvolution(nn.Conv1d):
             initial_state=cache,
             output_final_state=output_final_state,
             activation=self.activation,
-            backend=self.backend,
+            # The CUDA extension cannot launch when unpadding leaves zero tokens.
+            backend='triton' if T == 0 else self.backend,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             **kwargs,

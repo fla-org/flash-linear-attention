@@ -15,7 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, repeat
 
-from fla.layers.utils import get_layer_cache, update_layer_cache
+from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, ShortConvolution
 from fla.modules.activations import ACT2FN
 from fla.ops.simple_gla import chunk_simple_gla, fused_recurrent_simple_gla
@@ -180,39 +180,45 @@ class SimpleGatedLinearAttention(nn.Module):
                 "Arbitrary attention masks of shape [batch_size, seq_len, seq_len] are not allowed."
             )
 
+        batch_size, q_len, _ = hidden_states.shape
         # launching the triton kernel for just one token will actually be slower
         if torch.is_grad_enabled():
             mode = 'chunk'
-        elif hidden_states.shape[1] <= 64:
+        elif q_len <= 64:
             mode = 'fused_recurrent'
         else:
             mode = self.mode
 
         last_state = get_layer_cache(self, past_key_values)
 
+        gate_input = hidden_states
         cu_seqlens = kwargs.get('cu_seqlens')
         if self.use_short_conv:
+            # Zeroing a padded input still shifts the convolution history.
+            hidden_states, indices, cu_seqlens = unpad_hidden_states(hidden_states, cu_seqlens, attention_mask, q_len)
+            attention_mask = None
             conv_state_q, conv_state_k, conv_state_v = None, None, None
             if last_state is not None:
-                conv_state_q, conv_state_k, conv_state_v = last_state['conv_state']
-            conv_mask = attention_mask[:, -hidden_states.shape[1]:] if attention_mask is not None else None
+                conv_state = last_state['conv_state']
+                # Unpadding can reduce a multi-token call to an in-place decode step.
+                num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+                if not use_cache and not torch.is_grad_enabled() and num_tokens == conv_state[0].shape[0]:
+                    conv_state = tuple(t.clone() for t in conv_state)
+                conv_state_q, conv_state_k, conv_state_v = conv_state
             q, conv_state_q = self.q_conv1d(
                 x=self.q_proj(hidden_states),
-                mask=conv_mask,
                 cache=conv_state_q,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             k, conv_state_k = self.k_conv1d(
                 x=self.k_proj(hidden_states),
-                mask=conv_mask,
                 cache=conv_state_k,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             v, conv_state_v = self.v_conv1d(
                 x=self.v_proj(hidden_states),
-                mask=conv_mask,
                 cache=conv_state_v,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
@@ -265,15 +271,19 @@ class SimpleGatedLinearAttention(nn.Module):
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
 
-        update_layer_cache(
-            self,
-            past_key_values,
-            recurrent_state=recurrent_state,
-            conv_state=(conv_state_q, conv_state_k, conv_state_v) if self.use_short_conv else None,
-            offset=q.shape[1],
-        )
+        if use_cache:
+            update_layer_cache(
+                self,
+                past_key_values,
+                recurrent_state=recurrent_state,
+                conv_state=(conv_state_q, conv_state_k, conv_state_v) if self.use_short_conv else None,
+                offset=q_len,
+            )
 
-        g = self.g_proj(hidden_states)
+        if self.use_short_conv:
+            # The fused norm backward needs a nonempty batch even if every token is padding.
+            o = repad_hidden_states(o, indices, batch_size, q_len)
+        g = self.g_proj(gate_input)
         if self.fuse_norm_and_gate:
             g = rearrange(g, 'b t (h d) -> b t h d', h=self.num_heads)
             o = self.g_norm_swish_gate(o, g)
