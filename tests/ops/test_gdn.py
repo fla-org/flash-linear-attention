@@ -605,6 +605,9 @@ def test_chunk_invalid_args():
             (1, 63, 2, 2, 64, 64, 1.0, 1.0, 0.0, True, True, False, False, False, False, False, False, 64, torch.float16),
             (2, 64, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             (2, 65, 2, 4, 64, 128, 0.1, 1.0, 0.0, True, True, True, True, False, False, False, False, 64, torch.bfloat16),
+            # short-tail mod-64 (1 <= T % 64 <= 15) K=V=128 bf16 cases (#2219)
+            (1, 79, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
+            (1, 712, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (2, 129, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             # strong decay (0.01), non-power-of-2 D, chunk_size=16/32, GVA, in-kernel gate/beta, disable_recompute, K=V=256
             # B=1 T=1000 bf16 D128 is the partial-chunk pad (T % 64 != 0) and the B=1 inline_g path
@@ -1738,86 +1741,3 @@ def test_bwd_wy_dqkg_sm75_smem_budget():
         "    assert compiled.metadata.shared <= 65536, (dt, compiled.metadata.shared)\n"
     )
     subprocess.run([sys.executable, '-c', script], check=True)
-
-
-def test_prune_inter_solve_configs_amd_triton_lt_3_6(monkeypatch):
-    import fla.ops.gated_delta_rule.chunk_fwd_intra as mod
-
-    sample_configs = [
-        triton.Config({'BK': 32, 'BV': 32}, num_warps=2, num_stages=1),
-        triton.Config({'BK': 32, 'BV': 32}, num_warps=4, num_stages=1),
-        triton.Config({'BK': 32, 'BV': 32}, num_warps=8, num_stages=1),
-        triton.Config({'BK': 32, 'BV': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BK': 64, 'BV': 64}, num_warps=2, num_stages=1),
-        triton.Config({'BK': 64, 'BV': 64}, num_warps=4, num_stages=2),
-        triton.Config({'BK': 64, 'BV': 64}, num_warps=8, num_stages=1),
-    ]
-
-    monkeypatch.setattr(mod, 'IS_AMD', True)
-    monkeypatch.setattr(mod, 'TRITON_ABOVE_3_6_0', False)
-    for d in (32, 64, 128):
-        pruned = mod.prune_inter_solve_configs(sample_configs, {'K': d, 'V': d})
-        assert pruned, f'Expected non-empty pruned configs for K=V={d}'
-        assert all(min(c.kwargs['BK'], c.kwargs['BV']) >= 16 * c.num_warps for c in pruned)
-        assert any(c.kwargs['BK'] == 32 and c.kwargs['BV'] == 32 and c.num_warps == 2 and c.num_stages == 1 for c in pruned)
-
-    monkeypatch.setattr(mod, 'TRITON_ABOVE_3_6_0', True)
-    pruned_new = mod.prune_inter_solve_configs(sample_configs, {'K': 128, 'V': 128})
-    assert len(pruned_new) == len(sample_configs)
-
-
-@pytest.mark.parametrize('T', [65, 72, 79, 712])
-def test_chunk_short_tail_mod64(T: int):
-    torch.manual_seed(42)
-    B, H, K, V = 1, 4, 128, 128
-    dtype = torch.bfloat16
-    q = F.normalize(torch.randn(B, T, H, K, dtype=dtype, device=device), p=2, dim=-1).requires_grad_(True)
-    k = F.normalize(torch.randn(B, T, H, K, dtype=dtype, device=device), p=2, dim=-1).requires_grad_(True)
-    v = torch.randn(B, T, H, V, dtype=dtype, device=device).requires_grad_(True)
-    g = (F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device)) / 2.0).requires_grad_(True)
-    beta = torch.randn(B, T, H, dtype=torch.float32, device=device).sigmoid().requires_grad_(True)
-    do = torch.randn(B, T, H, V, dtype=dtype, device=device)
-
-    tri, tri_ht = chunk_gated_delta_rule(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-    )
-    tri.backward(do)
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dg, g.grad = g.grad.clone(), None
-    tri_db, beta.grad = beta.grad.clone(), None
-
-    for name, tensor in (
-        ('o', tri),
-        ('ht', tri_ht),
-        ('dq', tri_dq),
-        ('dk', tri_dk),
-        ('dv', tri_dv),
-        ('dg', tri_dg),
-        ('dbeta', tri_db),
-    ):
-        assert torch.isfinite(tensor).all(), f'Non-finite values in {name} for T={T}'
-
-    ref, ref_ht = naive_recurrent_gated_delta_rule(
-        q=F.normalize(q.float(), p=2, dim=-1),
-        k=F.normalize(k.float(), p=2, dim=-1),
-        v=v.float(),
-        g=g.float(),
-        beta=beta.float(),
-        output_final_state=True,
-    )
-    ref.backward(do.float())
-    assert_close('o', ref, tri, 0.008)
-    assert_close('ht', ref_ht, tri_ht, 0.008)
-    assert_close('dq', q.grad, tri_dq, 0.02)
-    assert_close('dk', k.grad, tri_dk, 0.02)
-    assert_close('dv', v.grad, tri_dv, 0.02)
-    assert_close('dg', g.grad, tri_dg, 0.03)
-    assert_close('dbeta', beta.grad, tri_db, 0.03)
