@@ -122,12 +122,13 @@ def layer_norm_quant_fwd_kernel(
         triton.Config({}, num_warps=num_warps)
         for num_warps in NUM_WARPS_AUTOTUNE
     ],
-    key=['D', 'HAS_DRESIDUAL', 'STORE_DRESIDUAL', 'IS_RMS_NORM', 'HAS_BIAS'],
+    key=['D', 'HAS_RESIDUAL', 'HAS_DRESIDUAL', 'STORE_DRESIDUAL', 'IS_RMS_NORM', 'HAS_BIAS'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_quant_bwd_kernel(
     x,
+    res,
     w,
     b,
     y,
@@ -144,6 +145,7 @@ def layer_norm_quant_bwd_kernel(
     BS: tl.constexpr,
     BD: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     HAS_DRESIDUAL: tl.constexpr,
     STORE_DRESIDUAL: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
@@ -167,6 +169,9 @@ def layer_norm_quant_bwd_kernel(
         p_x = x + i_t * D + o_d
         p_dy = dy + i_t * D + o_d
         b_x = tl.load(p_x, mask=m_d, other=0.0).to(tl.float32)
+        if HAS_RESIDUAL:
+            p_res = res + i_t * D + o_d
+            b_x += tl.load(p_res, mask=m_d, other=0.0).to(tl.float32)
         b_dy = tl.load(p_dy, mask=m_d, other=0.0).to(tl.float32)
         if not IS_RMS_NORM:
             p_mean = mean + i_t
@@ -282,9 +287,12 @@ def layer_norm_quant_bwd(
     is_rms_norm: bool = False,
     x_dtype: torch.dtype | None = None,
     recompute_output: bool = False,
+    residual: torch.Tensor | None = None,
 ):
     T, D = x.shape
     assert dy.shape == (T, D)
+    if residual is not None:
+        assert residual.shape == (T, D)
     if dres is not None:
         assert dres.shape == (T, D)
     if weight is not None:
@@ -293,7 +301,8 @@ def layer_norm_quant_bwd(
         assert bias.shape == (D,)
 
     dx = torch.empty_like(x) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
-    dres_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
+    res_tensor = residual if residual is not None else x
+    dres_in = torch.empty_like(res_tensor) if has_residual and dx.dtype != res_tensor.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -308,6 +317,7 @@ def layer_norm_quant_bwd(
     grid = (NS,)
     layer_norm_quant_bwd_kernel[grid](
         x=x,
+        res=residual,
         w=weight,
         b=bias,
         y=y,
@@ -324,6 +334,7 @@ def layer_norm_quant_bwd(
         BS=BS,
         BD=BD,
         IS_RMS_NORM=is_rms_norm,
+        HAS_RESIDUAL=residual is not None,
         HAS_DRESIDUAL=dres is not None,
         STORE_DRESIDUAL=dres_in is not None,
         HAS_WEIGHT=weight is not None,
@@ -332,9 +343,20 @@ def layer_norm_quant_bwd(
     dw = dw.sum(0).to(weight.dtype) if weight is not None else None
     db = db.sum(0).to(bias.dtype) if bias is not None else None
     # the residual shares the input gradient when their dtypes match
-    if has_residual and dx.dtype == x.dtype:
+    if has_residual and dres_in is None:
         dres_in = dx
     return (dx, dw, db, dres_in) if not recompute_output else (dx, dw, db, dres_in, y)
+
+
+def _norm_bwd_inputs(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    res_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # Forward statistics use the unrounded FP32 sum, which a low-precision residual output cannot recover.
+    if residual is not None and residual.dtype in (torch.float16, torch.bfloat16):
+        return x, residual
+    return res_out, None
 
 
 class LayerNormLinearQuantFunction(torch.autograd.Function):
@@ -377,7 +399,8 @@ class LayerNormLinearQuantFunction(torch.autograd.Function):
         linear_bias = linear_bias.to(dtype) if linear_bias is not None else None
         out = F.linear(input=y.to(linear_weight.dtype), weight=linear_weight, bias=linear_bias)
         # recompute y in backward to save memory
-        ctx.save_for_backward(res_out, norm_weight, norm_bias, linear_weight, mean, rstd)
+        bwd_x, bwd_res = _norm_bwd_inputs(x, residual, res_out)
+        ctx.save_for_backward(bwd_x, bwd_res, norm_weight, norm_bias, linear_weight, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.is_rms_norm = is_rms_norm
         ctx.has_residual = residual is not None
@@ -390,7 +413,7 @@ class LayerNormLinearQuantFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, dout: torch.Tensor, *args):
-        x, norm_weight, norm_bias, linear_weight, mean, rstd = ctx.saved_tensors
+        x, residual, norm_weight, norm_bias, linear_weight, mean, rstd = ctx.saved_tensors
         dout = dout.reshape(-1, dout.shape[-1])
         dy = F.linear(input=dout, weight=linear_weight.t())
         dlinear_bias = None if ctx.linear_bias_is_none else dout.sum(0)
@@ -413,6 +436,7 @@ class LayerNormLinearQuantFunction(torch.autograd.Function):
             is_rms_norm=ctx.is_rms_norm,
             x_dtype=ctx.x_dtype,
             recompute_output=True,
+            residual=residual,
         )
         dlinear_weight = torch.einsum("bo,bi->oi", dout, y)
         return (
