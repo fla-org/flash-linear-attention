@@ -100,6 +100,7 @@ def test_parallel_value_split_matches_single_tile():
         pytest.param(*test, id="B{}-T{}-H{}-HQ{}-D{}-S{}-block_size{}-scale{}-{}".format(*test))
         for test in [
             (1, 63, 1, 16, 64, 16, 32, 1.0, torch.float16),
+            (2, 256, 2, 32, 64, 6, 32, 0.1, torch.float16),
             (3, 111, 1, 32, 100, 16, 32, 1.0, torch.float16),
             (3, 1024, 2, 32, 60, 16, 32, 0.1, torch.float16),
             (3, 1024, 2, 32, 128, 16, 32, 0.1, torch.float16),
@@ -152,6 +153,7 @@ def test_parallel(
         for test in [
             (1, 16, 64, 16, 32, [0, 15], torch.float16),
             (1, 16, 64, 8, 16, [0, 15, 205, 550, 800], torch.float16),
+            (2, 32, 64, 6, 32, [0, 64, 192, 320], torch.float16),
             (2, 32, 64, 16, 32, [0, 256, 500, 1000], torch.float16),
             (2, 32, 100, 16, 32, [0, 15, 100, 300, 1200, 2000], torch.float16),
         ]
