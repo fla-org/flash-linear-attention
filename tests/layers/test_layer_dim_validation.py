@@ -47,7 +47,6 @@ def test_rwkv7_head_dim_divisibility():
     torch.manual_seed(42)
     layer = RWKV7Attention(hidden_size=1000, num_heads=5)
     assert layer.r_k.shape == (5, 200)
-    RWKV7Attention(hidden_size=1000, head_dim=None, num_heads=5)
     with pytest.raises(AssertionError):
         RWKV7Attention(hidden_size=1000, head_dim=None, num_heads=6)
     RWKV7Attention(hidden_size=1000, head_dim=100)

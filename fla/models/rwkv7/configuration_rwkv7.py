@@ -62,7 +62,7 @@ class RWKV7Config(AttentionConfigBase, PreTrainedConfig):
         if head_dim is None and num_heads is None:
             head_dim = 64
         if head_dim is not None:
-            # Some existing checkpoints store a stale head count, but their weights match head_dim.
+            # some existing checkpoints store a stale head count, but their weights match head_dim.
             if head_dim <= 0 or hidden_size % head_dim != 0:
                 raise ValueError(f"`head_dim` ({head_dim}) must be a positive divisor of `hidden_size` ({hidden_size}).")
             num_heads = hidden_size // head_dim
