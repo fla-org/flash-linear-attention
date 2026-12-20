@@ -753,6 +753,35 @@ def _assert_chunk_matches_reference(
             assert torch.equal(default_grad, explicit_grad)
 
 
+@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'safe_gate'),
+    [
+        pytest.param(*test, id='B{}-T{}-H{}-K{}-V{}-safe_gate{}'.format(*test))
+        for test in [
+            (1, 64, 1, 128, 128, False),
+            (2, 130, 2, 48, 64, False),
+            (2, 130, 2, 64, 64, True),
+        ]
+    ],
+)
+def test_chunk_strong_decay_dg(B: int, T: int, H: int, K: int, V: int, safe_gate: bool):
+    # dg at the -5 gate bound falls below the absolute floor of assert_close
+    torch.manual_seed(42)
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), p=2, dim=-1).requires_grad_(True) for _ in range(2))
+    v = torch.randn(B, T, H, V, device=device).requires_grad_(True)
+    g = torch.full((B, T, H, K), -5.0, device=device, requires_grad=True)
+    b = torch.rand(B, T, H, K, device=device).requires_grad_(True)
+    w = torch.rand(B, T, H, V, device=device).requires_grad_(True)
+    do = torch.randn_like(v)
+
+    ref, _ = naive_recurrent_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, scale=1.0)
+    tri, _ = chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, scale=1.0, safe_gate=safe_gate)
+    ref_dg, = torch.autograd.grad((ref * do).sum(), g)
+    tri_dg, = torch.autograd.grad((tri * do).sum(), g)
+    assert testing.get_err_ratio(ref_dg, tri_dg) < 3e-5
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'strict'),
     [
