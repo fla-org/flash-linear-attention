@@ -125,6 +125,25 @@ def test_logits_to_keep_with_labels():
     assert_close('loss', expected.loss, actual.loss, 1e-6)
 
 
+@pytest.mark.parametrize('load_method', ['copy', 'assign', 'swap', 'from_pretrained'])
+def test_load_preserves_weight_decay_exemptions(make_model, tmp_path, load_method):
+    model = make_model(GatedDeltaNetConfig, num_hidden_layers=1, head_dim=32)
+    if load_method == 'from_pretrained':
+        model.save_pretrained(tmp_path)
+        model = GatedDeltaNetForCausalLM.from_pretrained(tmp_path, local_files_only=True)
+    else:
+        swap = torch.__future__.get_swap_module_params_on_conversion()
+        try:
+            torch.__future__.set_swap_module_params_on_conversion(load_method == 'swap')
+            model.load_state_dict(model.state_dict(), assign=load_method != 'copy')
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(swap)
+
+    layer = model.model.layers[0].attn
+    exempt = {name for name, param in layer.named_parameters() if getattr(param, '_no_weight_decay', False)}
+    assert exempt == {'A_log', 'dt_bias'}
+
+
 def test_initialization(init_layout, make_model):
     torch.manual_seed(42)
     model = make_model(GatedDeltaNetConfig)
