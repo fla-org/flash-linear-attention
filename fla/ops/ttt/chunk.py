@@ -13,7 +13,7 @@ import triton.language as tl
 from fla.modules.norm.layernorm import group_norm
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import unflatten_program_id
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, is_ascend_950
 
 
 @triton.heuristics({
@@ -54,6 +54,7 @@ def chunk_ttt_linear_fwd_kernel_h(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     USE_INITIAL_STATE_B: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
@@ -120,7 +121,12 @@ def chunk_ttt_linear_fwd_kernel_h(
                        * tl.sum(b_v * b_kh_hat.to(b_k.dtype), axis=1, keep_dims=True)) / V
         tl.store(p_v_new, b_v2.to(p_v_new.dtype.element_ty), mask=m_v)
         b_eta_last = tl.load(p_eta_last)
-        b_h = b_h - tl.dot(b_eta_last * b_k, b_v2.to(b_k.dtype), allow_tf32=False)
+        b_k_scaled = b_eta_last * b_k
+        if MASK_TAIL:
+            # exclude padded rows from both dot operands even if the tail contains NaNs
+            b_k_scaled = tl.where(m_k, b_k_scaled, 0.)
+            b_v2 = tl.where(m_v, b_v2, 0.)
+        b_h = b_h - tl.dot(b_k_scaled, b_v2.to(b_k.dtype), allow_tf32=False)
         b_hb = b_hb - tl.sum(b_eta_last * tl.where(m_v, b_v2, 0.0).to(b_k.dtype), axis=0)
 
     if STORE_FINAL_STATE:
@@ -786,6 +792,7 @@ def chunk_ttt_linear_fwd_h(
         BT=BT,
         BK=BK,
         BV=BV,
+        MASK_TAIL=is_ascend_950 and (cu_seqlens is not None or T % BT != 0),
     )
     return h, hb, v_new, final_state, final_state_bias
 
