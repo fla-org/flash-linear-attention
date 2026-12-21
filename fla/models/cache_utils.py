@@ -183,7 +183,12 @@ class FLALayer(CacheLayerMixin):
             "recurrent_state", "conv_state", "ffn_state",
         )):
             raise NotImplementedError("Recurrent cache rollback requires saved intermediate states.")
-        if self.window_size is not None and self._seen_tokens > self.window_size:
+        # Legacy conversion and window changes can hide earlier evictions.
+        attn_state = self.state.get("attn_state") if self.state is not None else None
+        if (
+            (self.window_size is not None and self._seen_tokens > self.window_size)
+            or (attn_state and attn_state[0].shape[1] < self._seen_tokens)
+        ):
             raise NotImplementedError("Cannot roll back a sliding-window cache after earlier tokens were discarded.")
         return max_length
 
