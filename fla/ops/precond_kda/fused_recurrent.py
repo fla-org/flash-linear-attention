@@ -65,6 +65,8 @@ def fused_recurrent_precond_kda_fwd_kernel(
     BV: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
+    stride_init_atk_token: tl.constexpr,
+    stride_final_atk_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
@@ -143,7 +145,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 i_t = 0
             p_h0 = (
                 h0
-                + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                     tl.int64
                 )
                 * stride_init_state_token
@@ -168,10 +170,10 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 i_t = 0
             p_a0 = (
                 a0
-                + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                     tl.int64
                 )
-                * (HV * K)
+                * stride_init_atk_token
             )
             p_a0 = p_a0 + i_hv * K + o_k
         else:
@@ -241,7 +243,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
             if INPLACE_FINAL_STATE:
                 p_ht = (
                     ht
-                    + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                    + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                         tl.int64
                     )
                     * stride_final_state_token
@@ -260,13 +262,13 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 if INPLACE_FINAL_STATE:
                     p_at_cb = (
                         at
-                        + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                        + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                             tl.int64
                         )
-                        * (HV * K)
+                        * stride_final_atk_token
                     )
                 else:
-                    p_at_cb = at + (bos + i_t) * (HV * K)
+                    p_at_cb = at + (bos + i_t) * stride_final_atk_token
                 p_at_cb = p_at_cb + i_hv * K + o_k
                 tl.store(p_at_cb, b_a.to(p_at_cb.dtype.element_ty), mask=mask_k)
 
@@ -358,6 +360,8 @@ def fused_recurrent_precond_kda_fwd(
 
     stride_init_state_token = initial_state.stride(0) if initial_state is not None else 1
     stride_final_state_token = final_state.stride(0) if final_state is not None else 1
+    stride_init_atk_token = initial_A_state.stride(0) if initial_A_state is not None else 1
+    stride_final_atk_token = final_A_state.stride(0) if final_A_state is not None else 1
 
     if ssm_state_indices is None:
         stride_indices_seq, stride_indices_tok = 1, 1
@@ -401,6 +405,8 @@ def fused_recurrent_precond_kda_fwd(
         BV=BV,
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
+        stride_init_atk_token=stride_init_atk_token,
+        stride_final_atk_token=stride_final_atk_token,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
         IS_BETA_HEADWISE=beta.ndim == v.ndim,

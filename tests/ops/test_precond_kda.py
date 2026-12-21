@@ -262,6 +262,123 @@ def test_fused_recurrent_empty_spec_decoding():
     assert torch.equal(a_state, a_state_ref)
 
 
+@pytest.mark.parametrize('transpose_state_layout', [False, True], ids=['kv', 'vk'])
+def test_fused_recurrent_strided_ssm_state_indices(transpose_state_layout):
+    torch.manual_seed(42)
+    N, T, H, K, V, num_slots = 2, 3, 2, 16, 16, 16
+    q = torch.randn(1, N * T, H, K, device=device, dtype=torch.float32)
+    k = torch.randn(1, N * T, H, K, device=device, dtype=torch.float32)
+    v = torch.randn(1, N * T, H, V, device=device, dtype=torch.float32)
+    g = F.logsigmoid(torch.randn(1, N * T, H, K, device=device, dtype=torch.float32))
+    g_atk = F.logsigmoid(torch.randn(1, N * T, H, device=device, dtype=torch.float32))
+    beta_atk = torch.rand(1, N * T, H, device=device, dtype=torch.float32)
+    beta = torch.rand(1, N * T, H, device=device, dtype=torch.float32)
+    cu_seqlens = torch.tensor([0, T, N * T], dtype=torch.int32, device=device)
+    num_accepted_tokens = torch.tensor([2, 3], dtype=torch.int32, device=device)
+
+    raw_indices = torch.tensor(
+        [[1, 13, 3, 14, 5, 15], [7, 11, 9, 12, 2, 10]],
+        dtype=torch.int32,
+        device=device,
+    )
+    strided_indices = raw_indices[:, ::2]
+    contig_indices = strided_indices.contiguous()
+    assert strided_indices.stride(1) == 2
+    assert contig_indices.stride(1) == 1
+
+    canary_slots = [0, 4, 6, 8, 10, 11, 12, 13, 14, 15]
+    h_init = torch.randn(num_slots, H, K, V, device=device, dtype=torch.float32)
+    if transpose_state_layout:
+        h_init = h_init.transpose(-1, -2).contiguous()
+    a_init = torch.rand(num_slots, H, K, device=device, dtype=torch.float32) + 0.1
+
+    h_strided, a_strided = h_init.clone(), a_init.clone()
+    h_contig, a_contig = h_init.clone(), a_init.clone()
+    o_strided, ht_strided, at_strided = fused_recurrent_precond_kda_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h_strided,
+        initial_A_state=a_strided,
+        output_final_state=False,
+        inplace_final_state=True,
+        transpose_state_layout=transpose_state_layout,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=strided_indices,
+        num_accepted_tokens=num_accepted_tokens,
+    )
+    o_contig, ht_contig, at_contig = fused_recurrent_precond_kda_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h_contig,
+        initial_A_state=a_contig,
+        output_final_state=False,
+        inplace_final_state=True,
+        transpose_state_layout=transpose_state_layout,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=contig_indices,
+        num_accepted_tokens=num_accepted_tokens,
+    )
+
+    assert ht_strided is h_strided and ht_contig is h_contig
+    assert at_strided is a_strided and at_contig is a_contig
+    torch.testing.assert_close(o_strided, o_contig, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_strided, h_contig, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(a_strided, a_contig, rtol=1e-5, atol=1e-5)
+    assert torch.equal(h_strided[canary_slots], h_init[canary_slots])
+    assert torch.equal(a_strided[canary_slots], a_init[canary_slots])
+
+    # Ensure inplace_final_state=True with initial_A_state=None skips ATK writes
+    h_no_a_strided, h_no_a_contig = h_init.clone(), h_init.clone()
+    o_no_a_strided, _, at_no_a_strided = fused_recurrent_precond_kda_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h_no_a_strided,
+        initial_A_state=None,
+        output_final_state=False,
+        inplace_final_state=True,
+        transpose_state_layout=transpose_state_layout,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=strided_indices,
+        num_accepted_tokens=num_accepted_tokens,
+    )
+    o_no_a_contig, _, at_no_a_contig = fused_recurrent_precond_kda_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        g_atk=g_atk,
+        beta_atk=beta_atk,
+        beta=beta,
+        initial_state=h_no_a_contig,
+        initial_A_state=None,
+        output_final_state=False,
+        inplace_final_state=True,
+        transpose_state_layout=transpose_state_layout,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=contig_indices,
+        num_accepted_tokens=num_accepted_tokens,
+    )
+    assert at_no_a_strided is None and at_no_a_contig is None
+    torch.testing.assert_close(o_no_a_strided, o_no_a_contig, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_no_a_strided, h_no_a_contig, rtol=1e-5, atol=1e-5)
+    assert torch.equal(h_no_a_strided[canary_slots], h_init[canary_slots])
+
+
 @pytest.mark.parametrize(
     ('state_output', 'with_atk'),
     [('inplace', True), ('inplace', False), ('separate', True), ('none', False)],
