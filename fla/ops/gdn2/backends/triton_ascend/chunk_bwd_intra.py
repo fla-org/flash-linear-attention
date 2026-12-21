@@ -18,7 +18,7 @@ from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, get_device_arch, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     compute_row_tile_block_size,
     get_npu_properties,
@@ -28,9 +28,13 @@ from fla.utils.ascend_ub_manager import (
 SUB_CHUNK_SIZE = 16
 
 
-def _get_bwd_bk(K: int) -> int:
+def _get_bwd_bk(K: int, *, wide: bool = False) -> int:
+    ub = get_ub_manager().ub_capacity_bytes
+    # Full dense tiles avoid the live mask buffers. The BK64 plan fits A2's 192 KiB UB with 25% headroom.
+    if wide and K % 64 == 0 and ub >= 192 * 1024 and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93')):
+        return 64
     # budget dot operands and masks at 72 fp32 BC*BK equivalents, with 25% headroom.
-    if get_ub_manager().ub_capacity_bytes * 0.75 < SUB_CHUNK_SIZE * 16 * 4 * 72:
+    if ub * 0.75 < SUB_CHUNK_SIZE * 16 * 4 * 72:
         raise ValueError('GDN-2 Ascend bwd intra requires at least 96 KiB UB')
     return compute_row_tile_block_size(
         SUB_CHUNK_SIZE,
@@ -81,6 +85,8 @@ def chunk_gdn2_bwd_intra_verifier(
         return False, 'GDN-2 Ascend bwd intra requires chunk_indices shaped [NT, 2]'
     if any(t.dtype not in (torch.int32, torch.int64) for t in indices):
         return False, 'GDN-2 Ascend bwd intra requires int32 or int64 sequence indices'
+    if is_ascend_950:
+        return False, 'Ascend 950 uses the default GDN-2 intra backward kernel'
     try:
         _get_bwd_bk(k.shape[-1])
     except ValueError as error:
@@ -383,18 +389,20 @@ def chunk_gdn2_bwd_intra_npu(
     if cu_seqlens is not None and B != 1:
         raise ValueError('GDN-2 Ascend bwd intra requires batch size 1 for packed sequences')
     BC = SUB_CHUNK_SIZE
-    BK = _get_bwd_bk(K)
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = triton.cdiv(BT, BC)
+    num_core = get_npu_properties()['num_aicore']
+    # Keep narrow slabs when widening would leave cores idle.
+    wide = cu_seqlens is None and T % BT == 0 and not safe_gate and num_core <= B * H * NT * NC * (K // 64)
+    BK = _get_bwd_bk(K, wide=wide)
     NK = triton.cdiv(K, BK)
 
     dq2 = torch.empty_like(q)
     dk2 = torch.empty_like(k)
     dg2 = torch.empty_like(dg, dtype=torch.float32)
-    num_core = get_npu_properties()['num_aicore']
     task_num = NK * NC * NT * B * H
     chunk_gdn2_bwd_kernel_intra_npu[(num_core,)](
         q=q,

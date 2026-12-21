@@ -878,7 +878,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     task_num = NT * bh_total
     num_core = get_npu_properties()['num_vectorcore']
     channel_tiles = max(NK, triton.cdiv(V, BV))
-    transpose_inputs = not is_varlen or task_num * channel_tiles > num_core
+    transpose_inputs = is_ascend_950 or not is_varlen or task_num * channel_tiles > num_core
 
     v_arg, t_contig = prepare_time_contiguous_input(v, H, transpose=transpose_inputs)
     w_arg = prepare_time_contiguous_input(w_gate, H, transpose=transpose_inputs)[0]

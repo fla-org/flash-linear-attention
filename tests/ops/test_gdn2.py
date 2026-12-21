@@ -1386,9 +1386,9 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_fwd_intra',
             'chunk_gdn2_fwd_wy',
             'chunk_gdn2_bwd_wy_dqkg',
-            'chunk_gdn2_bwd_intra',
             'chunk_gate_cumsum_bwd',
         } <= set(calls)
+        assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Ascend dispatch and launch splitting require NPU')
@@ -1400,6 +1400,8 @@ def test_triton_ascend_backend(monkeypatch):
         (False, False, 48, True),
         (True, False, 48, False),
         (True, False, 48, True),
+        (False, True, 96, False),
+        (False, True, 192, True),
         (False, True, 128, False),
         (False, True, 128, True),
         (True, False, 128, False),
@@ -1412,6 +1414,8 @@ def test_triton_ascend_backend(monkeypatch):
         'dense-K48-saved-forward',
         'varlen-K48-recompute',
         'varlen-K48-saved-forward',
+        'aligned-K96-narrow-slabs',
+        'aligned-K192-wide-slabs',
         'aligned-K128-recompute',
         'aligned-K128-saved-forward',
         'varlen-K128-recompute',
@@ -1424,10 +1428,12 @@ def test_chunk_npu_launch_splits(varlen, aligned, K, disable_recompute, monkeypa
     """Split launches retain reference numerics and select each Ascend intra/WY stage."""
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
     from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra, chunk_fwd_intra
-    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
+    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra, chunk_gdn2_bwd_kernel_intra
     from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
+    from fla.utils import get_device_arch
+    from fla.utils.ascend_ub_manager import get_ub_manager
 
     # exercise multiple launches and packed sequence boundaries with a small reference workload.
     monkeypatch.setattr(chunk_fwd_intra, 'LAUNCH_BLOCK_BUDGET', 4)
@@ -1446,7 +1452,7 @@ def test_chunk_npu_launch_splits(varlen, aligned, K, disable_recompute, monkeypa
     monkeypatch.setattr(fwd, 'implementation', fwd_spy)
     monkeypatch.setattr(bwd, 'implementation', bwd_spy)
     monkeypatch.setattr(intra, 'implementation', intra_spy)
-    kernel = chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu.fn
+    kernel = chunk_gdn2_bwd_kernel_intra if is_ascend_950 else chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu.fn
     kernel_spy = Mock(wraps=kernel.run)
     monkeypatch.setattr(kernel, 'run', kernel_spy)
     if varlen:
@@ -1489,13 +1495,19 @@ def test_chunk_npu_launch_splits(varlen, aligned, K, disable_recompute, monkeypa
         )
     fwd_spy.assert_called_once()
     bwd_spy.assert_called_once()
-    intra_spy.assert_called_once()
-    assert kernel_spy.call_args.kwargs['IS_ALIGNED'] is aligned
+    assert intra_spy.call_count == int(not is_ascend_950)
+    kernel_spy.assert_called_once()
+    if not is_ascend_950:
+        assert kernel_spy.call_args.kwargs['IS_ALIGNED'] is aligned
+    if get_ub_manager().ub_capacity_bytes >= 192 * 1024:
+        wide = aligned and K % 64 == 0 and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
+        assert kernel_spy.call_args.kwargs['BK'] == (64 if wide else 32)
     assert [call.kwargs['q'] is None for call in wy_spy.call_args_list] == (
         [False] if disable_recompute else [True, False]
     )
     assert inter_spy.call_count > 0
-    assert {call.kwargs['BK'] for call in inter_spy.call_args_list} == {K if aligned and K >= 128 else 64}
+    expected_inter_bk = K if aligned and K in (128, 256) and not is_ascend_950 else 64
+    assert {call.kwargs['BK'] for call in inter_spy.call_args_list} == {expected_inter_bk}
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Ascend intra backward routing')
@@ -1523,7 +1535,7 @@ def test_chunk_bwd_intra_npu_saved_state(monkeypatch):
         dtype=torch.bfloat16,
         monkeypatch=monkeypatch,
     )
-    spy.assert_called_once()
+    assert spy.call_count == int(not is_ascend_950)
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Ascend packed WY layout selection')
@@ -1599,7 +1611,7 @@ def test_chunk_bwd_wy_npu_packed_wave_boundary(above_wave, V, monkeypatch):
         monkeypatch=monkeypatch,
     )
     spy.assert_called_once()
-    assert spy.call_args.kwargs['T_CONTIG'] is above_wave
+    assert spy.call_args.kwargs['T_CONTIG'] is (H > 1 and (is_ascend_950 or above_wave))
 
 
 @pytest.mark.parametrize(
@@ -1619,6 +1631,7 @@ def test_chunk_bwd_wy_npu_packed_wave_boundary(above_wave, V, monkeypatch):
 )
 def test_chunk_bwd_intra_npu_verifier(K, dtype, chunk_size, on_npu, ub_kib, expected, monkeypatch):
     """Check device, dtype, chunk and K/UB boundaries without an accelerator."""
+    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra
     from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_intra import (
         _get_bwd_bk,
         chunk_gdn2_bwd_intra_npu,
@@ -1632,12 +1645,15 @@ def test_chunk_bwd_intra_npu_verifier(K, dtype, chunk_size, on_npu, ub_kib, expe
     a = SimpleNamespace(shape=(1, 65, 2, 64), ndim=4, dtype=dtype, device=tensor_device)
     kwargs = dict.fromkeys(('q', 'k', 'g', 'b', 'dq', 'dk', 'db', 'dg'), x)
     kwargs.update(dAqk=a, dAkk=a, chunk_size=chunk_size, safe_gate=True, lower_bound=-2.0)
+    monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', False)
     accepted, reason = chunk_gdn2_bwd_intra_verifier(**kwargs)
     assert accepted == expected
     assert (reason is None) == expected
     if expected:
         inspect.signature(chunk_gdn2_bwd_intra_npu).bind(**kwargs)
         assert _get_bwd_bk(K) == (16 if ub_kib == 96 else 32)
+        monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', True)
+        assert not chunk_gdn2_bwd_intra_verifier(**kwargs)[0]
 
 
 @pytest.mark.parametrize(
@@ -1692,4 +1708,6 @@ def test_chunk_fwd_inter_npu_tile(ub_kib, K, expected, monkeypatch):
     from fla.utils import ascend_ub_manager
 
     monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(ub_kib * 1024 * 8))
+    if is_ascend_950:
+        expected = min(expected, 32 if ub_kib == 64 else 64)
     assert get_inter_bk(K) == expected

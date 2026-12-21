@@ -24,17 +24,17 @@ from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import mload, mstore, token_rows
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, iter_axis_launch_chunks
 
 # the grouped diagonal kernel keeps the padded K dimension in one UB slab.
 MAX_FWD_INTRA_BK = 256
 SUB_CHUNK_SIZE = 16
 TOKEN_GROUP_SIZE = 8
-INTER_MEM_MULT = 8.0
+INTER_MEM_MULT = 18.0 if is_ascend_950 else 8.0
 SAFETY_MARGIN = 0.80
 FALLBACK_BK = 16
-MAX_INTER_BK = 256
+MAX_INTER_BK = 64 if is_ascend_950 else 256
 LAUNCH_BLOCK_BUDGET = 4096
 INTER_COMPILE_KWARGS = ascend_compile_kwargs(blacklist_auto_blockify=True)
 
