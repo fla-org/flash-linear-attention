@@ -9,6 +9,15 @@ Use this skill for operator performance work in `triton_ascend.py` and `triton_a
 
 Keep collection, analysis, and benchmarks in the active Python/NPU environment. If it is not configured, activate the project's Ascend environment first.
 
+## Contribution gate: real workloads and FP16 policy
+
+Follow these constraints from [issue #2216](https://github.com/fla-org/flash-linear-attention/issues/2216):
+
+- Establish a real problem and relevant workload first. Do not manufacture numerical edge cases or farm PRs that do not solve a real problem.
+- Do not make code changes or submit PRs whose main purpose is fixing FP16 overflow, underflow, or NaNs.
+- Prefer BF16/FP32. FP16 deprecation or removal requires an RFC and maintainer agreement; do not unilaterally remove existing support.
+- Keep existing FP16 test cases unchanged. Do not add new FP16 test cases, including adding FP16 to test dtype parametrizations.
+
 ## 1. Establish the baseline
 
 Locate the public entry, dispatch route, and Ascend kernel. Record the supported inputs and production workloads, baseline commit, and synchronized latency. Preserve the public API, validated algorithm, reference, and tolerances. Confirm the intended NPU kernel runs; a Torch fallback must not hide an unsupported path or kernel bug.
