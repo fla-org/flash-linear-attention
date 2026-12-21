@@ -529,6 +529,8 @@ def test_chunk_invalid_args():
             (2, 15, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, True, -2.0, False, False, False, False, torch.float16),
             (1, 63, 2, 64, 64, 1.0, 0.01, 0.0, True, True, False, False, True, -5.0, False, False, False, False, torch.float16),
             (1, 64, 2, 32, 32, 1.0, 1.0, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float32),
+            (1, 256, 1, 32, 32, 1.0, 1.0, 0.0, False, False, True, False, False, None, False, False, False, False, torch.bfloat16),
+            (2, 128, 2, 32, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
             (1, 65, 2, 48, 32, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.float16),
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
             (1, 65, 2, 32, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),

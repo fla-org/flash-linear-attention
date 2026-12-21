@@ -2284,6 +2284,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         wide_k=wide_k,
         wide_bk=wide_bk,
     )
+    # A full 32-channel key slab avoids masked DMA on every step of the reverse recurrence.
+    if (
+        not is_ascend_950 and gk is not None and not state_v_first and cu_seqlens is None
+        and not masked and BT == _DHU_BT and K_orig == 32 and V % BV == 0
+    ):
+        BK = K
     # Four masked VK slabs with multiple V tiles need 232.25 KiB at BV64 on A2.
     if (
         not is_ascend_950 and state_v_first and masked and BT == _DHU_BT
