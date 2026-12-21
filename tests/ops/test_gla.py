@@ -267,6 +267,7 @@ def test_fused_recurrent_varlen(
             (1, 128, 4, 256, 1, torch.float16),
             (1, 64, 2, 320, 1, torch.float16),
             (1, 128, 4, 512, 1, torch.bfloat16),
+            (2, 125, 3, 7, 1, torch.float16),
         ]
     ],
 )
@@ -407,6 +408,8 @@ def test_chunk_state_v_first(
             (4, 100, 100, [0, 15, 100, 300, 1200, 2000], torch.float16, False),
             (4, 32, 64, [0, 1024, 2048, 3072, 4096], torch.bfloat16, True),
             (4, 32, 64, [0, 1, 63, 128, 257], torch.float16, True),
+            (4, 64, 7, [0, 15, 100, 200], torch.float16, False),
+            (4, 7, 64, [0, 15, 100, 200], torch.float16, False),
         ]
     ],
 )

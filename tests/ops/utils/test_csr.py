@@ -80,7 +80,14 @@ def make_block_counts(B, T, H, S, kind):
 @pytest.mark.parametrize("counts_kind", ["int", "tensor"])
 @pytest.mark.parametrize(
     ("B", "T", "H", "S", "block_size"),
-    [(1, 64, 1, 8, 16), (2, 100, 2, 4, 16), (1, 60, 4, 8, 32)],
+    [
+        (1, 64, 1, 8, 16),
+        (2, 100, 2, 4, 16),
+        (1, 60, 4, 8, 32),
+        (1, 64, 2, 3, 16),
+        (2, 100, 2, 6, 16),
+        (1, 96, 4, 12, 16),
+    ],
 )
 def test_block_csr(B, T, H, S, block_size, counts_kind):
     num_blocks = (T + block_size - 1) // block_size
@@ -93,7 +100,7 @@ def test_block_csr(B, T, H, S, block_size, counts_kind):
 
 @pytest.mark.parametrize("counts_kind", ["int", "tensor"])
 @pytest.mark.parametrize("seqlens", [[15, 49], [30, 1, 33, 64], [100]])
-@pytest.mark.parametrize(("H", "S", "block_size"), [(1, 8, 16), (4, 8, 16)])
+@pytest.mark.parametrize(("H", "S", "block_size"), [(1, 8, 16), (4, 8, 16), (2, 6, 16), (4, 12, 16)])
 def test_block_csr_varlen(seqlens, H, S, block_size, counts_kind):
     cu_seqlens = torch.tensor([0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int32, device=device)
     T = int(cu_seqlens[-1])
@@ -104,3 +111,14 @@ def test_block_csr_varlen(seqlens, H, S, block_size, counts_kind):
     out = prepare_block_csr(block_indices, block_counts, cu_seqlens, chunk_indices, num_blocks, block_size)
     ref = ref_block_csr(block_indices, block_counts, cu_seqlens, num_blocks, block_size)
     assert_csr_match(out, ref)
+
+
+@pytest.mark.parametrize(("T", "S"), [(64, 0), (0, 6)])
+def test_block_csr_empty(T, S):
+    B, H, block_size = 1, 2, 16
+    num_blocks = max(1, (T + block_size - 1) // block_size)
+    block_indices = torch.empty((B, T, H, S), dtype=torch.long, device=device)
+    csr_indices, csr_offsets = prepare_block_csr(block_indices, S, None, None, num_blocks, block_size)
+    assert csr_indices.numel() == 0
+    assert csr_offsets.shape == (B * H * num_blocks + 1,)
+    assert torch.all(csr_offsets == 0)

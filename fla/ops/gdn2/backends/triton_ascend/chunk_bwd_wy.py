@@ -19,7 +19,7 @@ from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.kda.backends.triton_ascend.chunk_bwd import chunk_kda_bwd_kernel_wy_k_part_npu
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
 SUB_CHUNK_SIZE = 16
@@ -148,9 +148,7 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
                     b_v = tl.where(m_p_v, b_v, 0)
                     b_w = tl.where(m_p_v, b_w, 0)
                     b_dv = tl.where(m_p_v, b_dv, 0)
-                # Ascend tl.dot clobbers its lhs, and A is reused on the next slice.
-                b_A_for_dvb = (b_A + 0.0).to(tl.float32)
-                b_dvb = tl.dot(b_A_for_dvb, b_dv.to(tl.float32), allow_tf32=False)
+                b_dvb = tl.dot(b_A.to(tl.float32), b_dv.to(tl.float32), allow_tf32=False)
 
                 p_dv2 = dv2_ptr + o_t[:, None] * (H * V) + o_v[None, :]
                 p_dw = dw_ptr + o_t[:, None] * (H * V) + o_v[None, :]
@@ -866,6 +864,9 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     if K % 64 and k.dtype in (torch.float16, torch.bfloat16):
         BK = min(BK, 32)
     BV = get_bwd_tile(V, block_rows=bc_k)
+    compile_kwargs = ascend_compile_kwargs()
+    # three Vector slots can exceed UB for wide v_part, BK=64 fused gate, and bulk dA_finalize.
+    single_slot_kwargs = {**compile_kwargs, 'buf_slot_num_of_veccore': 1} if is_ascend_950 else compile_kwargs
     NK = triton.cdiv(K, BK)
     is_varlen = cu_seqlens is not None
     chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT) if is_varlen else g.new_zeros(1, dtype=torch.int64)
@@ -879,6 +880,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     w_arg = prepare_time_contiguous_input(w_gate, H, transpose=transpose_inputs)[0]
     A_arg = prepare_time_contiguous_input(A, H, transpose=transpose_inputs)[0]
     dv_arg = prepare_time_contiguous_input(dv, H, transpose=transpose_inputs)[0]
+    v_part_compile_kwargs = single_slot_kwargs if BV >= 64 else compile_kwargs
     chunk_gdn2_bwd_kernel_wy_v_part_npu[(num_core,)](
         v=v_arg,
         w_gate=w_arg,
@@ -899,7 +901,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         BV=BV,
         IS_VARLEN=is_varlen,
         T_CONTIG=t_contig,
-        **ascend_compile_kwargs(),
+        **v_part_compile_kwargs,
     )
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens) or BT % bc_k != 0
@@ -943,7 +945,8 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     g_arg, g_t_contig = prepare_time_contiguous_input(g, H, transpose=transpose_inputs)
     b_arg = prepare_time_contiguous_input(b, H, transpose=transpose_inputs)[0]
     gate_dw = torch.empty(B, T, H, K, dtype=torch.float32, device=k.device)
-    compile_kwargs = ascend_compile_kwargs()
+    # full reduction tiles avoid an unsupported L1-to-L1 padding copy on Ascend 950.
+    gate_dw_bv = {24: 8, 48: 16}.get(V, BV) if is_ascend_950 else BV
     dw_kwargs = dict(
         h=h,
         dv=dv_arg,
@@ -960,7 +963,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         V=V,
         BT=BT,
         BK=BK,
-        BV=BV,
+        BV=gate_dw_bv,
         STATE_V_FIRST=state_v_first,
         IS_VARLEN=is_varlen,
         G_T_CONTIG=g_t_contig,
@@ -1057,6 +1060,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
             K_T_CONTIG=k_t_contig,
             G_T_CONTIG=g_t_contig,
         )
+    gate_part_compile_kwargs = single_slot_kwargs if BK == 64 else compile_kwargs
     for k_off in range(NK):
         dw_kwargs['K_OFFSET'] = k_off
         chunk_gdn2_bwd_kernel_wy_gate_dw_npu[(num_core,)](**dw_kwargs, **compile_kwargs)
@@ -1069,7 +1073,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
             chunk_gdn2_bwd_kernel_wy_gate_elem_npu[(num_core,)](**elem_kwargs, **compile_kwargs)
         else:
             gate_kwargs['K_OFFSET'] = k_off
-            chunk_gdn2_bwd_kernel_wy_gate_part_npu[(num_core,)](**gate_kwargs, **compile_kwargs)
+            chunk_gdn2_bwd_kernel_wy_gate_part_npu[(num_core,)](**gate_kwargs, **gate_part_compile_kwargs)
 
     finalize_kwargs = dict(
         A=A_arg,
@@ -1084,23 +1088,22 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         BT=BT,
         IS_VARLEN=is_varlen,
         A_T_CONTIG=t_contig,
-        **ascend_compile_kwargs(),
     )
     if is_varlen:
         finalize_kwargs['task_num'] = NT * bh_total
         finalize_kwargs['NT_OFFSET'] = 0
         finalize_kwargs['TAIL_MODE'] = 1
-        chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs)
+        chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs, **compile_kwargs)
     else:
         n_bulk = NT if T % BT == 0 else max(NT - 1, 0)
         if n_bulk > 0:
             finalize_kwargs['task_num'] = n_bulk * bh_total
             finalize_kwargs['NT_OFFSET'] = 0
             finalize_kwargs['TAIL_MODE'] = 0
-            chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs)
+            chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs, **single_slot_kwargs)
         if T % BT != 0 and NT > 0:
             finalize_kwargs['task_num'] = bh_total
             finalize_kwargs['NT_OFFSET'] = n_bulk
             finalize_kwargs['TAIL_MODE'] = 1
-            chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs)
+            chunk_gdn2_bwd_kernel_wy_dA_finalize_npu[(num_core,)](**finalize_kwargs, **compile_kwargs)
     return dq, dk, dv2, db, dw, dg, dA

@@ -66,8 +66,10 @@ def fused_beta_sigmoid_bwd_kernel(x, dy, dx, scale, n_elements, BLOCK_SIZE: tl.c
     mask = offs < n_elements
     b_x = tl.load(x + offs, mask=mask, other=0).to(tl.float32)
     b_dy = tl.load(dy + offs, mask=mask, other=0).to(tl.float32)
-    b_y = tl.sigmoid(b_x)
-    b_dx = b_dy * scale * b_y * (1.0 - b_y)
+    # avoid cancellation in 1 - sigmoid(x) when the gate saturates
+    b_r = tl.exp(-tl.abs(b_x))
+    b_inv = 1.0 / (1.0 + b_r)
+    b_dx = b_dy * scale * b_r * (b_inv * b_inv)
     tl.store(dx + offs, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 

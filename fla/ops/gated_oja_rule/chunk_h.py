@@ -779,7 +779,7 @@ def chunk_oja_bwd_kernel_dvwg_h(
 
         b_dvg = tl.dot(b_k, b_dh.to(b_k.dtype), b_dvg)  # BT BK @ BK BV -> BT BV
         b_dw = tl.dot(b_dk.to(b_k.dtype), b_h.to(b_k.dtype), b_dw)  # BT BK @ BK BV -> BT BV
-        b_dgv_last += tl.sum((b_h * b_dh) * exp(b_gn), axis=0)
+        b_dgv_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32) * exp(b_gn), axis=0)
 
     if USE_GV:
         b_dv = b_dvg * exp(b_gn[None, :] - b_gv)

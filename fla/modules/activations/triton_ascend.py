@@ -14,6 +14,8 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.modules.activations.ops import (
+    _logsigmoid_backward,
+    _logsigmoid_value,
     alloc_output,
     logsigmoid_bwd,
     logsigmoid_fwd,
@@ -138,8 +140,10 @@ def sigmoid_bwd_kernel(
     dx_off = _flat_offset(offs=offs, D=D, stride=stride_dx_row, IS_LINEAR=DX_LINEAR)
     x_val = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
     g_val = tl.load(dy + dy_off, mask=mask, other=0.).to(tl.float32)
-    s = tl.sigmoid(x_val)
-    dx_val = g_val * s * (1.0 - s)
+    # avoid cancellation in 1 - sigmoid(x) when the input saturates
+    r = tl.exp(-tl.abs(x_val))
+    inv = 1.0 / (1.0 + r)
+    dx_val = g_val * r * (inv * inv)
     tl.store(dx + dx_off, dx_val.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -164,9 +168,7 @@ def logsigmoid_fwd_kernel(
     y_off = _flat_offset(offs=offs, D=D, stride=stride_y_row, IS_LINEAR=Y_LINEAR)
 
     b_x = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
-    b_m = tl.minimum(0., b_x)
-    b_z = 1. + exp(-tl.abs(b_x))
-    b_y = (b_m - log(b_z)) / temperature
+    b_y = _logsigmoid_value(b_x) / temperature
     tl.store(y + y_off, b_y.to(y.dtype.element_ty), mask=mask)
 
 
@@ -196,8 +198,7 @@ def logsigmoid_bwd_kernel(
 
     b_x = tl.load(x + x_off, mask=mask, other=0.).to(tl.float32)
     b_dy = tl.load(dy + dy_off, mask=mask, other=0.).to(tl.float32)
-    b_s = tl.sigmoid(b_x)
-    b_dx = b_dy * ((1. - b_s) / temperature)
+    b_dx = _logsigmoid_backward(b_x, b_dy, temperature)
     tl.store(dx + dx_off, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -338,8 +339,10 @@ def swiglu_fwdbwd_kernel(
 @torch.compiler.disable
 def sigmoid_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     grid, B = _activation_launch_config(T=T)
     sigmoid_fwd_kernel[grid](x=x, y=y, T=T, D=D, stride_x_row=stride_x_row, stride_y_row=D, B=B)
     return y
@@ -350,8 +353,10 @@ def sigmoid_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.T
 def sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     grid, B = _activation_launch_config(T=T, is_backward=True)
     sigmoid_bwd_kernel[grid](
         x=x,
@@ -371,8 +376,10 @@ def sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool =
 @torch.compiler.disable
 def logsigmoid_fwd_npu(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     grid, B = _activation_launch_config(T=T)
     logsigmoid_fwd_kernel[grid](
         x=x,
@@ -397,8 +404,10 @@ def logsigmoid_bwd_npu(
 ) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     grid, B = _activation_launch_config(T=T, is_backward=True)
     logsigmoid_bwd_kernel[grid](
         x=x,
@@ -419,8 +428,10 @@ def logsigmoid_bwd_npu(
 @torch.compiler.disable
 def swish_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     grid, B = _activation_launch_config(T=T)
     swish_fwd_kernel[grid](x=x, y=y, T=T, D=D, stride_x_row=stride_x_row, stride_y_row=D, B=B)
     return y
@@ -431,8 +442,10 @@ def swish_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Ten
 def swish_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     grid, B = _activation_launch_config(T=T, is_backward=True)
     swish_bwd_kernel[grid](
         x=x,
@@ -454,8 +467,10 @@ def swiglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = F
     assert x.shape == y.shape, f"swiglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     z = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return z
     grid, B = _activation_launch_config(T=T)
     swiglu_fwd_kernel[grid](
         x=x,
@@ -484,13 +499,15 @@ def swiglu_fwdbwd_npu(
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
     g, stride_g_row = prepare_input(x=g)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
     dy = alloc_output(x=y, contiguous=output_contiguous)
     if use_weight:
         z = alloc_output(x=x, contiguous=output_contiguous)
     else:
         z = None
+    if T == 0:
+        return (dx, dy, z) if use_weight else (dx, dy)
     grid, B = _activation_launch_config(T=T, is_backward=True)
     swiglu_fwdbwd_kernel[grid](
         x=x,
@@ -661,8 +678,10 @@ def powglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, power: float = 3.0, output_
     assert x.shape == y.shape, f"powglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     z = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return z
     grid, B = _activation_launch_config(T=T, memory_multiplier=_POWGLU_FWD_MEM_MULT)
     powglu_fwd_kernel[grid](
         x=x,
@@ -693,13 +712,15 @@ def powglu_fwdbwd_npu(
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
     g, stride_g_row = prepare_input(x=g)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
     dy = alloc_output(x=y, contiguous=output_contiguous)
     if use_weight:
         z = alloc_output(x=x, contiguous=output_contiguous)
     else:
         z = None
+    if T == 0:
+        return (dx, dy, z) if use_weight else (dx, dy)
     grid, B = _activation_launch_config(T=T, is_backward=True, memory_multiplier=_POWGLU_BWD_MEM_MULT)
     powglu_fwdbwd_kernel[grid](
         x=x,

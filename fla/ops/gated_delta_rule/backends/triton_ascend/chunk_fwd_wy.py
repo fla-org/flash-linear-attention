@@ -261,6 +261,7 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
         p_A = add_token_rows(
             A + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
+        b_A = mload(p_A, m_p_A, MASK_DMA)
         if USE_G:
             if G_T_CONTIG:
                 g_ptr = get_gate_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
@@ -276,8 +277,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             p_u = add_token_rows(u_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             b_v = mload(p_v, m_p_v, MASK_DMA)
             b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-            # Ascend tl.dot may clobber the left operand; reload A each V tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
             mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
         for i_k in range(tl.cdiv(K, BK)):
@@ -290,8 +289,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             b_kb = b_k * b_b[:, None]
             if USE_G:
                 b_kb = b_kb * b_g[:, None]
-            # Ascend tl.dot may clobber the left operand; reload A each K tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
             mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
 
@@ -356,7 +353,9 @@ def chunk_gated_delta_rule_fwd_wy_npu(
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, HV, K)
-    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None:
+    # On 950, strided gates can overflow UB with BF16 inputs when both tiles are 128 wide.
+    wide_bf16 = g is not None and k.dtype == torch.bfloat16 and BK == BV == MAX_TILE_FWD
+    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None and not wide_bf16:
         # Short sequences do not amortize separate gate and beta transposes.
         beta_t_contig, g_t_contig = False, False
     else:

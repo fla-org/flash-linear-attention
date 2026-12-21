@@ -28,7 +28,7 @@ from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.utils import input_guard
+from fla.utils import ascend_disable_dynamiccv, input_guard
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
 # chunk_kda_fwd_wy: peak UB is max(u-slab, w-slab), not sum — tile BK/BV independently.
@@ -51,6 +51,7 @@ def add_token_rows(ptr, row_base, rows, stride, SPLIT: tl.constexpr):
 
 def _launch_wy_core_grid(kernel, *, task_num: int, kernel_kwargs: dict, full_chunks: bool = False) -> None:
     num_core = get_npu_properties()["num_aicore"]
+    kernel_kwargs.update(ascend_disable_dynamiccv())
     cu = kernel_kwargs['cu_seqlens']
     if full_chunks:
         kwargs = {**kernel_kwargs, 'MASK_DMA': need_kv_dma_mask(
@@ -246,6 +247,7 @@ def chunk_kda_fwd_kernel_wy_npu(
             o_i = tl.arange(0, BT)
             m_p_A = m_t[:, None]
             p_A = add_token_rows(A_ptr, row_base, rows[:, None], HV * BT, not MASK_DMA) + o_i[None, :]
+            b_A = mload(p_A, m_p_A, MASK_DMA)
 
             last_idx = min(tl.cast(i_t, tl.int64) * BT + BT, T) - 1
 
@@ -257,8 +259,6 @@ def chunk_kda_fwd_kernel_wy_npu(
                 p_u = add_token_rows(u_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
                 b_v = mload(p_v, m_p_v, MASK_DMA)
                 b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-                # Ascend tl.dot may clobber the left operand; reload A each V tile.
-                b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_u = tl.dot(b_A, b_vb, allow_tf32=False)
                 mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
 
@@ -292,8 +292,6 @@ def chunk_kda_fwd_kernel_wy_npu(
                     p_kg = add_token_rows(kg_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
                     mstore(p_kg, b_kg.to(p_kg.dtype.element_ty), m_p_k, MASK_DMA)
 
-                # Ascend tl.dot may clobber the left operand; reload A each K tile.
-                b_A = mload(p_A, m_p_A, MASK_DMA)
                 b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
                 p_w = add_token_rows(w_ptr, row_base, rows[:, None], HV * K, not MASK_DMA) + o_k_2[None, :]
                 mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)

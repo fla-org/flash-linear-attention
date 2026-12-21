@@ -23,17 +23,17 @@ def based_normalize_bwd_kernel(
     BV: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    denom = tl.load(Denom + row)
+    denom = tl.load(Denom + row).to(tl.float32)
     lane = tl.arange(0, BV)
-    dz = tl.full((BV,), 0, O.dtype.element_ty)
+    dz = tl.zeros((BV,), dtype=tl.float32)
     for block in range(tl.cdiv(V, BV)):
         col = block * BV + lane
         offset = row * V + col
-        o = tl.load(O + offset, mask=col < V, other=0)
-        dy = tl.load(DY + offset, mask=col < V, other=0).to(o.dtype)
-        tl.store(DO + offset, dy / denom, mask=col < V)
+        o = tl.load(O + offset, mask=col < V, other=0).to(tl.float32)
+        dy = tl.load(DY + offset, mask=col < V, other=0).to(tl.float32)
+        tl.store(DO + offset, (dy / denom).to(DO.dtype.element_ty), mask=col < V)
         dz -= dy * ((o / denom) / denom)
-    tl.store(DZ + row, tl.sum(dz, axis=0))
+    tl.store(DZ + row, tl.sum(dz, axis=0).to(DZ.dtype.element_ty))
 
 
 class BasedNormalizeFunction(torch.autograd.Function):

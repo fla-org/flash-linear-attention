@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import IS_AMD, autotune_cache_kwargs
+from fla.utils import IS_AMD, autotune_cache_kwargs, input_guard
 
 NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if IS_AMD else [1, 2, 4, 8, 16, 32]
 
@@ -69,6 +69,7 @@ def softmax_bwd_kernel(
     tl.store(ds + i_n * D + o_d, b_ds.to(ds.dtype.element_ty), mask=m_d)
 
 
+@input_guard
 def softmax_fwd(
     x: torch.Tensor,
     dtype: torch.dtype | None = torch.float,
@@ -89,6 +90,7 @@ def softmax_fwd(
     return p.view(*shape)
 
 
+@input_guard
 def softmax_bwd(
     p: torch.Tensor,
     dp: torch.Tensor,
@@ -96,6 +98,7 @@ def softmax_bwd(
 ) -> torch.Tensor:
     shape = p.shape
     p = p.view(-1, p.shape[-1])
+    dp = dp.view(-1, dp.shape[-1])
     ds = torch.empty_like(p, dtype=dtype)
 
     N, D = p.shape

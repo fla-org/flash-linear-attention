@@ -216,7 +216,7 @@ def chunk_generalized_iplr_delta_rule_fwd_kernel_o(
     p_o = o + o_t[:, None] * stride_vo + o_v[None, :]
     b_v = tl.load(p_v, mask=m_v, other=0.0)
     b_u = tl.load(p_u, mask=m_v, other=0.0)
-    b_o = (b_o + tl.dot(b_Aqk.to(b_v.dtype), b_v) + tl.dot(b_Aqb.to(b_u.dtype), b_u)) * scale
+    b_o = b_o * scale + tl.dot((b_Aqk * scale).to(b_v.dtype), b_v) + tl.dot((b_Aqb * scale).to(b_u.dtype), b_u)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 
 

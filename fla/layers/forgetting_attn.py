@@ -16,7 +16,7 @@ import torch.utils.checkpoint
 from einops import rearrange
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import GroupNorm
 from fla.ops.attn.decoding import attn_decoding_one_step
 from fla.ops.forgetting_attn.parallel import parallel_forgetting_attn
@@ -106,8 +106,11 @@ class ForgettingAttention(nn.Module):
         cu_seqlens = kwargs.get('cu_seqlens')
         if past_key_values is not None:
             assert cu_seqlens is None, "cu_seqlens should not be provided when past_key_values is not None"
-            cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
-            if cache_has_content:
+            last_state = get_layer_cache(self, past_key_values)
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cached_attn_state is not None and cached_attn_state[0] is None:
+                cached_attn_state = None
+            if cached_attn_state is not None:
                 assert q_len == 1, "only support q_len == 1 for decoding"
             state = past_key_values.update(
                 attn_state=(k, v, f),
@@ -115,7 +118,7 @@ class ForgettingAttention(nn.Module):
                 offset=q_len,
                 cache_kwargs=dict(window_size=self.window_size),
             )
-            if cache_has_content:
+            if cached_attn_state is not None:
                 k, v, f = state['attn_state']
 
         q = rearrange(q, '... (h d) -> ... h d', d=self.head_dim)

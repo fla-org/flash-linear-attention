@@ -1316,7 +1316,11 @@ def causal_conv1d_states_fwd_kernel(
     tl.store(p_final, tl.trans(b_x).to(final_state.dtype.element_ty), mask=m_d[:, None] & m_w[None, :])
 
 
-@triton.heuristics({'HAS_WEIGHT': lambda args: args['weight'] is not None, 'HAS_BIAS': lambda args: args['bias'] is not None})
+@triton.heuristics({
+    'USE_INITIAL_STATE': lambda args: args['cache'] is not None,
+    'HAS_WEIGHT': lambda args: args['weight'] is not None,
+    'HAS_BIAS': lambda args: args['bias'] is not None,
+})
 @triton.jit
 def causal_conv1d_update_kernel(
     x,
@@ -1331,6 +1335,7 @@ def causal_conv1d_update_kernel(
     D: tl.constexpr,
     W: tl.constexpr,
     BD: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     CHUNK_OFFSET: tl.constexpr,
@@ -1343,20 +1348,26 @@ def causal_conv1d_update_kernel(
     b_x = tl.load(x + i_n * stride_x_n + o_d * stride_x_d, mask=m_d, other=0).to(tl.float32)
 
     b_y = tl.zeros((BD,), dtype=tl.float32)
-    for iw in tl.static_range(0, W):
-        if iw < W - 1:
-            b_c = tl.load(cache + i_n * D * W + o_d * W + (iw + 1), mask=m_d, other=0).to(tl.float32)
-        else:
-            b_c = b_x
-        tl.store(
-            cache + i_n * D * W + o_d * W + iw,
-            tl.cast(b_c, dtype=cache.dtype.element_ty, fp_downcast_rounding='rtne'),
-            mask=m_d,
-        )
+    if USE_INITIAL_STATE:
+        for iw in tl.static_range(0, W):
+            if iw < W - 1:
+                b_c = tl.load(cache + i_n * D * W + o_d * W + (iw + 1), mask=m_d, other=0).to(tl.float32)
+            else:
+                b_c = b_x
+            tl.store(
+                cache + i_n * D * W + o_d * W + iw,
+                tl.cast(b_c, dtype=cache.dtype.element_ty, fp_downcast_rounding='rtne'),
+                mask=m_d,
+            )
+            if HAS_WEIGHT:
+                b_y += b_c * tl.load(weight + o_d * W + iw, mask=m_d, other=0).to(tl.float32)
+            else:
+                b_y += b_c
+    else:
         if HAS_WEIGHT:
-            b_y += b_c * tl.load(weight + o_d * W + iw, mask=m_d, other=0).to(tl.float32)
+            b_y = b_x * tl.load(weight + o_d * W + (W - 1), mask=m_d, other=0).to(tl.float32)
         else:
-            b_y += b_c
+            b_y = b_x
 
     if HAS_BIAS:
         b_y += tl.load(bias + o_d, mask=m_d)

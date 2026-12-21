@@ -9,8 +9,9 @@ import os
 
 import pytest
 import torch
+import torch.nn.functional as F
 
-from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
+from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd, fused_beta_sigmoid
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
@@ -192,3 +193,51 @@ def test_chunk_gate_cumsum_varlen(
     assert_close('dg', g.grad, tri_dg, 5e-3)
     assert_close('dA', A_log.grad, tri_dA, 5e-3)
     assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
+
+
+@pytest.mark.parametrize('scale', [1.0, 2.0], ids=['scale1', 'scale2'])
+def test_fused_beta_sigmoid_saturated(scale: float):
+    torch.manual_seed(42)
+    x = (torch.randn(257, device=device, dtype=torch.float32) + 18.0).requires_grad_()
+    dy = torch.randn_like(x)
+
+    y = fused_beta_sigmoid(x, scale=scale)
+    y.backward(dy)
+
+    # NPU fp64 sigmoid evaluates in fp32 internally, so compute the reference on CPU.
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref_y = scale * torch.sigmoid(ref_x)
+    ref_dx, = torch.autograd.grad(ref_y, (ref_x,), dy.cpu().double())
+
+    assert (x.grad != 0).all()
+    torch.testing.assert_close(y, ref_y.float().to(device), rtol=1e-6, atol=0)
+    torch.testing.assert_close(x.grad, ref_dx.float().to(device), rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('D', [None, 64], ids=['scalar', 'vector'])
+def test_chunk_gate_cumsum_softplus_tail(D: int | None):
+    torch.manual_seed(42)
+    B, T, H, C = 2, 65, 4, 64
+    shape = (B, T, H) if D is None else (B, T, H, D)
+    g = (torch.randn(shape, device=device, dtype=torch.float32) - 18.0).requires_grad_()
+    A_log = torch.randn(H, device=device, dtype=torch.float32, requires_grad=True)
+    dy = torch.randn(shape, device=device, dtype=torch.float32)
+
+    # Compute the fp64 softplus reference on CPU because NPU fp64 transcendental ops run in fp32.
+    g_cpu = g.detach().cpu().double().requires_grad_()
+    A_cpu = A_log.detach().cpu().double().requires_grad_()
+    A = A_cpu.exp().view(1, 1, H, *([1] * (g.ndim - 3)))
+    ref_gate = -A * F.softplus(g_cpu)
+    ref = torch.cat([ref_gate[:, i:i + C].cumsum(1) for i in range(0, T, C)], dim=1) * RCP_LN2
+    ref.backward(dy.cpu().double())
+
+    tri = chunk_gate_cumsum_fwd(g=g.detach(), A_log=A_log.detach(), chunk_size=C, scale=RCP_LN2)
+    tri_dg, tri_dA, _ = chunk_gate_cumsum_bwd(
+        dg=dy, g=g.detach(), A_log=A_log.detach(), chunk_size=C, scale=RCP_LN2, reverse=True,
+    )
+
+    assert (tri < 0).all()
+    assert (tri_dA != 0).all()
+    torch.testing.assert_close(tri, ref.float().to(device), rtol=1e-5, atol=1e-12)
+    torch.testing.assert_close(tri_dg, g_cpu.grad.float().to(device), rtol=1e-4, atol=1e-12)
+    torch.testing.assert_close(tri_dA, A_cpu.grad.float().to(device), rtol=1e-4, atol=1e-12)

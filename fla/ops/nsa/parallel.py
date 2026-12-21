@@ -283,8 +283,8 @@ def parallel_nsa_fwd_kernel(
             # [G, BV]
             b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_q.dtype), b_v)
 
-    b_o = b_o / b_acc[:, None]
-    b_m += log(b_acc)
+    b_o = tl.where(b_acc[:, None] > 0, b_o / b_acc[:, None], 0.0)
+    b_m = tl.where(b_acc > 0, b_m + log(b_acc), 0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
     if i_v == 0:
         tl.store(p_lse, b_m.to(p_lse.dtype.element_ty))
@@ -710,7 +710,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dq = dq.sum(0)
+    dq = dq[0]
 
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BS)
@@ -757,7 +757,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dk = dk.sum(0)
+    dk = dk[0]
     return dq, dk, dv
 
 
@@ -906,6 +906,9 @@ def parallel_nsa(
     if cu_seqlens is not None:
         if isinstance(cu_seqlens, tuple):
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
+            # both backward passes treat a tuple as mismatched boundaries, even for padded self-attention
+            if q.shape[1] == k.shape[1] and (cu_seqlens_q is cu_seqlens_k or torch.equal(cu_seqlens_q, cu_seqlens_k)):
+                cu_seqlens = cu_seqlens_q
         else:
             cu_seqlens_q = cu_seqlens_k = cu_seqlens
     else:

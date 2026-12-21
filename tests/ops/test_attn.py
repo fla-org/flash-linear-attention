@@ -644,6 +644,31 @@ def test_attn_decoding_one_step(HQ, V, lengths, use_sink, use_g, do_gate_scale, 
     assert_close('o', ref, tri, 0.01)
 
 
+@pytest.mark.parametrize(
+    ('query', 'first_key'),
+    [
+        pytest.param([6.] * 64, [5.3359375, -5.33203125] * 32, id='cancellation'),
+        pytest.param([1024.] + [6.] * 63, [1024.] + [0.] * 63, id='product-overflow'),
+        pytest.param([100.] * 64, [100.] * 64, id='sum-overflow'),
+        pytest.param([2.875, 2.9375] * 64, [2.9375, -2.875] * 64, id='query-scaling'),
+    ],
+)
+def test_attn_decoding_one_step_fp16_scores(query, first_key):
+    torch.manual_seed(42)
+    q = torch.tensor(query, dtype=torch.float16, device=device).view(1, 1, 1, -1)
+    k = q.new_zeros((1, 2, 1, q.shape[-1]))
+    k[:, 0] = q.new_tensor(first_key)
+    # Equal attention weights give a nonzero reference for the relative error check.
+    v = q.new_full((1, 2, 1, 64), -31.)
+    v[:, 0] = 32.
+    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32, device=device)
+
+    ref = naive_attn_decoding(q.float(), k.float(), v.float(), cu_seqlens=cu_seqlens).to(q.dtype)
+    tri = attn_decoding_one_step(q, k, v, cu_seqlens=cu_seqlens)
+    assert torch.isfinite(tri).all()
+    assert_close('o', ref, tri, 0.01)
+
+
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 @pytest.mark.parametrize('entry', [parallel_attn_fwd, parallel_attn_bwd])
 def test_parallel_tilelang_backend(entry):
@@ -658,3 +683,74 @@ def test_parallel_tilelang_backend(entry):
     expected = [(p.name, p.kind, p.default) for p in inspect.signature(entry).parameters.values()]
     actual = [(p.name, p.kind, p.default) for p in inspect.signature(implementation).parameters.values()]
     assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ('shape_q', 'shape_v', 'accepted'),
+    [
+        ((1, 64, 4, 64), (1, 64, 2, 64), True),
+        ((1, 64, 4, 100), (1, 64, 2, 100), True),
+        ((1, 0, 4, 64), (1, 0, 2, 64), False),
+        ((1, 64, 4, 40), (1, 64, 2, 64), False),
+        ((1, 64, 4, 64), (1, 64, 2, 72), False),
+    ],
+)
+def test_parallel_tilelang_verifier(shape_q, shape_v, accepted):
+    if not backends.TileLangBackend.is_available():
+        pytest.skip('TileLang is unavailable')
+    from types import SimpleNamespace
+
+    from fla.ops.attn.backends.tilelang import parallel_attn_bwd_verifier, parallel_attn_fwd_verifier
+
+    B, T, HQ, K = shape_q
+    _, _, H, V = shape_v
+    q = SimpleNamespace(dtype=torch.bfloat16, shape=(B, T, HQ, K))
+    k = SimpleNamespace(dtype=torch.bfloat16, shape=(B, T, H, K))
+    v = SimpleNamespace(dtype=torch.bfloat16, shape=(B, T, H, V))
+    o = SimpleNamespace(dtype=torch.bfloat16, shape=(B, T, HQ, V))
+    lse = SimpleNamespace(dtype=torch.float32, shape=(B, T, HQ))
+    do = SimpleNamespace(dtype=torch.bfloat16, shape=(B, T, HQ, V))
+    assert parallel_attn_fwd_verifier(q, k, v, None, None, K ** -0.5)[0] is accepted
+    assert parallel_attn_bwd_verifier(q, k, v, o, None, lse, do)[0] is accepted
+
+
+@pytest.mark.parametrize(
+    ('T', 'K', 'V', 'dtype'),
+    [
+        pytest.param(64, 40, 40, torch.bfloat16, id='K40-V40-bf16'),
+        pytest.param(64, 64, 72, torch.float16, id='K64-V72-fp16'),
+        pytest.param(0, 64, 64, torch.bfloat16, id='T0-bf16'),
+    ],
+)
+def test_parallel_attn_odd_mul8_dims_and_empty_seq(T, K, V, dtype, monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+    B, H, HQ = 2, 2, 4
+    q = torch.randn((B, T, HQ, K), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device, requires_grad=True)
+    do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
+
+    out = parallel_attn(q=q, k=k, v=v)
+    assert out.shape == (B, T, HQ, V)
+    out.backward(do)
+    assert q.grad.shape == q.shape and k.grad.shape == k.shape and v.grad.shape == v.shape
+    if T > 0:
+        dq, dk, dv = q.grad.clone(), k.grad.clone(), v.grad.clone()
+        q.grad = k.grad = v.grad = None
+        ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float())
+        ref.to(dtype).backward(do)
+        assert_close('o', ref.to(dtype), out, 0.005)
+        assert_close('dq', q.grad, dq, 0.005)
+        assert_close('dk', k.grad, dk, 0.005)
+        assert_close('dv', v.grad, dv, 0.005)
+
+
+def test_parallel_attn_invalid_inputs():
+    q = torch.randn((2, 16, 4, 64), dtype=torch.bfloat16, device=device)
+    k = torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device)
+    v_bad_t = torch.randn((2, 0, 2, 64), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match='Incompatible tensor shapes'):
+        parallel_attn(q, k, v_bad_t)
+    with pytest.raises(ValueError, match='window_size must be positive'):
+        parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
