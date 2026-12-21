@@ -536,6 +536,8 @@ def test_chunk_invalid_args():
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
+            (1, 129, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
+            (1, 129, 2, 256, 256, 0.1, 1.0, 0.0, False, False, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
             (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
@@ -988,6 +990,13 @@ def test_chunk_causality(
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
+            (2, 256, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 256, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 256, 128, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.float16),
+            (2, 256, 64, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 256, 512, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 256, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.float32),
+            (2, 192, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
         ]
     ],
 )

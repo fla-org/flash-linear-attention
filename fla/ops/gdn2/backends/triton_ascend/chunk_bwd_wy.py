@@ -693,6 +693,7 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
     IS_VARLEN: tl.constexpr,
     A_T_CONTIG: tl.constexpr,
     TAIL_MODE: tl.constexpr,
+    MASK_A_NAN: tl.constexpr,
 ):
     core_id = tl.program_id(0)
     T_seq = T
@@ -742,6 +743,9 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
             b_A = tl.load(p_A, mask=m_p_A, other=0)
             b_dA = tl.load(p_dA_acc, mask=m_p_dA_acc, other=0).to(tl.float32)
             m_t = o_t < T
+            if MASK_A_NAN:
+                # Mask both token axes before dot so padded columns cannot propagate NaNs.
+                b_A = tl.where(m_t[:, None] & m_t[None, :], b_A, 0)
             m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
 
         b_dA = tl.where(m_A, b_dA, 0)
@@ -1088,6 +1092,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         BT=BT,
         IS_VARLEN=is_varlen,
         A_T_CONTIG=t_contig,
+        MASK_A_NAN=mask_a_nan and not is_ascend_950,
     )
     if is_varlen:
         finalize_kwargs['task_num'] = NT * bh_total
