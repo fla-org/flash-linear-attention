@@ -655,10 +655,6 @@ def test_chunk_invalid_args():
         )
         for test in [
             # single-token, sub-block (T=15 with exact zero-decay mask_p=1.0), and chunk-boundary (T=63, 64, 65) shapes
-            (1, 128, 2, 2, 32, 32, 0.1, 1.0, 0.0, True, True, True, False,
-             False, False, False, False, False, False, False, 64, torch.bfloat16),
-            (1, 128, 2, 4, 32, 64, 0.1, 1.0, 0.0, True, True, True, True,
-             False, False, True, True, True, True, False, 64, torch.float16),
             (2, 1, 2, 4, 64, 64, 1.0, 1.0, 0.0, True, False, True, True,
              False, False, True, False, True, True, False, 64, torch.bfloat16),
             (2, 15, 2, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False,

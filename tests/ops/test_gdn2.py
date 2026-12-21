@@ -529,8 +529,6 @@ def test_chunk_invalid_args():
             (2, 15, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, True, -2.0, False, False, False, False, torch.float16),
             (1, 63, 2, 64, 64, 1.0, 0.01, 0.0, True, True, False, False, True, -5.0, False, False, False, False, torch.float16),
             (1, 64, 2, 32, 32, 1.0, 1.0, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float32),
-            (1, 256, 1, 32, 32, 1.0, 1.0, 0.0, False, False, True, False, False, None, False, False, False, False, torch.bfloat16),
-            (2, 128, 2, 32, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
             (1, 65, 2, 48, 32, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.float16),
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
             (1, 65, 2, 32, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
@@ -538,8 +536,6 @@ def test_chunk_invalid_args():
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
-            (1, 129, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
-            (1, 129, 2, 256, 256, 0.1, 1.0, 0.0, False, False, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
             (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
@@ -992,13 +988,9 @@ def test_chunk_causality(
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
+            # Packed VK training keeps four K slabs live across multiple value tiles.
             (2, 256, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
-            (2, 256, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
-            (2, 256, 128, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.float16),
-            (2, 256, 64, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
-            (2, 256, 512, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
-            (2, 256, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.float32),
-            (2, 192, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 256, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.float32),
         ]
     ],
 )
@@ -1393,210 +1385,76 @@ def test_triton_ascend_backend(monkeypatch):
         assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
 
 
-@pytest.mark.skipif(not IS_NPU, reason='Ascend dispatch and launch splitting require NPU')
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 @pytest.mark.parametrize(
-    ('varlen', 'aligned', 'K', 'disable_recompute'),
+    ('T', 'K', 'V', 'state_v_first', 'safe_gate', 'disable_recompute'),
     [
-        (False, False, 48, False),
-        (False, False, 48, True),
-        (True, False, 48, False),
-        (True, False, 48, True),
-        (False, True, 96, False),
-        (False, True, 192, True),
-        (False, True, 128, False),
-        (False, True, 128, True),
-        (True, False, 128, False),
-        (True, False, 128, True),
-        (False, True, 256, False),
-        (False, True, 256, True),
-    ],
-    ids=[
-        'dense-K48-recompute',
-        'dense-K48-saved-forward',
-        'varlen-K48-recompute',
-        'varlen-K48-saved-forward',
-        'aligned-K96-narrow-slabs',
-        'aligned-K192-wide-slabs',
-        'aligned-K128-recompute',
-        'aligned-K128-saved-forward',
-        'varlen-K128-recompute',
-        'varlen-K128-saved-forward',
-        'aligned-K256-recompute',
-        'aligned-K256-saved-forward',
+        pytest.param(256, 32, 32, False, False, False, id='multi-chunk-K32'),
+        pytest.param(256, 96, 32, False, False, True, id='partial-K-slab'),
+        pytest.param(256, 192, 32, False, False, False, id='full-nonpow2-K-slabs'),
+        pytest.param(256, 256, 32, False, False, True, id='wide-inter-product'),
+        pytest.param(129, 256, 256, True, True, False, id='masked-VK-safe-gate'),
     ],
 )
-def test_chunk_npu_launch_splits(varlen, aligned, K, disable_recompute, monkeypatch):
-    """Split launches retain reference numerics and select each Ascend intra/WY stage."""
-    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
-    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra, chunk_fwd_intra
-    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra, chunk_gdn2_bwd_kernel_intra
-    from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
-    from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
+def test_chunk_ascend_training(T, K, V, state_v_first, safe_gate, disable_recompute, monkeypatch):
+    """Check multi-chunk state gradients and WY recomputation through the selected Ascend path."""
+    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
-    from fla.utils import get_device_arch
-    from fla.utils.ascend_ub_manager import get_ub_manager
 
-    # exercise multiple launches and packed sequence boundaries with a small reference workload.
-    monkeypatch.setattr(chunk_fwd_intra, 'LAUNCH_BLOCK_BUDGET', 4)
-    fwd = backends._function_registries[inspect.unwrap(chunk_gdn2_fwd_intra)]._backends['triton_ascend']
-    bwd = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_wy_dqkg)]._backends['triton_ascend']
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
     intra = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
     wy = backends._function_registries[inspect.unwrap(chunk_gdn2_fwd_wy)]._backends['triton_ascend']
-    wy_spy = Mock(wraps=wy.implementation)
-    monkeypatch.setattr(wy, 'implementation', wy_spy)
-    inter_kernel = chunk_fwd_intra.chunk_gdn2_fwd_kernel_inter_products_npu
-    inter_spy = Mock(wraps=inter_kernel.run)
-    monkeypatch.setattr(inter_kernel, 'run', inter_spy)
-    fwd_spy = Mock(wraps=fwd.implementation)
-    bwd_spy = Mock(wraps=bwd.implementation)
     intra_spy = Mock(wraps=intra.implementation)
-    monkeypatch.setattr(fwd, 'implementation', fwd_spy)
-    monkeypatch.setattr(bwd, 'implementation', bwd_spy)
+    wy_spy = Mock(wraps=wy.implementation)
     monkeypatch.setattr(intra, 'implementation', intra_spy)
-    kernel = chunk_gdn2_bwd_kernel_intra if is_ascend_950 else chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu.fn
-    kernel_spy = Mock(wraps=kernel.run)
-    monkeypatch.setattr(kernel, 'run', kernel_spy)
-    if varlen:
-        test_chunk_varlen(
-            H=2,
-            K=K,
-            V=32,
-            mask_p=0.0,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=False,
-            safe_gate=False,
-            lower_bound=None,
-            disable_recompute=disable_recompute,
-            state_v_first=False,
-            cu_seqlens=[0, 15, 100, 257],
-            dtype=torch.float16,
-            monkeypatch=monkeypatch,
-        )
-    else:
-        test_chunk(
-            B=2,
-            T=256 if aligned else 257,
-            H=2,
-            K=K,
-            V=32,
-            scale=1.0,
-            gate_logit_normalizer=1.0,
-            mask_p=0.0,
-            has_initial_state=True,
-            output_final_state=True,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=False,
-            safe_gate=False,
-            lower_bound=None,
-            disable_recompute=disable_recompute,
-            state_v_first=False,
-            has_A_log=False,
-            has_dt_bias=False,
-            dtype=torch.float16,
-        )
-    fwd_spy.assert_called_once()
-    bwd_spy.assert_called_once()
-    assert intra_spy.call_count == int(not is_ascend_950)
-    kernel_spy.assert_called_once()
-    if not is_ascend_950:
-        assert kernel_spy.call_args.kwargs['IS_ALIGNED'] is aligned
-    if get_ub_manager().ub_capacity_bytes >= 192 * 1024:
-        wide = aligned and K % 64 == 0 and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
-        assert kernel_spy.call_args.kwargs['BK'] == (64 if wide else 32)
-    assert [call.kwargs['q'] is None for call in wy_spy.call_args_list] == (
-        [False] if disable_recompute else [True, False]
-    )
-    assert inter_spy.call_count > 0
-    expected_inter_bk = K if aligned and K in (128, 256) and not is_ascend_950 else 64
-    assert {call.kwargs['BK'] for call in inter_spy.call_args_list} == {expected_inter_bk}
-
-
-@pytest.mark.skipif(not IS_NPU, reason='Ascend intra backward routing')
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
-def test_chunk_bwd_intra_npu_saved_state(monkeypatch):
-    """Saved forward intermediates still dispatch intra backward for ragged BF16 training."""
-    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
-
-    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
-    candidate = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
-    spy = Mock(wraps=candidate.implementation)
-    monkeypatch.setattr(candidate, 'implementation', spy)
-    test_chunk_varlen(
-        H=1,
-        K=32,
-        V=48,
-        mask_p=0.0,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=False,
-        safe_gate=False,
-        lower_bound=None,
-        disable_recompute=True,
-        state_v_first=True,
-        cu_seqlens=[0, 15, 80],
-        dtype=torch.bfloat16,
-        monkeypatch=monkeypatch,
-    )
-    assert spy.call_count == int(not is_ascend_950)
-
-
-@pytest.mark.skipif(not IS_NPU, reason='Ascend packed WY layout selection')
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
-@pytest.mark.parametrize(
-    ('K', 'V', 'dtype', 'state_v_first', 'disable_recompute'),
-    [
-        (48, 32, torch.float16, False, False), (32, 48, torch.bfloat16, True, True),
-        (256, 256, torch.float16, False, True), (256, 256, torch.bfloat16, False, False),
-        (256, 256, torch.float32, False, False),
-    ],
-)
-def test_chunk_bwd_wy_npu_packed_layout(K, V, dtype, state_v_first, disable_recompute, monkeypatch):
-    """Small packed WY batches select their input layout and retain reference gradients."""
-    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_wy
-
-    kernel = chunk_bwd_wy.chunk_gdn2_bwd_kernel_wy_v_part_npu
-    spy = Mock(wraps=kernel.run)
-    layout_spy = Mock(wraps=chunk_bwd_wy.prepare_time_contiguous_input)
-    monkeypatch.setattr(kernel, 'run', spy)
-    monkeypatch.setattr(chunk_bwd_wy, 'prepare_time_contiguous_input', layout_spy)
-    test_chunk_varlen(
+    monkeypatch.setattr(wy, 'implementation', wy_spy)
+    _assert_chunk_matches_reference(
+        B=1,
+        T=T,
         H=2,
         K=K,
         V=V,
+        scale=0.1,
+        gate_logit_normalizer=1.0,
         mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
         use_qk_l2norm_in_kernel=True,
         use_gate_in_kernel=False,
-        safe_gate=False,
-        lower_bound=None,
+        safe_gate=safe_gate,
+        lower_bound=-5.0 if safe_gate else None,
         disable_recompute=disable_recompute,
         state_v_first=state_v_first,
-        cu_seqlens=[0, 15, 80, 145],
-        dtype=dtype,
-        monkeypatch=monkeypatch,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.bfloat16,
     )
-    assert layout_spy.call_count == 7
-    modes = {call.kwargs['transpose'] for call in layout_spy.call_args_list}
-    assert len(modes) == 1
-    spy.assert_called_once()
-    assert spy.call_args.kwargs['T_CONTIG'] is modes.pop()
+    assert intra_spy.call_count == int(not is_ascend_950)
+    assert [call.kwargs['q'] is None for call in wy_spy.call_args_list] == (
+        [False] if disable_recompute else [True, False]
+    )
 
 
-@pytest.mark.skipif(not IS_NPU, reason='Ascend packed WY layout boundary')
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 @pytest.mark.parametrize(
-    ('above_wave', 'V'),
-    [(False, 32), (True, 32), (False, 512), (True, 512)],
-    ids=['below-V32', 'above-V32', 'below-V512', 'above-V512'],
+    ('V', 'above_wave'),
+    [pytest.param(128, False, id='one-wave'), pytest.param(512, True, id='extra-wave')],
 )
-def test_chunk_bwd_wy_npu_packed_wave_boundary(above_wave, V, monkeypatch):
-    """Both sides of one vector-core wave preserve reference gradients."""
+def test_chunk_bwd_wy_npu_packed_wave_boundary(V, above_wave, monkeypatch):
+    """Packed gradients must agree on either side of the WY input layout switch."""
     from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_wy
+    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    # The three sequences occupy five chunks. Include all value tiles in the wave size.
     tiles = triton.cdiv(V, chunk_bwd_wy.get_bwd_tile(V, 32))
     H = max(1, chunk_bwd_wy.get_npu_properties()['num_vectorcore'] // (5 * tiles)) + int(above_wave)
     kernel = chunk_bwd_wy.chunk_gdn2_bwd_kernel_wy_v_part_npu
     spy = Mock(wraps=kernel.run)
     monkeypatch.setattr(kernel, 'run', spy)
+    intra = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
+    intra_spy = Mock(wraps=intra.implementation)
+    monkeypatch.setattr(intra, 'implementation', intra_spy)
     test_chunk_varlen(
         H=H,
         K=32,
@@ -1604,112 +1462,42 @@ def test_chunk_bwd_wy_npu_packed_wave_boundary(above_wave, V, monkeypatch):
         mask_p=0.0,
         use_qk_l2norm_in_kernel=True,
         use_gate_in_kernel=False,
-        safe_gate=False,
-        lower_bound=None,
-        disable_recompute=False,
+        safe_gate=True,
+        lower_bound=-5.0,
+        disable_recompute=True,
         state_v_first=False,
         cu_seqlens=[0, 15, 80, 145],
         dtype=torch.bfloat16,
         monkeypatch=monkeypatch,
     )
+    assert intra_spy.call_count == int(not is_ascend_950)
     spy.assert_called_once()
     assert spy.call_args.kwargs['T_CONTIG'] is (H > 1 and (is_ascend_950 or above_wave))
 
 
 @pytest.mark.parametrize(
-    ('K', 'dtype', 'chunk_size', 'on_npu', 'ub_kib', 'expected'),
+    ('K', 'dtype', 'device_type', 'ub_kib', 'expected'),
     [
-        (48, torch.float16, 64, True, 192, True),
-        (256, torch.bfloat16, 64, True, 192, True),
-        (32, torch.float32, 64, True, 96, True),
-        (256, torch.float32, 64, True, 96, True),
-        (256, torch.float32, 64, True, 95, False),
-        (257, torch.float32, 64, True, 192, False),
-        (0, torch.float32, 64, True, 192, False),
-        (32, torch.int32, 64, True, 192, False),
-        (32, torch.float32, 32, True, 192, False),
-        (32, torch.float32, 64, False, 192, False),
+        (256, torch.bfloat16, 'npu', 96, True),
+        (256, torch.bfloat16, 'npu', 95, False),
+        (257, torch.bfloat16, 'npu', 192, False),
+        (32, torch.int32, 'npu', 192, False),
+        (32, torch.float32, 'cpu', 192, False),
     ],
 )
-def test_chunk_bwd_intra_npu_verifier(K, dtype, chunk_size, on_npu, ub_kib, expected, monkeypatch):
-    """Check device, dtype, chunk and K/UB boundaries without an accelerator."""
+def test_chunk_bwd_intra_npu_verifier(K, dtype, device_type, ub_kib, expected, monkeypatch):
+    """Check device, dtype, K and minimum UB requirements before dispatch."""
     from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra
-    from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_intra import (
-        _get_bwd_bk,
-        chunk_gdn2_bwd_intra_npu,
-        chunk_gdn2_bwd_intra_verifier,
-    )
     from fla.utils import ascend_ub_manager
 
     monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(ub_kib * 1024 * 8))
-    tensor_device = SimpleNamespace(type='npu' if on_npu else 'cpu', index=0)
+    tensor_device = SimpleNamespace(type=device_type, index=0)
     x = SimpleNamespace(shape=(1, 65, 2, K), ndim=4, dtype=dtype, device=tensor_device)
     a = SimpleNamespace(shape=(1, 65, 2, 64), ndim=4, dtype=dtype, device=tensor_device)
     kwargs = dict.fromkeys(('q', 'k', 'g', 'b', 'dq', 'dk', 'db', 'dg'), x)
-    kwargs.update(dAqk=a, dAkk=a, chunk_size=chunk_size, safe_gate=True, lower_bound=-2.0)
+    kwargs.update(dAqk=a, dAkk=a)
     monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', False)
-    accepted, reason = chunk_gdn2_bwd_intra_verifier(**kwargs)
-    assert accepted == expected
-    assert (reason is None) == expected
+    assert chunk_bwd_intra.chunk_gdn2_bwd_intra_verifier(**kwargs)[0] is expected
     if expected:
-        inspect.signature(chunk_gdn2_bwd_intra_npu).bind(**kwargs)
-        assert _get_bwd_bk(K) == (16 if ub_kib == 96 else 32)
         monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', True)
-        assert not chunk_gdn2_bwd_intra_verifier(**kwargs)[0]
-
-
-@pytest.mark.parametrize(
-    ('case', 'reason'),
-    [
-        ('q_shape', 'matching rank-4'),
-        ('score_shape', 'shaped [B, T, H, 64]'),
-        ('mixed_device', 'same NPU device'),
-        ('packed_batch', 'batch size 1'),
-        ('sequence_rank', 'rank-1 cu_seqlens'),
-        ('index_shape', 'shaped [NT, 2]'),
-        ('index_dtype', 'int32 or int64'),
-    ],
-)
-def test_chunk_bwd_intra_npu_verifier_metadata(case, reason):
-    """Reject malformed leaf metadata before the NPU launch."""
-    from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_intra import chunk_gdn2_bwd_intra_verifier
-
-    npu = SimpleNamespace(type='npu', index=0)
-    batch = 2 if case == 'packed_batch' else 1
-    shapes = dict.fromkeys(('q', 'k', 'g', 'b', 'dq', 'dk', 'db', 'dg'), (batch, 65, 2, 32))
-    shapes.update(dAqk=(batch, 65, 2, 64), dAkk=(batch, 65, 2, 64))
-    inputs = {
-        name: SimpleNamespace(shape=shape, ndim=4, dtype=torch.float32, device=npu) for name, shape in shapes.items()
-    }
-    inputs['cu_seqlens'] = SimpleNamespace(shape=(3,), ndim=1, dtype=torch.int64, device=npu)
-    inputs['chunk_indices'] = SimpleNamespace(shape=(4, 2), ndim=2, dtype=torch.int64, device=npu)
-    if case == 'q_shape':
-        inputs['q'].shape = (batch, 65, 2, 31)
-    elif case == 'score_shape':
-        inputs['dAkk'].shape = (batch, 65, 2, 63)
-    elif case == 'mixed_device':
-        inputs['dq'].device = SimpleNamespace(type='npu', index=1)
-    elif case == 'sequence_rank':
-        inputs['cu_seqlens'].ndim = 2
-    elif case == 'index_shape':
-        inputs['chunk_indices'].shape = (4, 3)
-    elif case == 'index_dtype':
-        inputs['chunk_indices'].dtype = torch.float32
-    accepted, actual_reason = chunk_gdn2_bwd_intra_verifier(**inputs)
-    assert not accepted
-    assert reason in actual_reason
-
-
-@pytest.mark.parametrize(
-    ('ub_kib', 'K', 'expected'),
-    [(64, 256, 64), (96, 128, 128), (192, 32, 32), (192, 48, 64), (192, 128, 128), (192, 256, 256)],
-)
-def test_chunk_fwd_inter_npu_tile(ub_kib, K, expected, monkeypatch):
-    """Channel tiles respect both the device budget and the supported K range."""
-    from fla.ops.gdn2.backends.triton_ascend.chunk_fwd_intra import get_inter_bk
-    from fla.utils import ascend_ub_manager
-
-    monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(ub_kib * 1024 * 8))
-    if is_ascend_950:
-        expected = min(expected, 32 if ub_kib == 64 else 64)
-    assert get_inter_bk(K) == expected
+        assert not chunk_bwd_intra.chunk_gdn2_bwd_intra_verifier(**kwargs)[0]

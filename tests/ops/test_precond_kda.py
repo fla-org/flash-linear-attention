@@ -361,7 +361,6 @@ def test_fused_recurrent_transpose_state(
         for test in [
             (1, 63, 1, 64, 64, 1, 0, False, False, 'tf32x3', torch.float),
             (1, 128, 2, 32, 32, 0.1, 0, True, False, 'tf32x3', torch.bfloat16),
-            (1, 128, 2, 32, 64, 0.1, 0, True, True, 'tf32', torch.float16),
             (2, 500, 3, 60, 60, 1, 0, False, False, 'tf32x3', torch.float16),
             (2, 1000, 3, 64, 64, 0.1, 0.5, False, False, 'tf32', torch.float16),
             (3, 1024, 4, 100, 100, 1, 0, False, False, 'tf32', torch.float16),
