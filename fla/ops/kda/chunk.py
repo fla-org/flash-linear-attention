@@ -85,13 +85,13 @@ class ChunkKDAFunction(torch.autograd.Function):
                     cu_seqlens_cpu=cu_seqlens_cpu,
                 )
 
-        g_input = g
+        g_input = g if use_gate_in_kernel else None
 
         (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state) = chunk_kda_fwd(
             q=q,
             k=k,
             v=v,
-            g=g_input,
+            g=g,
             beta=beta,
             scale=scale,
             initial_state=initial_state,
@@ -153,6 +153,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         ctx.disable_recompute = disable_recompute
         ctx.cp_context = cp_context
         ctx.state_v_first = state_v_first
+        ctx.g_dtype = g.dtype
         return o.type_as(q), final_state
 
     @staticmethod
@@ -208,7 +209,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         if dh0 is not None and ctx.use_graph:
             dh0 = dh0.clone()
         return (dq.to(q, copy=ctx.use_graph), dk.to(k, copy=ctx.use_graph), dv.to(v, copy=ctx.use_graph),
-                dg.to(g_input), db.to(beta_raw), dA, dbias, None, dh0,
+                dg.to(ctx.g_dtype), db.to(beta_raw), dA, dbias, None, dh0,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None)
 
