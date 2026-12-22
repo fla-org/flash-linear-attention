@@ -38,6 +38,25 @@ def update_attention_cache(
     return updated_state
 
 
+def _map_state(state, function):
+    def apply(value):
+        if isinstance(value, torch.Tensor):
+            return function(value)
+        if isinstance(value, dict):
+            return {key: apply(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return tuple(apply(item) for item in value)
+        if isinstance(value, list):
+            return [apply(item) for item in value]
+        if is_dataclass(value):
+            return type(value)(**{field.name: apply(getattr(value, field.name)) for field in fields(value)})
+        if value is None or isinstance(value, (int, float, bool, str)):
+            return value
+        raise NotImplementedError(f"Cache transformations are not supported for {type(value).__name__} states.")
+
+    return apply(state)
+
+
 class FLALayer(CacheLayerMixin):
     """Store recurrent, attention, convolution, and auxiliary state for one layer."""
 
@@ -151,29 +170,11 @@ class FLALayer(CacheLayerMixin):
             cached_length = min(cached_length, self.window_size - 1)
         return cached_length + query_length, self._seen_tokens - cached_length
 
-    def _map_state(self, function):
-        def apply(value):
-            if isinstance(value, torch.Tensor):
-                return function(value)
-            if isinstance(value, dict):
-                return {key: apply(item) for key, item in value.items()}
-            if isinstance(value, tuple):
-                return tuple(apply(item) for item in value)
-            if isinstance(value, list):
-                return [apply(item) for item in value]
-            if is_dataclass(value):
-                return type(value)(**{field.name: apply(getattr(value, field.name)) for field in fields(value)})
-            if value is None or isinstance(value, (int, float, bool, str)):
-                return value
-            raise NotImplementedError(f"Cache transformations are not supported for {type(value).__name__} states.")
-
-        return apply(self.state)
-
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        self.state = self._map_state(lambda value: value.index_select(0, beam_idx.to(value.device)))
+        self.state = _map_state(self.state, lambda value: value.index_select(0, beam_idx.to(value.device)))
 
     def batch_repeat_interleave(self, repeats: int) -> None:
-        self.state = self._map_state(lambda value: value.repeat_interleave(repeats, dim=0))
+        self.state = _map_state(self.state, lambda value: value.repeat_interleave(repeats, dim=0))
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
         self.reorder_cache(indices)
@@ -203,11 +204,11 @@ class FLALayer(CacheLayerMixin):
         self._seen_tokens = max_length
 
     def offload(self):
-        self.state = self._map_state(lambda value: value.to("cpu", non_blocking=True))
+        self.state = _map_state(self.state, lambda value: value.to("cpu", non_blocking=True))
 
     def prefetch(self):
         if self.state is not None:
-            self.state = self._map_state(lambda value: value.to(self.device, non_blocking=True))
+            self.state = _map_state(self.state, lambda value: value.to(self.device, non_blocking=True))
 
     def reset(self):
         self.state = None
@@ -215,7 +216,21 @@ class FLALayer(CacheLayerMixin):
         self.is_initialized = False
 
 
-class LegacyFLACache(HFCacheBase):
+class _FLACacheBase(HFCacheBase):
+    def _transform_states(self, function):
+        raise NotImplementedError
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        self._transform_states(lambda value: value.index_select(0, beam_idx.to(value.device)))
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        self._transform_states(lambda value: value.repeat_interleave(repeats, dim=0))
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self.reorder_cache(indices)
+
+
+class LegacyFLACache(_FLACacheBase):
     """Store layer states with a shared token counter for the legacy cache API.
 
     Recurrent state shapes follow the owning layer, including V-first layouts.
@@ -340,6 +355,9 @@ class LegacyFLACache(HFCacheBase):
         """Returns the maximum sequence length of the cached states. Cache does not have a maximum length."""
         return None
 
+    def _transform_states(self, function):
+        self.states[:] = [_map_state(state, function) for state in self.states]
+
     def reset(self):
         self.states.clear()
         self._seen_tokens = 0
@@ -362,7 +380,7 @@ class LegacyFLACache(HFCacheBase):
         return cache
 
 
-class FLACache(HFCacheBase):
+class FLACache(_FLACacheBase):
     """Store layer states and independent token counters using Transformers cache layers.
 
     Recurrent state shapes follow the owning layer, including V-first layouts.
@@ -427,18 +445,9 @@ class FLACache(HFCacheBase):
         return self.layers[layer_idx].get_mask_sizes(query_length)
 
     def _transform_states(self, function):
-        states = [layer._map_state(function) for layer in self.layers]
+        states = [_map_state(layer.state, function) for layer in self.layers]
         for layer, state in zip(self.layers, states, strict=True):
             layer.state = state
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        self._transform_states(lambda value: value.index_select(0, beam_idx.to(value.device)))
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        self._transform_states(lambda value: value.repeat_interleave(repeats, dim=0))
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        self.reorder_cache(indices)
 
     def crop(self, max_length: int) -> None:
         lengths = [layer._validate_crop(max_length) for layer in self.layers]
