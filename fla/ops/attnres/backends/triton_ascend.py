@@ -43,16 +43,14 @@ _BWD_DV_MEM_MULT = 6.0
 _FWD_BN_MEM_MULT = 3.0
 # bwd_dv holds more live tiles under Ascend multi-buffering than the host UB model.
 _BWD_BN_MEM_MULT = 8.0
-# on Ascend 950DT (248 KiB UB, CANN 9.1.0), representative original
-# p1/p2/dv tiles require about 336/256/288 KiB under default multibuffering
-# (p2/dv from isolated compiler reproductions).
-# tighter budgets select smaller tiles allocating about 240/128/224 KiB,
-# leaving ~3%/~48%/~10% UB headroom, respectively.
-# the 6/4/10 values are absolute multiplier floors, not factors of
-# the base multipliers; default multibuffering remains enabled.
-_ASCEND_950_FWD_P1_MEM_MULT = 6.0
+# on the tested Ascend 950 and 910 devices, UB capacity is 248 KiB and 192 KiB, respectively.
+# the larger capacity can push tiles across power-of-two boundaries and overflow UB.
+# representative larger tiles require about 328-336 KiB for P1 N, 256 KiB for P2 FP32,
+# and 288 KiB for backward dv. Multiplier floors of 4/4/8 restore the validated
+# Ascend 910 tile ranges for the affected paths.
+_ASCEND_950_FWD_P1_MEM_MULT = 4.0
 _ASCEND_950_FWD_P2_BN_MEM_MULT = 4.0
-_ASCEND_950_BWD_DV_MEM_MULT = 10.0
+_ASCEND_950_BWD_DV_MEM_MULT = 8.0
 _SAFETY_MARGIN = 0.85
 _FALLBACK_BD = 256
 _MAX_BN = 8
@@ -596,10 +594,19 @@ def _get_o_mix(
     o_mix = torch.zeros(*sources[0].shape, device=device, dtype=torch.float32)
     load_omix = 0
     bn_mem_mult = _memory_multiplier(_FWD_BN_MEM_MULT, _ASCEND_950_FWD_P2_BN_MEM_MULT)
+    bf16_950 = is_ascend_950 and sources[0].dtype == torch.bfloat16
+    # BF16 residual buffers use less UB than FP32. Keep the base budget for BF16
+    # to avoid slowing it down to meet FP32 UB requirements.
+    if bf16_950:
+        bn_mem_mult = _FWD_BN_MEM_MULT
     stream = chunks if chunks is not None else _iter_l_chunks(sources)
     for l0, ll, chunk, stride_ln, N, D in stream:
         bd = _get_bd(1, D, memory_multiplier=_FWD_MEM_MULT)
         bn = _get_bn(N, bd, mem_mult=bn_mem_mult)
+        # on Ascend 950, BN=2 outperformed the other tested BN values
+        # for BF16 with BD >= 4096.
+        if bf16_950 and bd >= 4096:
+            bn = min(bn, 2)
         _launch_n(
             attnres_fwd_p2_chunk_kernel,
             N,
@@ -665,13 +672,16 @@ def fused_attnres_fwd_npu(
     held: list[tuple[int, int, torch.Tensor, int, int, int]] = []
     mem_mult = _memory_multiplier(_FWD_MEM_MULT, _ASCEND_950_FWD_P1_MEM_MULT)
     bn_mem_mult = _memory_multiplier(_FWD_BN_MEM_MULT, _ASCEND_950_FWD_P1_MEM_MULT)
+    # for the same tile element count, the N path needs extra full-tile masking
+    # buffers. Use a separate budget for the BF16 L path.
+    l_mult = _FWD_MEM_MULT if is_ascend_950 and dtype == torch.bfloat16 else mem_mult
     for l0, ll, chunk, stride_ln, N, D in _iter_l_chunks(sources):
         chunk_m = torch.empty(N, device=chunk.device, dtype=torch.float32)
         chunk_acc = torch.empty(N, device=chunk.device, dtype=torch.float32)
         bd = _get_bd(1, D, memory_multiplier=mem_mult)
         bn = _n_tile_bn(N, bd, D, mem_mult=bn_mem_mult)
         if bn == 1:
-            bl, bd = _get_bl_bd(ll, D, mem_mult=mem_mult)
+            bl, bd = _get_bl_bd(ll, D, mem_mult=l_mult)
         else:
             bl = 1
         _launch_n(
