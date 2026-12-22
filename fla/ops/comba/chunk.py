@@ -73,6 +73,7 @@ def chunk_comba_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del w, u
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -121,6 +122,7 @@ def chunk_comba_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -157,6 +159,7 @@ def chunk_comba_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del w, h, dh, v_new
     dk2, dv, dp, db, dg0, dg2 = prepare_wy_repr_bwd(
         k=k,
         v=v,
@@ -172,6 +175,7 @@ def chunk_comba_bwd(
     )
     dk.add_(dk2)
     dg.add_(dg2)
+    del dw, dk2, dg2
     assert dg.dtype == torch.float32, "dg should be fp32"
     dg = chunk_local_cumsum(dg, chunk_size=64, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     # dg0 = d(g_cumsum - g)
