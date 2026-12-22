@@ -467,3 +467,52 @@ def test_fused_recurrent_fwd(
     assert tri.data_ptr() == out.data_ptr()
     assert torch.equal(ref, tri)
     assert torch.equal(ref_ht, tri_ht)
+
+
+@pytest.mark.parametrize(('cu_seqlens', 'replay_offsets'), [
+    pytest.param([0, 1], ([0, 1], [0, 0]), id='single_to_empty'),
+    pytest.param([0, 0, 1], ([0, 0, 1], [0, 1, 1]), id='empty_slot_swap'),
+    pytest.param([0, 0], ([0, 0], [0, 1]), id='all_empty_to_live'),
+])
+@pytest.mark.skipif(device != 'cuda', reason='CUDA graph capture requires CUDA')
+def test_fused_recurrent_varlen_decode_cudagraph(cu_seqlens: list[int], replay_offsets: tuple[list[int], ...]):
+    torch.manual_seed(42)
+    T, H, D, dtype = max(1, max(o[-1] for o in replay_offsets)), 2, 64, torch.bfloat16
+    r, k, v = (torch.randn(1, T, H, D, dtype=dtype, device=device) for _ in range(3))
+    w = F.logsigmoid(torch.randn(1, T, H, D, dtype=torch.float32, device=device)).to(dtype)
+    kk = F.normalize(torch.randn(1, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    a = torch.rand(1, T, H, D, dtype=dtype, device=device).sigmoid()
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    h0 = torch.randn(len(cu_seqlens) - 1, H, D, D, dtype=torch.float32, device=device)
+
+    def step():
+        return fused_mul_recurrent_rwkv7(
+            r=r, w=w, k=k, v=v, kk=kk, a=a, scale=D ** -0.5,
+            initial_state=h0, output_final_state=True, cu_seqlens=cu,
+        )
+
+    def check(actual):
+        ref_o, ref_ht = fused_recurrent_dplr_delta_rule(
+            q=r, k=k, v=v, a=-kk, b=kk * a, gk=w, scale=D ** -0.5,
+            initial_state=h0, output_final_state=True, cu_seqlens=cu,
+        )
+        assert_close('ht', ref_ht, actual[1], 0.002)
+        n = int(cu[-1].item())
+        if n:
+            assert_close('o', ref_o[:, :n], actual[0][:, :n], 0.002)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    for offsets in replay_offsets:
+        cu.copy_(torch.tensor(offsets, dtype=torch.int32, device=device))
+        for x in (r, v):
+            x.normal_()
+        graph.replay()
+        check(captured)
