@@ -2,12 +2,12 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """Triadic GDN chunk backward adapted for triton-ascend on Ascend NPU.
 
-The dhu and gate kernels replace masked loads with explicit selects (see ``safe_load``);
+The dhu and gate kernels use ``safe_load`` and the launchers pad ragged sequences to whole chunks;
 the inter and intra kernels are reused from the base module unchanged.
 """
 
@@ -18,16 +18,21 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.triadic_gdn.backends.triton_ascend.chunk_fwd import safe_load
+from fla.ops.triadic_gdn.backends.triton_ascend.chunk_fwd import (
+    _tail_pad_indices,
+    _varlen_pad_indices,
+    safe_load,
+    select_state_tiles,
+)
 from fla.ops.triadic_gdn.chunk_bwd import (
     chunk_triadic_gdn_bwd,
     chunk_triadic_gdn_bwd_kernel_inter,
     chunk_triadic_gdn_bwd_kernel_intra,
 )
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size
-from fla.ops.utils import prepare_chunk_offsets
+from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
-from fla.utils import input_guard, is_ascend_950
+from fla.utils import is_ascend_950
 
 
 @triton.heuristics({
@@ -68,12 +73,9 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
     SAFE_LOAD: tl.constexpr,
 ):
     """
-    Runs the state gradient recurrence backwards over the chunks of one value block of one head,
-    keeping the value block of all `E` slices in registers.
-
-    `dh` receives the gradient of the state after each chunk, and `dx` the gradient of
-    `beta * v - sum_e (beta * k2_e * exp(g_e)) * (k @ S_e)`, the right-hand side of the UT transform.
-    Every tile is transposed so that the narrow value block is the M dimension of each `tl.dot`.
+    State gradient recurrence over the chunks of one value block of one head, with the value block of
+    all `E` slices kept as `E * NK` `[BV, BK]` tiles; the narrow value block is the M dimension of
+    every `tl.dot`. Writes `dh` and the gradient `dx` of the UT transform's right-hand side.
     """
     i_v, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
@@ -97,7 +99,11 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         for i_b in tl.static_range(NK):
             o_kb = i_b * BK + tl.arange(0, BK)
             m_hb = m_v[:, None] & (o_kb < K)[None, :]
-            p_h = o_kb[None, :] * V + o_v[:, None]
+            if SAFE_LOAD:
+                # no token axis to pad here: clamp the ragged lanes so the pre-loop load stays in-bounds
+                p_h = tl.minimum(o_kb, K - 1)[None, :] * V + tl.minimum(o_v, V - 1)[:, None]
+            else:
+                p_h = o_kb[None, :] * V + o_v[:, None]
             if USE_FINAL_STATE_GRADIENT:
                 b_s = safe_load(dht + (i_nh * E + i_e) * K*V + p_h, m_hb, SAFE_LOAD).to(tl.float32)
             else:
@@ -200,10 +206,9 @@ def chunk_triadic_gdn_bwd_kernel_gate(
     SAFE_LOAD: tl.constexpr,
 ):
     """
-    Gradients of one slice's second key, second query and gate within a chunk.
-
-    Combines the gradients of `R` and `Rq` with the state reductions of the inter kernel, and writes `dg` after
-    the reverse cumulative sum over the chunk that undoes the chunk-local cumsum of the forward pass.
+    Gradients of one slice's second key, second query and gate within a chunk, from the gradients of
+    `R` and `Rq` plus the inter kernel's state reductions; `dg` gets the reverse cumsum that undoes the
+    forward's chunk-local cumsum.
     """
     i_e, i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -265,7 +270,6 @@ def chunk_triadic_gdn_bwd_kernel_gate(
 
 
 @register(chunk_triadic_gdn_bwd, backend=TritonAscendBackend)
-@input_guard
 def chunk_triadic_gdn_bwd_npu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -307,14 +311,73 @@ def chunk_triadic_gdn_bwd_npu(
             chunk_size=chunk_size,
         )
 
-    BV, num_warps = get_state_block_size(K, E)
-    # stream K in blocks of at most 64, as the intra kernel does
-    BK = max(16, min(64, triton.next_power_of_2(K)))
-    NK = triton.cdiv(K, BK)
-    SAFE_LOAD = is_ascend_950 and (cu_seqlens is not None or T % BT != 0 or K % BK != 0 or V % BV != 0)
+    # on 950 ragged launches, pad the sequence to a chunk multiple so every
+    # kernel runs the aligned path (see _tail_pad_indices in chunk_fwd)
+    restore = None
+    if is_ascend_950 and cu_seqlens is None:
+        pad_info = _tail_pad_indices(T, BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, T = pad_info
+            q = q.index_select(1, gather)
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            Aqk = Aqk.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q2 = q2.index_select(1, gather)
+            do = do.index_select(1, gather)
+            u = u.index_select(1, gather) if u is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            q2[:, ~valid] = 0
+            do[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if u is not None:
+                u[:, ~valid] = 0
+    elif is_ascend_950 and not torch.npu.is_current_stream_capturing():
+        pad_info = _varlen_pad_indices(tuple(cu_seqlens.cpu().tolist()), BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, cu_seqlens = pad_info
+            # every new_empty(B, T, ...) below must follow the padded length
+            T = int(cu_seqlens[-1])
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+            q = q.index_select(1, gather)
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            Aqk = Aqk.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q2 = q2.index_select(1, gather)
+            do = do.index_select(1, gather)
+            u = u.index_select(1, gather) if u is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            q2[:, ~valid] = 0
+            do[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if u is not None:
+                u[:, ~valid] = 0
+
     dh = torch.empty_like(h)
     dx = torch.empty_like(v)
     dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else None
+    varlen = cu_seqlens is not None
+
+    BV, num_warps = get_state_block_size(K, E)
+    BK, NK, BV = select_state_tiles(E, K, V, T, BT, varlen, BV, k.element_size())
+    SAFE = is_ascend_950 and (K % BK != 0 or V % BV != 0)
     chunk_triadic_gdn_bwd_kernel_dhu[(triton.cdiv(V, BV), N * H)](
         q=q,
         k=k,
@@ -341,9 +404,9 @@ def chunk_triadic_gdn_bwd_npu(
         BK=BK,
         NK=NK,
         BV=BV,
-        SAFE_LOAD=SAFE_LOAD,
+        SAFE_LOAD=SAFE,
         num_warps=num_warps,
-        num_stages=1,
+        num_stages=2,
     )
 
     # tl.dot needs every tile dim to be at least 16
@@ -462,4 +525,12 @@ def chunk_triadic_gdn_bwd_npu(
         SAFE_LOAD=SAFE_LOAD,
         num_warps=4,
     )
+    if restore is not None:
+        dq = dq.index_select(1, restore)
+        dk = dk.index_select(1, restore)
+        dv = dv.index_select(1, restore)
+        dk2 = dk2.index_select(1, restore)
+        dq2 = dq2.index_select(1, restore)
+        dg = dg.index_select(1, restore)
+        dbeta = dbeta.index_select(1, restore)
     return dq, dk, dv, dk2, dq2, dg, dbeta, dh0

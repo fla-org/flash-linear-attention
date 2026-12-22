@@ -2,19 +2,14 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """Triadic GDN fused recurrent adapted for triton-ascend on Ascend NPU.
 
-The base kernel keeps the state as one ``[BE, BK, BV]`` block, which maps well onto
-GPU registers but costs 3-4 live state-sized buffers per step on the NPU UB and is
-rejected by bishengir whenever the block reaches 16K fp32 values. This variant keeps
-``E`` separate ``[BK, BV]`` tiles (the layout the chunk kernels already use), loads
-the per-slice scalars individually, and accumulates the delta-rule correction over
-``E`` explicitly, and the scalar decay factors out of the reductions so no decayed
-copy of the state is ever materialized. The loop pipeline must stay disabled: with
-``num_stages > 1`` bishengir multi-buffers the loop-carried tiles past the UB budget.
+The base kernel's ``[BE, BK, BV]`` state block needs 3-4 state-sized UB buffers per step and is
+rejected by bishengir from 16K fp32 values; this variant keeps ``E`` separate ``[BK, BV]`` tiles with
+the scalar decay factored out, and ``num_stages`` must stay 1 or bishengir multi-buffers them past the UB budget.
 """
 
 from __future__ import annotations
@@ -26,7 +21,27 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.triadic_gdn.fused_recurrent import fused_recurrent_triadic_gdn_fwd
 from fla.ops.utils.op import exp
-from fla.utils import input_guard
+from fla.utils.ascend_ub_manager import compute_row_tile_block_size
+
+# includes the rebuilt state tuple carried across the time loop plus the per-slice
+# temporaries, calibrated at BE*BK=4096 (2.09x measured) with the pipeline disabled.
+TRIADIC_MEM_MULT = 2.2
+SAFETY_MARGIN = 0.80
+
+
+def get_recurrent_bv(E: int, K: int, V: int) -> int:
+    bk_be = triton.next_power_of_2(E) * triton.next_power_of_2(K)
+    return compute_row_tile_block_size(
+        bk_be,
+        V,
+        TRIADIC_MEM_MULT,
+        tiling_row=False,
+        safety_margin=SAFETY_MARGIN,
+        dtype_size=4,
+        fallback=8,
+        min_block=4,
+        max_block=min(32, triton.next_power_of_2(V)),
+    )
 
 
 @triton.heuristics({
@@ -103,9 +118,7 @@ def fused_recurrent_triadic_gdn_fwd_kernel_npu(
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         b_beta = tl.load(p_beta).to(tl.float32)
 
-        # the decay exp(g_e) is a scalar, so it factors out of the reduction: the
-        # correction needs no decayed copy of any slice, and decay folds into the
-        # rank-one update below, leaving a single rebuilt state tuple per step
+        # exp(g_e) is a scalar and factors out of the reduction, so the correction needs no decayed copy
         b_dv = tl.zeros([BV], dtype=tl.float32)
         for i_e in tl.static_range(E):
             b_ge = tl.load(p_g + i_e).to(tl.float32)
@@ -144,7 +157,6 @@ def fused_recurrent_triadic_gdn_fwd_kernel_npu(
 
 
 @register(fused_recurrent_triadic_gdn_fwd, backend=TritonAscendBackend)
-@input_guard
 def fused_recurrent_triadic_gdn_fwd_npu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -162,13 +174,7 @@ def fused_recurrent_triadic_gdn_fwd_npu(
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BE = triton.next_power_of_2(E)
     BK = triton.next_power_of_2(K)
-    # each program keeps E [BK, BV] state tiles; the loop carries the previous and
-    # rebuilt tuples together, so the state must fit in the UB budget twice
-    max_block = 16384
-    BV = 32 if BE <= 4 else 16
-    BV = min(BV, triton.next_power_of_2(V))
-    while BV > 4 and max_block < BE * BK * BV:
-        BV //= 2
+    BV = get_recurrent_bv(E, K, V)
     NV = triton.cdiv(V, BV)
 
     o = torch.empty_like(v)

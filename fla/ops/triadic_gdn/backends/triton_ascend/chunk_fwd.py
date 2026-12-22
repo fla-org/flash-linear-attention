@@ -2,22 +2,19 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """Triadic GDN chunk forward adapted for triton-ascend on Ascend NPU.
 
-Two adaptations over the base kernels:
-
-* ``safe_load`` replaces masked loads whose lanes may point past the tensor
-  allocation; the post2 predicated-load path drops ``other=0`` there.
-* The state kernel streams K in blocks of ``BK`` (as the intra kernel does)
-  instead of loading whole ``[BT, K]`` operand tiles: the state is kept as
-  ``E * NK`` ``[BV, BK]`` tiles and the products accumulate over blocks, so the
-  per-step working set no longer scales with the full head dim.
+The state kernel keeps the state as ``E * NK`` ``[BV, BK]`` tiles and streams K in ``BK`` blocks
+so the working set does not scale with the head dim; ``safe_load`` and the whole-chunk padding in
+the launchers keep ragged loads inside the tensor allocation.
 """
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import torch
 import triton
@@ -25,21 +22,116 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size
-from fla.ops.utils import prepare_chunk_offsets
+from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
-from fla.utils import input_guard, is_ascend_950
+from fla.utils import is_ascend_950
+from fla.utils.ascend_ub_manager import get_ub_manager
+
+# fp32 equivalents per state element: the E*NK [BV, BK] state tiles plus their dot-operand copies,
+# solved on 950 from bishengir's "requires" lines on this kernel
+STATE_MEM_MULT = 1.52
+# share of the UB budget the modeled peak may fill; masked launches are fatter, so 950 keeps a tighter
+# tier for them. On A3 every tile in range fits and 1.70 is where the fastest timed tiles become feasible.
+if is_ascend_950:
+    STATE_SAFETY = 1.47
+    STATE_SAFETY_MASKED = 0.98
+else:
+    STATE_SAFETY = 1.70
+    STATE_SAFETY_MASKED = 1.70
+# past this many unrolled state tiles the kernel compiles for minutes and 16-wide tiles lose the MMA
+STATE_MAX_TILES = 64
+
+
+def _state_live_bytes(E, nk, bk, bv, BT, dtype_size, safe):
+    # the E*NK [BV, BK] fp32 state tiles plus their dot-operand copies
+    live = STATE_MEM_MULT * 4 * E * nk * bv * bk
+    # b_k/b_kt/b_qt operand tiles and the Ai/Aqk tiles, in the input dtype
+    live += (3 * BT * bk + 2 * BT * BT) * dtype_size
+    # b_u/b_o [BV, BT] fp32 accumulators
+    live += 8 * bv * BT
+    # one k2/g/q2 row vector
+    live += 3 * BT * bk
+    if safe:
+        # safe_load select masks
+        live += 3 * BT * bk
+    return live
+
+
+def select_state_tiles(E: int, K: int, V: int, T: int, BT: int, varlen: bool, base_bv: int, dtype_size: int) -> tuple[int, int, int]:
+    """(BK, NK, BV) for the chunk state kernels: the power-of-two (BK, BV) pair with at most
+    STATE_MAX_TILES tiles that fits the UB budget with the fewest launches, then the largest area
+    (the kda ``_select_wy_tiles`` pattern)."""
+    masked = varlen or T % BT != 0 or K % triton.next_power_of_2(K) != 0 or V % base_bv != 0
+    cap = get_ub_manager().ub_capacity_bytes * (STATE_SAFETY_MASKED if masked else STATE_SAFETY)
+    bk_lim = max(16, triton.next_power_of_2(K))
+    bv_lim = min(base_bv, triton.next_power_of_2(V))
+    best = None
+    bk = 16
+    while bk <= bk_lim:
+        nk = triton.cdiv(K, bk)
+        if E * nk > STATE_MAX_TILES:
+            bk *= 2
+            continue
+        ragged_k = K % bk != 0
+        bv = 16
+        while bv <= bv_lim:
+            safe = varlen or T % BT != 0 or ragged_k or V % bv != 0
+            if _state_live_bytes(E, nk, bk, bv, BT, dtype_size, safe) <= cap:
+                nlaunch = nk * triton.cdiv(V, bv)
+                area = bv * bk
+                if best is None or nlaunch < best[0] or (nlaunch == best[0] and area > best[1]):
+                    best = (nlaunch, area, bk, bv)
+            bv *= 2
+        bk *= 2
+    if best is None:
+        return bk_lim, triton.cdiv(K, bk_lim), 16
+    return best[2], triton.cdiv(K, best[2]), best[3]
+
+
+@lru_cache(maxsize=8)
+def _tail_pad_indices(T: int, BT: int, device: torch.device):
+    """Indices that pad one dense sequence to a chunk multiple, or None.
+
+    Pad rows repeat the last token so the chunk-local gate cumsum keeps the true chunk-end decay;
+    the callers zero the pad rows of beta/k2/q2, whose contribution is then zero."""
+    pad = -T % BT
+    if pad == 0:
+        return None
+    idx = torch.arange(T, device=device)
+    gather = torch.cat([idx, torch.full((pad,), T - 1, device=device, dtype=idx.dtype)])
+    valid = torch.cat([torch.ones(T, dtype=torch.bool, device=device),
+                       torch.zeros(pad, dtype=torch.bool, device=device)])
+    return gather, valid, idx, T + pad
+
+
+@lru_cache(maxsize=4)
+def _varlen_pad_indices(cu: tuple[int, ...], BT: int, device: torch.device):
+    """Indices padding each varlen sequence to a chunk multiple, or None; same layout as ``_tail_pad_indices``."""
+    lengths = [cu[i + 1] - cu[i] for i in range(len(cu) - 1)]
+    if all(l % BT == 0 for l in lengths):
+        return None
+    gather, valid, restore, padded = [], [], [], [0]
+    for i, l in enumerate(lengths):
+        bos, pad = cu[i], -l % BT
+        gather.extend(range(bos, bos + l))
+        gather.extend([bos + l - 1] * pad)
+        valid.extend([True] * l + [False] * pad)
+        restore.extend(range(padded[-1], padded[-1] + l))
+        padded.append(padded[-1] + l + pad)
+    return (
+        torch.tensor(gather, device=device),
+        torch.tensor(valid, device=device),
+        torch.tensor(restore, device=device),
+        torch.tensor(padded, device=device, dtype=torch.long),
+    )
 
 
 @triton.jit
 def safe_load(ptr, mask, SAFE: tl.constexpr):
     """Masked load whose masked lanes may point past the tensor allocation.
 
-    The Ascend 950 triton-ascend post2 chain drops the ``other=0`` replacement on the
-    predicated load path when the masked lanes' addresses lie outside the allocation,
-    so freed-memory garbage flows into the result. An unmasked load followed by an
-    explicit select is unaffected. Every other target and aligned launches keep the
-    original masked load.
-    """
+    The 950 triton-ascend post2 chain drops ``other=0`` on that predicated path, so ``SAFE`` loads
+    unmasked and selects; other targets and aligned launches keep the masked load."""
     if SAFE:
         return tl.where(mask, tl.load(ptr), 0)
     return tl.load(ptr, mask=mask, other=0)
@@ -88,13 +180,9 @@ def chunk_triadic_gdn_fwd_kernel_h(
     SAFE_LOAD: tl.constexpr,
 ):
     """
-    Runs the chunk recurrence for one value block of one head, keeping the value block
-    of all `E` slices in registers as `E * NK` `[BV, BK]` tiles.
-
-    Writes the output when `o` is given, and the chunk-start states `h` with the new
-    values `v_new` when `h` is given. Every tile is transposed so that the narrow value
-    block is the M dimension of each `tl.dot`; the K dimension is streamed in `NK`
-    blocks whose partial products accumulate into the `[BV, BT]` results.
+    Chunk recurrence for one value block of one head, with the value block of all `E` slices kept as
+    `E * NK` `[BV, BK]` tiles; the narrow value block is the M dimension of every `tl.dot` and K is
+    streamed in `NK` blocks. Writes `o` when given, and the chunk-start states `h` / `v_new` when given.
     """
     i_v, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
@@ -118,7 +206,11 @@ def chunk_triadic_gdn_fwd_kernel_h(
         for i_b in tl.static_range(NK):
             o_kb = i_b * BK + tl.arange(0, BK)
             m_hb = m_v[:, None] & (o_kb < K)[None, :]
-            p_h = o_kb[None, :] * V + o_v[:, None]
+            if SAFE_LOAD:
+                # no token axis to pad here: clamp the ragged lanes so the pre-loop load stays in-bounds
+                p_h = tl.minimum(o_kb, K - 1)[None, :] * V + tl.minimum(o_v, V - 1)[:, None]
+            else:
+                p_h = o_kb[None, :] * V + o_v[:, None]
             if USE_INITIAL_STATE:
                 b_s = safe_load(h0 + (i_nh * E + i_e) * K*V + p_h, m_hb, SAFE_LOAD).to(tl.float32)
             else:
@@ -195,7 +287,6 @@ def chunk_triadic_gdn_fwd_kernel_h(
 
 
 @register(chunk_triadic_gdn_fwd_h, backend=TritonAscendBackend)
-@input_guard
 def chunk_triadic_gdn_fwd_h_npu(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -220,20 +311,72 @@ def chunk_triadic_gdn_fwd_h_npu(
     """
     B, T, H, K, V, E = *k.shape, v.shape[-1], k2.shape[-1]
     BT = chunk_size
+
+    # on 950, pad ragged sequences to whole chunks so the kernels run the aligned path and never
+    # form an out-of-allocation row address (see _tail_pad_indices)
+    restore = None
+    if is_ascend_950 and cu_seqlens is None:
+        pad_info = _tail_pad_indices(T, BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, T = pad_info
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q = q.index_select(1, gather) if q is not None else None
+            q2 = q2.index_select(1, gather) if q2 is not None else None
+            Aqk = Aqk.index_select(1, gather) if Aqk is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if q2 is not None:
+                q2[:, ~valid] = 0
+    elif is_ascend_950 and not torch.npu.is_current_stream_capturing():
+        pad_info = _varlen_pad_indices(tuple(cu_seqlens.cpu().tolist()), BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, cu_seqlens = pad_info
+            # every new_empty(B, T, ...) below must follow the padded length
+            T = int(cu_seqlens[-1])
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q = q.index_select(1, gather) if q is not None else None
+            q2 = q2.index_select(1, gather) if q2 is not None else None
+            Aqk = Aqk.index_select(1, gather) if Aqk is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if q2 is not None:
+                q2[:, ~valid] = 0
+
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
     else:
         N, NT, chunk_offsets = len(cu_seqlens) - 1, len(chunk_indices), prepare_chunk_offsets(cu_seqlens, BT)
-    BV, num_warps = get_state_block_size(K, E)
-    # stream K in blocks of at most 64, as the intra kernel does
-    BK = max(16, min(64, triton.next_power_of_2(K)))
-    NK = triton.cdiv(K, BK)
-    SAFE_LOAD = is_ascend_950 and (cu_seqlens is not None or T % BT != 0 or K % BK != 0 or V % BV != 0)
+    varlen = cu_seqlens is not None
 
     o = torch.empty_like(v) if q is not None else None
     h = k.new_empty(B, NT, H, E, K, V) if save_states else None
     v_new = torch.empty_like(v) if save_states else None
     final_state = k.new_empty(N, H, E, K, V, dtype=torch.float32) if output_final_state else None
+
+    BV, num_warps = get_state_block_size(K, E)
+    BK, NK, BV = select_state_tiles(E, K, V, T, BT, varlen, BV, k.element_size())
+    SAFE = is_ascend_950 and (K % BK != 0 or V % BV != 0)
     chunk_triadic_gdn_fwd_kernel_h[(triton.cdiv(V, BV), N * H)](
         q=q,
         k=k,
@@ -261,9 +404,12 @@ def chunk_triadic_gdn_fwd_h_npu(
         BK=BK,
         NK=NK,
         BV=BV,
-        SAFE_LOAD=SAFE_LOAD,
+        SAFE_LOAD=SAFE,
         num_warps=num_warps,
-        # the pipelined chunk loop multi-buffers the [BT, BK] operands past the UB budget
-        num_stages=1,
+        num_stages=2,
     )
+
+    if restore is not None:
+        o = o.index_select(1, restore) if o is not None else None
+        v_new = v_new.index_select(1, restore) if v_new is not None else None
     return o, h, v_new, final_state
