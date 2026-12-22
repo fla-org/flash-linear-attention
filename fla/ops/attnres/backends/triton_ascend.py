@@ -43,11 +43,12 @@ _BWD_DV_MEM_MULT = 6.0
 _FWD_BN_MEM_MULT = 3.0
 # bwd_dv holds more live tiles under Ascend multi-buffering than the host UB model.
 _BWD_BN_MEM_MULT = 8.0
-# on the tested Ascend 950 and 910 devices, UB capacity is 248 KiB and 192 KiB, respectively.
+# on the tested Ascend 950 and A3 devices, UB capacity is 248 KiB and 192 KiB, respectively.
 # the larger capacity can push tiles across power-of-two boundaries and overflow UB.
-# representative larger tiles require about 328-336 KiB for P1 N, 256 KiB for P2 FP32,
-# and 288 KiB for backward dv. Multiplier floors of 4/4/8 restore the validated
-# Ascend 910 tile ranges for the affected paths.
+# representative larger tiles require about 328-352 KiB for P1 N, 256 KiB for P2 FP32,
+# and 288 KiB for backward dv.
+# The 4/4/8 multipliers are calibrated against the tile sizes
+# selected on Ascend A3, with separate BF16 policies where validated.
 _ASCEND_950_FWD_P1_MEM_MULT = 4.0
 _ASCEND_950_FWD_P2_BN_MEM_MULT = 4.0
 _ASCEND_950_BWD_DV_MEM_MULT = 8.0
