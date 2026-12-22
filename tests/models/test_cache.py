@@ -650,15 +650,40 @@ def test_crop_truncated_attention_history(source):
 
 
 @pytest.mark.parametrize(('cache_class', 'expected_states'), [(FLACache, [None, None]), (LegacyFLACache, [])])
-def test_reset(cache_class, expected_states):
+@pytest.mark.parametrize('window_size', [None, 4], ids=['full', 'sliding'])
+def test_reset(cache_class, expected_states, window_size):
     cache = cache_class()
+    initial_length = 7 if window_size is not None else 3
+    cache_kwargs = {'window_size': window_size} if window_size is not None else None
     for layer_idx in range(2):
-        cache.update(attn_state=make_attention_state(length=3, offset=layer_idx * 10), layer_idx=layer_idx, offset=3)
-    assert cache.get_seq_length() == 3
+        cache.update(
+            attn_state=make_attention_state(length=initial_length, offset=layer_idx * 10),
+            layer_idx=layer_idx,
+            offset=initial_length,
+            cache_kwargs=cache_kwargs,
+        )
+    assert cache.get_seq_length() == initial_length
 
     cache.reset()
     assert cache.get_seq_length() == 0
     assert list(cache) == expected_states
+    if isinstance(cache, FLACache):
+        for layer in cache.layers:
+            assert layer.window_size is None
+            assert layer.is_sliding is False
+            assert layer.is_initialized is False
+
+    state = make_attention_state(length=5, offset=20)
+    cache.update(attn_state=state, layer_idx=0, offset=5)
+    torch.testing.assert_close(cache[0]['attn_state'], state)
+    assert cache.get_seq_length(layer_idx=0) == 5
+    if isinstance(cache, FLACache):
+        assert cache.layers[0].window_size is None
+        assert cache.layers[0].is_sliding is False
+        assert cache.get_mask_sizes(query_length=2, layer_idx=0) == (7, 0)
+        cache.crop(-1)
+        assert cache.get_seq_length(layer_idx=0) == 4
+        torch.testing.assert_close(cache[0]['attn_state'], tuple(tensor[:, :-1] for tensor in state))
 
 
 @pytest.mark.parametrize('state', [None, {}, {'recurrent_state': None}], ids=['uninitialized', 'empty', 'none-value'])
@@ -691,20 +716,37 @@ def test_layer_offload(state_name, as_tuple):
             torch.testing.assert_close(actual.cpu(), original.cpu())
 
 
-def test_layer_reset():
+@pytest.mark.parametrize(
+    ('window_size', 'initial_length', 'reused_length'),
+    [(None, 5, 2), (4, 7, 5)],
+    ids=['full', 'sliding'],
+)
+def test_layer_reset(window_size, initial_length, reused_length):
     layer = FLALayer()
-    layer.update(attn_state=make_attention_state(length=5))
+    cache_kwargs = {'window_size': window_size} if window_size is not None else None
+    layer.update(attn_state=make_attention_state(length=initial_length), cache_kwargs=cache_kwargs)
     assert layer.state is not None
-    assert layer.get_seq_length() == 5
+    assert layer.get_seq_length() == initial_length
+    assert layer.window_size == window_size
+    assert layer.is_sliding is (window_size is not None)
 
     layer.reset()
     assert layer.state is None
     assert layer.get_seq_length() == 0
+    assert layer.window_size is None
+    assert layer.is_sliding is False
+    assert layer.is_initialized is False
 
-    state = make_attention_state(length=2, offset=20)
+    state = make_attention_state(length=reused_length, offset=20)
     layer.update(attn_state=state)
+    assert layer.window_size is None
+    assert layer.is_sliding is False
     torch.testing.assert_close(layer.state['attn_state'], state)
-    assert layer.get_seq_length() == 2
+    assert layer.get_seq_length() == reused_length
+    assert layer.get_mask_sizes(query_length=2) == (reused_length + 2, 0)
+    layer.crop(-1)
+    assert layer.get_seq_length() == reused_length - 1
+    torch.testing.assert_close(layer.state['attn_state'], tuple(tensor[:, :-1] for tensor in state))
 
 
 @pytest.mark.parametrize('container', [list, tuple], ids=['list', 'tuple'])
