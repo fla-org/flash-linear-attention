@@ -359,6 +359,8 @@ def test_chunk_with_chunk_size(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
         (4, 64, [0, 15], torch.bfloat16),
+        # The packed length is aligned, but both sequences have partial chunks.
+        (2, 64, [0, 15, 64], torch.float32),
         (4, 64, [0, 256, 500, 1000], torch.bfloat16),
         (4, 100, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
