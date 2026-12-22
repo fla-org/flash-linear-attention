@@ -263,6 +263,66 @@ def test_fused_recurrent_empty_spec_decoding():
 
 
 @pytest.mark.parametrize(
+    ('state_output', 'with_atk'),
+    [('inplace', True), ('inplace', False), ('separate', True), ('none', False)],
+    ids=['inplace', 'inplace-no-atk', 'separate', 'none'],
+)
+def test_fused_recurrent_indexed_state(state_output, with_atk):
+    torch.manual_seed(42)
+    B, T, H, K, V, P = 2, 3, 2, 32, 48, 16
+    q = F.normalize(torch.randn(B, T, H, K, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, K, device=device), dim=-1)
+    v = torch.randn(B, T, H, V, device=device)
+    g = F.logsigmoid(torch.randn(B, T, H, K, device=device))
+    g_atk = F.logsigmoid(torch.randn(B, T, H, device=device))
+    beta_atk = torch.rand(B, T, H, device=device)
+    beta = torch.rand(B, T, H, device=device)
+    h0 = torch.randn(P, H, K, V, device=device)
+    a0 = torch.rand(P, H, K, device=device)
+    h0_ref, a0_ref = h0.clone(), a0.clone()
+    indices = torch.tensor([[5, 9, 1], [12, 3, 8]], dtype=torch.int32, device=device)
+    init_h = h0[indices[:, 0].long()].clone()
+    init_a = a0[indices[:, 0].long()].clone() if with_atk else None
+    refs = [
+        naive_recurrent_precond_kda(
+            q[:, :t + 1], k[:, :t + 1], v[:, :t + 1], g[:, :t + 1], g_atk[:, :t + 1], beta_atk[:, :t + 1], beta[:, :t + 1],
+            initial_state=init_h, initial_A_state=init_a, output_final_state=True,
+        )
+        for t in range(T)
+    ]
+    ref_o = torch.cat([r[0][:, -1:] for r in refs], dim=1)
+    ref_h = torch.stack([r[1] for r in refs]).transpose(0, 1).reshape(B * T, H, K, V)
+    ref_a = torch.stack([r[2] for r in refs]).transpose(0, 1).reshape(B * T, H, K)
+
+    expected_pool, expected_a_pool = h0_ref.clone(), a0_ref.clone()
+    if state_output == 'inplace':
+        for t in range(T):
+            expected_pool[indices[:, t].long()] = refs[t][1]
+            if with_atk:
+                expected_a_pool[indices[:, t].long()] = refs[t][2]
+
+    output, ht, at = fused_recurrent_precond_kda_fwd(
+        q=q, k=k, v=v, g=g, g_atk=g_atk, beta_atk=beta_atk, beta=beta,
+        initial_state=h0, initial_A_state=a0 if with_atk else None,
+        output_final_state=state_output == 'separate', inplace_final_state=state_output == 'inplace',
+        ssm_state_indices=indices,
+    )
+    assert_close('o', ref_o, output, 0.005)
+    if state_output == 'inplace':
+        assert ht is h0 and (at is a0 if with_atk else at is None)
+        assert_close('pool', expected_pool, h0, 0.005)
+        assert_close('a_pool', expected_a_pool, a0, 0.005)
+    else:
+        assert torch.equal(h0, h0_ref) and torch.equal(a0, a0_ref)
+        if state_output == 'none':
+            assert ht is None and at is None
+        else:
+            assert ht.shape[0] == at.shape[0] == B * T
+            assert_close('ht', ref_h, ht, 0.005)
+            assert_close('at', ref_a, at, 0.005)
+
+
+@pytest.mark.parametrize(
     ("B", "T", "H", "K", "V", "scale", "gate_logit_normalizer", "dtype"),
     [
         pytest.param(
