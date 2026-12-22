@@ -801,7 +801,8 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
         decay = (g64[:, s:e, None] - g64[:, None, s:e]).exp()
         A_qk = torch.einsum('bihk,bjhk,bijhk->bihj', q64[:, s:e], k64[:, s:e], decay)
         A_kk = torch.einsum('bihk,bjhk,bijhk->bihj', b64[:, s:e] * k64[:, s:e], k64[:, s:e], decay)
-        loss = loss + (A_qk * dAqk[:, s:e, :, :e - s].cpu().double()).sum() + (A_kk * dAkk[:, s:e, :, :e - s].cpu().double()).sum()
+        loss = loss + (A_qk * dAqk[:, s:e, :, :e - s].cpu().double()).sum() + \
+            (A_kk * dAkk[:, s:e, :, :e - s].cpu().double()).sum()
     refs = torch.autograd.grad(loss, (q64, k64, b64, g64))
     for name, ref, tri in zip(('dq', 'dk', 'db'), refs, (tri_dq, tri_dk, tri_db)):
         assert_close(name, ref, tri.cpu().double(), 1e-5)
