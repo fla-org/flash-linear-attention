@@ -174,6 +174,25 @@ def test_update_attention(cache, with_recurrent_state, prefill_length, update_le
             torch.testing.assert_close(grad, expected.expand_as(state), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ('with_recurrent_state', 'update_window'),
+    [pytest.param(False, 4, id='replace'), pytest.param(True, 8, id='widen')],
+)
+def test_update_attention_window_storage(cache, with_recurrent_state, update_window):
+    if with_recurrent_state:
+        cache.update(recurrent_state=torch.ones(1, 2, 3, device=device_name), offset=0)
+
+    positions = torch.arange(13, dtype=torch.float32, device=device_name).view(1, 13, 1, 1)
+    for start, end, window in ((0, 7, 4), (7, 13, update_window)):
+        keys = positions[:, start:end].clone()
+        cache.update(attn_state=(keys, keys + 1000), offset=end - start, cache_kwargs={'window_size': window})
+        expected = positions[:, end - window:end]
+        torch.testing.assert_close(cache[0]['attn_state'], (expected, expected + 1000))
+        assert cache.get_seq_length() == end
+        for state in cache[0]['attn_state']:
+            assert state.untyped_storage().nbytes() == state.nbytes
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     'layer_class',
