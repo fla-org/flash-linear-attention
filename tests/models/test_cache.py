@@ -619,6 +619,31 @@ def test_crop_sliding_window():
     assert cache.get_seq_length() == 7
 
 
+@pytest.mark.parametrize('source', ['legacy', 'widened', 'disabled'])
+def test_crop_truncated_attention_history(source):
+    cache = FLACache()
+    state = make_attention_state(length=7)
+    cache.update(attn_state=state, layer_idx=0)
+    cache.update(attn_state=state, layer_idx=1, cache_kwargs={'window_size': 4})
+
+    if source == 'legacy':
+        cache = FLACache.from_legacy_cache(cache.to_legacy_cache(), seen_tokens=7)
+    else:
+        update = make_attention_state(length=1, offset=7)
+        cache.update(attn_state=update, layer_idx=0)
+        window = 8 if source == 'widened' else None
+        cache.update(attn_state=update, layer_idx=1, cache_kwargs={'window_size': window})
+
+    # Layer 1 only holds a suffix. Reject the rollback before cropping layer 0.
+    length = cache.get_seq_length()
+    before = [layer['attn_state'] for layer in cache]
+    with pytest.raises(NotImplementedError, match='sliding-window'):
+        cache.crop(-2)
+    for i, tensors in enumerate(before):
+        assert cache.get_seq_length(i) == length
+        assert cache[i]['attn_state'] is tensors
+
+
 @pytest.mark.parametrize(('cache_class', 'expected_states'), [(FLACache, [None, None]), (LegacyFLACache, [])])
 def test_reset(cache_class, expected_states):
     cache = cache_class()
