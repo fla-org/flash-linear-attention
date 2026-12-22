@@ -217,6 +217,8 @@ class FLALayer(CacheLayerMixin):
     def reset(self):
         self.state = None
         self._seen_tokens = 0
+        self.window_size = None
+        self.is_sliding = False
         self.is_initialized = False
 
 
