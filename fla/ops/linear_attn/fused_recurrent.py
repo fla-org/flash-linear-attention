@@ -24,7 +24,7 @@ def fused_recurrent_linear_attn(
     normalize: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None]:
     r"""
     Args:
         q (torch.Tensor):
