@@ -39,6 +39,20 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
     return [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+        if not (
+            IS_NVIDIA_HOPPER
+            and c.kwargs['BK'] == 64
+            and (
+                # 2 warps cannot use Hopper wgmma and collapse to 32 regs with heavy spills / illegal instruction
+                c.num_warps == 2
+                or (
+                    args['V'] > c.kwargs['BV']
+                    and c.kwargs['BV'] == 64
+                    and c.num_warps == 4
+                    and c.num_stages > 1
+                )
+            )
+        )
     ]
 
 
