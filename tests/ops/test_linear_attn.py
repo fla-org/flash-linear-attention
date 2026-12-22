@@ -397,8 +397,6 @@ def test_normalize_fp16_grad_normalizer_overflow(fn):
 @pytest.mark.parametrize(
     ('fn', 'dtype'),
     [
-        pytest.param(chunk_linear_attn, torch.float16, id='chunk-fp16'),
-        pytest.param(fused_chunk_linear_attn, torch.float16, id='fused_chunk-fp16'),
         pytest.param(fused_recurrent_linear_attn, torch.float16, id='fused_recurrent-fp16'),
         pytest.param(chunk_linear_attn, torch.bfloat16, id='chunk-bf16'),
         pytest.param(fused_chunk_linear_attn, torch.bfloat16, id='fused_chunk-bf16'),

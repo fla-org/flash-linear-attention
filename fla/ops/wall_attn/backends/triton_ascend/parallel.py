@@ -386,6 +386,7 @@ def parallel_wall_attn_bwd_kernel_dq(
         p_pk = g_cumsum + (bos * HQ + i_hq) * K + o_d[:, None] + o_k[None, :] * (HQ*K)
 
         b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
+        b_k = tl.where(m_k[None, :], b_k, 0.0).to(b_k.dtype)
         b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
         b_v = tl.load(p_v, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
         b_k_til = (b_k.to(tl.float32) * exp2(b_R_t - b_pk)).to(b_k.dtype)
@@ -421,6 +422,7 @@ def parallel_wall_attn_bwd_kernel_dq(
         b_R_local_t = tl.trans(b_R_local)
 
         b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
+        b_k = tl.where(m_k[None, :], b_k, 0.0).to(b_k.dtype)
         b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
         b_v = tl.load(p_v, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
 

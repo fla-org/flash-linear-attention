@@ -143,6 +143,10 @@ class FLALayer(CacheLayerMixin):
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         cached_length = self._seen_tokens
+        # Earlier evictions still shift the mask after the window changes or is lost in legacy conversion.
+        attn_state = self.state.get("attn_state") if self.state is not None else None
+        if attn_state and attn_state[0] is not None:
+            cached_length = min(cached_length, attn_state[0].shape[1])
         if self.window_size is not None:
             cached_length = min(cached_length, self.window_size - 1)
         return cached_length + query_length, self._seen_tokens - cached_length
@@ -183,7 +187,12 @@ class FLALayer(CacheLayerMixin):
             "recurrent_state", "conv_state", "ffn_state",
         )):
             raise NotImplementedError("Recurrent cache rollback requires saved intermediate states.")
-        if self.window_size is not None and self._seen_tokens > self.window_size:
+        # Legacy conversion and window changes can hide earlier evictions.
+        attn_state = self.state.get("attn_state") if self.state is not None else None
+        if (
+            (self.window_size is not None and self._seen_tokens > self.window_size)
+            or (attn_state and attn_state[0].shape[1] < self._seen_tokens)
+        ):
             raise NotImplementedError("Cannot roll back a sliding-window cache after earlier tokens were discarded.")
         return max_length
 

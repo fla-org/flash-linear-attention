@@ -19,6 +19,9 @@ from fla.utils import assert_close, device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
+            (2, 65, 3, 16, torch.bfloat16),
+            (1, 129, 2, 16, torch.float16),
+            (1, 33, 2, 32, torch.float16),
             (1, 65, 2, 16, torch.float16),
             (1, 65, 2, 24, torch.float16),
             (1, 65, 2, 257, torch.float16),
@@ -87,19 +90,19 @@ def test_based_fp16_normalization_overflow():
 
 
 @pytest.mark.parametrize("fn", [parallel_based, fused_chunk_based])
-@pytest.mark.parametrize("use_norm", [True, False])
-def test_based_backward_last_row(fn, use_norm):
-    shape = (1, 128, 2, 16)
+@pytest.mark.parametrize(("T", "use_norm"), [(128, True), (128, False), (129, False)])
+def test_based_backward_last_row(fn, T, use_norm):
+    shape = (1, T, 2, 16)
     magnitude = 3.0 if use_norm else 0.125
     q = torch.full(shape, magnitude, dtype=torch.float16, device=device, requires_grad=True)
-    pattern = torch.arange(128, device=device).remainder(4) * 0.5
+    pattern = torch.arange(T, device=device).remainder(4) * 0.5
     # Keep the logits equal while giving the last query a nonzero gradient.
-    shift = ((pattern >= 1).to(q.dtype) - 0.5).view(1, 128, 1) * magnitude
+    shift = ((pattern >= 1).to(q.dtype) - 0.5).view(1, T, 1) * magnitude
     k = torch.full_like(q, magnitude)
     k[..., 0] += shift
     k[..., 1] -= shift
     k.requires_grad_()
-    v = pattern.to(q.dtype).view(1, 128, 1, 1).expand(shape).contiguous().requires_grad_()
+    v = pattern.to(q.dtype).view(1, T, 1, 1).expand(shape).contiguous().requires_grad_()
     inputs = (q, k, v)
     ref = naive_parallel_based(*(x.float().transpose(1, 2) for x in inputs), use_norm=use_norm).transpose(1, 2)
     out = fn(*inputs, use_norm=use_norm)
