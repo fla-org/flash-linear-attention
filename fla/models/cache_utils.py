@@ -29,9 +29,12 @@ def update_attention_cache(
     updated_state = []
     for cached, new in zip(cached_state, new_state, strict=False):
         if window_size is None or cached_state[0].shape[1] < window_size:
-            updated = torch.cat([cached, new], dim=1)
-            if window_size is not None and updated.shape[1] > window_size:
-                updated = _copy_window(updated, window_size)
+            if window_size is not None and cached.shape[1] + new.shape[1] > window_size:
+                # Keep both inputs to cat for dtype promotion and gradients even if the prefix is empty.
+                start = cached.shape[1] + new.shape[1] - window_size
+                updated = torch.cat([cached[:, start:], new[:, -window_size:]], dim=1).contiguous()
+            else:
+                updated = torch.cat([cached, new], dim=1)
         elif new.shape[1] >= window_size:
             updated = new.contiguous() if new.shape[1] == window_size else _copy_window(new, window_size)
         else:
