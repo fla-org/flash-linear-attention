@@ -60,6 +60,7 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
     E: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
+    NK: tl.constexpr,
     BV: tl.constexpr,
     USE_FINAL_STATE_GRADIENT: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
@@ -87,71 +88,84 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         boh = i_n * NT
 
     o_i = tl.arange(0, BT)
-    o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
-    m_k = o_k < K
     m_v = o_v < V
-    m_h = m_v[:, None] & m_k[None, :]
-    # [BV, BK] tile of a [K, V] state
-    p_h = o_k[None, :] * V + o_v[:, None]
 
-    # one transposed [BV, BK] state gradient tile per slice
+    # one transposed [BV, BK] state gradient tile per (slice, key block)
     b_dhs = ()
     for i_e in tl.static_range(E):
-        if USE_FINAL_STATE_GRADIENT:
-            b_s = safe_load(dht + (i_nh * E + i_e) * K*V + p_h, m_h, SAFE_LOAD).to(tl.float32)
-        else:
-            b_s = tl.zeros([BV, BK], dtype=tl.float32)
-        b_dhs = b_dhs + (b_s,)
+        for i_b in tl.static_range(NK):
+            o_kb = i_b * BK + tl.arange(0, BK)
+            m_hb = m_v[:, None] & (o_kb < K)[None, :]
+            p_h = o_kb[None, :] * V + o_v[:, None]
+            if USE_FINAL_STATE_GRADIENT:
+                b_s = safe_load(dht + (i_nh * E + i_e) * K*V + p_h, m_hb, SAFE_LOAD).to(tl.float32)
+            else:
+                b_s = tl.zeros([BV, BK], dtype=tl.float32)
+            b_dhs = b_dhs + (b_s,)
 
     for i_t in range(NT - 1, -1, -1):
         o_t = i_t * BT + o_i
         m_t = o_t < T
         m_vt = m_v[:, None] & m_t[None, :]
-        p_qk = (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-        p_kt = (bos + o_t[None, :]) * H*K + i_h * K + o_k[:, None]
-        # [BV, BT] tile of a [T, V] tensor
         p_vt = (bos + o_t[None, :]) * H*V + i_h * V + o_v[:, None]
-        # [BT, BT] tile of a [T, BT] matrix
         p_A = (bos + o_t[:, None]) * H*BT + i_h * BT + o_i[None, :]
         p_e = (bos + o_t) * H*E + i_h * E
         p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
-        # [BT, BK] and [BK, BT]
-        b_q = safe_load(q + p_qk, m_t[:, None] & m_k[None, :], SAFE_LOAD)
-        b_k = safe_load(k + p_qk, m_t[:, None] & m_k[None, :], SAFE_LOAD)
-        b_kt = safe_load(k + p_kt, m_k[:, None] & m_t[None, :], SAFE_LOAD)
         # [BV, BT]
         b_do = safe_load(do + p_vt, m_vt, SAFE_LOAD)
         b_beta = safe_load(beta + (bos + o_t) * H + i_h, m_t, SAFE_LOAD).to(tl.float32)
 
-        # du = Aqk^T @ do + sum_e (k2_e * exp(g_last_e - g_e)) * (k @ dS_e)
+        # du = Aqk^T @ do + sum_e (k2_e * exp(g_last_e - g_e)) * (k @ dS_e),
+        # accumulated one key block at a time
         b_du = tl.dot(b_do, safe_load(Aqk + p_A, m_t[:, None], SAFE_LOAD).to(b_do.dtype))
-        for i_e in tl.static_range(E):
-            b_dhb = b_dhs[i_e].to(b_k.dtype)
-            tl.store(dh + (((boh + i_t) * H + i_h) * E + i_e) * K*V + p_h, b_dhb.to(dh.dtype.element_ty), mask=m_h)
-            b_k2 = safe_load(k2 + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
-            b_g = safe_load(g + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
-            b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
-            b_du += (b_k2 * exp(b_g_last - b_g))[None, :] * tl.dot(b_dhb, b_kt)
-        b_dx = tl.dot(b_du.to(b_k.dtype), safe_load(Ai + p_A, m_t[:, None], SAFE_LOAD))
+        for i_b in tl.static_range(NK):
+            o_kb = i_b * BK + tl.arange(0, BK)
+            m_kb = o_kb < K
+            p_kt = (bos + o_t[None, :]) * H*K + i_h * K + o_kb[:, None]
+            b_kt = safe_load(k + p_kt, m_kb[:, None] & m_t[None, :], SAFE_LOAD)
+            for i_e in tl.static_range(E):
+                b_dhb = b_dhs[i_e * NK + i_b].to(b_kt.dtype)
+                p_h = o_kb[None, :] * V + o_v[:, None]
+                tl.store(dh + (((boh + i_t) * H + i_h) * E + i_e) * K*V + p_h,
+                         b_dhb.to(dh.dtype.element_ty), mask=m_v[:, None] & m_kb[None, :])
+                b_k2 = safe_load(k2 + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
+                b_g = safe_load(g + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
+                b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
+                b_du += (b_k2 * exp(b_g_last - b_g))[None, :] * tl.dot(b_dhb, b_kt)
+        b_dx = tl.dot(b_du.to(b_kt.dtype), safe_load(Ai + p_A, m_t[:, None], SAFE_LOAD))
         tl.store(dx + p_vt, b_dx.to(dx.dtype.element_ty), mask=m_vt)
 
-        # dS_e <- exp(g_last_e) * dS_e + scale * q^T @ (q2_e * exp(g_e) * do) - k^T @ (beta * k2_e * exp(g_e) * dx)
+        # dS_e <- exp(g_last_e) * dS_e + scale * q^T @ (q2_e * exp(g_e) * do)
+        #          - k^T @ (beta * k2_e * exp(g_e) * dx), one key block at a time
         b_new = ()
         for i_e in tl.static_range(E):
             b_k2 = safe_load(k2 + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
             b_q2 = safe_load(q2 + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
             b_g = safe_load(g + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
             b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
-            b_dh = b_dhs[i_e] * exp(b_g_last)
-            b_dh += tl.dot(((scale * b_q2 * exp(b_g))[None, :] * b_do).to(b_q.dtype), b_q)
-            b_dh -= tl.dot(((b_beta * b_k2 * exp(b_g))[None, :] * b_dx).to(b_k.dtype), b_k)
-            b_new = b_new + (b_dh,)
+            b_do_q = ((scale * b_q2 * exp(b_g))[None, :] * b_do).to(b_kt.dtype)
+            b_dx_k = ((b_beta * b_k2 * exp(b_g))[None, :] * b_dx).to(b_kt.dtype)
+            for i_b in tl.static_range(NK):
+                o_kb = i_b * BK + tl.arange(0, BK)
+                m_kb = o_kb < K
+                p_qk = (bos + o_t[:, None]) * H*K + i_h * K + o_kb[None, :]
+                b_q = safe_load(q + p_qk, m_t[:, None] & m_kb[None, :], SAFE_LOAD)
+                b_k = safe_load(k + p_qk, m_t[:, None] & m_kb[None, :], SAFE_LOAD)
+                b_dh = b_dhs[i_e * NK + i_b] * exp(b_g_last)
+                b_dh += tl.dot(b_do_q, b_q)
+                b_dh -= tl.dot(b_dx_k, b_k)
+                b_new = b_new + (b_dh,)
         b_dhs = b_new
 
     if USE_INITIAL_STATE:
         for i_e in tl.static_range(E):
-            tl.store(dh0 + (i_nh * E + i_e) * K*V + p_h, b_dhs[i_e].to(dh0.dtype.element_ty), mask=m_h)
+            for i_b in tl.static_range(NK):
+                o_kb = i_b * BK + tl.arange(0, BK)
+                p_h = o_kb[None, :] * V + o_v[:, None]
+                tl.store(dh0 + (i_nh * E + i_e) * K*V + p_h,
+                         b_dhs[i_e * NK + i_b].to(dh0.dtype.element_ty),
+                         mask=m_v[:, None] & (o_kb < K)[None, :])
 
 
 @triton.heuristics({
@@ -294,8 +308,10 @@ def chunk_triadic_gdn_bwd_npu(
         )
 
     BV, num_warps = get_state_block_size(K, E)
-    BK = max(16, triton.next_power_of_2(K))
-    SAFE_LOAD = is_ascend_950 and (cu_seqlens is not None or T % BT != 0 or K != BK or V % BV != 0)
+    # stream K in blocks of at most 64, as the intra kernel does
+    BK = max(16, min(64, triton.next_power_of_2(K)))
+    NK = triton.cdiv(K, BK)
+    SAFE_LOAD = is_ascend_950 and (cu_seqlens is not None or T % BT != 0 or K % BK != 0 or V % BV != 0)
     dh = torch.empty_like(h)
     dx = torch.empty_like(v)
     dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else None
@@ -323,10 +339,11 @@ def chunk_triadic_gdn_bwd_npu(
         E=E,
         BT=BT,
         BK=BK,
+        NK=NK,
         BV=BV,
         SAFE_LOAD=SAFE_LOAD,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=1,
     )
 
     # tl.dot needs every tile dim to be at least 16
