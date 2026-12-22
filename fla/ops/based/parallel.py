@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
 from fla.ops.utils.op import unflatten_program_id
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 
 # Based: An Educational and Effective Sequence Mixer
 # https://hazyresearch.stanford.edu/blog/2023-12-11-zoology2-based
@@ -226,6 +226,7 @@ def _parallel_based_bwd_dkv(
     BV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
 ):
     # compute dk dv
     o_t = i_c * BTL + tl.arange(0, BTL)
@@ -248,7 +249,12 @@ def _parallel_based_bwd_dkv(
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BK, BTS]
         b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)  # [BV, BTS]
-        b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
+        # Ascend 950 can leave invalid lanes in the transposed load after conversion.
+        if MASK_TAIL:
+            b_do = tl.where(m_o, b_do, 0.0)
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T, other=0.0)
+        else:
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         b_s = tl.dot(b_k.to(b_q.dtype), b_q, allow_tf32=False) * scale  # [BTL, BTS]
         b_s2 = 1 + b_s + 0.5 * b_s * b_s
         b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
@@ -270,7 +276,11 @@ def _parallel_based_bwd_dkv(
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BD, BQ]
         b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
-        b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
+        if MASK_TAIL:
+            b_do = tl.where(m_o, b_do, 0.0)
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T, other=0.0)
+        else:
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         # [BK, BQ]
         m_s = o_k[:, None] <= o_q[None, :]
         b_s = tl.dot(b_k, b_q, allow_tf32=False) * scale
@@ -316,6 +326,7 @@ def parallel_based_bwd_kernel(
     BTS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
 ):
     i_kv, i_c = unflatten_program_id(tl.cdiv(K, BK) * tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -331,7 +342,7 @@ def parallel_based_bwd_kernel(
     _parallel_based_bwd_dkv(
         i_bh, i_c, i_k, i_v,
         q, k, v, do, dz, dk, dv,
-        scale, T, B, H, BTL, BTS, BK, BV, K, V,
+        scale, T, B, H, BTL, BTS, BK, BV, K, V, MASK_TAIL,
     )
 
 
@@ -411,6 +422,7 @@ class ParallelBasedFunction(torch.autograd.Function):
             BTS=BTS,
             BK=BK,
             BV=BV,
+            MASK_TAIL=is_ascend_950 and T % BTL != 0,
             num_warps=num_warps,
             num_stages=num_stages,
         )

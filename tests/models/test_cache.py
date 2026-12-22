@@ -619,6 +619,36 @@ def test_crop_sliding_window():
     assert cache.get_seq_length() == 7
 
 
+@pytest.mark.parametrize('source', ['legacy', 'widened', 'disabled'])
+def test_crop_truncated_attention_history(source):
+    cache = FLACache()
+    state = make_attention_state(length=7)
+    cache.update(attn_state=state, layer_idx=0)
+    cache.update(attn_state=state, layer_idx=1, cache_kwargs={'window_size': 4})
+
+    if source == 'legacy':
+        cache = FLACache.from_legacy_cache(cache.to_legacy_cache(), seen_tokens=7)
+    else:
+        update = make_attention_state(length=1, offset=7)
+        cache.update(attn_state=update, layer_idx=0)
+        window = 8 if source == 'widened' else None
+        cache.update(attn_state=update, layer_idx=1, cache_kwargs={'window_size': window})
+
+    # Only layer 1 evicted positions 0 through 2. Its mask starts at position 3.
+    length = cache.get_seq_length()
+    retained = 4 if source == 'legacy' else 5
+    assert cache.get_mask_sizes(query_length=2, layer_idx=0) == (length + 2, 0)
+    assert cache.get_mask_sizes(query_length=2, layer_idx=1) == (retained + 2, 3)
+
+    # Reject the rollback before cropping layer 0.
+    before = [layer['attn_state'] for layer in cache]
+    with pytest.raises(NotImplementedError, match='sliding-window'):
+        cache.crop(-2)
+    for i, tensors in enumerate(before):
+        assert cache.get_seq_length(i) == length
+        assert cache[i]['attn_state'] is tensors
+
+
 @pytest.mark.parametrize(('cache_class', 'expected_states'), [(FLACache, [None, None]), (LegacyFLACache, [])])
 def test_reset(cache_class, expected_states):
     cache = cache_class()
