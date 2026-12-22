@@ -2,7 +2,7 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.ops.triadic_gdn.backends.triton_ascend import (  # noqa: F401

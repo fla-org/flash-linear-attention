@@ -2,7 +2,7 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """Triadic GDN fused recurrent adapted for triton-ascend on Ascend NPU.
@@ -26,7 +26,27 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.triadic_gdn.fused_recurrent import fused_recurrent_triadic_gdn_fwd
 from fla.ops.utils.op import exp
-from fla.utils import input_guard
+from fla.utils.ascend_ub_manager import compute_row_tile_block_size
+
+# includes the rebuilt state tuple carried across the time loop plus the per-slice
+# temporaries, calibrated at BE*BK=4096 (2.09x measured) with the pipeline disabled.
+TRIADIC_MEM_MULT = 2.2
+SAFETY_MARGIN = 0.80
+
+
+def get_recurrent_bv(E: int, K: int, V: int) -> int:
+    bk_be = triton.next_power_of_2(E) * triton.next_power_of_2(K)
+    return compute_row_tile_block_size(
+        bk_be,
+        V,
+        TRIADIC_MEM_MULT,
+        tiling_row=False,
+        safety_margin=SAFETY_MARGIN,
+        dtype_size=4,
+        fallback=8,
+        min_block=4,
+        max_block=min(32, triton.next_power_of_2(V)),
+    )
 
 
 @triton.heuristics({
@@ -144,7 +164,6 @@ def fused_recurrent_triadic_gdn_fwd_kernel_npu(
 
 
 @register(fused_recurrent_triadic_gdn_fwd, backend=TritonAscendBackend)
-@input_guard
 def fused_recurrent_triadic_gdn_fwd_npu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -162,13 +181,7 @@ def fused_recurrent_triadic_gdn_fwd_npu(
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BE = triton.next_power_of_2(E)
     BK = triton.next_power_of_2(K)
-    # each program keeps E [BK, BV] state tiles; the loop carries the previous and
-    # rebuilt tuples together, so the state must fit in the UB budget twice
-    max_block = 16384
-    BV = 32 if BE <= 4 else 16
-    BV = min(BV, triton.next_power_of_2(V))
-    while BV > 4 and max_block < BE * BK * BV:
-        BV //= 2
+    BV = get_recurrent_bv(E, K, V)
     NV = triton.cdiv(V, BV)
 
     o = torch.empty_like(v)

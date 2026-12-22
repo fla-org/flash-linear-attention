@@ -2,13 +2,14 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-# For a list of contributors, visit:
+# For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 """Triadic GDN chunk backward adapted for triton-ascend on Ascend NPU.
 
-The dhu and gate kernels replace masked loads with explicit selects (see ``safe_load``);
-the inter and intra kernels are reused from the base module unchanged.
+The dhu and gate kernels load clamped addresses unmasked and select on the
+predicate (see ``safe_load``); the inter and intra kernels are reused from the
+base module unchanged.
 """
 
 from __future__ import annotations
@@ -18,16 +19,22 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.triadic_gdn.backends.triton_ascend.chunk_fwd import safe_load
+from fla.ops.triadic_gdn.backends.triton_ascend.chunk_fwd import (
+    _tail_pad_indices,
+    _varlen_pad_indices,
+    clamp_rows,
+    safe_load,
+    select_state_tiles,
+)
 from fla.ops.triadic_gdn.chunk_bwd import (
     chunk_triadic_gdn_bwd,
     chunk_triadic_gdn_bwd_kernel_inter,
     chunk_triadic_gdn_bwd_kernel_intra,
 )
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size
-from fla.ops.utils import prepare_chunk_offsets
+from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
-from fla.utils import input_guard, is_ascend_950
+from fla.utils import is_ascend_950
 
 
 @triton.heuristics({
@@ -62,6 +69,9 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
     BK: tl.constexpr,
     NK: tl.constexpr,
     BV: tl.constexpr,
+    BT_MAIN: tl.constexpr,
+    CHUNK_RANGE: tl.constexpr,
+    CLAMP: tl.constexpr,
     USE_FINAL_STATE_GRADIENT: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -85,7 +95,8 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
     else:
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
-        boh = i_n * NT
+        # dh is laid out in BT_MAIN chunks regardless of the launch's BT
+        boh = i_n * tl.cdiv(T, BT_MAIN)
 
     o_i = tl.arange(0, BT)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -104,12 +115,27 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
                 b_s = tl.zeros([BV, BK], dtype=tl.float32)
             b_dhs = b_dhs + (b_s,)
 
-    for i_t in range(NT - 1, -1, -1):
+    # full chunks run unclamped at BT_MAIN; the tail launch walks back from the
+    # end at a narrower BT (dividing BT_MAIN, so the chunk numbering and the
+    # stored A columns stay aligned) and carries the row clamp
+    if CHUNK_RANGE == 1:
+        lo, hi = 0, T // BT_MAIN
+    else:
+        base = (T // BT_MAIN) * BT_MAIN
+        lo, hi = base // BT, NT
+    for i_t in range(hi - 1, lo - 1, -1):
         o_t = i_t * BT + o_i
         m_t = o_t < T
+        if CLAMP:
+            # tail-launch safety: point tail rows at a real token so the row
+            # pointer never leaves the tensor; the select still drops the value
+            o_t = clamp_rows(o_t, T)
         m_vt = m_v[:, None] & m_t[None, :]
         p_vt = (bos + o_t[None, :]) * H*V + i_h * V + o_v[:, None]
-        p_A = (bos + o_t[:, None]) * H*BT + i_h * BT + o_i[None, :]
+        # A columns are stored relative to the BT_MAIN chunk start; a narrower
+        # tail BT spans several of them inside one stored chunk
+        a0 = (i_t * BT) % BT_MAIN
+        p_A = (bos + o_t[:, None]) * H*BT_MAIN + i_h * BT_MAIN + (a0 + o_i)[None, :]
         p_e = (bos + o_t) * H*E + i_h * E
         p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
         # [BV, BT]
@@ -126,9 +152,13 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
             b_kt = safe_load(k + p_kt, m_kb[:, None] & m_t[None, :], SAFE_LOAD)
             for i_e in tl.static_range(E):
                 b_dhb = b_dhs[i_e * NK + i_b].to(b_kt.dtype)
-                p_h = o_kb[None, :] * V + o_v[:, None]
-                tl.store(dh + (((boh + i_t) * H + i_h) * E + i_e) * K*V + p_h,
-                         b_dhb.to(dh.dtype.element_ty), mask=m_v[:, None] & m_kb[None, :])
+                # chunk-end state gradients live at BT_MAIN boundaries (or the
+                # sequence end); walking back at a narrower tail BT writes the
+                # boundary chunk's gradient from its last sub-chunk
+                if (i_t + 1) * BT >= T or i_t * BT % BT_MAIN == BT_MAIN - BT:
+                    p_h = o_kb[None, :] * V + o_v[:, None]
+                    tl.store(dh + (((boh + i_t * BT // BT_MAIN) * H + i_h) * E + i_e) * K*V + p_h,
+                             b_dhb.to(dh.dtype.element_ty), mask=m_v[:, None] & m_kb[None, :])
                 b_k2 = safe_load(k2 + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
                 b_g = safe_load(g + p_e + i_e, m_t, SAFE_LOAD).to(tl.float32)
                 b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
@@ -265,7 +295,6 @@ def chunk_triadic_gdn_bwd_kernel_gate(
 
 
 @register(chunk_triadic_gdn_bwd, backend=TritonAscendBackend)
-@input_guard
 def chunk_triadic_gdn_bwd_npu(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -307,14 +336,123 @@ def chunk_triadic_gdn_bwd_npu(
             chunk_size=chunk_size,
         )
 
-    BV, num_warps = get_state_block_size(K, E)
-    # stream K in blocks of at most 64, as the intra kernel does
-    BK = max(16, min(64, triton.next_power_of_2(K)))
-    NK = triton.cdiv(K, BK)
-    SAFE_LOAD = is_ascend_950 and (cu_seqlens is not None or T % BT != 0 or K % BK != 0 or V % BV != 0)
+    # on 950 ragged launches, pad the sequence to a chunk multiple so every
+    # kernel runs the aligned path (see _tail_pad_indices in chunk_fwd)
+    restore = None
+    if is_ascend_950 and cu_seqlens is None:
+        pad_info = _tail_pad_indices(T, BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, T = pad_info
+            q = q.index_select(1, gather)
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            Aqk = Aqk.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q2 = q2.index_select(1, gather)
+            do = do.index_select(1, gather)
+            u = u.index_select(1, gather) if u is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            q2[:, ~valid] = 0
+            do[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if u is not None:
+                u[:, ~valid] = 0
+    elif is_ascend_950 and not torch.npu.is_current_stream_capturing():
+        pad_info = _varlen_pad_indices(tuple(cu_seqlens.cpu().tolist()), BT, k.device)
+        if pad_info is not None:
+            gather, valid, restore, cu_seqlens = pad_info
+            # every new_empty(B, T, ...) below must follow the padded length
+            T = int(cu_seqlens[-1])
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+            q = q.index_select(1, gather)
+            k = k.index_select(1, gather)
+            v = v.index_select(1, gather)
+            g = g.index_select(1, gather)
+            Ai = Ai.index_select(1, gather)
+            Aqk = Aqk.index_select(1, gather)
+            beta = beta.index_select(1, gather)
+            k2 = k2.index_select(1, gather)
+            q2 = q2.index_select(1, gather)
+            do = do.index_select(1, gather)
+            u = u.index_select(1, gather) if u is not None else None
+            beta[:, ~valid] = 0
+            k2[:, ~valid] = 0
+            q2[:, ~valid] = 0
+            do[:, ~valid] = 0
+            k[:, ~valid] = 0
+            v[:, ~valid] = 0
+            Ai[:, ~valid] = 0
+            if Aqk is not None:
+                Aqk[:, ~valid] = 0
+            if u is not None:
+                u[:, ~valid] = 0
+
     dh = torch.empty_like(h)
     dx = torch.empty_like(v)
     dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else None
+    varlen = cu_seqlens is not None
+    # after padding every sequence is a whole number of chunks, so the tail
+    # launch only exists for the unpadded stream-capturing corner case
+    need_tail = T % BT != 0
+
+    if need_tail:
+        # tail launch walks back from the end at a narrower BT (dividing
+        # BT_MAIN, so the stored A tiles and the chunk numbering stay aligned)
+        # and carries the row clamp; the boundary state gradient hands over to
+        # the main launch through dh_tail -> dht
+        BT_TAIL = min(BT, 32)
+        BV_t, num_warps_t = get_state_block_size(K, E)
+        BK_t, NK_t, BV_t = select_state_tiles(E, K, V, T, BT_TAIL, varlen, BV_t, k.element_size(), clamped=True)
+        SAFE_TAIL = is_ascend_950 and (varlen or T % BT_TAIL != 0 or K % BK_t != 0 or V % BV_t != 0)
+        dh_tail = torch.empty_like(dh0) if dh0 is not None else q.new_empty(N, H, E, K, V, dtype=torch.float32)
+        chunk_triadic_gdn_bwd_kernel_dhu[(triton.cdiv(V, BV_t), N * H)](
+            q=q,
+            k=k,
+            k2=k2,
+            q2=q2,
+            g=g,
+            beta=beta,
+            Ai=Ai,
+            Aqk=Aqk,
+            do=do,
+            dx=dx,
+            dh=dh,
+            dht=dht,
+            dh0=dh_tail,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            scale=scale,
+            T=T,
+            H=H,
+            K=K,
+            V=V,
+            E=E,
+            BT=BT_TAIL,
+            BK=BK_t,
+            NK=NK_t,
+            BV=BV_t,
+            BT_MAIN=BT,
+            CHUNK_RANGE=2,
+            CLAMP=True,
+            SAFE_LOAD=SAFE_TAIL,
+            num_warps=num_warps_t,
+            num_stages=2,
+        )
+    else:
+        dh_tail = dht
+
+    # main launch: the full chunks only, every row valid, no row clamp
+    BV, num_warps = get_state_block_size(K, E)
+    BK, NK, BV = select_state_tiles(E, K, V, T, BT, varlen, BV, k.element_size(), clamped=False)
+    SAFE = is_ascend_950 and (K % BK != 0 or V % BV != 0)
     chunk_triadic_gdn_bwd_kernel_dhu[(triton.cdiv(V, BV), N * H)](
         q=q,
         k=k,
@@ -327,7 +465,7 @@ def chunk_triadic_gdn_bwd_npu(
         do=do,
         dx=dx,
         dh=dh,
-        dht=dht,
+        dht=dh_tail,
         dh0=dh0,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
@@ -341,9 +479,12 @@ def chunk_triadic_gdn_bwd_npu(
         BK=BK,
         NK=NK,
         BV=BV,
-        SAFE_LOAD=SAFE_LOAD,
+        BT_MAIN=BT,
+        CHUNK_RANGE=1,
+        CLAMP=False,
+        SAFE_LOAD=SAFE,
         num_warps=num_warps,
-        num_stages=1,
+        num_stages=2,
     )
 
     # tl.dot needs every tile dim to be at least 16
@@ -462,4 +603,12 @@ def chunk_triadic_gdn_bwd_npu(
         SAFE_LOAD=SAFE_LOAD,
         num_warps=4,
     )
+    if restore is not None:
+        dq = dq.index_select(1, restore)
+        dk = dk.index_select(1, restore)
+        dv = dv.index_select(1, restore)
+        dk2 = dk2.index_select(1, restore)
+        dq2 = dq2.index_select(1, restore)
+        dg = dg.index_select(1, restore)
+        dbeta = dbeta.index_select(1, restore)
     return dq, dk, dv, dk2, dq2, dg, dbeta, dh0

@@ -207,7 +207,7 @@ jobs:
             --custom-shapes "$PRECOND_KDA_SHAPES" --json benchmark_chunk_precond_kda.json
           echo "Benchmark chunk_precond_kda prewarm: elapsed=$((SECONDS - precond_started))s"
 
-      - name: Benchmark chunk_gdn, fused_recurrent_gdn2, chunk_gdn2, chunk_kda, KDA graph, fused_attnres, conv1d, chunk_momentum_delta, chunk_precond_gdn, parallel_wall_attn, fused_recurrent_oja, chunk_precond_kda, chunk_ttt, parallel_parallax and chunk_gka
+      - name: Benchmark chunk_gdn, fused_recurrent_gdn2, chunk_gdn2, chunk_kda, KDA graph, fused_attnres, conv1d, chunk_momentum_delta, chunk_precond_gdn, parallel_wall_attn, fused_recurrent_oja, chunk_precond_kda, chunk_ttt, parallel_parallax, chunk_gka, chunk_triadic_gdn and fused_recurrent_triadic_gdn
         id: benchmark
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
         shell: bash
@@ -239,6 +239,10 @@ jobs:
               --op fused_recurrent_oja --base '' --json benchmark_fused_recurrent_oja.json || status=1
             run_benchmark chunk_gka 0 python -m benchmarks.ops.run \
               --op chunk_gka --base '' --json benchmark_chunk_gka.json || status=1
+            run_benchmark chunk_triadic_gdn 0 python -m benchmarks.ops.run \
+              --op chunk_triadic_gdn --base '' --json benchmark_chunk_triadic_gdn.json || status=1
+            run_benchmark fused_recurrent_triadic_gdn 0 python -m benchmarks.ops.run \
+              --op fused_recurrent_triadic_gdn --base '' --json benchmark_fused_recurrent_triadic_gdn.json || status=1
             exit "$status"
           ) &
           pid_gdn=$!
@@ -336,6 +340,10 @@ jobs:
           cat chunk_gdn.log
           echo "========== chunk_gka =========="
           cat chunk_gka.log
+          echo "========== chunk_triadic_gdn =========="
+          cat chunk_triadic_gdn.log
+          echo "========== fused_recurrent_triadic_gdn =========="
+          cat fused_recurrent_triadic_gdn.log
           echo "========== fused_recurrent_gdn2 =========="
           cat fused_recurrent_gdn2.log
           echo "========== fused_recurrent_oja =========="
@@ -491,6 +499,8 @@ jobs:
           path: |
             benchmark_chunk_gdn.json
             benchmark_chunk_gka.json
+            benchmark_chunk_triadic_gdn.json
+            benchmark_fused_recurrent_triadic_gdn.json
             benchmark_fused_recurrent_gdn2.json
             benchmark_fused_recurrent_oja.json
             benchmark_chunk_gdn2.json
