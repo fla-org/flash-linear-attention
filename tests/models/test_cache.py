@@ -130,6 +130,17 @@ def test_update_offset(cache, offset):
     assert cache[0]['recurrent_state'] is state
 
 
+@pytest.mark.parametrize('batch_size', [1, 2])
+def test_update_attention_window_dtype(cache, batch_size):
+    prefill = tuple(state[:batch_size].half() for state in make_attention_state(length=4))
+    update = tuple(state[:batch_size] for state in make_attention_state(length=2, offset=4))
+    cache.update(attn_state=prefill, offset=4, cache_kwargs={'window_size': 4})
+    cache.update(attn_state=update, offset=2, cache_kwargs={'window_size': 4})
+
+    expected = tuple(state[:batch_size].half() for state in make_attention_state(length=4, offset=2))
+    torch.testing.assert_close(cache[0]['attn_state'], expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize('with_recurrent_state', [False, True], ids=['empty', 'recurrent'])
 @pytest.mark.parametrize(
     ('prefill_length', 'update_length', 'initial_window_size', 'window_size'),
