@@ -327,8 +327,8 @@ def test_chunk_varlen(
         cu_seqlens=cu_seqlens,
     )
     ((tri * do).sum() + (tri_ht * dht).sum()).backward(retain_graph=True)
-    tri_dq, tri_dk, tri_dv, tri_dbeta, tri_dg, tri_dh0 = q.grad, k.grad, v.grad, beta.grad, g.grad, h0.grad
-    q.grad = k.grad = v.grad = beta.grad = g.grad = h0.grad = None
+    tri_dq, tri_dk, tri_dv, tri_dp, tri_dbeta, tri_dg, tri_dh0 = q.grad, k.grad, v.grad, p.grad, beta.grad, g.grad, h0.grad
+    q.grad = k.grad = v.grad = p.grad = beta.grad = g.grad = h0.grad = None
 
     ref = []
     ref_ht = []
@@ -349,13 +349,14 @@ def test_chunk_varlen(
     ref_ht = torch.cat(ref_ht, 0)
 
     ((ref * do).sum() + (ref_ht * dht).sum()).backward(retain_graph=True)
-    ref_dq, ref_dk, ref_dv, ref_dbeta, ref_dg, ref_dh0 = q.grad, k.grad, v.grad, beta.grad, g.grad, h0.grad
+    ref_dq, ref_dk, ref_dv, ref_dp, ref_dbeta, ref_dg, ref_dh0 = q.grad, k.grad, v.grad, p.grad, beta.grad, g.grad, h0.grad
 
     assert_close('o', ref, tri, 0.005)
     assert_close('ht', ref_ht, tri_ht, 0.005)
     assert_close('dq', ref_dq, tri_dq, 0.007)
     assert_close('dk', ref_dk, tri_dk, 0.008)
     assert_close('dv', ref_dv, tri_dv, 0.007)
+    assert_close('dp', ref_dp.float(), tri_dp.float(), 0.008)
     assert_close('db', ref_dbeta, tri_dbeta, 0.015)
     assert_close('dg', ref_dg, tri_dg, 0.015)
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
