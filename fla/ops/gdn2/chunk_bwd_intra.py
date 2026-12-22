@@ -142,10 +142,10 @@ def chunk_gdn2_bwd_kernel_intra(
     b_q = tl.load(p_q, mask=m_kc, other=0.0)
     b_k = tl.load(p_k, mask=m_kc, other=0.0)
 
-    # i == j terms cancel in dg only up to fp32 rounding, which dominates under strong decay: keep them out of dg
+    # i == j terms of dAqk cancel in dg only up to fp32 rounding, which dominates under strong decay: keep them out of dg;
+    # dAkk is strictly lower triangular
     p_dd = o_c * (H * BT) + i_i * BC + o_i
     b_dAqk_ii = tl.load(dAqk + p_dd, mask=m_c, other=0.0).to(tl.float32)[:, None]
-    b_dAkk_ii = tl.load(dAkk + p_dd, mask=m_c, other=0.0).to(tl.float32)[:, None]
 
     if SAFE_GATE:
         if USE_GATHER:
@@ -189,7 +189,7 @@ def chunk_gdn2_bwd_kernel_intra(
 
     # db gets the elementwise b * k contribution from dk2 (before b is folded
     # back into dk2 itself); then dk2 is rescaled by the channel-wise gate.
-    b_db_tile = (b_dk2 + b_dAkk_ii * b_k) * b_k
+    b_db_tile = b_dk2 * b_k
     b_dk2 = b_dk2 * b_b
 
     o_db = tl.arange(0, BK)
@@ -294,8 +294,7 @@ def chunk_gdn2_bwd_kernel_intra(
     p_dg2 = dg2 + o_c[:, None] * (H * K) + o_k[None, :]
 
     b_dg2 += (b_dk2 - b_dkt) * b_k + tl.load(p_dg, mask=m_kc, other=0.0)
-    # dAkk[i, i] reaches dk[i] through both of its k arguments
-    b_dk2 += b_dAqk_ii * b_q + 2.0 * b_dAkk_ii * b_k * b_b
+    b_dk2 += b_dAqk_ii * b_q
     b_dk2 += tl.load(p_dk, mask=m_kc, other=0.0)
     b_dk2 += b_dkt
 
