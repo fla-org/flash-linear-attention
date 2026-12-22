@@ -8,4 +8,5 @@
 from fla.ops.triadic_gdn.backends.triton_ascend import (  # noqa: F401
     chunk_bwd,
     chunk_fwd,
+    fused_recurrent,
 )
