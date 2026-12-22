@@ -605,6 +605,11 @@ class MomAttention(nn.Module):
 
         recurrent_state = last_state['recurrent_state'] if last_state is not None else [
             None for _ in range(1 + self.shared_mem)]
+        memories = self.prepare_recurrent_state(
+            recurrent_state[0],
+            cu_seqlens, cu_seqlen_all[0],
+            reverse_indices, batch_size,
+        )
         if mode == 'chunk':
             o, recurrent_state_ = chunk_gated_delta_rule(
                 q=cu_q,
@@ -612,7 +617,7 @@ class MomAttention(nn.Module):
                 v=cu_v,
                 g=cu_g,
                 beta=cu_beta,
-                initial_state=recurrent_state[0],
+                initial_state=memories,
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
                 state_v_first=True,
@@ -627,11 +632,6 @@ class MomAttention(nn.Module):
             )
 
         elif mode == 'fused_recurrent':
-            memories = self.prepare_recurrent_state(
-                recurrent_state[0],
-                cu_seqlens, cu_seqlen_all[0],
-                reverse_indices, batch_size,
-            )
             o, recurrent_state_ = fused_recurrent_gated_delta_rule(
                 q=cu_q,
                 k=cu_k,
@@ -843,9 +843,8 @@ class MomAttention(nn.Module):
 
         total_len = len(cu_seqlen_all)
         if len(cu_seqlens) != total_len:
-            # select memories that are activated
+            # A multi-token continuation can visit more than topk memories per sequence.
             num_activated = len(cu_seqlens) - 1
-            assert num_activated == self.topk * batch_size, f"The number of memories {num_activated} is not correct."
             memories = recurrent_state[_activated_memories(reverse_indices, num_activated)]
         else:
             memories = recurrent_state
