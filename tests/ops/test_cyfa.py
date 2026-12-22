@@ -246,6 +246,52 @@ def test_fused_recurrent_readout_cache(monkeypatch):
 
 
 @pytest.mark.smoke
+def test_fused_recurrent_readout_cache_inference_mode(monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setattr(fused_recurrent, '_READOUT_TABLE_CACHE', {})
+    cache = fused_recurrent._READOUT_TABLE_CACHE
+    with torch.inference_mode():
+        q = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        g = -0.1 * torch.rand(1, 8, 2, device=device)
+        delta = torch.randn(1, 8, 2, device=device).sigmoid()
+        beta = torch.randn(1, 8, 2, device=device).sigmoid()
+        readout = torch.eye(15, device=device).expand(2, -1, -1).clone() + 0.05 * torch.randn(2, 15, 15, device=device)
+        q_norm_weight = 1 + 0.1 * torch.randn(32, device=device)
+        k_norm_weight = 1 + 0.1 * torch.randn(32, device=device)
+        assert readout.is_inference()
+        inputs = dict(
+            q=q, k=k, v=v, g=g, delta=delta, beta=beta, readout=readout,
+            q_norm_weight=q_norm_weight, k_norm_weight=k_norm_weight,
+            q_norm_eps=1e-6, k_norm_eps=1e-6,
+        )
+        before, _ = fused_recurrent_cyfa(**inputs)
+        assert not cache
+        readout.copy_(torch.randn_like(readout) * 2.5)
+        after, _ = fused_recurrent_cyfa(**inputs)
+        assert not cache
+        assert not torch.equal(before, after)
+        ref, _ = naive_recurrent_cyfa(**inputs)
+        assert_close('o', ref.float(), after.float(), 0.005)
+
+    with torch.no_grad():
+        normal_inputs = make_inputs(1, 1, 1, 32, 32, 16, torch.bfloat16)
+        normal_readout = normal_inputs['readout']
+        assert not normal_readout.is_inference()
+        with monkeypatch.context() as m:
+            m.setattr(fused_recurrent, '_tensor_version', lambda _: -1)
+            first, _ = fused_recurrent_cyfa(**normal_inputs)
+            assert not cache
+            normal_readout.copy_(torch.randn_like(normal_readout) * 2.5)
+            second, _ = fused_recurrent_cyfa(**normal_inputs)
+            assert not cache
+            assert not torch.equal(first, second)
+        ref, _ = naive_recurrent_cyfa(**normal_inputs)
+        assert_close('o', ref.float(), second.float(), 0.005)
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize('T', [1, 64])
 @pytest.mark.parametrize('name', ['k', 'q_norm_weight', 'k_norm_weight'])
 @torch.no_grad()
