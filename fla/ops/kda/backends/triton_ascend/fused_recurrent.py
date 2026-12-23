@@ -60,6 +60,7 @@ def fused_recurrent_kda_fwd_kernel_npu(
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
+    stride_indices_tok: tl.constexpr,
     scale: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
@@ -132,7 +133,7 @@ def fused_recurrent_kda_fwd_kernel_npu(
                     i_t0 = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
                 else:
                     i_t0 = 0
-                i_h0 = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t0).to(tl.int64)
+                i_h0 = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t0 * stride_indices_tok).to(tl.int64)
                 p_h0 = h0 + i_h0 * stride_init_state_token + i_hv * K * V
             else:
                 p_h0 = h0 + i_nh * K * V
@@ -190,7 +191,7 @@ def fused_recurrent_kda_fwd_kernel_npu(
 
             if IS_CONTINUOUS_BATCHING and STORE_FINAL_STATE:
                 if INPLACE_FINAL_STATE:
-                    i_ht = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(tl.int64)
+                    i_ht = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(tl.int64)
                     p_ht = ht + i_ht * stride_final_state_token + i_hv * K * V
                 else:
                     p_ht = ht + (bos + i_t) * stride_final_state_token + i_hv * K * V
@@ -269,7 +270,12 @@ def fused_recurrent_kda_fwd_npu(
 
     stride_init_state_token = initial_state.stride(0) if initial_state is not None else 1
     stride_final_state_token = ht.stride(0) if ht is not None else 1
-    stride_indices_seq = 1 if ssm_state_indices is None else ssm_state_indices.stride(0)
+    if ssm_state_indices is None:
+        stride_indices_seq, stride_indices_tok = 1, 1
+    elif ssm_state_indices.ndim == 1:
+        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+    else:
+        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
     BK = triton.next_power_of_2(K)
     # budget for the fp32 state [BK, BV] and live query, key, gate, value, output and beta vectors
@@ -312,6 +318,7 @@ def fused_recurrent_kda_fwd_npu(
             stride_init_state_token=stride_init_state_token,
             stride_final_state_token=stride_final_state_token,
             stride_indices_seq=stride_indices_seq,
+            stride_indices_tok=stride_indices_tok,
             scale=scale,
             BK=BK,
             BV=BV,

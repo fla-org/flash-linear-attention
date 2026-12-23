@@ -161,7 +161,8 @@ def fused_recurrent_gdn2_fwd_kernel_npu(
                     else:
                         i_t0 = 0
                     state_base = (
-                        tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t0).to(tl.int64) * stride_init_state_token
+                        tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t0 * stride_indices_tok).to(tl.int64)
+                        * stride_init_state_token
                     )
                     p_h0 = h0 + state_base + i_hv * K * V
                 else:
@@ -220,7 +221,7 @@ def fused_recurrent_gdn2_fwd_kernel_npu(
                 if IS_CONTINUOUS_BATCHING and STORE_FINAL_STATE:
                     if INPLACE_FINAL_STATE:
                         state_base = (
-                            tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t64).to(tl.int64)
+                            tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t64 * stride_indices_tok).to(tl.int64)
                             * stride_final_state_token
                         )
                         p_ht = ht + state_base + i_hv * K * V
