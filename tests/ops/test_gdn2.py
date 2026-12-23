@@ -21,6 +21,7 @@ from fla.ops.gdn2 import (
     naive_recurrent_gdn2,
     naive_recurrent_gdn2_checkpointed,
 )
+from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
@@ -765,6 +766,61 @@ def _assert_chunk_matches_reference(
             (tri_dw, w.grad),
         ) + (((tri_dh0, h0.grad),) if h0 is not None else ()):
             assert torch.equal(default_grad, explicit_grad)
+
+
+@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K'),
+    [
+        pytest.param(*test, id='B{}-T{}-H{}-K{}'.format(*test))
+        for test in [
+            (1, 64, 1, 128),
+            (2, 40, 2, 48),
+            (1, 33, 2, 64),
+        ]
+    ],
+)
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
+    # at the -5 gate bound dg falls below the absolute floor of assert_close; with chunk_size 16 the kernel runs no tl.dot,
+    # so TF32 GPUs keep fp32 accuracy
+    torch.manual_seed(42)
+    BT = 16
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), p=2, dim=-1) for _ in range(2))
+    b = torch.rand(B, T, H, K, device=device)
+    t = torch.arange(T, device=device)
+    # chunk-local cumulative log2 gates
+    g = (t % BT + 1).float().mul(-5.0 / math.log(2))[None, :, None, None].expand(B, T, H, K).contiguous()
+    col = t[:, None] // BT * BT + torch.arange(BT, device=device)
+    dAqk = torch.randn(B, T, H, BT, device=device) * (col <= t[:, None])[None, :, None]
+    dAkk = torch.randn(B, T, H, BT, device=device) * (col < t[:, None])[None, :, None]
+    tri_dq, tri_dk, tri_db, tri_dg = chunk_gdn2_bwd_intra(
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=dAkk,
+        dq=torch.zeros_like(q),
+        dk=torch.zeros_like(k),
+        db=torch.zeros_like(b),
+        dg=torch.zeros_like(g),
+        chunk_size=BT,
+    )
+
+    q64, k64, b64 = (x.cpu().double().requires_grad_(True) for x in (q, k, b))
+    g64 = (g.cpu().double() * math.log(2)).requires_grad_(True)
+    loss = 0
+    for s in range(0, T, BT):
+        e = min(s + BT, T)
+        decay = (g64[:, s:e, None] - g64[:, None, s:e]).exp()
+        A_qk = torch.einsum('bihk,bjhk,bijhk->bihj', q64[:, s:e], k64[:, s:e], decay)
+        A_kk = torch.einsum('bihk,bjhk,bijhk->bihj', b64[:, s:e] * k64[:, s:e], k64[:, s:e], decay)
+        loss = loss + (A_qk * dAqk[:, s:e, :, :e - s].cpu().double()).sum() + \
+            (A_kk * dAkk[:, s:e, :, :e - s].cpu().double()).sum()
+    refs = torch.autograd.grad(loss, (q64, k64, b64, g64))
+    for name, ref, tri in zip(('dq', 'dk', 'db'), refs, (tri_dq, tri_dk, tri_db)):
+        assert_close(name, ref, tri.cpu().double(), 1e-5)
+    assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
 
 
 @pytest.mark.parametrize(
