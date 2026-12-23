@@ -9,6 +9,7 @@ import pickle
 
 import pytest
 import torch
+from transformers import DynamicCache
 
 from fla.layers.attn import Attention
 from fla.layers.bitattn import BitAttention
@@ -603,6 +604,36 @@ def test_crop(max_length):
     torch.testing.assert_close(cache[0]['attn_state'], tuple(tensor[:, :5] for tensor in state))
     assert cache.get_seq_length() == 5
     assert cache.get_mask_sizes(query_length=3, layer_idx=0) == (8, 0)
+
+
+def test_crop_after_verification():
+    # When all draft tokens match, recent Transformers calls crop(0) before the next decode step.
+    cache = Cache()
+    reference = DynamicCache()
+    for offset, length in [(0, 4), (4, 1)]:
+        state = make_attention_state(length=length, offset=offset)
+        cache.update(attn_state=state)
+        expected = reference.update(*(value.transpose(1, 2) for value in state), layer_idx=0)
+        if offset == 0:
+            if hasattr(reference, 'is_croppable'):
+                assert cache.is_croppable
+            cache.crop(0)
+            reference.crop(0)
+
+    assert cache.get_seq_length() == reference.get_seq_length()
+    torch.testing.assert_close(cache[0]['attn_state'], tuple(value.transpose(1, 2) for value in expected))
+    cache.crop(-cache.get_seq_length())
+    assert cache.get_seq_length() == 0
+
+
+def test_crop_capability():
+    layer = FLALayer()
+    state = make_attention_state(length=4)
+    layer.update(attn_state=state, cache_kwargs={'window_size': 8})
+    assert not layer.is_croppable
+    layer.reset()
+    layer.update(attn_state=state, recurrent_state=state[0])
+    assert not layer.is_croppable
 
 
 def test_crop_recurrent():
