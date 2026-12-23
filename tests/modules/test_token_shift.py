@@ -157,8 +157,12 @@ def test_token_shift_varlen_long_kernel_matches_reference():
     assert_close("dx", ref_dx, tri_dx, 1e-3)
 
 
-@pytest.mark.parametrize('with_cache', [True, False], ids=['with-cache', 'without-cache'])
-@pytest.mark.parametrize('cu_seqlens', [[0, 0, 1], [0, 1, 1, 3, 3]], ids=['leading-empty', 'empties-inside'])
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'with_cache'),
+    [([0, 0, 1], True), ([0, 0, 1], False), ([0, 1, 1, 3, 3], True), ([0, 1, 1, 3, 3], False)],
+    ids=['leading-empty-with-cache', 'leading-empty-without-cache',
+         'empties-inside-with-cache', 'empties-inside-without-cache'],
+)
 def test_token_shift_cache_varlen_empty_sequences(cu_seqlens, with_cache):
     torch.manual_seed(42)
 
@@ -172,8 +176,6 @@ def test_token_shift_cache_varlen_empty_sequences(cu_seqlens, with_cache):
     assert_close(' x', ref_y, tri_y, 1e-3)
     assert_close('cache', ref_cache, tri_cache, 1e-3)
 
-    # Without output_cache the cache gradient of an empty sequence is zero: nothing
-    # downstream reads its cache_out, and y does not touch the cache either.
     dh = torch.randn(len(cu_seqlens) - 1, 64, device=device)
     targets = (x, cache) if cache is not None else (x,)
     ref_grads = torch.autograd.grad((ref_y, ref_cache), targets, (dy, dh))
@@ -182,6 +184,8 @@ def test_token_shift_cache_varlen_empty_sequences(cu_seqlens, with_cache):
     if cache is not None:
         assert_close('dc', ref_grads[1], tri_grads[1], 1e-3)
 
+        # Without output_cache the cache gradient of an empty sequence is zero: nothing
+        # downstream reads its cache_out, and y does not touch the cache either.
         ref_dy_only = naive_token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache)
         tri_dy_only = token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache)
         ref_dc_only, = torch.autograd.grad((ref_dy_only,), (cache,), (dy,))
