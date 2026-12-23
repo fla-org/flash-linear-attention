@@ -86,7 +86,7 @@ def can_factor_dense(
     return bad.amax().item() == 0
 
 
-def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale):
+def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale, **_):
     """Keep the 32-channel scheduling decision local to dense GDN-2 training."""
     from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
         _DHU_COMPILE,
