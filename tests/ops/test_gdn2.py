@@ -338,11 +338,13 @@ def test_fused_recurrent_varlen(
 
 
 @pytest.mark.parametrize(
-    ('lengths', 'accepted_tokens', 'state_v_first', 'use_gate_in_kernel'),
+    ('lengths', 'accepted_tokens', 'state_v_first', 'use_gate_in_kernel', 'state_output'),
     [
-        pytest.param([1, 1, 1, 1], None, False, True, id='paged-single-step-gate'),
-        pytest.param([2, 4], 2, True, False, id='spec-decoding-vfirst'),
-        pytest.param([0], 0, False, False, id='spec-decoding-empty'),
+        pytest.param([1, 1, 1, 1], None, False, True, 'inplace', id='paged-single-step-gate'),
+        pytest.param([2, 4], 2, True, False, 'inplace', id='spec-decoding-vfirst'),
+        pytest.param([0], 0, False, False, 'inplace', id='spec-decoding-empty'),
+        pytest.param([2, 4], None, False, False, 'separate', id='separate-token-states'),
+        pytest.param([2, 3], None, True, False, 'none', id='no-state-vfirst'),
     ],
 )
 def test_fused_recurrent_indexed_state(
@@ -350,6 +352,7 @@ def test_fused_recurrent_indexed_state(
     accepted_tokens: int | None,
     state_v_first: bool,
     use_gate_in_kernel: bool,
+    state_output: str,
 ):
     torch.manual_seed(42)
     H, HV, K, V = 2, 4, 32, 24
@@ -387,6 +390,7 @@ def test_fused_recurrent_indexed_state(
     g_ref = naive_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias) if use_gate_in_kernel else g
     expected_pool = original_state.clone()
     expected_output = torch.zeros_like(v)
+    expected_states = []
     offset = 0
     for seq, length in enumerate(lengths):
         if length == 0:
@@ -408,6 +412,7 @@ def test_fused_recurrent_indexed_state(
             )
             expected_output[:, pos:pos + 1] = output_step
             expected_pool[indices[seq, token].item()] = state[0]
+            expected_states.append(state.clone())
         offset += length
 
     offsets = [0]
@@ -425,20 +430,29 @@ def test_fused_recurrent_indexed_state(
         A_log=A_log,
         dt_bias=dt_bias,
         initial_state=pool,
-        output_final_state=False,
-        inplace_final_state=True,
+        output_final_state=state_output == 'separate',
+        inplace_final_state=state_output == 'inplace',
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
         use_gate_in_kernel=use_gate_in_kernel,
     )
-    assert state_out is pool
     assert_close('o', expected_output, output, 0.002)
     pool_k_first = pool.transpose(-1, -2) if state_v_first else pool
-    assert torch.equal(original_state[untouched], pool_k_first[untouched])
-    if (~untouched).any():
-        assert_close('ht', expected_pool[~untouched], pool_k_first[~untouched], 0.002)
+    if state_output == 'inplace':
+        assert state_out is pool
+        assert torch.equal(original_state[untouched], pool_k_first[untouched])
+        if (~untouched).any():
+            assert_close('ht', expected_pool[~untouched], pool_k_first[~untouched], 0.002)
+    else:
+        assert torch.equal(pool_k_first, original_state)
+        if state_output == 'none':
+            assert state_out is None
+        else:
+            assert state_out.shape[0] == T
+            assert_close('ht', torch.cat(expected_states, dim=0),
+                         state_out.transpose(-1, -2) if state_v_first else state_out, 0.002)
 
 
 def test_chunk_invalid_args():

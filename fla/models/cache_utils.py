@@ -32,10 +32,33 @@ def update_attention_cache(
         else:
             if cached.shape[1] > window_size:
                 cached = cached[:, -window_size:].contiguous()
-            updated = cached.roll(-input_length, dims=1)
-            updated[:, -new.shape[1]:] = new
+            if cached.shape[0] == 1:
+                # with one sequence, dropping the prefix preserves contiguity for dense KV tensors
+                updated = torch.cat([cached[:, input_length:], new.to(cached)], dim=1)
+            else:
+                updated = cached.roll(-input_length, dims=1)
+                updated[:, -new.shape[1]:] = new
         updated_state.append(updated)
     return updated_state
+
+
+def _map_state(state, function):
+    def apply(value):
+        if isinstance(value, torch.Tensor):
+            return function(value)
+        if isinstance(value, dict):
+            return {key: apply(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return tuple(apply(item) for item in value)
+        if isinstance(value, list):
+            return [apply(item) for item in value]
+        if is_dataclass(value):
+            return type(value)(**{field.name: apply(getattr(value, field.name)) for field in fields(value)})
+        if value is None or isinstance(value, (int, float, bool, str)):
+            return value
+        raise NotImplementedError(f"Cache transformations are not supported for {type(value).__name__} states.")
+
+    return apply(state)
 
 
 class FLALayer(CacheLayerMixin):
@@ -143,33 +166,19 @@ class FLALayer(CacheLayerMixin):
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         cached_length = self._seen_tokens
+        # Earlier evictions still shift the mask after the window changes or is lost in legacy conversion.
+        attn_state = self.state.get("attn_state") if self.state is not None else None
+        if attn_state and attn_state[0] is not None:
+            cached_length = min(cached_length, attn_state[0].shape[1])
         if self.window_size is not None:
             cached_length = min(cached_length, self.window_size - 1)
         return cached_length + query_length, self._seen_tokens - cached_length
 
-    def _map_state(self, function):
-        def apply(value):
-            if isinstance(value, torch.Tensor):
-                return function(value)
-            if isinstance(value, dict):
-                return {key: apply(item) for key, item in value.items()}
-            if isinstance(value, tuple):
-                return tuple(apply(item) for item in value)
-            if isinstance(value, list):
-                return [apply(item) for item in value]
-            if is_dataclass(value):
-                return type(value)(**{field.name: apply(getattr(value, field.name)) for field in fields(value)})
-            if value is None or isinstance(value, (int, float, bool, str)):
-                return value
-            raise NotImplementedError(f"Cache transformations are not supported for {type(value).__name__} states.")
-
-        return apply(self.state)
-
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        self.state = self._map_state(lambda value: value.index_select(0, beam_idx.to(value.device)))
+        self.state = _map_state(self.state, lambda value: value.index_select(0, beam_idx.to(value.device)))
 
     def batch_repeat_interleave(self, repeats: int) -> None:
-        self.state = self._map_state(lambda value: value.repeat_interleave(repeats, dim=0))
+        self.state = _map_state(self.state, lambda value: value.repeat_interleave(repeats, dim=0))
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
         self.reorder_cache(indices)
@@ -183,7 +192,12 @@ class FLALayer(CacheLayerMixin):
             "recurrent_state", "conv_state", "ffn_state",
         )):
             raise NotImplementedError("Recurrent cache rollback requires saved intermediate states.")
-        if self.window_size is not None and self._seen_tokens > self.window_size:
+        # Legacy conversion and window changes can hide earlier evictions.
+        attn_state = self.state.get("attn_state") if self.state is not None else None
+        if (
+            (self.window_size is not None and self._seen_tokens > self.window_size)
+            or (attn_state and attn_state[0].shape[1] < self._seen_tokens)
+        ):
             raise NotImplementedError("Cannot roll back a sliding-window cache after earlier tokens were discarded.")
         return max_length
 
@@ -194,19 +208,35 @@ class FLALayer(CacheLayerMixin):
         self._seen_tokens = max_length
 
     def offload(self):
-        self.state = self._map_state(lambda value: value.to("cpu", non_blocking=True))
+        self.state = _map_state(self.state, lambda value: value.to("cpu", non_blocking=True))
 
     def prefetch(self):
         if self.state is not None:
-            self.state = self._map_state(lambda value: value.to(self.device, non_blocking=True))
+            self.state = _map_state(self.state, lambda value: value.to(self.device, non_blocking=True))
 
     def reset(self):
         self.state = None
         self._seen_tokens = 0
+        self.window_size = None
+        self.is_sliding = False
         self.is_initialized = False
 
 
-class LegacyFLACache(HFCacheBase):
+class _FLACacheBase(HFCacheBase):
+    def _transform_states(self, function):
+        raise NotImplementedError
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        self._transform_states(lambda value: value.index_select(0, beam_idx.to(value.device)))
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        self._transform_states(lambda value: value.repeat_interleave(repeats, dim=0))
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self.reorder_cache(indices)
+
+
+class LegacyFLACache(_FLACacheBase):
     """Store layer states with a shared token counter for the legacy cache API.
 
     Recurrent state shapes follow the owning layer, including V-first layouts.
@@ -331,6 +361,9 @@ class LegacyFLACache(HFCacheBase):
         """Returns the maximum sequence length of the cached states. Cache does not have a maximum length."""
         return None
 
+    def _transform_states(self, function):
+        self.states[:] = [_map_state(state, function) for state in self.states]
+
     def reset(self):
         self.states.clear()
         self._seen_tokens = 0
@@ -353,7 +386,7 @@ class LegacyFLACache(HFCacheBase):
         return cache
 
 
-class FLACache(HFCacheBase):
+class FLACache(_FLACacheBase):
     """Store layer states and independent token counters using Transformers cache layers.
 
     Recurrent state shapes follow the owning layer, including V-first layouts.
@@ -418,18 +451,9 @@ class FLACache(HFCacheBase):
         return self.layers[layer_idx].get_mask_sizes(query_length)
 
     def _transform_states(self, function):
-        states = [layer._map_state(function) for layer in self.layers]
+        states = [_map_state(layer.state, function) for layer in self.layers]
         for layer, state in zip(self.layers, states, strict=True):
             layer.state = state
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        self._transform_states(lambda value: value.index_select(0, beam_idx.to(value.device)))
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        self._transform_states(lambda value: value.repeat_interleave(repeats, dim=0))
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        self.reorder_cache(indices)
 
     def crop(self, max_length: int) -> None:
         lengths = [layer._validate_crop(max_length) for layer in self.layers]

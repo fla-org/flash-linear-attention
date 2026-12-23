@@ -107,8 +107,10 @@ def sigmoid_bwd_kernel(x, dy, dx, stride_x_row, stride_dy_row, stride_dx_row, T,
 @dispatch
 def sigmoid_fwd(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     sigmoid_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -124,8 +126,10 @@ def sigmoid_fwd(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tenso
 def sigmoid_bwd(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     sigmoid_bwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         dy=dy,
@@ -303,8 +307,10 @@ def logsigmoid_bwd_kernel(
 @dispatch
 def logsigmoid_fwd(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     logsigmoid_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -326,8 +332,10 @@ def logsigmoid_bwd(
 ) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     logsigmoid_bwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         dy=dy,
@@ -393,8 +401,10 @@ def swish_bwd_kernel(x, dy, dx, stride_x_row, stride_dy_row, stride_dx_row, T, D
 @dispatch
 def swish_fwd(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     y = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return y
     swish_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -410,8 +420,10 @@ def swish_fwd(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
 def swish_bwd(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return dx
     swish_bwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         dy=dy,
@@ -604,8 +616,10 @@ def swiglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False
     assert x.shape == y.shape, f"swiglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     z = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return z
     swiglu_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -631,13 +645,15 @@ def swiglu_fwdbwd(
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
     g, stride_g_row = prepare_input(x=g)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
     dy = alloc_output(x=y, contiguous=output_contiguous)
     if use_weight:
         z = alloc_output(x=x, contiguous=output_contiguous)
     else:
         z = None
+    if T == 0:
+        return (dx, dy, z) if use_weight else (dx, dy)
     swiglu_fwdbwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -791,8 +807,10 @@ def sigmoidglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = F
     assert x.shape == y.shape, f"sigmoidglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     z = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return z
     sigmoidglu_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -818,13 +836,15 @@ def sigmoidglu_fwdbwd(
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
     g, stride_g_row = prepare_input(x=g)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
     dy = alloc_output(x=y, contiguous=output_contiguous)
     if use_weight:
         z = alloc_output(x=x, contiguous=output_contiguous)
     else:
         z = None
+    if T == 0:
+        return (dx, dy, z) if use_weight else (dx, dy)
     sigmoidglu_fwdbwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -992,8 +1012,10 @@ def powglu_fwd(x: torch.Tensor, y: torch.Tensor, power: float = 3.0, output_cont
     assert x.shape == y.shape, f"powglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     z = alloc_output(x=x, contiguous=output_contiguous)
+    if T == 0:
+        return z
     powglu_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,
@@ -1021,13 +1043,15 @@ def powglu_fwdbwd(
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
     g, stride_g_row = prepare_input(x=g)
-    T, D = x.numel(), x.shape[-1]
+    T, D = x.numel(), x.shape[-1] if x.ndim else 1
     dx = alloc_output(x=x, contiguous=output_contiguous)
     dy = alloc_output(x=y, contiguous=output_contiguous)
     if use_weight:
         z = alloc_output(x=x, contiguous=output_contiguous)
     else:
         z = None
+    if T == 0:
+        return (dx, dy, z) if use_weight else (dx, dy)
     powglu_fwdbwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
         x=x,
         y=y,

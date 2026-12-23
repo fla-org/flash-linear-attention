@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fla.ops.titans.naive import chunk_titans_linear_ref
+from fla.ops.titans.naive import chunk_titans_linear, chunk_titans_linear_ref, titans_linear
 from fla.utils import assert_close, device
 
 
@@ -127,3 +127,38 @@ def test_naive_chunk(
 
     assert_close(" o", ref, ref_naive, 0.006)
     assert_close("ht", ref_ht, ref_ht_naive, 0.005)
+
+
+def test_titans_naive_ln_backward_matches_autograd():
+    torch.manual_seed(0)
+    B, H, T, D = 2, 2, 1, 16
+    q = torch.randn(B, H, T, D)
+    k = torch.randn(B, H, T, D)
+    v = torch.randn(B, H, T, D)
+    w = torch.randn(H, D)
+    b = torch.randn(H, D)
+    theta = torch.full((B, H, T, 1), 0.1)
+    alpha = torch.full((B, H, T, 1), 0.2)
+    eta = torch.full((B, H, T, 1), 0.5)
+    h0 = torch.randn(B, H, D, D)
+    eps = 1e-6
+
+    _, m_seq = titans_linear(
+        q, k, v, w, b, theta, alpha, eta, eps, chunk_size=1, initial_state=h0.clone(), output_final_state=True,
+    )
+    _, m_chk = chunk_titans_linear(
+        q, k, v, w, b, theta, alpha, eta, eps, chunk_size=1, initial_state=h0.clone(), output_final_state=True,
+    )
+
+    m0_req = h0.clone().detach().requires_grad_(True)
+    km = k @ m0_req
+    mean = km.mean(-1, keepdim=True)
+    var = km.var(-1, unbiased=False, keepdim=True)
+    km_hat = (km - mean) / torch.sqrt(var + eps)
+    pred = w.reshape(H, 1, D) * km_hat + b.reshape(H, 1, D)
+    loss = 0.5 * ((pred - (v - k)) ** 2).sum()
+    grad_m0 = torch.autograd.grad(loss, m0_req)[0]
+    m_ref = (1.0 - alpha) * h0 - 2.0 * theta * grad_m0
+
+    torch.testing.assert_close(m_seq, m_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(m_chk, m_ref, atol=1e-5, rtol=1e-5)

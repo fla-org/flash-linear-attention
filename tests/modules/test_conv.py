@@ -1685,6 +1685,7 @@ def test_conv_update_without_cache(
     has_residual: bool,
     activation: str | None,
     dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     torch.manual_seed(42)
     D = shape[-1]
@@ -1715,6 +1716,9 @@ def test_conv_update_without_cache(
         bias=bias,
         activation=activation,
     )
+    # HF32 rounding in the NPU reference convolution exceeds the FP32 tolerance.
+    if IS_NPU and dtype == torch.float32:
+        monkeypatch.setattr(torch.npu.conv, 'allow_hf32', False)
     ref = causal_conv1d_update_ref(
         x=x.reshape(N, D),
         cache=zero_cache.clone(),

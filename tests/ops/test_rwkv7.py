@@ -21,6 +21,7 @@ from fla.ops.rwkv7.channel_mixing import (
     rwkv_channel_mixing_bwd,
     rwkv_mix_fwd,
     rwkv_relu_and_square_fwd,
+    rwkv_relu_and_square_torch,
 )
 from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7, naive_addcmul_rwkv7
 from fla.ops.rwkv7.fused_k_update import fused_k_rwkv7, k_update_ref
@@ -137,6 +138,22 @@ def test_channel_mixing_no_out_of_bounds_writes():
     grad_output = torch.randn(B, T, n_embd, device=device)
     rwkv_channel_mixing_bwd(grad_output, x, x_prev, x_k, key_weight, value_weight, k1, k1_K, k, inplace=True)
     assert (big[B * n_embd:] == sentinel).all(), 'rwkv_mix_bwd_kenel stored past the end of dx_prev'
+
+
+def test_channel_mixing_relu_square_nan():
+    x = torch.tensor([float('nan'), -1.0, 0.0, 2.0], device=device)
+    grad = torch.ones_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    o_ref = rwkv_relu_and_square_torch(x_ref)
+    o_ref.backward(grad)
+
+    o = rwkv_relu_and_square_fwd(x, inplace=False)
+    dx = grad.clone()
+    relu_square_bwd_kernel[(1,)](dx, x, x.numel(), BLOCK_SIZE=128)
+
+    torch.testing.assert_close(o, o_ref.detach(), equal_nan=True)
+    torch.testing.assert_close(dx, x_ref.grad, equal_nan=True)
 
 
 @pytest.mark.parametrize('B', [2])
@@ -467,3 +484,52 @@ def test_fused_recurrent_fwd(
     assert tri.data_ptr() == out.data_ptr()
     assert torch.equal(ref, tri)
     assert torch.equal(ref_ht, tri_ht)
+
+
+@pytest.mark.parametrize(('cu_seqlens', 'replay_offsets'), [
+    pytest.param([0, 1], ([0, 1], [0, 0]), id='single_to_empty'),
+    pytest.param([0, 0, 1], ([0, 0, 1], [0, 1, 1]), id='empty_slot_swap'),
+    pytest.param([0, 0], ([0, 0], [0, 1]), id='all_empty_to_live'),
+])
+@pytest.mark.skipif(device != 'cuda', reason='CUDA graph capture requires CUDA')
+def test_fused_recurrent_varlen_decode_cudagraph(cu_seqlens: list[int], replay_offsets: tuple[list[int], ...]):
+    torch.manual_seed(42)
+    T, H, D, dtype = max(1, max(o[-1] for o in replay_offsets)), 2, 64, torch.bfloat16
+    r, k, v = (torch.randn(1, T, H, D, dtype=dtype, device=device) for _ in range(3))
+    w = F.logsigmoid(torch.randn(1, T, H, D, dtype=torch.float32, device=device)).to(dtype)
+    kk = F.normalize(torch.randn(1, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype)
+    a = torch.rand(1, T, H, D, dtype=dtype, device=device).sigmoid()
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    h0 = torch.randn(len(cu_seqlens) - 1, H, D, D, dtype=torch.float32, device=device)
+
+    def step():
+        return fused_mul_recurrent_rwkv7(
+            r=r, w=w, k=k, v=v, kk=kk, a=a, scale=D ** -0.5,
+            initial_state=h0, output_final_state=True, cu_seqlens=cu,
+        )
+
+    def check(actual):
+        ref_o, ref_ht = fused_recurrent_dplr_delta_rule(
+            q=r, k=k, v=v, a=-kk, b=kk * a, gk=w, scale=D ** -0.5,
+            initial_state=h0, output_final_state=True, cu_seqlens=cu,
+        )
+        assert_close('ht', ref_ht, actual[1], 0.002)
+        n = int(cu[-1].item())
+        if n:
+            assert_close('o', ref_o[:, :n], actual[0][:, :n], 0.002)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = step()
+    for offsets in replay_offsets:
+        cu.copy_(torch.tensor(offsets, dtype=torch.int32, device=device))
+        for x in (r, v):
+            x.normal_()
+        graph.replay()
+        check(captured)
