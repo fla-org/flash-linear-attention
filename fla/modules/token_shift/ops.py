@@ -63,14 +63,16 @@ def token_shift_fwd_kernel(
         # programs past the NT chunk columns carry the previous cache of an empty
         # sequence through instead (#2278).
         if i_t >= NT:
+            t_len = 0
             if IS_VARLEN:
                 i_n = i_t - NT
                 bos = tl.load(cu_seqlens + i_n).to(tl.int64)
                 eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-                T = eos - bos
+                t_len = eos - bos
             else:
                 i_n = i_b
-            if T == 0:
+                t_len = T
+            if t_len == 0:
                 o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
                 m_d = o_d < D
                 p_cache_out = cache_out + i_n * D + o_d
@@ -161,14 +163,16 @@ def token_shift_bwd_kernel(
         # past the NT chunk columns carry it through instead of leaving it unwritten
         # (#2278).
         if i_t >= NT:
+            t_len = 0
             if IS_VARLEN:
                 i_n = i_t - NT
                 bos = tl.load(cu_seqlens + i_n).to(tl.int64)
                 eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-                T = eos - bos
+                t_len = eos - bos
             else:
                 i_n = i_b
-            if T == 0:
+                t_len = T
+            if t_len == 0:
                 o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
                 m_d = o_d < D
                 p_dcache = dcache + i_n * D + o_d
