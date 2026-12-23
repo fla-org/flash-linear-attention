@@ -19,6 +19,7 @@ from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
 from fla.ops.utils.constant import RCP_LN2
+from fla.utils import get_device_arch
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -136,6 +137,18 @@ def chunk_gdn2_bwd(
             state_v_first=state_v_first,
         )
 
+    # The masked V-first recurrence needs 232 KiB for four key slabs at BV64 on 910.
+    # Use the K-first tile selector for this state gradient and restore the caller's layout.
+    transpose_state = (
+        state_v_first and k.shape[-1] == 256 and v.shape[-1] > 64 and v.shape[-1] % 64 == 0
+        and (cu_seqlens is not None or k.shape[1] % chunk_size != 0)
+        and k.device.type == 'npu' and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
+    )
+    if transpose_state:
+        if initial_state is not None:
+            initial_state = initial_state.transpose(-1, -2).contiguous()
+        if dht is not None:
+            dht = dht.transpose(-1, -2).contiguous()
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
         q=qg,
         k=kg,
@@ -146,11 +159,16 @@ def chunk_gdn2_bwd(
         h0=initial_state,
         dht=dht,
         scale=scale,
-        state_v_first=state_v_first,
+        state_v_first=state_v_first and not transpose_state,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+
+    if transpose_state:
+        dh = dh.transpose(-1, -2).contiguous()
+        if dh0 is not None:
+            dh0 = dh0.transpose(-1, -2).contiguous()
 
     dq, dk, dv, db, dw, dg, dAkk = chunk_gdn2_bwd_wy_dqkg(
         q=q,

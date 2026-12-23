@@ -2284,18 +2284,6 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         wide_k=wide_k,
         wide_bk=wide_bk,
     )
-    # A full 32-channel key slab avoids masked DMA on every step of the reverse recurrence.
-    if (
-        not is_ascend_950 and gk is not None and not state_v_first and cu_seqlens is None
-        and not masked and BT == _DHU_BT and K_orig == 32 and V % BV == 0
-    ):
-        BK = K
-    # Four masked VK slabs with multiple V tiles need 232.25 KiB at BV64 on A2.
-    if (
-        not is_ascend_950 and state_v_first and masked and BT == _DHU_BT
-        and K > 3 * BK and V > BV and get_ub_manager().ub_capacity_bytes <= 192 * 1024
-    ):
-        BV = min(BV, 32)
     mask_dma = masked or need_kv_dma_mask(K, BK, V, BV)
     if is_ascend_950 and BT == _DHU_BT and mask_dma and (gk is not None or k.dtype == torch.float32):
         # masked DMA can overflow 950 UB at BV=128 or at BV=64 with more than two K slabs.

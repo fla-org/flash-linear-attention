@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
+from fla.ops.gdn2.backends.triton_ascend.chunk_dense import can_factor_dense
 from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
@@ -361,6 +362,41 @@ def chunk_gdn2_bwd_kernel_intra_npu(
             tl.store(p_dg2, b_dg2.to(p_dg2.dtype.element_ty), mask=m_ik)
 
 
+@triton.jit(do_not_specialize=['tasks'])
+def chunk_gdn2_bwd_kernel_dense_npu(
+    q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, dg2, tasks,
+    H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+):
+    o_t = tl.arange(0, BT)
+    o_k = tl.arange(0, BK)
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        i = tl.cast(task, tl.int64) // (K // BK)
+        i_base = (i // H) * BT * H + i % H
+        i_lane = (task % (K // BK)) * BK
+        i_start = i_base * K + i_lane
+        o_x = o_t[:, None] * (H * K) + o_k[None, :]
+        o_a = o_t[:, None] * (H * BT) + o_t[None, :]
+        b_g = tl.load(g + i_start + o_x).to(tl.float32)
+        b_pos = exp2(b_g) * (2.0 ** 60)
+        b_neg = exp2(-b_g) * (2.0 ** -60)
+        b_k = tl.load(k + i_start + o_x).to(tl.float32)
+        b_b = tl.load(b + i_start + o_x).to(tl.float32)
+        b_q = tl.load(q + i_start + o_x).to(tl.float32)
+        # The range check also verifies that both upper triangles are zero.
+        b_aq = tl.load(dAqk + i_base * BT + o_a).to(tl.float32)
+        b_ak = tl.load(dAkk + i_base * BT + o_a).to(tl.float32)
+        b_kg = b_k * b_neg
+        b_dq = tl.dot(b_aq, b_kg, allow_tf32=False) * b_pos
+        b_dkb = tl.dot(b_ak, b_kg, allow_tf32=False) * b_pos
+        tl.store(dq2 + i_start + o_x, (b_dq + tl.load(dq + i_start + o_x)).to(dq2.dtype.element_ty))
+        tl.store(db + i_start + o_x, (b_dkb * b_k + tl.load(db + i_start + o_x)).to(db.dtype.element_ty))
+        b_dkt = tl.dot(tl.trans(b_aq), b_q * b_pos, allow_tf32=False)
+        b_dkt = tl.dot(tl.trans(b_ak), b_k * b_b * b_pos, b_dkt, allow_tf32=False) * b_neg
+        b_dg = b_q * b_dq + (b_dkb * b_b - b_dkt) * b_k
+        tl.store(dg2 + i_start + o_x, b_dg + tl.load(dg + i_start + o_x))
+        tl.store(dk2 + i_start + o_x, (b_dkb * b_b + tl.load(dk + i_start + o_x) + b_dkt).to(dk2.dtype.element_ty))
+
+
 @register(chunk_gdn2_bwd_intra, backend=TritonAscendBackend, verifier=chunk_gdn2_bwd_intra_verifier)
 @input_guard
 def chunk_gdn2_bwd_intra_npu(
@@ -403,6 +439,13 @@ def chunk_gdn2_bwd_intra_npu(
     dq2 = torch.empty_like(q)
     dk2 = torch.empty_like(k)
     dg2 = torch.empty_like(dg, dtype=torch.float32)
+    if can_factor_dense(q, k, g, b, cu_seqlens, safe_gate, dAqk, dAkk):
+        slab = 64
+        chunk_gdn2_bwd_kernel_dense_npu[(num_core,)](
+            q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, dg2, NT * B * H * (K // slab),
+            H, K, BT, slab, **ascend_compile_kwargs(),
+        )
+        return dq2, dk2, db, dg2
     task_num = NK * NC * NT * B * H
     chunk_gdn2_bwd_kernel_intra_npu[(num_core,)](
         q=q,

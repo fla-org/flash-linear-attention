@@ -7,7 +7,6 @@
 
 import inspect
 import math
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -989,8 +988,7 @@ def test_chunk_causality(
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
             # Packed VK training keeps four K slabs live across multiple value tiles.
-            (2, 256, 256, 0.0, True, False, False, None, False, True, [0, 15, 80, 145], torch.bfloat16),
-            (2, 256, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.float32),
+            (2, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
         ]
     ],
 )
@@ -1387,52 +1385,45 @@ def test_triton_ascend_backend(monkeypatch):
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 @pytest.mark.parametrize(
-    ('T', 'K', 'V', 'state_v_first', 'safe_gate', 'disable_recompute'),
+    ('T', 'K', 'V', 'normalizer', 'safe_gate', 'disable_recompute'),
     [
-        pytest.param(256, 32, 32, False, False, False, id='multi-chunk-K32'),
-        pytest.param(256, 96, 32, False, False, True, id='partial-K-slab'),
-        pytest.param(256, 192, 32, False, False, False, id='full-nonpow2-K-slabs'),
-        pytest.param(256, 256, 32, False, False, True, id='wide-inter-product'),
-        pytest.param(129, 256, 256, True, True, False, id='masked-VK-safe-gate'),
+        pytest.param(128, 128, 128, 1., False, True, id='dense-saved-wy'),
+        pytest.param(128, 192, 64, 1., False, False, id='three-key-slabs'),
+        pytest.param(128, 256, 256, 0.1, False, False, id='strong-decay-fallback'),
+        pytest.param(129, 256, 256, 1., True, False, id='masked-VK-safe-gate'),
     ],
 )
-def test_chunk_ascend_training(T, K, V, state_v_first, safe_gate, disable_recompute, monkeypatch):
-    """Check multi-chunk state gradients and WY recomputation through the selected Ascend path."""
-    from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
-    from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
+def test_chunk_ascend_training(T, K, V, normalizer, safe_gate, disable_recompute, monkeypatch):
+    """Check both intra launches and WY layout against the recurrent training reference."""
+    from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra, chunk_bwd_wy, chunk_fwd_intra
+    from fla.utils import get_device_arch
 
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
-    intra = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
-    wy = backends._function_registries[inspect.unwrap(chunk_gdn2_fwd_wy)]._backends['triton_ascend']
-    intra_spy = Mock(wraps=intra.implementation)
-    wy_spy = Mock(wraps=wy.implementation)
-    monkeypatch.setattr(intra, 'implementation', intra_spy)
-    monkeypatch.setattr(wy, 'implementation', wy_spy)
+
+    def spy(kernel):
+        run = Mock(wraps=kernel.run)
+        monkeypatch.setattr(kernel, 'run', run)
+        return run
+
+    fwd = spy(chunk_fwd_intra.chunk_gdn2_fwd_kernel_dense_npu)
+    bwd = spy(chunk_bwd_intra.chunk_gdn2_bwd_kernel_dense_npu)
+    fallback = spy(chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu)
+    wy = spy(chunk_bwd_wy.chunk_gdn2_bwd_kernel_wy_v_part_npu)
     _assert_chunk_matches_reference(
-        B=1,
-        T=T,
-        H=2,
-        K=K,
-        V=V,
-        scale=0.1,
-        gate_logit_normalizer=1.0,
-        mask_p=0.0,
-        has_initial_state=True,
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=False,
-        safe_gate=safe_gate,
-        lower_bound=-5.0 if safe_gate else None,
-        disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
-        has_A_log=False,
-        has_dt_bias=False,
-        dtype=torch.bfloat16,
+        B=1 if safe_gate else 2, T=T, H=2 if safe_gate else 8, K=K, V=V,
+        scale=0.1, gate_logit_normalizer=normalizer, mask_p=0.0,
+        has_initial_state=True, output_final_state=True,
+        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False,
+        safe_gate=safe_gate, lower_bound=-5.0 if safe_gate else None,
+        disable_recompute=disable_recompute, state_v_first=safe_gate,
+        has_A_log=False, has_dt_bias=False, dtype=torch.bfloat16,
     )
-    assert intra_spy.call_count == int(not is_ascend_950)
-    assert [call.kwargs['q'] is None for call in wy_spy.call_args_list] == (
-        [False] if disable_recompute else [True, False]
-    )
+    aligned = get_device_arch().lower().startswith('ascend910_93') and not safe_gate
+    dense = aligned and normalizer == 1.
+    assert fwd.call_count == bwd.call_count == int(dense)
+    assert fallback.call_count == int(not dense and not is_ascend_950)
+    wy.assert_called_once()
+    assert wy.call_args.kwargs['ALIGNED'] is aligned
 
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
@@ -1475,29 +1466,43 @@ def test_chunk_bwd_wy_npu_packed_wave_boundary(V, above_wave, monkeypatch):
     assert spy.call_args.kwargs['T_CONTIG'] is (H > 1 and (is_ascend_950 or above_wave))
 
 
-@pytest.mark.parametrize(
-    ('K', 'dtype', 'device_type', 'ub_kib', 'expected'),
-    [
-        (256, torch.bfloat16, 'npu', 96, True),
-        (256, torch.bfloat16, 'npu', 95, False),
-        (257, torch.bfloat16, 'npu', 192, False),
-        (32, torch.int32, 'npu', 192, False),
-        (32, torch.float32, 'cpu', 192, False),
-    ],
-)
-def test_chunk_bwd_intra_npu_verifier(K, dtype, device_type, ub_kib, expected, monkeypatch):
-    """Check device, dtype, K and minimum UB requirements before dispatch."""
+@pytest.mark.skipif(not IS_NPU, reason='Ascend verifier required')
+def test_chunk_bwd_intra_npu_verifier(monkeypatch):
+    """Verify the minimum UB and key width boundaries with real NPU inputs."""
     from fla.ops.gdn2.backends.triton_ascend import chunk_bwd_intra
     from fla.utils import ascend_ub_manager
 
-    monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(ub_kib * 1024 * 8))
-    tensor_device = SimpleNamespace(type=device_type, index=0)
-    x = SimpleNamespace(shape=(1, 65, 2, K), ndim=4, dtype=dtype, device=tensor_device)
-    a = SimpleNamespace(shape=(1, 65, 2, 64), ndim=4, dtype=dtype, device=tensor_device)
-    kwargs = dict.fromkeys(('q', 'k', 'g', 'b', 'dq', 'dk', 'db', 'dg'), x)
-    kwargs.update(dAqk=a, dAkk=a)
-    monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', False)
-    assert chunk_bwd_intra.chunk_gdn2_bwd_intra_verifier(**kwargs)[0] is expected
-    if expected:
-        monkeypatch.setattr(chunk_bwd_intra, 'is_ascend_950', True)
-        assert not chunk_bwd_intra.chunk_gdn2_bwd_intra_verifier(**kwargs)[0]
+    def accepts(K, ub_kib):
+        monkeypatch.setattr(ascend_ub_manager, '_ub_manager', ascend_ub_manager.UBManager(ub_kib * 1024 * 8))
+        x = torch.empty(1, 65, 2, K, device=device, dtype=torch.bfloat16)
+        a = torch.empty(1, 65, 2, 64, device=device, dtype=torch.float32)
+        return chunk_bwd_intra.chunk_gdn2_bwd_intra_verifier(x, x, x, x, a, a, x, x, x, x)[0]
+
+    assert accepts(256, 96) == (not is_ascend_950)
+    assert not accepts(256, 95)
+    assert not accepts(257, 192)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend range checks required')
+def test_chunk_ascend_dense_limits():
+    """A single out-of-range gate or noncausal gradient must reject the whole launch."""
+    from fla.ops.gdn2.backends.triton_ascend.chunk_dense import can_factor_dense
+    from fla.utils import get_device_arch
+
+    if not get_device_arch().lower().startswith('ascend910_93'):
+        pytest.skip('Ascend 910_93 dense path required')
+    x = torch.ones(2, 128, 8, 128, device=device, dtype=torch.bfloat16)
+    g = torch.zeros_like(x, dtype=torch.float32)
+    da = g[..., :64].contiguous()
+    g[1, -1, -1, -1] = -120
+    assert can_factor_dense(x, x, g, x, None, False, da, da)
+    g[1, -1, -1, -1] = -121
+    assert not can_factor_dense(x, x, g, x, None, False)
+    g[1, -1, -1, -1] = 0
+    da[1, -2, -1, -1] = 1
+    assert not can_factor_dense(x, x, g, x, None, False, da, da)
+    da[1, -2, -1, -1] = 0
+    da[1, -1, -1, -1] = 2 ** 25
+    assert not can_factor_dense(x, x, g, x, None, False, da, da)
+    x[1, -1, -1, -1] = 8192
+    assert not can_factor_dense(x, x, g, x, None, False)

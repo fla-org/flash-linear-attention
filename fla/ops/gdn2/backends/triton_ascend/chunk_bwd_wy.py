@@ -15,10 +15,12 @@ import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import _pad_dense_tail_tokens, need_dma_mask
+from fla.ops.gdn2.backends.triton_ascend.chunk_dense import use_dense_tiles
 from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.kda.backends.triton_ascend.chunk_bwd import chunk_kda_bwd_kernel_wy_k_part_npu
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2
+from fla.ops.utils.triton_ascend.addressing import mload, mstore
 from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
@@ -69,6 +71,7 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     T_CONTIG: tl.constexpr,
+    ALIGNED: tl.constexpr,
 ):
     core_id = tl.program_id(0)
     T_seq = T
@@ -119,10 +122,13 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
         m_t = (o_t >= 0) & (o_t < T)
         m_p_A = m_i[:, None] & m_t[None, :]
         p_A = A_ptr + o_i[:, None] + o_t[None, :] * a_stride_t
-        b_A = tl.load(p_A, mask=m_p_A, other=0)
+        if ALIGNED:
+            b_A = tl.trans(tl.load(A_ptr + o_t[:, None] * a_stride_t + o_i[None, :]))
+        else:
+            b_A = tl.load(p_A, mask=m_p_A, other=0)
         # Masked loads still return NaN past the sequence. Those lanes sit on
         # the token reduction and poison valid dv rows.
-        if IS_VARLEN or T % BT != 0:
+        if not ALIGNED and (IS_VARLEN or T % BT != 0):
             b_A = tl.where(m_p_A, b_A, 0)
         b_dA = tl.zeros([BT, BT], dtype=tl.float32)
 
@@ -141,10 +147,10 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
                 p_v = v_ptr + o_t[:, None] * value_stride_t + o_v[None, :]
                 p_w = w_ptr + o_t[:, None] * value_stride_t + o_v[None, :]
                 p_dv = dv_ptr + o_t[:, None] * value_stride_t + o_v[None, :]
-                b_v = tl.load(p_v, mask=m_p_v, other=0)
-                b_w = tl.load(p_w, mask=m_p_v, other=0)
-                b_dv = tl.load(p_dv, mask=m_p_v, other=0)
-                if IS_VARLEN or T % BT != 0:
+                b_v = mload(p_v, m_p_v, not ALIGNED)
+                b_w = mload(p_w, m_p_v, not ALIGNED)
+                b_dv = mload(p_dv, m_p_v, not ALIGNED)
+                if not ALIGNED and (IS_VARLEN or T % BT != 0):
                     b_v = tl.where(m_p_v, b_v, 0)
                     b_w = tl.where(m_p_v, b_w, 0)
                     b_dv = tl.where(m_p_v, b_dv, 0)
@@ -152,8 +158,8 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
 
                 p_dv2 = dv2_ptr + o_t[:, None] * (H * V) + o_v[None, :]
                 p_dw = dw_ptr + o_t[:, None] * (H * V) + o_v[None, :]
-                tl.store(p_dv2, (b_dvb * b_w).to(p_dv2.dtype.element_ty), mask=m_p_v)
-                tl.store(p_dw, (b_dvb * b_v).to(p_dw.dtype.element_ty), mask=m_p_v)
+                mstore(p_dv2, (b_dvb * b_w).to(p_dv2.dtype.element_ty), m_p_v, not ALIGNED)
+                mstore(p_dw, (b_dvb * b_v).to(p_dw.dtype.element_ty), m_p_v, not ALIGNED)
 
                 b_dA = tl.dot(
                     b_dv.to(tl.float32),
@@ -164,7 +170,7 @@ def chunk_gdn2_bwd_kernel_wy_v_part_npu(
 
         m_p_dA = m_t[:, None] & m_i[None, :]
         p_dA = dA_ptr + o_t[:, None] * (H * BT) + o_i[None, :]
-        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_p_dA)
+        mstore(p_dA, b_dA.to(p_dA.dtype.element_ty), m_p_dA, not ALIGNED)
 
 
 @triton.jit(do_not_specialize=['T', 'task_num', 'num_core', 'BH'])
@@ -571,6 +577,7 @@ def chunk_gdn2_bwd_kernel_wy_gate_part_npu(
     G_T_CONTIG: tl.constexpr,
     MASK_A_NAN: tl.constexpr,
     K_OFFSET: tl.constexpr,
+    ALIGNED: tl.constexpr,
 ):
     i_k = K_OFFSET
     core_id = tl.program_id(0)
@@ -636,13 +643,16 @@ def chunk_gdn2_bwd_kernel_wy_gate_part_npu(
         m_i = (o_i >= 0) & (o_i < BT)
         m_p_A = m_i[:, None] & m_t[None, :]
         p_A = A_ptr + o_i[:, None] + o_t[None, :] * a_stride_t
-        b_k = tl.load(p_k, mask=m_p_k, other=0)
-        b_g = tl.load(p_g, mask=m_p_k, other=0).to(tl.float32)
-        b_b = tl.load(p_b, mask=m_p_k, other=0)
-        b_A = tl.load(p_A, mask=m_p_A, other=0)
+        b_k = mload(p_k, m_p_k, not ALIGNED)
+        b_g = mload(p_g, m_p_k, not ALIGNED).to(tl.float32)
+        b_b = mload(p_b, m_p_k, not ALIGNED)
+        if ALIGNED:
+            b_A = tl.trans(tl.load(A_ptr + o_t[:, None] * a_stride_t + o_i[None, :]))
+        else:
+            b_A = tl.load(p_A, mask=m_p_A, other=0)
         if MASK_A_NAN:
             b_A = tl.where(m_p_A, b_A, 0)
-        b_dw = tl.load(p_dw, mask=m_p_k, other=0)
+        b_dw = mload(p_dw, m_p_k, not ALIGNED)
         b_gk_exp = exp2(b_g)
         b_kg = b_k * b_gk_exp
         if K % BK != 0:
@@ -658,22 +668,22 @@ def chunk_gdn2_bwd_kernel_wy_gate_part_npu(
 
         m_p_dA = m_t[:, None] & m_i[None, :]
         p_dA = dA_ptr + o_t[:, None] * (H * BT) + o_i[None, :]
-        b_dA = tl.load(p_dA, mask=m_p_dA, other=0).to(tl.float32)
+        b_dA = mload(p_dA, m_p_dA, not ALIGNED).to(tl.float32)
         b_dA += tl.dot(b_dw, tl.trans((b_kg * b_b).to(b_A.dtype)), allow_tf32=False)
-        tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_p_dA)
+        mstore(p_dA, b_dA.to(p_dA.dtype.element_ty), m_p_dA, not ALIGNED)
 
         p_db = db_ptr + o_t[:, None] * (H * K) + o_k[None, :]
-        tl.store(p_db, (b_dkgb * b_kg).to(p_db.dtype.element_ty), mask=m_p_k)
+        mstore(p_db, (b_dkgb * b_kg).to(p_db.dtype.element_ty), m_p_k, not ALIGNED)
 
         p_dk = dk_ptr + o_t[:, None] * (H * K) + o_k[None, :]
-        b_dk = tl.load(p_dk, mask=m_p_k, other=0).to(tl.float32)
+        b_dk = mload(p_dk, m_p_k, not ALIGNED).to(tl.float32)
         b_dk += b_dkgb * b_gk_exp * b_b
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_p_k)
+        mstore(p_dk, b_dk.to(p_dk.dtype.element_ty), m_p_k, not ALIGNED)
 
         p_dg = dg_ptr + o_t[:, None] * (H * K) + o_k[None, :]
-        b_dg = tl.load(p_dg, mask=m_p_k, other=0).to(tl.float32)
+        b_dg = mload(p_dg, m_p_k, not ALIGNED).to(tl.float32)
         b_dg += b_kg * b_dkgb * b_b
-        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_p_k)
+        mstore(p_dg, b_dg.to(p_dg.dtype.element_ty), m_p_k, not ALIGNED)
 
 
 @triton.jit(do_not_specialize=['T', 'task_num', 'num_core', 'BH', 'NT_OFFSET'])
@@ -694,6 +704,7 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
     A_T_CONTIG: tl.constexpr,
     TAIL_MODE: tl.constexpr,
     MASK_A_NAN: tl.constexpr,
+    ALIGNED: tl.constexpr,
 ):
     core_id = tl.program_id(0)
     T_seq = T
@@ -736,9 +747,13 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
 
         o_t = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
         if TAIL_MODE == 0:
-            b_A = tl.load(p_A)
+            if ALIGNED:
+                b_A = tl.trans(tl.load(A_ptr + o_t_2[:, None] * a_stride_t + o_i[None, :]))
+                m_A = o_i[:, None] > o_i[None, :]
+            else:
+                b_A = tl.load(p_A)
+                m_A = o_t[:, None] > o_t[None, :]
             b_dA = tl.load(p_dA_acc).to(tl.float32)
-            m_A = o_t[:, None] > o_t[None, :]
         else:
             b_A = tl.load(p_A, mask=m_p_A, other=0)
             b_dA = tl.load(p_dA_acc, mask=m_p_dA_acc, other=0).to(tl.float32)
@@ -878,7 +893,15 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     task_num = NT * bh_total
     num_core = get_npu_properties()['num_vectorcore']
     channel_tiles = max(NK, triton.cdiv(V, BV))
-    transpose_inputs = is_ascend_950 or not is_varlen or task_num * channel_tiles > num_core
+    # A full token tile lets Cube read A in row order and transpose it locally.
+    # This avoids seven head-major copies and the masked DMA path.
+    aligned = (
+        use_dense_tiles(k, cu_seqlens) and not state_v_first and V % 64 == 0 and 64 <= V <= 256
+        and K % BK == 0 and V % BV == 0 and BK == 64
+        and all(x.dtype == torch.bfloat16 for x in (q, v, b, w_gate, do))
+        and all(x.dtype == torch.float32 for x in (g, A, v_new, h, dh, dv))
+    )
+    transpose_inputs = not aligned and (is_ascend_950 or not is_varlen or task_num * channel_tiles > num_core)
 
     v_arg, t_contig = prepare_time_contiguous_input(v, H, transpose=transpose_inputs)
     w_arg = prepare_time_contiguous_input(w_gate, H, transpose=transpose_inputs)[0]
@@ -905,6 +928,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         BV=BV,
         IS_VARLEN=is_varlen,
         T_CONTIG=t_contig,
+        ALIGNED=aligned,
         **v_part_compile_kwargs,
     )
 
@@ -933,9 +957,9 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         K=K,
         V=V,
         BT=BT,
-        BC=bc_k,
+        BC=BT if aligned else bc_k,
         BK=BK,
-        BV=BV,
+        BV=128 if aligned and V % 128 == 0 else BV,
         STATE_V_FIRST=state_v_first,
         IS_VARLEN=is_varlen,
         MASK_DMA=mask_dma,
@@ -1018,6 +1042,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         K_T_CONTIG=k_t_contig,
         G_T_CONTIG=g_t_contig,
         MASK_A_NAN=mask_a_nan,
+        ALIGNED=aligned,
     )
     # fp32 keeps [BT, BK] tiles at full width and overflows the 192KiB UB budget
     # at BK=64. Larger half-precision tiles also need the split path; BK=32
@@ -1092,6 +1117,7 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         BT=BT,
         IS_VARLEN=is_varlen,
         A_T_CONTIG=t_contig,
+        ALIGNED=aligned,
         MASK_A_NAN=mask_a_nan and not is_ascend_950,
     )
     if is_varlen:
