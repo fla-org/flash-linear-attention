@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.backends import TileLangBackend, TritonAscendBackend
+from fla.ops.kda.backends.ascendc import AscendCKDABackend
 from fla.ops.kda.chunk import chunk_kda
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda
 from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate, naive_kda_lowerbound_gate
@@ -29,3 +30,6 @@ if TileLangBackend.is_available():
 
 if TritonAscendBackend.is_available():
     from fla.ops.kda.backends import triton_ascend  # noqa: F401
+
+if AscendCKDABackend.is_available():
+    from fla.ops.kda.backends import ascendc  # noqa: F401
