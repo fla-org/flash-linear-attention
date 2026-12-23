@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from fla import backends
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
@@ -149,21 +150,33 @@ def chunk_gdn2_bwd(
             initial_state = initial_state.transpose(-1, -2).contiguous()
         if dht is not None:
             dht = dht.transpose(-1, -2).contiguous()
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
-        q=qg,
-        k=kg,
-        w=w_wy,
-        do=do,
-        dv=dv,
-        gk=g,
-        h0=initial_state,
-        dht=dht,
-        scale=scale,
-        state_v_first=state_v_first and not transpose_state,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
+    if (
+        k.shape[-1] == v.shape[-1] == 32 and chunk_size == 64 and k.shape[1] >= 256 and k.shape[1] % 64 == 0
+        and cu_seqlens is None and not state_v_first and k.device.type == 'npu' and k.dtype == torch.bfloat16
+        and not backends._DISPATCH_DISABLED and get_device_arch().lower().startswith('ascend910_93')
+        and all(x.dtype == torch.float32 and x.is_contiguous() for x in (qg, kg, w_wy, dv, g))
+        and do.is_contiguous() and do.dtype == torch.bfloat16
+        and all(x is None or x.is_contiguous() for x in (initial_state, dht))
+    ):
+        from fla.ops.gdn2.backends.triton_ascend.chunk_dense import bwd_state_k32
+
+        dh, dh0, dv = bwd_state_k32(qg, kg, w_wy, do, dv, g, initial_state, dht, scale)
+    else:
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+            q=qg,
+            k=kg,
+            w=w_wy,
+            do=do,
+            dv=dv,
+            gk=g,
+            h0=initial_state,
+            dht=dht,
+            scale=scale,
+            state_v_first=state_v_first and not transpose_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
 
     if transpose_state:
         dh = dh.transpose(-1, -2).contiguous()

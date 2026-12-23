@@ -773,6 +773,85 @@ def chunk_gdn2_bwd_kernel_wy_dA_finalize_npu(
             tl.store(p_dA, b_fin.to(p_dA.dtype.element_ty), mask=m_p_dA_acc)
 
 
+@triton.jit(do_not_specialize=['tasks'])
+def chunk_gdn2_bwd_kernel_dense_state_npu(
+    q, k, g, v_new, h, do, dh, dv, dq, dk, dg, gate_dw, scale, tasks,
+    H: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+):
+    rows = tl.arange(0, BT)
+    cols = tl.arange(0, BK)
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        tile = tl.cast(task, tl.int64)
+        i = tile // (K // BK)
+        head = (i // H) * BT * H + i % H
+        lane = (tile % (K // BK)) * BK
+        k_start = head * K + lane
+        h_start = i * (K * V) + lane * V
+        b_dq = tl.zeros((BT, BK), tl.float32)
+        b_dk = tl.zeros((BT, BK), tl.float32)
+        b_dw = tl.zeros((BT, BK), tl.float32)
+        cross = tl.zeros((BK,), tl.float32)
+        # Reuse a single state pair across the three contractions and the gate reduction.
+        for j in tl.range(0, V // BV, loop_unroll_factor=1):
+            vs = j * BV + tl.arange(0, BV)
+            o_h = h_start + cols[:, None] * V + vs[None, :]
+            o_v = head * V + rows[:, None] * (H * V) + vs[None, :]
+            b_h = tl.load(h + o_h).to(tl.float32)
+            b_dh = tl.load(dh + o_h).to(tl.float32)
+            cross += tl.sum(b_h * b_dh, axis=1)
+            b_do = tl.load(do + o_v).to(tl.float32)
+            b_dq = tl.dot(b_do, tl.trans(b_h), b_dq, allow_tf32=False)
+            b_dv = tl.load(dv + o_v).to(tl.float32)
+            b_dw = tl.dot(b_dv, tl.trans(b_h), b_dw, allow_tf32=False)
+            b_v = tl.load(v_new + o_v).to(tl.float32)
+            b_dk = tl.dot(b_v, tl.trans(b_dh), b_dk, allow_tf32=False)
+        o_x = k_start + rows[:, None] * (H * K) + cols[None, :]
+        tl.store(gate_dw + o_x, b_dw)
+        b_g = tl.load(g + o_x).to(tl.float32)
+        b_gn = tl.load(g + k_start + (BT - 1) * H * K + cols).to(tl.float32)
+        b_dk *= exp2(b_gn[None, :] - b_g)
+        b_dq *= exp2(b_g) * scale
+        tl.store(dk + o_x, b_dk)
+        tl.store(dq + o_x, b_dq)
+        b_kdk = tl.load(k + o_x).to(tl.float32) * b_dk
+        b_dg = -b_kdk + tl.load(q + o_x).to(tl.float32) * b_dq
+        last = cross * exp2(b_gn) + tl.sum(b_kdk, axis=0)
+        tl.store(dg + o_x, b_dg + tl.where(rows[:, None] == BT - 1, last[None, :], 0.0))
+
+
+@triton.jit(do_not_specialize=['tasks'])
+def chunk_gdn2_bwd_kernel_dense_gate_npu(
+    k, g, b, A, gate_dw, dA, db, dg, dk, tasks, H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+):
+    rows = tl.arange(0, BT)
+    cols = tl.arange(0, BK)
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        i = tl.cast(task, tl.int64)
+        head = (i // H) * BT * H + i % H
+        o_a = head * BT + rows[:, None] * (H * BT) + rows[None, :]
+        b_A = tl.trans(tl.load(A + o_a))
+        # The value gradient wrote the partial dA for this whole tile. Accumulate each
+        # key slice here, then overwrite the partial only after the inverse gradient.
+        acc = tl.load(dA + o_a)
+        for part in tl.range(0, K // BK, loop_unroll_factor=1):
+            start = head * K + part * BK
+            o_x = start + rows[:, None] * (H * K) + cols[None, :]
+            b_dw = -tl.load(gate_dw + o_x)
+            b_dkgb = tl.dot(b_A, b_dw, allow_tf32=False)
+            b_gate = exp2(tl.load(g + o_x))
+            b_k = tl.load(k + o_x).to(tl.float32)
+            b_b = tl.load(b + o_x).to(tl.float32)
+            b_kg = b_k * b_gate
+            acc += tl.dot(b_dw, tl.trans(b_kg * b_b), allow_tf32=False)
+            tl.store(db + o_x, b_dkgb * b_kg)
+            tl.store(dk + o_x, tl.load(dk + o_x) + b_dkgb * b_gate * b_b)
+            tl.store(dg + o_x, tl.load(dg + o_x) + b_kg * b_dkgb * b_b)
+        lower = rows[:, None] > rows[None, :]
+        mid = tl.dot(tl.where(lower, acc, 0.0), b_A, allow_tf32=False)
+        final = tl.dot(b_A, mid, allow_tf32=False)
+        tl.store(dA + o_a, tl.where(lower, -final, 0.0))
+
+
 def chunk_gdn2_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -875,7 +954,6 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     db = torch.empty_like(b, dtype=torch.float)
     dw = torch.empty_like(w_gate, dtype=torch.float)
     dA = torch.empty_like(A, dtype=torch.float)
-    dA_acc = torch.zeros(B, T, H, BT, dtype=torch.float, device=A.device)
 
     bc_k = min(32, BT)
     BK = get_bwd_tile(K, block_rows=bc_k)
@@ -896,11 +974,13 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     # A full token tile lets Cube read A in row order and transpose it locally.
     # This avoids seven head-major copies and the masked DMA path.
     aligned = (
-        use_dense_tiles(k, cu_seqlens) and not state_v_first and V % 64 == 0 and 64 <= V <= 256
-        and K % BK == 0 and V % BV == 0 and BK == 64
+        use_dense_tiles(k, cu_seqlens) and not state_v_first
+        and (K == V == BK == BV == 32 or (BK == 64 and V % 64 == 0 and 64 <= V <= 256))
+        and K % BK == 0 and V % BV == 0
         and all(x.dtype == torch.bfloat16 for x in (q, v, b, w_gate, do))
         and all(x.dtype == torch.float32 for x in (g, A, v_new, h, dh, dv))
     )
+    dA_acc = dA if aligned else torch.zeros(B, T, H, BT, dtype=torch.float, device=A.device)
     transpose_inputs = not aligned and (is_ascend_950 or not is_varlen or task_num * channel_tiles > num_core)
 
     v_arg, t_contig = prepare_time_contiguous_input(v, H, transpose=transpose_inputs)
@@ -933,6 +1013,18 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     )
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens) or BT % bc_k != 0
+    gate_dw = torch.empty(B, T, H, K, dtype=torch.float32, device=k.device)
+    if aligned:
+        cores = get_npu_properties()['num_aicore']
+        chunk_gdn2_bwd_kernel_dense_state_npu[(cores,)](
+            q, k, g, v_new, h, do, dh, dv, dq, dk, dg, gate_dw, scale, task_num * NK,
+            H, K, V, BT, BK, min(V, 64), **ascend_compile_kwargs(),
+        )
+        chunk_gdn2_bwd_kernel_dense_gate_npu[(cores,)](
+            k, g, b, A, gate_dw, dA, db, dg, dk, task_num, H, K, BT, BK, **ascend_compile_kwargs(),
+        )
+        return dq, dk, dv2, db, dw, dg, dA
+
     k_part_kwargs = dict(
         q=q,
         k=k,
@@ -972,7 +1064,6 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
     k_arg, k_t_contig = prepare_time_contiguous_input(k, H, transpose=transpose_inputs)
     g_arg, g_t_contig = prepare_time_contiguous_input(g, H, transpose=transpose_inputs)
     b_arg = prepare_time_contiguous_input(b, H, transpose=transpose_inputs)[0]
-    gate_dw = torch.empty(B, T, H, K, dtype=torch.float32, device=k.device)
     # full reduction tiles avoid an unsupported L1-to-L1 padding copy on Ascend 950.
     gate_dw_bv = {24: 8, 48: 16}.get(V, BV) if is_ascend_950 else BV
     dw_kwargs = dict(

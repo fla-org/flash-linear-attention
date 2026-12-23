@@ -440,7 +440,7 @@ def chunk_gdn2_bwd_intra_npu(
     dk2 = torch.empty_like(k)
     dg2 = torch.empty_like(dg, dtype=torch.float32)
     if can_factor_dense(q, k, g, b, cu_seqlens, safe_gate, dAqk, dAkk):
-        slab = 64
+        slab = min(64, K)
         chunk_gdn2_bwd_kernel_dense_npu[(num_core,)](
             q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, dg2, NT * B * H * (K // slab),
             H, K, BT, slab, **ascend_compile_kwargs(),

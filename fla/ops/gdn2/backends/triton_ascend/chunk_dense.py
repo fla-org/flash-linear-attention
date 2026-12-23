@@ -22,8 +22,8 @@ def _dense_range_kernel(q, k, g, b, dAqk, dAkk, bad, blocks, H: tl.constexpr, K:
     rows = tl.arange(0, BT)
     for task in tl.range(tl.program_id(0), blocks, tl.num_programs(0)):
         i = tl.cast(task, tl.int64)
-        start = i * (BT * BT)
-        off = tl.arange(0, BT * BT)
+        start = i * (BT * min(BT, K))
+        off = tl.arange(0, BT * min(BT, K))
         gate = tl.load(g + start + off)
         ok = (gate >= -120.0) & (gate <= 0.0)
         ok = ok & (tl.abs(tl.load(q + start + off).to(tl.float32)) <= 4096.0)
@@ -31,7 +31,7 @@ def _dense_range_kernel(q, k, g, b, dAqk, dAkk, bad, blocks, H: tl.constexpr, K:
         ok = ok & (tl.abs(tl.load(b + start + off).to(tl.float32)) <= 4096.0)
         invalid = tl.max(tl.where(ok, 0.0, 1.0), axis=0)
         if dAqk is not None:
-            if task < blocks // (K // BT):
+            if task < blocks // tl.cdiv(K, BT):
                 base = ((i // H) * BT * H + i % H) * BT
                 o_a = rows[:, None] * (H * BT) + rows[None, :]
                 aq = tl.load(dAqk + base + o_a).to(tl.float32)
@@ -46,11 +46,11 @@ def _dense_range_kernel(q, k, g, b, dAqk, dAkk, bad, blocks, H: tl.constexpr, K:
 def use_dense_tiles(k: torch.Tensor, cu_seqlens: torch.Tensor | None) -> bool:
     B, T, H, K = k.shape
     return (
-        cu_seqlens is None and T % 64 == 0 and K % 64 == 0 and 64 <= K <= 256
+        cu_seqlens is None and T % 64 == 0 and K in (32, 64, 128, 192, 256)
         and k.dtype == torch.bfloat16 and get_device_arch().lower().startswith('ascend910_93')
         and get_ub_manager().ub_capacity_bytes >= 192 * 1024
         and 64 * get_npu_properties()['num_aicore'] <= B * T * H
-        and H * K * 64 < 2 ** 31
+        and H * max(K, 64) * 64 < 2 ** 31
     )
 
 
@@ -78,9 +78,37 @@ def can_factor_dense(
     # A 64-term gradient contraction then needs at most 60 + 12 + 12 + 24 + 6 + 1
     # as a worst-case base-2 exponent, including both key contributions.
     H, K = k.shape[-2:]
-    blocks = g.numel() // (64 * 64)
+    blocks = g.numel() // (64 * min(64, K))
     bad = g.new_empty(blocks)
     cores = get_npu_properties()['num_vectorcore']
     _dense_range_kernel[(cores,)](q, k, g, b, dAqk, dAkk, bad, blocks, H, K, 64, **ascend_compile_kwargs())
     # A single scalar read admits the entire launch, including every head and channel.
     return bad.amax().item() == 0
+
+
+def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale):
+    """Keep the 32-channel scheduling decision local to dense GDN-2 training."""
+    from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
+        _DHU_COMPILE,
+        _launch_core_grid,
+        chunk_gated_delta_rule_h_bwd_kernel,
+    )
+
+    B, T, H, K = k.shape
+    dh = q.new_empty(B, T // 64, H, K, 32)
+    dh0 = torch.empty_like(h0) if h0 is not None else None
+    dv2 = torch.empty_like(dv)
+    _launch_core_grid(
+        kernel=chunk_gated_delta_rule_h_bwd_kernel,
+        task_num=B * H * 2,
+        kernel_kwargs=dict(
+            q=q, k=k, w=w, g=None, g_exp=None, g_ratio=None, g_last_exp=None, gk=gk,
+            dht=dht, dh0=dh0, do=do, dh=dh, dv=dv, dv2=dv2, cu_seqlens=None, chunk_offsets=None,
+            scale=float(scale), T=T, H=H, HV=H, K=K, V=32, BT=64, BK=32, BV=16,
+            USE_G=False, USE_G_PRECOMP=False, USE_GK=True, USE_INITIAL_STATE=h0 is not None,
+            USE_FINAL_STATE_GRADIENT=dht is not None, STATE_V_FIRST=False, IS_VARLEN=False,
+            MASK_DMA=False, SKIP_LAST_STATE=False,
+        ),
+        **_DHU_COMPILE,
+    )
+    return dh, dh0, dv2
