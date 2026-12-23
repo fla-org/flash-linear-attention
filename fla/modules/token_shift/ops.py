@@ -39,7 +39,7 @@ BD_LIST = [64, 128] if IS_NPU else [32, 64, 128, 256]
     key=['D'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def token_shift_fwd_kernel(
     x,
     y,
@@ -48,6 +48,7 @@ def token_shift_fwd_kernel(
     cache,
     cache_out,
     T,
+    NT,
     D: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
@@ -56,6 +57,29 @@ def token_shift_fwd_kernel(
     STORE_CACHE: tl.constexpr,
 ):
     i_d, i_t, i_b = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+
+    if STORE_CACHE:
+        # Sequences without a chunk never reach the store guarded by the last chunk, so
+        # programs past the NT chunk columns carry the previous cache of an empty
+        # sequence through instead (#2278).
+        if i_t >= NT:
+            if IS_VARLEN:
+                i_n = i_t - NT
+                bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+                eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+                T = eos - bos
+            else:
+                i_n = i_b
+            if T == 0:
+                o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
+                m_d = o_d < D
+                p_cache_out = cache_out + i_n * D + o_d
+                if USE_CACHE:
+                    b_cache = tl.load(cache + i_n * D + o_d, mask=m_d, other=0)
+                    tl.store(p_cache_out, b_cache.to(p_cache_out.dtype.element_ty), mask=m_d)
+                else:
+                    tl.store(p_cache_out, tl.zeros([BD], dtype=p_cache_out.dtype.element_ty), mask=m_d)
+            return
 
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
@@ -113,7 +137,7 @@ def token_shift_fwd_kernel(
     key=['D'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def token_shift_bwd_kernel(
     dy,
     dx,
@@ -122,6 +146,7 @@ def token_shift_bwd_kernel(
     dcache_out,
     dcache,
     T,
+    NT,
     D: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
@@ -130,6 +155,29 @@ def token_shift_bwd_kernel(
     STORE_DCACHE: tl.constexpr,
 ):
     i_d, i_t, i_b = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+
+    if STORE_DCACHE:
+        # The gradient of an empty sequence's cache is its incoming gradient; programs
+        # past the NT chunk columns carry it through instead of leaving it unwritten
+        # (#2278).
+        if i_t >= NT:
+            if IS_VARLEN:
+                i_n = i_t - NT
+                bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+                eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+                T = eos - bos
+            else:
+                i_n = i_b
+            if T == 0:
+                o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
+                m_d = o_d < D
+                p_dcache = dcache + i_n * D + o_d
+                if USE_DCACHE_OUT:
+                    b_dcache_out = tl.load(dcache_out + i_n * D + o_d, mask=m_d, other=0)
+                    tl.store(p_dcache, b_dcache_out.to(p_dcache.dtype.element_ty), mask=m_d)
+                else:
+                    tl.store(p_dcache, tl.zeros([BD], dtype=p_dcache.dtype.element_ty), mask=m_d)
+            return
 
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
@@ -193,7 +241,8 @@ def token_shift_fwd(
     cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype) if output_cache else None
 
     def grid(meta) -> tuple[int, ...]:
-        return (triton.cdiv(D, meta['BD']), NT, B)
+        # The columns past NT carry the cache of empty sequences through (#2278).
+        return (triton.cdiv(D, meta['BD']), NT + (N if cache_out is not None else 0), B)
 
     token_shift_fwd_kernel[grid](
         x=x,
@@ -203,6 +252,7 @@ def token_shift_fwd(
         cache=cache,
         cache_out=cache_out,
         T=T,
+        NT=NT,
         D=D,
         BT=BT,
     )
@@ -229,7 +279,8 @@ def token_shift_bwd(
     dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype) if output_dcache else None
 
     def grid(meta) -> tuple[int, ...]:
-        return (triton.cdiv(D, meta['BD']), NT, B)
+        # The columns past NT carry the cache gradient of empty sequences through (#2278).
+        return (triton.cdiv(D, meta['BD']), NT + (N if dcache is not None else 0), B)
 
     token_shift_bwd_kernel[grid](
         dy=dy,
@@ -239,6 +290,7 @@ def token_shift_bwd(
         dcache_out=dcache_out,
         dcache=dcache,
         T=T,
+        NT=NT,
         D=D,
         BT=BT,
     )
