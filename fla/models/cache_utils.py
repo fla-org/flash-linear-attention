@@ -14,6 +14,8 @@ import torch
 from transformers.cache_utils import Cache as HFCacheBase
 from transformers.cache_utils import CacheLayerMixin
 
+from fla.utils import check_transformers_version
+
 
 def update_attention_cache(
     cached_state: tuple[torch.Tensor, ...] | list[torch.Tensor],
@@ -182,6 +184,17 @@ class FLALayer(CacheLayerMixin):
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
         self.reorder_cache(indices)
+
+    @property
+    def is_croppable(self) -> bool:
+        # Draft verification can overflow a window even if no tokens have been evicted yet.
+        if self.window_size is not None or self.state is None:
+            return False
+        attn_state = self.state.get('attn_state')
+        return (
+            bool(attn_state) and attn_state[0].shape[1] == self._seen_tokens
+            and all(self.state.get(key) is None for key in ('recurrent_state', 'conv_state', 'ffn_state'))
+        )
 
     def _validate_crop(self, max_length: int) -> int:
         if max_length < 0:
@@ -456,6 +469,9 @@ class FLACache(_FLACacheBase):
             layer.state = state
 
     def crop(self, max_length: int) -> None:
+        # Since Transformers 5.14, zero means no rejected tokens, not an empty prefix.
+        if max_length == 0 and check_transformers_version('5.14'):
+            return
         lengths = [layer._validate_crop(max_length) for layer in self.layers]
         for layer, length in zip(self.layers, lengths, strict=True):
             layer.crop(length)
