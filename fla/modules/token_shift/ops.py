@@ -245,8 +245,11 @@ def token_shift_fwd(
     cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype) if output_cache else None
 
     def grid(meta) -> tuple[int, ...]:
-        # The columns past NT carry the cache of empty sequences through (#2278).
-        return (triton.cdiv(D, meta['BD']), NT + (N if cache_out is not None else 0), B)
+        # The columns past NT carry the cache of empty sequences through (#2278). A dense
+        # batch is empty only when T == 0, which the host knows, so its calls add one
+        # column instead of B no-op ones on the single-token decode path.
+        passthrough = N if cu_seqlens is not None else int(T == 0)
+        return (triton.cdiv(D, meta['BD']), NT + (passthrough if cache_out is not None else 0), B)
 
     token_shift_fwd_kernel[grid](
         x=x,
@@ -283,8 +286,10 @@ def token_shift_bwd(
     dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype) if output_dcache else None
 
     def grid(meta) -> tuple[int, ...]:
-        # The columns past NT carry the cache gradient of empty sequences through (#2278).
-        return (triton.cdiv(D, meta['BD']), NT + (N if dcache is not None else 0), B)
+        # The columns past NT carry the cache gradient of empty sequences through (#2278);
+        # a dense batch needs them only when T == 0 (see the forward grid).
+        passthrough = N if cu_seqlens is not None else int(T == 0)
+        return (triton.cdiv(D, meta['BD']), NT + (passthrough if dcache is not None else 0), B)
 
     token_shift_bwd_kernel[grid](
         dy=dy,
