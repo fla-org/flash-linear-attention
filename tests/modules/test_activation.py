@@ -66,6 +66,81 @@ def test_elu_p1(shape: tuple[int, ...]):
 
 
 @pytest.mark.parametrize(
+    ('fn', 'ref_fn', 'shape'),
+    [
+        pytest.param(sigmoid, torch.sigmoid, (), id='sigmoid-scalar'),
+        pytest.param(logsigmoid, F.logsigmoid, (), id='logsigmoid-scalar'),
+        pytest.param(swish, F.silu, (), id='swish-scalar'),
+        pytest.param(sigmoid, torch.sigmoid, (0,), id='sigmoid-empty-1d'),
+        pytest.param(swish, F.silu, (2, 0), id='swish-empty-cols'),
+    ],
+)
+def test_unary_activation_scalar_and_empty(fn, ref_fn, shape: tuple[int, ...]):
+    torch.manual_seed(42)
+    x = torch.randn(shape, device=device, dtype=torch.float32, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    y = fn(x)
+    y_ref = ref_fn(x_ref)
+    g = torch.randn(shape, device=device, dtype=torch.float32)
+    dx, = torch.autograd.grad(y, (x,), g)
+    dx_ref, = torch.autograd.grad(y_ref, (x_ref,), g)
+    torch.testing.assert_close(y, y_ref, rtol=1e-3, atol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ('fn', 'ref_fn', 'shape'),
+    [
+        pytest.param(swiglu, lambda a, b: F.silu(a) * b, (), id='swiglu-scalar'),
+        pytest.param(sigmoidglu, lambda a, b: torch.sigmoid(a) * b, (), id='sigmoidglu-scalar'),
+        pytest.param(powglu, powglu_ref, (), id='powglu-scalar'),
+        pytest.param(swiglu, lambda a, b: F.silu(a) * b, (0, 3), id='swiglu-empty-rows'),
+        pytest.param(powglu, powglu_ref, (2, 0), id='powglu-empty-cols'),
+    ],
+)
+def test_gated_activation_scalar_and_empty(fn, ref_fn, shape: tuple[int, ...]):
+    torch.manual_seed(42)
+    x = torch.randn(shape, device=device, dtype=torch.float32, requires_grad=True)
+    y = torch.randn(shape, device=device, dtype=torch.float32, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    y_ref = y.detach().clone().requires_grad_()
+    z = fn(x, y)
+    z_ref = ref_fn(x_ref, y_ref)
+    g = torch.randn(shape, device=device, dtype=torch.float32)
+    dx, dy = torch.autograd.grad(z, (x, y), g)
+    dx_ref, dy_ref = torch.autograd.grad(z_ref, (x_ref, y_ref), g)
+    torch.testing.assert_close(z, z_ref, rtol=1e-3, atol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, rtol=1e-3, atol=1e-5)
+    torch.testing.assert_close(dy, dy_ref, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ('fn', 'ref_fn'),
+    [
+        pytest.param(swiglu_linear, lambda a, b: F.silu(a) * b, id='swiglu_linear-empty'),
+        pytest.param(sigmoidglu_linear, lambda a, b: torch.sigmoid(a) * b, id='sigmoidglu_linear-empty'),
+        pytest.param(powglu_linear, powglu_ref, id='powglu_linear-empty'),
+    ],
+)
+def test_glu_linear_empty(fn, ref_fn):
+    torch.manual_seed(42)
+    x = torch.randn((0, 64), device=device, dtype=torch.float32, requires_grad=True)
+    y = torch.randn((0, 64), device=device, dtype=torch.float32, requires_grad=True)
+    w = torch.randn((32, 64), device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn((32,), device=device, dtype=torch.float32, requires_grad=True)
+    x_ref, y_ref = x.detach().clone().requires_grad_(), y.detach().clone().requires_grad_()
+    w_ref, b_ref = w.detach().clone().requires_grad_(), b.detach().clone().requires_grad_()
+    out = fn(x, y, w, b)
+    out_ref = F.linear(ref_fn(x_ref, y_ref), w_ref, b_ref)
+    g = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (x, y, w, b), g)
+    grads_ref = torch.autograd.grad(out_ref, (x_ref, y_ref, w_ref, b_ref), g)
+    torch.testing.assert_close(out, out_ref, rtol=1e-3, atol=1e-5)
+    for grad, grad_ref in zip(grads, grads_ref):
+        torch.testing.assert_close(grad, grad_ref, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize(
     ('shape', 'noncontiguous', 'grad_stride', 'compile'),
     [
         pytest.param(*test, id="shape{}-nc{}-grad_stride{}-compile{}".format("x".join(map(str, test[0])), *test[1:]))

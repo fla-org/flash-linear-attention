@@ -31,7 +31,7 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.attnres.fused import fused_attnres
 from fla.ops.utils.op import exp
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -43,10 +43,23 @@ _BWD_DV_MEM_MULT = 6.0
 _FWD_BN_MEM_MULT = 3.0
 # bwd_dv holds more live tiles under Ascend multi-buffering than the host UB model.
 _BWD_BN_MEM_MULT = 8.0
+# on the tested Ascend 950 and A3 devices, UB capacity is 248 KiB and 192 KiB, respectively.
+# the larger capacity can push tiles across power-of-two boundaries and overflow UB.
+# representative larger tiles require about 328-352 KiB for P1 N, 256 KiB for P2 FP32,
+# and 288 KiB for backward dv.
+# The 4/4/8 multipliers are calibrated against the tile sizes
+# selected on Ascend A3, with separate BF16 policies where validated.
+_ASCEND_950_FWD_P1_MEM_MULT = 4.0
+_ASCEND_950_FWD_P2_BN_MEM_MULT = 4.0
+_ASCEND_950_BWD_DV_MEM_MULT = 8.0
 _SAFETY_MARGIN = 0.85
 _FALLBACK_BD = 256
 _MAX_BN = 8
 _MAX_L_CHUNK_BYTES = 768 << 20
+
+
+def _memory_multiplier(base: float, ascend_950_multiplier: float) -> float:
+    return max(base, ascend_950_multiplier) if is_ascend_950 else base
 
 
 def _l_chunk_size(L: int, N: int, D: int, elem_size: int) -> int:
@@ -581,10 +594,20 @@ def _get_o_mix(
 ) -> torch.Tensor:
     o_mix = torch.zeros(*sources[0].shape, device=device, dtype=torch.float32)
     load_omix = 0
+    bn_mem_mult = _memory_multiplier(_FWD_BN_MEM_MULT, _ASCEND_950_FWD_P2_BN_MEM_MULT)
+    bf16_950 = is_ascend_950 and sources[0].dtype == torch.bfloat16
+    # BF16 residual buffers use less UB than FP32. Keep the base budget for BF16
+    # to avoid slowing it down to meet FP32 UB requirements.
+    if bf16_950:
+        bn_mem_mult = _FWD_BN_MEM_MULT
     stream = chunks if chunks is not None else _iter_l_chunks(sources)
     for l0, ll, chunk, stride_ln, N, D in stream:
         bd = _get_bd(1, D, memory_multiplier=_FWD_MEM_MULT)
-        bn = _get_bn(N, bd, mem_mult=_FWD_BN_MEM_MULT)
+        bn = _get_bn(N, bd, mem_mult=bn_mem_mult)
+        # on Ascend 950, BN=2 outperformed the other tested BN values
+        # for BF16 with BD >= 4096.
+        if bf16_950 and bd >= 4096:
+            bn = min(bn, 2)
         _launch_n(
             attnres_fwd_p2_chunk_kernel,
             N,
@@ -648,13 +671,18 @@ def fused_attnres_fwd_npu(
     acc = torch.zeros(N, device=sources[0].device, dtype=torch.float32)
     reuse_chunks = _l_chunk_size(L, N, D, sources[0].element_size()) >= L
     held: list[tuple[int, int, torch.Tensor, int, int, int]] = []
+    mem_mult = _memory_multiplier(_FWD_MEM_MULT, _ASCEND_950_FWD_P1_MEM_MULT)
+    bn_mem_mult = _memory_multiplier(_FWD_BN_MEM_MULT, _ASCEND_950_FWD_P1_MEM_MULT)
+    # for the same tile element count, the N path needs extra full-tile masking
+    # buffers. Use a separate budget for the BF16 L path.
+    l_mult = _FWD_MEM_MULT if is_ascend_950 and dtype == torch.bfloat16 else mem_mult
     for l0, ll, chunk, stride_ln, N, D in _iter_l_chunks(sources):
         chunk_m = torch.empty(N, device=chunk.device, dtype=torch.float32)
         chunk_acc = torch.empty(N, device=chunk.device, dtype=torch.float32)
-        bd = _get_bd(1, D, memory_multiplier=_FWD_MEM_MULT)
-        bn = _n_tile_bn(N, bd, D, mem_mult=_FWD_BN_MEM_MULT)
+        bd = _get_bd(1, D, memory_multiplier=mem_mult)
+        bn = _n_tile_bn(N, bd, D, mem_mult=bn_mem_mult)
         if bn == 1:
-            bl, bd = _get_bl_bd(ll, D, mem_mult=_FWD_MEM_MULT)
+            bl, bd = _get_bl_bd(ll, D, mem_mult=l_mult)
         else:
             bl = 1
         _launch_n(
@@ -744,7 +772,8 @@ def fused_attnres_bwd_npu(
     o_mix = o_pre if o_pre is not None else _get_o_mix(
         sources, logit, lse, scale, do.device, chunks=held,
     )
-    bd0 = _get_bd(1, D, memory_multiplier=_BWD_DV_MEM_MULT)
+    bwd_mem_mult = _memory_multiplier(_BWD_DV_MEM_MULT, _ASCEND_950_BWD_DV_MEM_MULT)
+    bd0 = _get_bd(1, D, memory_multiplier=bwd_mem_mult)
     fuse_prep = (not has_onorm) and bd0 >= D
     if fuse_prep:
         do_eff = do
@@ -774,7 +803,7 @@ def fused_attnres_bwd_npu(
     stream = held if held is not None else _iter_l_chunks(sources)
     for l0, ll, chunk, stride_ln, N, D in stream:
         dres = _dres_chunk(flat_dvs, sources, l0, ll, chunk)
-        bd = _get_bd(1, D, memory_multiplier=_BWD_DV_MEM_MULT)
+        bd = _get_bd(1, D, memory_multiplier=bwd_mem_mult)
         single_d = 1 if bd >= D else 0
         bn = _n_tile_bn(N, bd, D, mem_mult=_BWD_BN_MEM_MULT)
         _launch_n(
