@@ -34,10 +34,6 @@ from fla.utils import IS_NPU, assert_close, device, get_device_capability
             (29, 3, 63,   7186, 7186 ** -0.5,    False, torch.float16, 1),  # L=29 + D=7186 + T=63
             # fp32 sanity at a larger size
             (10, 2, 8000, 4096, 4096 ** -0.5,    False, torch.float32, 1),
-            # bf16 large BD with a reduced BN tile
-            (3,  1, 15,   4096, 4096 ** -0.5,    False, torch.bfloat16, 1),
-            # bf16 wide non-power-of-two D with masked tails and checkpoint recomputation
-            (3,  1, 15,   7186, 7186 ** -0.5,    False, torch.bfloat16, 1),
             # output_rms_weight on: fold-in path (fwd + bwd dow)
             (3,  1, 1000, 4096, 4096 ** -0.5,    True,  torch.float16, 1),  # L=3
             (29, 5, 1000, 4096, 4096 ** -0.5,    True,  torch.float16, 0),  # L=29 + B=5
@@ -107,6 +103,18 @@ def test_attnres(
     assert_close('dv', torch.stack([r.grad for r in residuals_ref]), torch.stack(tri_dvs), 0.005)
     if fuse_output_norm:
         assert_close('dow', output_rms_weight_ref.grad, tri_dow, 0.005)
+
+
+@pytest.mark.skipif(
+    not IS_NPU or backends._DISPATCH_DISABLED,
+    reason='requires Ascend NPU backend dispatch',
+)
+@pytest.mark.parametrize('D', [4096, 7186])
+@pytest.mark.smoke
+def test_attnres_ascend_regression(D: int):
+    test_attnres(
+        3, 1, 15, D, D ** -0.5, False, torch.bfloat16, 1,
+    )
 
 
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend AttnRes backend routing is only exercised on NPU')
