@@ -946,13 +946,8 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
 
     dq = g.new_empty(B, T, H, K, dtype=torch.float)
     dk = g.new_empty(B, T, H, K, dtype=torch.float)
-    dv2 = torch.empty(
-        v.shape, device=v.device,
-        dtype=torch.float32 if dv.dtype == torch.float32 else v.dtype,
-    )
     dg = torch.empty_like(g, dtype=torch.float)
     db = torch.empty_like(b, dtype=torch.float)
-    dw = torch.empty_like(w_gate, dtype=torch.float)
     dA = torch.empty_like(A, dtype=torch.float)
 
     bc_k = min(32, BT)
@@ -980,6 +975,10 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
         and all(x.dtype == torch.bfloat16 for x in (q, v, b, w_gate, do))
         and all(x.dtype == torch.float32 for x in (g, A, v_new, h, dh, dv))
     )
+    # Both value-side gradients are complete here. Round once at the final store.
+    dv_dtype = v.dtype if aligned or dv.dtype != torch.float32 else torch.float32
+    dv2 = torch.empty(v.shape, device=v.device, dtype=dv_dtype)
+    dw = torch.empty_like(w_gate, dtype=w_gate.dtype if aligned else torch.float32)
     dA_acc = dA if aligned else torch.zeros(B, T, H, BT, dtype=torch.float, device=A.device)
     transpose_inputs = not aligned and (is_ascend_950 or not is_varlen or task_num * channel_tiles > num_core)
 
@@ -1021,7 +1020,8 @@ def chunk_gdn2_bwd_wy_dqkg_npu(
             H, K, V, BT, BK, min(V, 64), **ascend_compile_kwargs(),
         )
         chunk_gdn2_bwd_kernel_dense_gate_npu[(cores,)](
-            k, g, b, A, gate_dw, dA, db, dg, dk, task_num, H, K, BT, BK, **ascend_compile_kwargs(),
+            k, g, b, A, gate_dw, dA, db, dg, dk, task_num, H, K, BT, BK,
+            **ascend_compile_kwargs(workspace_multibuffer=2),
         )
         return dq, dk, dv2, db, dw, dg, dA
 

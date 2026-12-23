@@ -127,6 +127,7 @@ class ChunkGDN2Function(torch.autograd.Function):
         ctx.disable_recompute = disable_recompute
         ctx.state_v_first = state_v_first
         ctx.cp_context = cp_context
+        ctx.g_dtype = g.dtype
         return o.type_as(q), final_state
 
     @staticmethod
@@ -168,6 +169,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             h=h,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
+            dg_dtype=ctx.g_dtype,
         )
 
         if ctx.use_qk_l2norm_in_kernel:
@@ -178,7 +180,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             dq.to(q.dtype),          # q
             dk.to(k.dtype),          # k
             dv.to(v.dtype),          # v
-            dg.to(g_input.dtype),    # g
+            dg.to(ctx.g_dtype),      # g
             db.to(b.dtype),          # b
             dw.to(w.dtype),          # w
             dA_log,                  # A_log

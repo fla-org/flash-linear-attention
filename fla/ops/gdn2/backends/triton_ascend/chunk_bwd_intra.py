@@ -364,7 +364,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
 
 @triton.jit(do_not_specialize=['tasks'])
 def chunk_gdn2_bwd_kernel_dense_npu(
-    q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, dg2, tasks,
+    q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, db2, dg2, tasks,
     H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
 ):
     o_t = tl.arange(0, BT)
@@ -389,7 +389,7 @@ def chunk_gdn2_bwd_kernel_dense_npu(
         b_dq = tl.dot(b_aq, b_kg, allow_tf32=False) * b_pos
         b_dkb = tl.dot(b_ak, b_kg, allow_tf32=False) * b_pos
         tl.store(dq2 + i_start + o_x, (b_dq + tl.load(dq + i_start + o_x)).to(dq2.dtype.element_ty))
-        tl.store(db + i_start + o_x, (b_dkb * b_k + tl.load(db + i_start + o_x)).to(db.dtype.element_ty))
+        tl.store(db2 + i_start + o_x, (b_dkb * b_k + tl.load(db + i_start + o_x)).to(db2.dtype.element_ty))
         b_dkt = tl.dot(tl.trans(b_aq), b_q * b_pos, allow_tf32=False)
         b_dkt = tl.dot(tl.trans(b_ak), b_k * b_b * b_pos, b_dkt, allow_tf32=False) * b_neg
         b_dg = b_q * b_dq + (b_dkb * b_b - b_dkt) * b_k
@@ -440,12 +440,13 @@ def chunk_gdn2_bwd_intra_npu(
     dk2 = torch.empty_like(k)
     dg2 = torch.empty_like(dg, dtype=torch.float32)
     if can_factor_dense(q, k, g, b, cu_seqlens, safe_gate, dAqk, dAkk):
+        db2 = torch.empty_like(b)
         slab = min(64, K)
         chunk_gdn2_bwd_kernel_dense_npu[(num_core,)](
-            q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, dg2, NT * B * H * (K // slab),
+            q, k, g, b, dAqk, dAkk, dq, dk, db, dg, dq2, dk2, db2, dg2, NT * B * H * (K // slab),
             H, K, BT, slab, **ascend_compile_kwargs(),
         )
-        return dq2, dk2, db, dg2
+        return dq2, dk2, db2, dg2
     task_num = NK * NC * NT * B * H
     chunk_gdn2_bwd_kernel_intra_npu[(num_core,)](
         q=q,

@@ -20,7 +20,7 @@ from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows
-from fla.utils import ascend_compile_kwargs, get_multiprocessor_count, input_guard
+from fla.utils import ascend_compile_kwargs, get_device_arch, get_multiprocessor_count, input_guard
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_ub_manager
 
 
@@ -146,10 +146,16 @@ def chunk_gdn2_fwd_wy_fp32_npu(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = A.shape[-1]
     BK = BV = 64
+    full_chunks = cu_seqlens is None and BT == 64 and T % BT == 0
+    # Reuse each inverse tile across twice as many WY columns on A3.
     if (
-        cu_seqlens is None and BT == 64 and T % BT == 0
-        and K in (32, 64, 128) and V in (32, 64, 128)
+        full_chunks and K == V and K in (128, 256)
+        and A.dtype == torch.float32 and k.dtype == v.dtype == b.dtype == w_gate.dtype == torch.bfloat16
+        and gk is not None and gk.dtype == torch.float32 and (q is None or q.dtype == torch.bfloat16)
+        and get_device_arch().lower().startswith('ascend910_93') and get_ub_manager().ub_capacity_bytes >= 192 * 1024
     ):
+        BK = BV = 128
+    elif full_chunks and K in (32, 64, 128) and V in (32, 64, 128):
         BK, BV = get_fwd_tiles(BT, K, V, output_qg=q is not None, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
 
     if chunk_indices is None and cu_seqlens is not None:

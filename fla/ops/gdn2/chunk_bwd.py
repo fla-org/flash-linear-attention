@@ -57,6 +57,7 @@ def chunk_gdn2_bwd(
     h: torch.Tensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    dg_dtype: torch.dtype | None = None,
 ):
     """End-to-end GDN-2 backward.
 
@@ -220,6 +221,11 @@ def chunk_gdn2_bwd(
         safe_gate=safe_gate,
     )
 
+    store_dg_bf16 = (
+        not use_gate_in_kernel and cu_seqlens is None and k.dtype == dg_dtype == torch.bfloat16
+        and k.device.type == 'npu' and not backends._DISPATCH_DISABLED
+        and get_device_arch().lower().startswith('ascend910_93')
+    )
     dg, dA, dbias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_org,
@@ -229,6 +235,7 @@ def chunk_gdn2_bwd(
         lower_bound=lower_bound,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        output_dtype=dg_dtype if store_dg_bf16 else None,
         use_gate=use_gate_in_kernel,
     )
 

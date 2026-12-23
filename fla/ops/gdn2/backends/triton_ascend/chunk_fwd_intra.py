@@ -669,7 +669,8 @@ def chunk_gdn2_fwd_intra_npu(
         scores = torch.empty_like(Aqk)
         cores = get_npu_properties()['num_aicore']
         chunk_gdn2_fwd_kernel_dense_npu[(cores,)](
-            q, k, gk, b, Aqk, scores, scale, B * NT * H, H, K, BT, min(64, K), **ascend_compile_kwargs(),
+            q, k, gk, b, Aqk, scores, scale, B * NT * H, H, K, BT, min(64, K),
+            **ascend_compile_kwargs(workspace_multibuffer=2),
         )
         Akk = solve_tril(A=scores, output_dtype=torch.float32)
         w, u, qg, kg = chunk_gdn2_fwd_wy(
