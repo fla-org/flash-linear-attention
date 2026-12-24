@@ -72,7 +72,7 @@ def chunk_abc_fwd_kernel_h(
             b_r, b_zp = exp(b_zp - b_zc), b_zc
             # [BK, BV]
             b_h = b_h * b_r[:, None]
-            b_k = exp(b_k - b_zc[:, None]).to(b_k.dtype)
+            b_k = tl.where(m_kt, exp(b_k - b_zc[:, None]), 0.0).to(b_k.dtype)
         else:
             # the last row of the chunk, which is row T - 1 for a partial last chunk
             o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
@@ -82,7 +82,7 @@ def chunk_abc_fwd_kernel_h(
             b_r, b_zp = exp(b_zp - b_zc), b_zc
             # [BK, BV]
             b_h = b_h * b_r[None, :]
-            b_v = exp(b_v - b_zc[None, :]).to(b_v.dtype)
+            b_v = tl.where(m_tv, exp(b_v - b_zc[None, :]), 0.0).to(b_v.dtype)
         # [BK, BV]
         b_h = tl.dot(b_k, b_v, b_h, allow_tf32=False)
 

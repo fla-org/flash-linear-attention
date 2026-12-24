@@ -99,6 +99,10 @@ def test_chunk_abc_initial_state(B: int, T: int, H: int, D: int, M: int):
         pytest.param(70, torch.bfloat16, 12.0, id='T70-bf16-shift12'),
         pytest.param(70, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
         pytest.param(85, torch.float32, 100.0, id='T85-fp32-shift100'),
+        pytest.param(10, torch.bfloat16, -100.0, id='T10-bf16-shift-100'),
+        pytest.param(70, torch.bfloat16, -100.0, id='T70-bf16-shift-100'),
+        pytest.param(70, torch.float32, -100.0, id='T70-fp32-shift-100'),
+        pytest.param(85, torch.float32, -110.0, id='T85-fp32-shift-110'),
     ],
 )
 def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s_shift: float):
@@ -128,7 +132,7 @@ def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s
     tri_dv, v.grad = v.grad.clone(), None
     tri_ds, s.grad = s.grad.clone(), None
 
-    for name, tensor in [('o', tri), ('dq', tri_dq), ('dk', tri_dk), ('dv', tri_dv), ('ds', tri_ds)]:
+    for name, tensor in [('o', tri), ('hk', tri_hk), ('hv', tri_hv), ('dq', tri_dq), ('dk', tri_dk), ('dv', tri_dv), ('ds', tri_ds)]:
         assert torch.isfinite(tensor).all(), f'{name} contains non-finite values'
 
     tol = 0.01 if dtype == torch.bfloat16 else 0.005
@@ -139,6 +143,28 @@ def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s
     assert_close(' dk', ref_dk, tri_dk, tol)
     assert_close(' dv', ref_dv, tri_dv, tol)
     assert_close(' ds', ref_ds, tri_ds, tol)
+
+
+@pytest.mark.parametrize(
+    ('T', 'S', 's_shift'),
+    [
+        pytest.param(10, 16, -100.0, id='T10-S16-shift-100'),
+        pytest.param(70, 16, -100.0, id='T70-S16-shift-100'),
+        pytest.param(70, 24, -100.0, id='T70-S24-shift-100'),
+        pytest.param(70, 16, -110.0, id='T70-S16-shift-110'),
+    ],
+)
+def test_logcumsumexp_partial_last_chunk_negative_logits(T: int, S: int, s_shift: float):
+    from fla.ops.utils.logcumsumexp import logcumsumexp_fwd_kernel
+
+    torch.manual_seed(42)
+    B, H = 1, 2
+    s = torch.randn((B, H, T, S), dtype=torch.float32, device=device) * 0.5 + s_shift
+    z = torch.empty_like(s)
+    logcumsumexp_fwd_kernel[(B * H,)](s, z, T=T, S=S)
+    ref = s.logcumsumexp(dim=2)
+    assert torch.isfinite(z).all(), 'z contains non-finite values'
+    assert_close('  z', ref, z, 1e-4)
 
 
 def test_chunk_abc_bwd_normalizer_clamp_and_tile_mask():
