@@ -80,7 +80,7 @@ def _naive_moba(q, k, v, cu_seqlens, chunk_size, topk):
 )
 def test_parallel_moba_matches_full_attn(T, H, D, chunk_size, topk):
     torch.manual_seed(42)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -100,7 +100,7 @@ def test_parallel_moba_matches_full_attn(T, H, D, chunk_size, topk):
 def test_parallel_moba_topk1_short_circuits():
     torch.manual_seed(42)
     T, H, D, chunk_size = 1024, 4, 64, 128
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -128,7 +128,7 @@ def test_parallel_moba_topk1_short_circuits():
 def test_parallel_moba_varlen_matches_full_attn(cu_seqlens, H, D, chunk_size, topk):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -145,7 +145,7 @@ def test_parallel_moba_varlen_matches_full_attn(cu_seqlens, H, D, chunk_size, to
 def test_parallel_moba_backward():
     torch.manual_seed(42)
     T, H, D, chunk_size, topk = 512, 4, 64, 128, 100
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -184,7 +184,7 @@ def test_parallel_moba_backward():
 def test_parallel_moba_selects_top_scoring_chunks(cu_seqlens, H, D, chunk_size, topk):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -205,7 +205,7 @@ def test_parallel_moba_extended_varlen_forward_returns(monkeypatch):
     cu_seqlens = [0, 200, 512]
     H, D, chunk_size, topk = 4, 64, 64, 3
     T = cu_seqlens[-1]
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -239,7 +239,7 @@ def test_parallel_moba_extended_varlen_forward_returns(monkeypatch):
 @pytest.mark.skipif(flash_attn_varlen_func is None, reason="flash-attn is required")
 def test_parallel_moba_rejects_batch_gt_one_with_cu_seqlens():
     T, H, D = 256, 4, 64
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((2, T, H, D), dtype=dtype, device=device)
     k = torch.randn((2, T, H, D), dtype=dtype, device=device)
     v = torch.randn((2, T, H, D), dtype=dtype, device=device)
@@ -256,7 +256,7 @@ def test_parallel_moba_rejects_batch_gt_one_with_cu_seqlens():
 def test_parallel_moba_is_sparse_when_topk_small():
     torch.manual_seed(42)
     T, H, D, chunk_size, topk = 1024, 4, 64, 128, 2
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)

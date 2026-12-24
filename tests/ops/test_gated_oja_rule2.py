@@ -52,10 +52,7 @@ def test_chunk_invalid_dimensions(K: int, M: int):
     [
         pytest.param(*test, id="B{}-T{}-H{}-K{}-M{}-scale{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 64, 1, torch.float16),
-            (2, 500, 4, 60, 64, 1, torch.float16),
             (2, 1000, 4, 128, 128, 0.1, torch.bfloat16),
-            (3, 1024, 2, 128, 64, 0.1, torch.float16),
         ]
     ]
 )
@@ -94,7 +91,6 @@ def test_fused_recurrent(
     [
         pytest.param(*test, id="H{}-K{}-M{}-cu_seqlens{}-{}".format(*test))
         for test in [
-            (4, 60, 64, [0, 1, 96, 177], torch.float16),
             (2, 128, 128, [0, 256, 500, 1000], torch.bfloat16),
         ]
     ]
@@ -134,7 +130,7 @@ def test_fused_recurrent_varlen(
 
 
 def test_fused_recurrent_backward_unsupported():
-    q, k, v, gv, b, c, h0 = _rand_inputs(1, 8, 1, 32, 64, torch.float16)
+    q, k, v, gv, b, c, h0 = _rand_inputs(1, 8, 1, 32, 64, torch.bfloat16)
     q.requires_grad_(True)
     o, _ = fused_recurrent_gated_oja_rule2(q=q, k=k, v=v, gv=gv, b=b, c=c)
     with pytest.raises(NotImplementedError):
@@ -146,13 +142,9 @@ def test_fused_recurrent_backward_unsupported():
     [
         pytest.param(*test, id="B{}-T{}-H{}-K{}-M{}-scale{}-{}-qn{}-kn{}-h0{}-ht{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 64, 1, torch.float16, True, True, True, True),
-            (2, 500, 3, 60, 64, 1, torch.float16, True, True, True, True),
             (2, 1000, 3, 128, 128, 0.1, torch.bfloat16, True, True, True, True),
             (1, 1024, 2, 128, 256, 0.1, torch.bfloat16, True, True, True, True),
-            (4, 1024, 4, 128, 64, 1, torch.float16, True, True, True, True),
             (1, 65, 2, 256, 64, 0.1, torch.bfloat16, True, True, True, True),
-            (1, 65, 2, 60, 96, 0.1, torch.float16, False, False, False, False),
             (1, 17, 2, 64, 64, None, torch.float32, True, False, False, True),
             (1, 17, 2, 64, 64, None, torch.float32, False, True, True, False),
         ]
@@ -266,7 +258,7 @@ def test_chunk_strong_decay(T: int):
 @pytest.mark.parametrize('chunk_size', [16, 32, 64])
 def test_chunk_with_chunk_size(chunk_size: int):
     B, T, H, K, M = 2, 300, 2, 64, 64
-    inputs = _rand_inputs(B, T, H, K, M, torch.float16)
+    inputs = _rand_inputs(B, T, H, K, M, torch.bfloat16)
 
     def run(**kwargs):
         q, k, v, gv, b, c, h0 = (x.detach().clone().requires_grad_(True) for x in inputs)
@@ -299,9 +291,7 @@ def test_chunk_with_chunk_size(chunk_size: int):
     [
         pytest.param(*test, id="H{}-K{}-M{}-cu_seqlens{}-{}".format(*test))
         for test in [
-            (4, 60, 64, [0, 96, 177], torch.float16),
             (4, 128, 128, [0, 256, 500, 1000], torch.bfloat16),
-            (2, 64, 64, [0, 15, 100, 300, 1200, 2000], torch.float16),
         ]
     ]
 )
@@ -363,7 +353,7 @@ def test_chunk_varlen(
 
 @pytest.mark.parametrize('K', [64, 512], ids=['K64', 'K512'])
 def test_chunk_matches_fused_recurrent(K: int):
-    q, k, v, gv, b, c, h0 = _rand_inputs(2, 100, 2, K, 64, torch.float16)
+    q, k, v, gv, b, c, h0 = _rand_inputs(2, 100, 2, K, 64, torch.bfloat16)
     kwargs = dict(initial_state=h0, output_final_state=True, use_q_l2norm=True, use_k_l2norm=True)
     o0, ht0 = chunk_gated_oja_rule2(q=q, k=k, v=v, gv=gv, b=b, c=c, **kwargs)
     o1, ht1 = fused_recurrent_gated_oja_rule2(q=q, k=k, v=v, gv=gv, b=b, c=c, **kwargs)

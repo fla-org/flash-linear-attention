@@ -431,12 +431,12 @@ def test_channel_mixing_default_preserves_inputs_and_repeated_backward():
     """Default channel_mixing_rwkv7 must not mutate x/x_prev in-place or corrupt repeated backward."""
     torch.manual_seed(42)
     B, T, D = 2, 16, 64
-    x = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
-    x_prev = torch.randn(B, D, device=device, dtype=torch.float16, requires_grad=True)
+    x = torch.randn(B, T, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x_prev = torch.randn(B, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     x_orig, xp_orig = x.detach().clone(), x_prev.detach().clone()
-    x_k = torch.randn(1, 1, D, device=device, dtype=torch.float16, requires_grad=True)
-    K = torch.randn(D, D * 2, device=device, dtype=torch.float16, requires_grad=True)
-    V = torch.randn(D * 2, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_k = torch.randn(1, 1, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    K = torch.randn(D, D * 2, device=device, dtype=torch.bfloat16, requires_grad=True)
+    V = torch.randn(D * 2, D, device=device, dtype=torch.bfloat16, requires_grad=True)
 
     o, _ = channel_mixing_rwkv7(x, x_prev, x_k, K, V)
     do = torch.randn_like(o)
