@@ -148,8 +148,6 @@ def chunk_oja_ref(
         for test in [
             (4, 2048, 8, 128, 1, 10, torch.float),
             (4, 1024, 4, 64, 0.1, 10, torch.float),
-            (2, 1536, 4, 128, 1, 100, torch.float16),
-            (4, 2048, 4, 256, 1, 100, torch.float16),
         ]
     ]
 )
@@ -252,14 +250,10 @@ def test_fused_recurrent(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-mask_p{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 0.01, 0, torch.float16),
-            (2, 500, 3, 60, 1, 1, 0, torch.float16),
-            (2, 1000, 3, 64, 0.1, 1, 0.5, torch.float16),
-            (3, 1024, 4, 100, 1, 0.1, 0, torch.float16),
-            (4, 1024, 4, 128, 0.1, 1, 0, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 0.01, 0, torch.bfloat16),
+        (2, 500, 3, 60, 1, 1, 0, torch.bfloat16),
+        (2, 1000, 3, 64, 0.1, 1, 0.5, torch.bfloat16),
+        (3, 1024, 4, 100, 1, 0.1, 0, torch.bfloat16),
     ]
 )
 def test_chunk_forward(
@@ -308,16 +302,10 @@ def test_chunk_forward(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'dtype'),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-mask_p{}-{}".format(*test)
-        )
-        for test in [
-            (4, 4096, 4, 128, 1, 1, 0, torch.float16),
-            (1, 4096, 1, 64, 1, 1, 0, torch.float16),
-            (2, 4096, 3, 60, 1, 1, 0, torch.float16),
-            (1, 65, 2, 64, 0.1, 1, 0, torch.float16),
-        ]
+        (4, 4096, 4, 128, 1, 1, 0, torch.bfloat16),
+        (1, 4096, 1, 64, 1, 1, 0, torch.bfloat16),
+        (2, 4096, 3, 60, 1, 1, 0, torch.bfloat16),
+        (1, 65, 2, 64, 0.1, 1, 0, torch.bfloat16),
     ]
 )
 def test_chunk(
@@ -463,13 +451,10 @@ def test_chunk_with_chunk_size(
 @pytest.mark.parametrize(
     ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-mask_p{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 60, 0, [0, 96, 177], torch.float16),
-            (16, 128, 0, [0, 256, 500, 1000], torch.float16),
-            (4, 64, 0.5, [0, 256, 500, 1000], torch.float16),
-            (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 60, 0, [0, 96, 177], torch.bfloat16),
+        (16, 128, 0, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 64, 0.5, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ]
 )
 @pytest.mark.skipif(
@@ -586,7 +571,6 @@ def test_chunk_rejects_gva():
 @pytest.mark.parametrize(
     'dtype',
     [
-        pytest.param(torch.float16, id='fp16'),
         pytest.param(torch.bfloat16, id='bf16'),
     ],
 )

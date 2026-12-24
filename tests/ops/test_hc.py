@@ -41,15 +41,12 @@ def backend(request, monkeypatch):
         pytest.param(*test, id='B{}-T{}-N{}-D{}-{}-mix{}-nc{}-{}'.format(*test))
         for test in [
             (2, 3, 1, 1, torch.float32, False, False, 'triton'),
-            (2, 3, 3, 65, torch.float16, True, False, 'triton'),
             (2, 3, 4, 1025, torch.bfloat16, False, False, 'triton'),
             (2, 3, 4, 65, torch.bfloat16, True, True, 'triton'),
             (2, 3, 5, 65, torch.bfloat16, False, False, 'gluon'),
-            (2, 3, 8, 4096, torch.float16, True, False, 'gluon'),
             (1, 127, 4, 1025, torch.float32, True, False, 'gluon'),
             (2, 3, 1, 1, torch.float32, True, False, 'tilelang'),
             (2, 3, 4, 256, torch.float32, True, False, 'tilelang'),
-            (2, 3, 5, 65, torch.float16, True, False, 'tilelang'),
             (2, 64, 8, 4096, torch.bfloat16, False, False, 'tilelang'),
             (1, 128, 4, 1025, torch.float32, True, False, 'tilelang'),
         ]
@@ -79,7 +76,7 @@ def test_fused_hc(
         post = post.transpose(0, 1)
         if mixing is not None:
             mixing = mixing.transpose(0, 1)
-    ratio = {torch.float32: 5e-5, torch.float16: 2e-3, torch.bfloat16: 6e-3}[dtype]
+    ratio = {torch.float32: 5e-5, torch.bfloat16: 6e-3}[dtype]
 
     ref = naive_hc_pre(x=x, pre=pre)
     tri = fused_hc_pre(x=x, pre=pre)

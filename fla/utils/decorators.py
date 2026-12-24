@@ -34,15 +34,16 @@ def tensor_cache(
     fn: Callable[..., torch.Tensor],
 ) -> Callable[..., torch.Tensor]:
     """
-    Memoize recent results by argument identity and tensor mutation version.
+    Memoize recent results by argument identity, tensor mutation version, and inference mode.
 
-    The decorator keeps up to ``FLA_TENSOR_CACHE_SIZE`` (default 4) recent ``(args, kwargs, versions, result)`` entries.
+    The decorator keeps up to ``FLA_TENSOR_CACHE_SIZE`` (default 4) recent entries.
     A hit requires matching positional argument counts and keyword names, identical argument objects,
     and tensor mutation versions matching the snapshots saved at insertion.
     On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
     evicting the oldest when the queue is full.
 
     Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
+    Even with ordinary inputs, results created in inference mode cannot be saved for backward.
     Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
 
     Caching is fully bypassed when the ``FLA_DISABLE_TENSOR_CACHE`` environment variable is
@@ -75,8 +76,9 @@ def tensor_cache(
                     return fn(*args, **kwargs)
                 versions[id(arg)] = arg._version
 
-        for cached_args, cached_kwargs, cached_versions, cached_result in cached:
-            if versions != cached_versions:
+        inference = torch.is_inference_mode_enabled()
+        for cached_args, cached_kwargs, cached_versions, cached_inference, cached_result in cached:
+            if inference != cached_inference or versions != cached_versions:
                 continue
             if len(args) != len(cached_args) or len(kwargs) != len(cached_kwargs):
                 continue
@@ -85,7 +87,7 @@ def tensor_cache(
                 return cached_result
 
         result = fn(*args, **kwargs)
-        cached.append((args, kwargs, versions, result))
+        cached.append((args, kwargs, versions, inference, result))
         return result
 
     return wrapper
