@@ -9,12 +9,13 @@ import math
 import warnings
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from fla.ops.deltaformer import invcum
 from fla.ops.utils.padding import pad_input, unpad_input
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, ascend_compile_kwargs, autotune_cache_kwargs, input_guard
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -65,6 +66,7 @@ def parallel_deltaformer_bwd_u_chunk(
     parallel_deltaformer_bwd_kernel_u[grid](
         grad_u, q, k, grad_v, lse, beta,
         H, T, C, triton.next_power_of_2(T), D, BD, fa_scale,
+        **ascend_compile_kwargs(),
     )
     return grad_u
 
@@ -90,6 +92,7 @@ def parallel_deltaformer_bwd_qk(
         row_dot_sum, q, k, grad_v, u, lse,
         H, T, triton.next_power_of_2(T), D, BD,
         fa_scale,
+        **ascend_compile_kwargs(),
     )
     grad_k = torch.empty_like(k)
     grad_q = torch.empty_like(q)
@@ -98,6 +101,7 @@ def parallel_deltaformer_bwd_qk(
         grad_q, grad_k, q, k, grad_v, u, lse, beta, row_dot_sum,
         H, T, triton.next_power_of_2(T), D, BD,
         fa_scale, qk_scale,
+        **ascend_compile_kwargs(),
     )
     return grad_q, grad_k, row_dot_sum
 
@@ -122,12 +126,19 @@ def parallel_deltaformer_kernel(
     parallel_deltaformer_fwd_kernel[grid](
         q, k, v, u, w, lse, beta,
         H, T, C, triton.next_power_of_2(T), D, BD, qk_scale,
+        **ascend_compile_kwargs(),
     )
 
 
 # The kernels tune on T_BUCKET, the next power of two of T, rather than on T or C: both change with every
 # packed batch, and each tune takes seconds.
 def _config_deltaformer():
+    if IS_NPU:
+        return [
+            triton.Config({'BLOCK_C': BC, 'BLOCK_T': BT})
+            for BC in [64, 32, 16]
+            for BT in [64, 32, 16]
+        ]
     return [
         triton.Config({'BLOCK_C': BC, 'BLOCK_T': BT}, num_stages=ns, num_warps=nw)
         for BC in [128, 64]
@@ -137,7 +148,49 @@ def _config_deltaformer():
     ]
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+def _config_deltaformer_bwd_qk():
+    if IS_NPU:
+        return [triton.Config({'BLOCK_C': BC}) for BC in [64, 32, 16]]
+    return [
+        triton.Config({'BLOCK_C': BC}, num_stages=ns, num_warps=nw)
+        for BC in [64, 32, 16]
+        for ns in [4, 3, 2, 1]
+        for nw in [4]
+    ]
+
+
+def _prune_deltaformer_configs(configs, named_args, **kwargs):
+    if not IS_NPU:
+        return configs
+    args = {**(named_args or {}), **kwargs}
+    BD = args.get('BD') or 64
+    # Bound per-program tile size to stay within Ascend A2's 192 KiB UB for large BD (e.g. BD=256).
+    pruned = [
+        c for c in configs
+        if c.kwargs['BLOCK_C'] * BD <= 4096 and c.kwargs['BLOCK_T'] * BD <= 4096
+    ]
+    if pruned:
+        return pruned
+    return [min(configs, key=lambda c: (c.kwargs['BLOCK_C'], c.kwargs['BLOCK_T']))]
+
+
+def _prune_deltaformer_bwd_qk_configs(configs, named_args, **kwargs):
+    if not IS_NPU:
+        return configs
+    args = {**(named_args or {}), **kwargs}
+    BD = args.get('BD') or 64
+    pruned = [c for c in configs if c.kwargs['BLOCK_C'] * BD <= 4096]
+    if pruned:
+        return pruned
+    return [min(configs, key=lambda c: c.kwargs['BLOCK_C'])]
+
+
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_fwd_kernel(
     q_ptr,
@@ -235,7 +288,12 @@ def parallel_deltaformer_fwd_kernel(
         tl.store(w_blk_ptr, p.to(w_ptr.dtype.element_ty), mask=m_c[:, None] & (o_wc[None, :] < C))
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_u(
     o_ptr,
@@ -288,7 +346,12 @@ def parallel_deltaformer_bwd_kernel_u(
     tl.store(o_blk_ptr, acc.to(o_ptr.dtype.element_ty), mask=m_c[:, None] & m_d[None, :])
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_row_sum(
     row_dot_ptr,
@@ -344,10 +407,12 @@ def parallel_deltaformer_bwd_kernel_row_sum(
     tl.store(row_dot_block_ptr, acc, mask=m_r)
 
 
-@triton.autotune(configs=[triton.Config({'BLOCK_C': BC}, num_stages=ns, num_warps=nw)
-                          for BC in [64, 32, 16]
-                          for ns in [4, 3, 2, 1]
-                          for nw in [4]], key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer_bwd_qk(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_bwd_qk_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_qk(
     grad_q_ptr,
@@ -468,24 +533,40 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C = min(C, T)
         ctx.C = C
         ctx.cu_seqlens = cu_seqlens
+        ctx.D_orig = D
+        qk_scale = 1.0 / math.sqrt(D)
+        need_aux = (
+            qo.requires_grad
+            or ko.requires_grad
+            or vo.requires_grad
+            or (betao is not None and betao.requires_grad)
+        )
+
+        # On Ascend NPU, zero-pad non-power-of-two head dims on the host so in-kernel
+        # head-dim masks fold (avoids Triton-Ascend masked head-dim load defects in backward).
+        pad_d = (max(16, triton.next_power_of_2(D)) - D) if IS_NPU else 0
+        if pad_d:
+            qo = F.pad(qo, (0, pad_d))
+            ko = F.pad(ko, (0, pad_d))
+            vo = F.pad(vo, (0, pad_d))
 
         if cu_seqlens is not None:
-            need_aux = qo.requires_grad or ko.requires_grad or vo.requires_grad or (betao is not None and betao.requires_grad)
             u, ws, lses = ParallelDeltaformerFunction._forward_impl(
-                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens)
+                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens, qk_scale=qk_scale)
             saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
             ctx.beta_is_none = betao is None
             if need_aux:
                 ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
             else:
                 ctx.save_for_backward()
-            return u
+            return u[..., :D].contiguous() if pad_d else u
 
-        u, ws, lses = ParallelDeltaformerFunction._forward_impl(qo, ko, vo, betao, C, need_aux=True)
+        u, ws, lses = ParallelDeltaformerFunction._forward_impl(
+            qo, ko, vo, betao, C, need_aux=True, qk_scale=qk_scale)
         saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
         ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
         ctx.beta_is_none = betao is None
-        return u
+        return u[..., :D].contiguous() if pad_d else u
 
     @staticmethod
     @input_guard
@@ -493,11 +574,15 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         ctx,
         grad_u: torch.Tensor,
     ):
+        D_orig = ctx.D_orig
         if getattr(ctx, 'cu_seqlens', None) is not None:
             cu = ctx.cu_seqlens
             qo, ko, vo, u_full, ws, lses, betao = ctx.saved_tensors
             B, T_max, H, D = ko.size()
-            qk_scale = 1.0 / math.sqrt(D)
+            pad_d = D - D_orig
+            if pad_d:
+                grad_u = F.pad(grad_u, (0, pad_d))
+            qk_scale = 1.0 / math.sqrt(D_orig)
             fa_scale = qk_scale / math.log(2)
 
             dq = torch.zeros_like(qo)
@@ -559,17 +644,24 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
                 if dbeta is not None:
                     dbeta[0, seq_start:seq_end, :].copy_(gbeta)
 
+            if pad_d:
+                dq = dq[..., :D_orig].contiguous()
+                dk = dk[..., :D_orig].contiguous()
+                dv = dv[..., :D_orig].contiguous()
             return dq, dk, dv, dbeta, None, None
         qo, ko, vo, u, ws, lses, betao = ctx.saved_tensors
         C = ctx.C
         B, T, H, D = ko.size()
+        pad_d = D - D_orig
+        if pad_d:
+            grad_u = F.pad(grad_u, (0, pad_d))
 
         grad_q = torch.zeros_like(qo)
         grad_k = torch.zeros_like(ko)
         grad_v = torch.zeros_like(vo)
         grad_beta_out = None if ctx.beta_is_none else torch.zeros_like(betao)
 
-        qk_scale = 1.0 / math.sqrt(D)
+        qk_scale = 1.0 / math.sqrt(D_orig)
         fa_scale = qk_scale / math.log(2)
 
         chunk_base = 0
@@ -612,6 +704,10 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
 
             chunk_base += (T + C - 1) // C
 
+        if pad_d:
+            grad_q = grad_q[..., :D_orig].contiguous()
+            grad_k = grad_k[..., :D_orig].contiguous()
+            grad_v = grad_v[..., :D_orig].contiguous()
         return grad_q, grad_k, grad_v, grad_beta_out, None, None
 
     @staticmethod
@@ -623,10 +719,12 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C: int,
         need_aux: bool,
         cu_seqlens: torch.LongTensor | None = None,
+        qk_scale: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         B, T_max, H, D = ko.size()
         C = min(C, T_max)
-        qk_scale = 1.0 / math.sqrt(D)
+        if qk_scale is None:
+            qk_scale = 1.0 / math.sqrt(D)
         fa_scale = qk_scale / math.log(2)
 
         if cu_seqlens is None:
