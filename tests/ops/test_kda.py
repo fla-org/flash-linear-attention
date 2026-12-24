@@ -28,9 +28,10 @@ from fla.ops.kda import (
 )
 from fla.ops.kda.backends.flash_kda import FlashKDABackend
 from fla.ops.kda.chunk import ChunkKDAFunction
+from fla.ops.kda.chunk_bwd_intra import chunk_kda_bwd_intra
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.utils.cache import FLA_CACHE_MODE
-from fla.utils import IS_AMD, IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
+from fla.utils import IS_AMD, IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device, testing
 
 SKIP_FLASH_KDA = pytest.mark.skipif(
     device == 'cpu' or not FlashKDABackend.is_available() or os.environ.get('FLA_DISABLE_BACKEND_DISPATCH') == '1',
@@ -617,6 +618,71 @@ def test_chunk_invalid_args():
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, cp_context=FLACPContext(), use_graph=True)
         with pytest.raises(NotImplementedError, match='requires flattened variable-length inputs'):
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=None, use_graph=True, max_num_seqs=2)
+
+
+@pytest.mark.skipif(IS_NPU, reason='Ascend intra backend supports only chunk sizes 32 and 64')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'safe_gate'),
+    [
+        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}'.format(*test))
+        for test in [
+            (1, 64, 1, 128, False),
+            (2, 40, 2, 48, False),
+            (1, 33, 2, 64, True),
+            (2, 40, 2, 48, True),
+        ]
+    ],
+)
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool):
+    torch.manual_seed(42)
+    BT = 16
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1) for _ in range(2))
+    beta = torch.rand(B, T, H, device=device)
+    row = torch.arange(T, device=device) % BT
+    col = torch.arange(BT, device=device)
+    g = (row + 1).float().mul(-5.0 / math.log(2))[None, :, None, None].expand(B, T, H, K).contiguous()
+    dAqk = torch.randn(B, T, H, BT, device=device) * (col <= row[:, None])[None, :, None]
+    dAkk = torch.randn(B, T, H, BT, device=device) * (col < row[:, None])[None, :, None]
+
+    def run(dAqk):
+        return chunk_kda_bwd_intra(
+            q=q,
+            k=k,
+            g=g,
+            beta=beta,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq=torch.zeros_like(q),
+            dk=torch.zeros_like(k),
+            db=torch.zeros_like(beta),
+            dg=torch.zeros_like(g),
+            chunk_size=BT,
+            safe_gate=safe_gate,
+        )
+
+    if safe_gate:
+        diagonal = (col == row[:, None])[None, :, None]
+        full_dg = run(dAqk)[3]
+        strict_dg = run(dAqk.masked_fill(diagonal, 0))[3]
+        assert torch.equal(full_dg, strict_dg)
+        dAqk = dAqk * diagonal
+        dAkk.zero_()
+    tri_dq, tri_dk, tri_db, tri_dg = run(dAqk)
+
+    q64, k64, beta64 = (x.cpu().double().requires_grad_(True) for x in (q, k, beta))
+    g64 = (g.cpu().double() * math.log(2)).requires_grad_(True)
+    loss = 0
+    for start in range(0, T, BT):
+        end = min(start + BT, T)
+        decay = (g64[:, start:end, None] - g64[:, None, start:end]).exp()
+        A_qk = torch.einsum('bihk,bjhk,bijhk->bihj', q64[:, start:end], k64[:, start:end], decay)
+        A_kk = torch.einsum('bihk,bjhk,bijhk->bihj', k64[:, start:end], k64[:, start:end], decay)
+        loss = loss + (A_qk * dAqk[:, start:end, :, :end - start].cpu().double()).sum()
+        loss = loss + (A_kk * beta64[:, start:end, :, None] * dAkk[:, start:end, :, :end - start].cpu().double()).sum()
+    refs = torch.autograd.grad(loss, (q64, k64, beta64, g64))
+    for name, ref, tri in zip(('dq', 'dk', 'db'), refs, (tri_dq, tri_dk, tri_db)):
+        assert_close(name, ref, tri.cpu().double(), 1e-5)
+    assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
 
 
 @pytest.mark.parametrize(
