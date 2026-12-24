@@ -89,18 +89,45 @@ def can_factor_dense(
     return bad.amax().item() == 0
 
 
-def can_use_state_k32(q, k, w, do, dv, gk, h0, dht, *, state_v_first, cu_seqlens, chunk_size, chunk_indices) -> bool:
-    """Check the layout and WY buffers required by the fixed 32×16 state tile."""
+def can_use_state_k32(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qg: torch.Tensor,
+    kg: torch.Tensor,
+    w: torch.Tensor,
+    do: torch.Tensor,
+    dv: torch.Tensor,
+    gk: torch.Tensor,
+    h0: torch.Tensor | None,
+    dht: torch.Tensor | None,
+    *,
+    state_v_first: bool,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_size: int,
+    chunk_indices: torch.LongTensor | None,
+) -> bool:
+    """Check the input layout and FP32 WY buffers required by the fixed 32×16 state tile."""
     return (
-        not state_v_first and cu_seqlens is None and chunk_indices is None
+        k.device.type == 'npu' and k.shape[-1] == v.shape[-1] == 32 and k.dtype == torch.bfloat16
+        and not state_v_first and cu_seqlens is None and chunk_indices is None
         and chunk_size == 64 and k.shape[1] >= 256 and k.shape[1] % 64 == 0
-        and all(x.dtype == torch.float32 and x.is_contiguous() for x in (q, k, w, dv, gk))
-        and do.is_contiguous() and do.dtype == torch.bfloat16
+        and all(x.shape == k.shape and x.dtype == torch.float32 and x.is_contiguous() for x in (qg, kg, w, dv, gk))
+        and do.shape == v.shape and do.is_contiguous() and do.dtype == torch.bfloat16
         and all(x is None or x.is_contiguous() for x in (h0, dht))
     )
 
 
-def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale):
+def bwd_state_k32(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    do: torch.Tensor,
+    dv: torch.Tensor,
+    gk: torch.Tensor,
+    h0: torch.Tensor | None,
+    dht: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Use a full 32-channel key tile where the shared selector starts at 64."""
     from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
         _DHU_COMPILE,

@@ -153,31 +153,34 @@ def chunk_gdn2_bwd(
             initial_state = initial_state.transpose(-1, -2).contiguous()
         if dht is not None:
             dht = dht.transpose(-1, -2).contiguous()
-    bwd_dhu = chunk_gated_delta_rule_bwd_dhu
-    layout = dict(
-        state_v_first=state_v_first and not transpose_state,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
-    if k.shape[-1] == v.shape[-1] == 32 and k.dtype == torch.bfloat16 and ascend_arch.startswith('ascend910_93'):
+    use_k32 = False
+    if ascend_arch.startswith('ascend910_93'):
         from fla.ops.gdn2.backends.triton_ascend.chunk_dense import bwd_state_k32, can_use_state_k32
 
-        if can_use_state_k32(qg, kg, w_wy, do, dv, g, initial_state, dht, **layout):
-            bwd_dhu = bwd_state_k32
-            layout = {}
-    dh, dh0, dv = bwd_dhu(
-        q=qg,
-        k=kg,
-        w=w_wy,
-        do=do,
-        dv=dv,
-        gk=g,
-        h0=initial_state,
-        dht=dht,
-        scale=scale,
-        **layout,
-    )
+        use_k32 = can_use_state_k32(
+            k=k, v=v, qg=qg, kg=kg, w=w_wy, do=do, dv=dv, gk=g, h0=initial_state, dht=dht,
+            state_v_first=state_v_first, cu_seqlens=cu_seqlens, chunk_size=chunk_size, chunk_indices=chunk_indices,
+        )
+    if use_k32:
+        dh, dh0, dv = bwd_state_k32(
+            q=qg, k=kg, w=w_wy, do=do, dv=dv, gk=g, h0=initial_state, dht=dht, scale=scale,
+        )
+    else:
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+            q=qg,
+            k=kg,
+            w=w_wy,
+            do=do,
+            dv=dv,
+            gk=g,
+            h0=initial_state,
+            dht=dht,
+            scale=scale,
+            state_v_first=state_v_first and not transpose_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
     del w_wy, qg, kg
 
     if transpose_state:
