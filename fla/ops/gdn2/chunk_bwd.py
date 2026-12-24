@@ -139,12 +139,13 @@ def chunk_gdn2_bwd(
             state_v_first=state_v_first,
         )
 
-    # The masked V-first recurrence needs 232 KiB for four key slabs at BV64 on 910.
-    # Use the K-first tile selector for this state gradient and restore the caller's layout.
+    ascend_arch = get_device_arch().lower() if k.device.type == 'npu' and not backends._DISPATCH_DISABLED else ''
+    # the masked V-first recurrence needs 232 KiB for four key slabs at BV64 on 910.
+    # use K-first for the state gradient and restore the caller's layout before WY backward.
     transpose_state = (
         state_v_first and k.shape[-1] == 256 and v.shape[-1] > 64 and v.shape[-1] % 64 == 0
         and (cu_seqlens is not None or k.shape[1] % chunk_size != 0)
-        and k.device.type == 'npu' and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
+        and ascend_arch.startswith(('ascend910b', 'ascend910_93'))
     )
     if transpose_state:
         if initial_state is not None:
@@ -152,17 +153,18 @@ def chunk_gdn2_bwd(
         if dht is not None:
             dht = dht.transpose(-1, -2).contiguous()
     bwd_dhu = chunk_gated_delta_rule_bwd_dhu
-    if (
-        k.shape[-1] == v.shape[-1] == 32 and chunk_size == 64 and k.shape[1] >= 256 and k.shape[1] % 64 == 0
-        and cu_seqlens is None and not state_v_first and k.device.type == 'npu' and k.dtype == torch.bfloat16
-        and not backends._DISPATCH_DISABLED and get_device_arch().lower().startswith('ascend910_93')
-        and all(x.dtype == torch.float32 and x.is_contiguous() for x in (qg, kg, w_wy, dv, g))
-        and do.is_contiguous() and do.dtype == torch.bfloat16
-        and all(x is None or x.is_contiguous() for x in (initial_state, dht))
-    ):
-        from fla.ops.gdn2.backends.triton_ascend.chunk_dense import bwd_state_k32
+    layout = dict(
+        state_v_first=state_v_first and not transpose_state,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+    )
+    if k.shape[-1] == v.shape[-1] == 32 and k.dtype == torch.bfloat16 and ascend_arch.startswith('ascend910_93'):
+        from fla.ops.gdn2.backends.triton_ascend.chunk_dense import bwd_state_k32, can_use_state_k32
 
-        bwd_dhu = bwd_state_k32
+        if can_use_state_k32(qg, kg, w_wy, do, dv, g, initial_state, dht, **layout):
+            bwd_dhu = bwd_state_k32
+            layout = {}
     dh, dh0, dv = bwd_dhu(
         q=qg,
         k=kg,
@@ -173,10 +175,7 @@ def chunk_gdn2_bwd(
         h0=initial_state,
         dht=dht,
         scale=scale,
-        state_v_first=state_v_first and not transpose_state,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
+        **layout,
     )
 
     if transpose_state:
@@ -223,8 +222,7 @@ def chunk_gdn2_bwd(
 
     store_dg_bf16 = (
         not use_gate_in_kernel and cu_seqlens is None and k.dtype == dg_dtype == torch.bfloat16
-        and k.device.type == 'npu' and not backends._DISPATCH_DISABLED
-        and get_device_arch().lower().startswith('ascend910_93')
+        and ascend_arch.startswith('ascend910_93')
     )
     dg, dA, dbias = chunk_gate_cumsum_bwd(
         dg=dg,

@@ -5,7 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Range checks for the dense BF16 GDN-2 contractions on Ascend 910_93."""
+"""Dense BF16 GDN-2 range checks and state backward on Ascend 910_93."""
 
 from __future__ import annotations
 
@@ -16,30 +16,36 @@ import triton.language as tl
 from fla.utils import ascend_compile_kwargs, get_device_arch
 from fla.utils.ascend_ub_manager import get_npu_properties, get_ub_manager
 
+# center both factors at half the allowed log2 range to limit FP32 intermediates.
+DENSE_GATE_SHIFT = tl.constexpr(60)
+_MIN_LOG2_GATE = tl.constexpr(-2.0 * DENSE_GATE_SHIFT.value)
+_MAX_OPERAND = tl.constexpr(2.0 ** 12)
+_MAX_SCORE_GRAD = tl.constexpr(2.0 ** 24)
+
 
 @triton.jit(do_not_specialize=['blocks'])
 def _dense_range_kernel(q, k, g, b, dAqk, dAkk, bad, blocks, H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr):
-    rows = tl.arange(0, BT)
+    o_t = tl.arange(0, BT)
     for task in tl.range(tl.program_id(0), blocks, tl.num_programs(0)):
         i = tl.cast(task, tl.int64)
         start = i * (BT * min(BT, K))
-        off = tl.arange(0, BT * min(BT, K))
-        gate = tl.load(g + start + off)
-        ok = (gate >= -120.0) & (gate <= 0.0)
-        ok = ok & (tl.abs(tl.load(q + start + off).to(tl.float32)) <= 4096.0)
-        ok = ok & (tl.abs(tl.load(k + start + off).to(tl.float32)) <= 4096.0)
-        ok = ok & (tl.abs(tl.load(b + start + off).to(tl.float32)) <= 4096.0)
-        invalid = tl.max(tl.where(ok, 0.0, 1.0), axis=0)
+        o_x = tl.arange(0, BT * min(BT, K))
+        b_g = tl.load(g + start + o_x)
+        m_valid = (b_g >= _MIN_LOG2_GATE) & (b_g <= 0.0)
+        m_valid = m_valid & (tl.abs(tl.load(q + start + o_x).to(tl.float32)) <= _MAX_OPERAND)
+        m_valid = m_valid & (tl.abs(tl.load(k + start + o_x).to(tl.float32)) <= _MAX_OPERAND)
+        m_valid = m_valid & (tl.abs(tl.load(b + start + o_x).to(tl.float32)) <= _MAX_OPERAND)
+        invalid = tl.max(tl.where(m_valid, 0.0, 1.0), axis=0)
         if dAqk is not None:
             if task < blocks // tl.cdiv(K, BT):
                 base = ((i // H) * BT * H + i % H) * BT
-                o_a = rows[:, None] * (H * BT) + rows[None, :]
-                aq = tl.load(dAqk + base + o_a).to(tl.float32)
-                ak = tl.load(dAkk + base + o_a).to(tl.float32)
-                # The dense backward consumes whole tiles. Noncausal scores need the masked kernel.
-                limit = tl.where(rows[:, None] >= rows[None, :], 16777216.0, 0.0)
-                valid = (tl.abs(aq) <= limit) & (tl.abs(ak) <= limit)
-                invalid += tl.max(tl.max(tl.where(valid, 0.0, 1.0), axis=1), axis=0)
+                o_a = o_t[:, None] * (H * BT) + o_t[None, :]
+                b_dAqk = tl.load(dAqk + base + o_a).to(tl.float32)
+                b_dAkk = tl.load(dAkk + base + o_a).to(tl.float32)
+                # the dense backward consumes whole tiles, so noncausal scores must be zero.
+                b_limit = tl.where(o_t[:, None] >= o_t[None, :], _MAX_SCORE_GRAD, 0.0)
+                m_scores = (tl.abs(b_dAqk) <= b_limit) & (tl.abs(b_dAkk) <= b_limit)
+                invalid += tl.max(tl.max(tl.where(m_scores, 0.0, 1.0), axis=1), axis=0)
         tl.store(bad + i, invalid)
 
 
@@ -74,20 +80,28 @@ def can_factor_dense(
     if dAqk is not None and (dAqk.dtype != torch.float32 or dAkk is None or dAkk.dtype != torch.float32):
         return False
 
-    # Centering the cumulative log2 gates at -60 bounds each factor by 2**60.
-    # A 64-term gradient contraction then needs at most 60 + 12 + 12 + 24 + 6 + 1
-    # as a worst-case base-2 exponent, including both key contributions.
     H, K = k.shape[-2:]
     blocks = g.numel() // (64 * min(64, K))
     bad = g.new_empty(blocks)
     cores = get_npu_properties()['num_vectorcore']
     _dense_range_kernel[(cores,)](q, k, g, b, dAqk, dAkk, bad, blocks, H, K, 64, **ascend_compile_kwargs())
-    # A single scalar read admits the entire launch, including every head and channel.
+    # one host read covers every head and channel in this launch.
     return bad.amax().item() == 0
 
 
-def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale, **_):
-    """Keep the 32-channel scheduling decision local to dense GDN-2 training."""
+def can_use_state_k32(q, k, w, do, dv, gk, h0, dht, *, state_v_first, cu_seqlens, chunk_size, chunk_indices) -> bool:
+    """Check the layout and WY buffers required by the fixed 32×16 state tile."""
+    return (
+        not state_v_first and cu_seqlens is None and chunk_indices is None
+        and chunk_size == 64 and k.shape[1] >= 256 and k.shape[1] % 64 == 0
+        and all(x.dtype == torch.float32 and x.is_contiguous() for x in (q, k, w, dv, gk))
+        and do.is_contiguous() and do.dtype == torch.bfloat16
+        and all(x is None or x.is_contiguous() for x in (h0, dht))
+    )
+
+
+def bwd_state_k32(q, k, w, do, dv, gk, h0, dht, scale):
+    """Use a full 32-channel key tile where the shared selector starts at 64."""
     from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
         _DHU_COMPILE,
         _launch_core_grid,

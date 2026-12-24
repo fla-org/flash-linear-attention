@@ -19,7 +19,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_dma_mask,
     time_axis_needs_mask,
 )
-from fla.ops.gdn2.backends.triton_ascend.chunk_dense import can_factor_dense
+from fla.ops.gdn2.backends.triton_ascend.chunk_dense import DENSE_GATE_SHIFT, can_factor_dense
 from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
 from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 from fla.ops.utils import prepare_chunk_indices, solve_tril
@@ -603,9 +603,9 @@ def chunk_gdn2_fwd_kernel_dense_npu(
             b_k = tl.load(k + i_start + o_x).to(tl.float32)
             b_q = tl.load(q + i_start + o_x).to(tl.float32)
             b_b = tl.load(b + i_start + o_x).to(tl.float32)
-            # Scale after exponentiation to retain small differences between gates near zero.
-            b_pos = exp2(b_g) * (2.0 ** 60)
-            b_kg = tl.trans(b_k * (exp2(-b_g) * (2.0 ** -60)))
+            # scale after exponentiation to retain small differences between gates near zero.
+            b_pos = exp2(b_g) * (2.0 ** DENSE_GATE_SHIFT)
+            b_kg = tl.trans(b_k * (exp2(-b_g) * (2.0 ** -DENSE_GATE_SHIFT)))
             b_aq = tl.dot(b_q * b_pos, b_kg, b_aq, allow_tf32=False)
             b_ak = tl.dot((b_b * b_k) * b_pos, b_kg, b_ak, allow_tf32=False)
         o_a = o_t[:, None] * (H * BT) + o_t[None, :]

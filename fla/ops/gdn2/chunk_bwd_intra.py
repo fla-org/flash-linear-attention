@@ -317,8 +317,9 @@ def chunk_gdn2_bwd_intra(
 ):
     """Intra-chunk backward: q, k, g, b contributions from dAqk, dAkk.
 
-    Adds the intra-chunk piece of db (channel-wise, K-dim) to the running ``db``
-    accumulator passed in.
+    ``db`` holds the partial erase-gate gradient from WY backward. Consume the
+    returned gradient. The default path updates the FP32 accumulator in place,
+    while dense Ascend can round the completed sum into a new BF16 tensor.
     """
     B, T, H, K = k.shape
     BT = chunk_size

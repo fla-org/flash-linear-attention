@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.gdn2.backends.triton_ascend.chunk_dense import can_factor_dense
+from fla.ops.gdn2.backends.triton_ascend.chunk_dense import DENSE_GATE_SHIFT, can_factor_dense
 from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
@@ -31,7 +31,7 @@ SUB_CHUNK_SIZE = 16
 
 def _get_bwd_bk(K: int, *, wide: bool = False) -> int:
     ub = get_ub_manager().ub_capacity_bytes
-    # Full dense tiles avoid the live mask buffers. The BK64 plan fits A2's 192 KiB UB with 25% headroom.
+    # full dense tiles avoid live masks, leaving 25% headroom in the 192 KiB UB at BK64.
     if wide and K % 64 == 0 and ub >= 192 * 1024 and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93')):
         return 64
     # budget dot operands and masks at 72 fp32 BC*BK equivalents, with 25% headroom.
@@ -377,12 +377,12 @@ def chunk_gdn2_bwd_kernel_dense_npu(
         o_x = o_t[:, None] * (H * K) + o_k[None, :]
         o_a = o_t[:, None] * (H * BT) + o_t[None, :]
         b_g = tl.load(g + i_start + o_x).to(tl.float32)
-        b_pos = exp2(b_g) * (2.0 ** 60)
-        b_neg = exp2(-b_g) * (2.0 ** -60)
+        b_pos = exp2(b_g) * (2.0 ** DENSE_GATE_SHIFT)
+        b_neg = exp2(-b_g) * (2.0 ** -DENSE_GATE_SHIFT)
         b_k = tl.load(k + i_start + o_x).to(tl.float32)
         b_b = tl.load(b + i_start + o_x).to(tl.float32)
         b_q = tl.load(q + i_start + o_x).to(tl.float32)
-        # The range check also verifies that both upper triangles are zero.
+        # the range check verifies that both upper triangles are zero.
         b_aq = tl.load(dAqk + i_base * BT + o_a).to(tl.float32)
         b_ak = tl.load(dAkk + i_base * BT + o_a).to(tl.float32)
         b_kg = b_k * b_neg
@@ -431,7 +431,7 @@ def chunk_gdn2_bwd_intra_npu(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = triton.cdiv(BT, BC)
     num_core = get_npu_properties()['num_aicore']
-    # Keep narrow slabs when widening would leave cores idle.
+    # keep narrow slabs when widening would leave cores idle.
     wide = cu_seqlens is None and T % BT == 0 and not safe_gate and num_core <= B * H * NT * NC * (K // 64)
     BK = _get_bwd_bk(K, wide=wide)
     NK = triton.cdiv(K, BK)
