@@ -1693,6 +1693,113 @@ def chunk_bwd_dv_local_npu(
     return dv
 
 
+@triton.jit(do_not_specialize=['T', 'tasks', 'dense_len'])
+def _dqkwg_two_stage(
+    q, k, v, do, dv, h, dh, g, dq, dk, dw, dg, ds, partial,
+    cu, indices, offsets, scale, T, tasks, dense_len,
+    H: tl.constexpr, HV: tl.constexpr, BT: tl.constexpr, D: tl.constexpr,
+    V_FIRST: tl.constexpr, TAIL: tl.constexpr, FIRST: tl.constexpr,
+):
+    """Compute dw and gated scores first, then reuse the scores for dq and dk."""
+    rows = tl.arange(0, BT)
+    cols = tl.arange(0, D)
+    state = cols[:, None] * D + cols[None, :]
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        chunk, head = task // HV, task % HV
+        if cu is not None:
+            seq = tl.load(indices + 2 * chunk).to(tl.int32)
+            local = tl.load(indices + 2 * chunk + 1).to(tl.int32)
+            start = tl.load(cu + seq).to(tl.int64) + local * BT
+            end = tl.load(cu + seq + 1).to(tl.int64)
+            chunk = tl.load(offsets + seq).to(tl.int64) + local
+        elif TAIL:
+            batch, local = chunk // tl.cdiv(dense_len, BT), chunk % tl.cdiv(dense_len, BT)
+            start = batch.to(tl.int64) * dense_len + local * BT
+            end = (batch + 1) * dense_len
+        else:
+            start = chunk.to(tl.int64) * BT
+            end = start + BT
+        gate = head * T + start
+        valid = rows < (end - start).to(tl.int32)
+        mask = valid[:, None] & (cols[None, :] < D)
+        token = start + rows[:, None]
+        off = (token * HV + head) * D + cols[None, :]
+        idx = chunk.to(tl.int64) * HV + head
+        p_state = idx * D * D + state
+        p_ds = ds + task.to(tl.int64) * BT * BT + rows[:, None] * BT + rows[None, :]
+        # Each chunk-head stores BT key contributions and D state contributions.
+        p_last = partial + idx * (BT + D)
+        gates = mload(g + gate + rows, valid, TAIL).to(tl.float32)
+        b_h = tl.load(h + p_state)
+        if not V_FIRST:
+            b_h = tl.trans(b_h)
+        if FIRST:
+            b_dw = tl.dot(mload(dv + off, mask, TAIL), b_h)
+            mstore(dw + off, -b_dw.to(dw.dtype.element_ty), mask, TAIL)
+            b_do = mload(do + off, mask, TAIL)
+            b_v = mload(v + off, mask, TAIL)
+            score = tl.dot(b_do, tl.trans(b_v))
+            # Combining boolean masks at BT=16 gives VAND a misaligned 16-byte UB stride on A3.
+            causal_rows = tl.where(valid, rows, -1) if TAIL else rows
+            causal = causal_rows[:, None] >= rows[None, :]
+            score = tl.where(causal, score * exp2(gates[:, None] - gates[None, :]), 0) * scale
+            tl.store(p_ds, score.to(ds.dtype.element_ty))
+            for part in range(D // BT):
+                r = part * BT + rows
+                pos = idx * D * D + r[:, None] * D + cols[None, :]
+                prod = tl.load(h + pos).to(tl.float32) * tl.load(dh + pos).to(tl.float32)
+                tl.store(p_last + BT + r, tl.sum(prod, axis=1))
+        else:
+            qoff = (token * H + head // (HV // H)) * D + cols[None, :]
+            # Write grouped heads in separate planes for a contiguous pairwise sum.
+            grad = tl.cast(head % (HV // H), tl.int64) * T * H * D + qoff
+            b_q = mload(q + qoff, mask, TAIL)
+            b_k = mload(k + qoff, mask, TAIL)
+            b_ds = tl.load(p_ds)
+            b_do = mload(do + off, mask, TAIL)
+            b_dq = tl.dot(b_do, b_h) * exp2(gates)[:, None] * scale
+            b_dq = tl.dot(b_ds, b_k, b_dq)
+            mstore(dq + grad, b_dq.to(dq.dtype.element_ty), mask, TAIL)
+            dgq = tl.sum(b_dq * b_q.to(tl.float32), axis=1)
+
+            length = min(end - start, BT) if TAIL else BT
+            last = tl.load(g + gate + length - 1).to(tl.float32)
+            b_v = mload(v + off, mask, TAIL)
+            b_dh = tl.load(dh + p_state)
+            b_dk = tl.dot(b_v, b_dh if V_FIRST else tl.trans(b_dh)) * exp2(last - gates)[:, None]
+            tl.store(p_last + rows, tl.sum(b_dk * b_k.to(tl.float32), axis=1))
+            b_dk = tl.dot(tl.trans(b_ds), b_q, b_dk)
+            mstore(dk + grad, b_dk.to(dk.dtype.element_ty), mask, TAIL)
+            mstore(dg + gate + rows, dgq - tl.sum(b_dk * b_k.to(tl.float32), axis=1), valid, TAIL)
+
+
+@triton.jit(do_not_specialize=['T', 'dense_len'])
+def _finish_dg(
+    partial, dg, g, cu, indices, T, dense_len,
+    HV: tl.constexpr, BT: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Reduce the BT-wide row sums on Vector cores, outside the mixed kernel."""
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    p = partial + idx[:, None] * (BT + D) + tl.arange(0, BT)[None, :]
+    dk_last = tl.sum(tl.load(p), axis=1)
+    hdh = tl.sum(tl.load(p + BT), axis=1)
+    for part in tl.static_range(1, D // BT):
+        hdh += tl.sum(tl.load(p + (part + 1) * BT), axis=1)
+    chunk = idx // HV
+    if cu is not None:
+        seq = tl.load(indices + 2 * chunk)
+        local = tl.load(indices + 2 * chunk + 1)
+        end = tl.minimum(tl.load(cu + seq) + (local + 1) * BT, tl.load(cu + seq + 1))
+        last = idx % HV * T + end - 1
+    elif dense_len is not None:
+        nt = tl.cdiv(dense_len, BT)
+        end = chunk // nt * dense_len + tl.minimum((chunk % nt + 1) * BT, dense_len)
+        last = idx % HV * T + end - 1
+    else:
+        last = idx % HV * T + (chunk + 1) * BT - 1
+    tl.store(dg + last, tl.load(dg + last) + dk_last + hdh * exp2(tl.load(g + last)))
+
+
 @register(chunk_bwd_dqkwg, backend=TritonAscendBackend)
 @input_guard
 def chunk_bwd_dqkwg_npu(
@@ -1720,6 +1827,54 @@ def chunk_bwd_dqkwg_npu(
     if scale is None:
         scale = K ** -0.5
     scale = float(scale)
+    # Avoid extra launches for small workloads on A3. The Vector
+    # reduction needs a power-of-two block that divides the task count.
+    tasks = B * NT * HV
+    block = min(32, tasks & -tasks)
+    dense_len = T if cu_seqlens is None and T % BT else None
+    passes = None
+    if (
+        16 <= BT <= 64 and triton.next_power_of_2(BT) == BT
+        and K == V and BT <= K <= 128 and triton.next_power_of_2(K) == K and HV % H == 0
+        and B * T * HV >= 16384 and tasks > 0 and tasks // block <= ASCEND_MAX_GRID_DIM
+        and not is_ascend_950 and not torch.npu.is_current_stream_capturing()
+        and g is not None and g_gamma is None and w is not None and dv is not None
+        and all(x.dtype == torch.bfloat16 for x in (q, k, v, do, h, dh, dv, w))
+    ):
+        if cu_seqlens is not None:
+            passes = _varlen_chunk_passes(cu_seqlens, chunk_indices, BT)
+        else:
+            passes = [(None, dense_len is not None)]
+    # Avoid reading sentinel entries in padded chunk schedules.
+    if passes and (cu_seqlens is None or sum(len(indices) for indices, _ in passes) == NT):
+        gates = g.reshape(B * T, HV).T.contiguous()
+        dq, dk, dw = (torch.empty_like(v) for _ in range(3))
+        dg = torch.empty_like(gates, dtype=torch.float32)
+        partial = dg.new_empty(tasks, BT + K)
+        offsets = prepare_chunk_offsets(cu_seqlens, BT) if cu_seqlens is not None else None
+        cores = get_npu_properties()['num_aicore']
+        for indices, tail in passes:
+            count = len(indices) * HV if indices is not None else tasks
+            ds = q.new_empty(count, BT, BT)
+            for first in (True, False):
+                _dqkwg_two_stage[(min(count, cores),)](
+                    q, k, v, do, dv, h, dh, gates, dq, dk, dw, dg, ds, partial,
+                    cu_seqlens, indices, offsets, scale, B * T, count, dense_len,
+                    H, HV, BT, K, state_v_first, tail, first,
+                    enable_ubuf_saving=False, unit_flag=True, enable_preload=True,
+                )
+            del ds
+        # Aligned sequences have the same terminal positions as one dense sequence.
+        tails = cu_seqlens if any(tail for _, tail in passes) else None
+        _finish_dg[(tasks // block,)](partial, dg, gates, tails, chunk_indices, B * T, dense_len, HV, BT, K, block)
+        if HV == 2 * H:
+            dq = torch.add(*dq.view(2, B, T, H, K).unbind(0))
+            dk = torch.add(*dk.view(2, B, T, H, K).unbind(0))
+        elif HV != H:
+            dq = dq.view(HV // H, B, T, H, K).sum(0)
+            dk = dk.view(HV // H, B, T, H, K).sum(0)
+        return dq, dk, dw, dg.T.contiguous().view(B, T, HV)
+
     # Same pad as dv_local: a ragged head would mask the BK/BV already chosen
     # for the aligned power-of-two case. Slice dq/dk/dw back after the launch.
     K_orig = K
