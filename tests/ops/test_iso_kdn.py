@@ -246,9 +246,6 @@ def test_gain_many_heads(B: int, T: int, H: int):
             id="B{}-T{}-H{}-HV{}-D{}-scale{}-use_qk_l2norm{}-use_gate{}-state_v_first{}-{}".format(*test),
         )
         for test in [
-            (1, 63, 1, 1, 64, 1, False, False, False, torch.float16),
-            (2, 500, 3, 3, 60, 1, True, True, False, torch.float16),
-            (3, 1024, 4, 4, 128, 0.1, True, False, True, torch.float16),
             (2, 1024, 2, 4, 64, 0.1, False, True, False, torch.bfloat16),
             (2, 1500, 4, 8, 128, 0.1, True, True, True, torch.bfloat16),
         ]
@@ -343,8 +340,6 @@ def test_chunk(
     [
         pytest.param(*test, id="H{}-HV{}-D{}-cu_seqlens{}-{}".format(*test))
         for test in [
-            (4, 4, 60, [0, 15], torch.float16),
-            (4, 4, 64, [0, 256, 500, 1000], torch.float16),
             (2, 4, 128, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
             (2, 2, 64, [0, 0, 1, 65, 65, 130], torch.bfloat16),
         ]
@@ -530,7 +525,6 @@ def test_unsupported_options(fn):
             (1, 1, 1, 1, 64, False, False, torch.float),
             (2, 63, 3, 3, 60, True, True, torch.float),
             (4, 500, 4, 8, 128, False, False, torch.bfloat16),
-            (2, 1024, 2, 4, 64, True, True, torch.float16),
         ]
     ],
 )

@@ -81,14 +81,14 @@ class ChunkGDN2Function(torch.autograd.Function):
             if cu_seqlens is not None else None
         )
 
-        g_input = g
+        g_input = g if use_gate_in_kernel else None
 
         (o, final_state, g_cumsum, Aqk, Akk,
          w_wy, u_wy, qg, kg, v_new, h, initial_state) = chunk_gdn2_fwd(
             q=q,
             k=k,
             v=v,
-            g=g_input,
+            g=g,
             b=b,
             w_gate=w,
             scale=scale,

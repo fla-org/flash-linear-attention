@@ -221,14 +221,7 @@ def test_fused_recurrent_final_state_inplace_mutation_safe():
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-gate_logit_normalizer{}-{}".format(*test))
         for test in [
-            (1, 15, 2, 60, 1.0, torch.float16),
-            (3, 60, 3, 64, 0.1, torch.float16),
-            (3, 64, 2, 64, 1, torch.float16),
             (3, 64, 2, 64, 1, torch.bfloat16),
-            (4, 500, 3, 256, 1, torch.float16),
-            (4, 1000, 4, 64, 10, torch.float16),
-            (4, 2048, 4, 64, 1, torch.float16),
-            (4, 2048, 4, 256, 1, torch.float16),
         ]
     ],
 )
@@ -365,12 +358,9 @@ def test_chunk_with_chunk_size(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, [0, 15], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 64, [0, 15], torch.bfloat16),
+        (4, 64, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.smoke

@@ -1508,6 +1508,47 @@ def test_conv_varlen_empty_sequence():
     assert_close("y", ref, tri, 1e-3)
 
 
+@pytest.mark.parametrize(
+    ('packed', 'output_final_state'),
+    [
+        pytest.param(False, False, id='dense-inplace'),
+        pytest.param(True, True, id='packed-return-state'),
+    ],
+)
+@torch.no_grad
+def test_conv_decode_cache_view(packed: bool, output_final_state: bool):
+    torch.manual_seed(42)
+    N, D, W = 2, 128, 4
+    conv = ShortConvolution(hidden_size=D, kernel_size=W, backend='triton', device=device)
+    pool = torch.randn(N, 2, D, W, device=device)
+    cache = pool[:, 1]
+    neighbor = pool[:, 0].clone()
+    x = torch.randn(N, 2, D, device=device)
+    cu_seqlens = torch.arange(N + 1, device=device) if packed else None
+    ref = causal_conv1d_ref(
+        x=x.transpose(1, 2),
+        weight=conv.weight.squeeze(1),
+        initial_state=cache[..., 1:],
+        activation=conv.activation,
+    )
+    expected = torch.cat([cache[..., 2:], x.transpose(1, 2)], dim=-1)
+
+    for i, token in enumerate(x.unbind(1)):
+        y, state = conv(
+            x=token.unsqueeze(0 if packed else 1),
+            cache=cache,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+        assert_close("decode y", ref[..., i], y.reshape(N, D), 1e-3)
+        if output_final_state:
+            torch.testing.assert_close(state, cache, rtol=0, atol=0)
+        else:
+            assert state is None
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+    torch.testing.assert_close(pool[:, 0], neighbor, rtol=0, atol=0)
+
+
 @torch.no_grad
 def test_conv_varlen_decode_after_inplace_cu_seqlens_update():
     """Editing cu_seqlens in place must re-run the one-token-per-sequence check of the decode path."""
@@ -1685,6 +1726,7 @@ def test_conv_update_without_cache(
     has_residual: bool,
     activation: str | None,
     dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     torch.manual_seed(42)
     D = shape[-1]
@@ -1715,6 +1757,9 @@ def test_conv_update_without_cache(
         bias=bias,
         activation=activation,
     )
+    # HF32 rounding in the NPU reference convolution exceeds the FP32 tolerance.
+    if IS_NPU and dtype == torch.float32:
+        monkeypatch.setattr(torch.npu.conv, 'allow_hf32', False)
     ref = causal_conv1d_update_ref(
         x=x.reshape(N, D),
         cache=zero_cache.clone(),

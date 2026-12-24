@@ -217,7 +217,7 @@ def fused_recurrent_gdn2_fwd_kernel_npu(
                     b_o = tl.sum(b_h * b_q[:, None], 0)
                 tl.store(p_o + i_t64 * stride_hv_v, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-                if IS_CONTINUOUS_BATCHING:
+                if IS_CONTINUOUS_BATCHING and STORE_FINAL_STATE:
                     if INPLACE_FINAL_STATE:
                         state_base = (
                             tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t64).to(tl.int64)
@@ -350,7 +350,8 @@ def fused_recurrent_gdn2_fwd_npu(
         assert initial_state is not None, 'inplace_final_state=True requires an initial_state'
         final_state = h0
     elif output_final_state:
-        state_shape = (N, HV, V, K) if kernel_v_first else (N, HV, K, V)
+        num_states = B * T if ssm_state_indices is not None else N
+        state_shape = (num_states, HV, V, K) if kernel_v_first else (num_states, HV, K, V)
         final_state = q.new_empty(*state_shape, dtype=torch.float32)
     else:
         final_state = None

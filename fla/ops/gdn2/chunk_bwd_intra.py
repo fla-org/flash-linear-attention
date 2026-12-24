@@ -143,6 +143,11 @@ def chunk_gdn2_bwd_kernel_intra(
     b_q = tl.load(p_q, mask=m_kc, other=0.0)
     b_k = tl.load(p_k, mask=m_kc, other=0.0)
 
+    # i == j terms of dAqk cancel in dg only up to fp32 rounding, which dominates under strong decay: keep them out of dg;
+    # dAkk is strictly lower triangular
+    p_dd = o_c * (H * BT) + i_i * BC + o_i
+    b_dAqk_ii = tl.load(dAqk + p_dd, mask=m_c, other=0.0).to(tl.float32)[:, None]
+
     if SAFE_GATE:
         if USE_GATHER:
             b_gn = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
@@ -157,7 +162,7 @@ def chunk_gdn2_bwd_kernel_intra(
         b_dAqk_diag_qk = tl.load(p_dAqk, mask=m_dd, other=0.0).to(tl.float32)
         b_dAkk_diag_qk = tl.load(p_dAkk, mask=m_dd, other=0.0).to(tl.float32)
 
-        m_i_diag_qk = (o_i[:, None] >= o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
+        m_i_diag_qk = (o_i[:, None] > o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
         m_j_diag_qk = (i_ti + o_i[:, None]) < T
 
         b_dAqk_diag_qk = tl.where(m_i_diag_qk, b_dAqk_diag_qk, 0.)
@@ -175,7 +180,7 @@ def chunk_gdn2_bwd_kernel_intra(
             b_dAkk = tl.load(dAkk + o_dA + j, mask=m_dA, other=0)
             b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
             b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-            m_i = o_i[:, None] >= j
+            m_i = o_i[:, None] > j
             b_gqk = exp2(b_g - b_gkj[None, :])
             b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
             b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
@@ -195,7 +200,7 @@ def chunk_gdn2_bwd_kernel_intra(
     p_db = db + o_c[:, None] * (H * BK) + o_db[None, :]
 
     b_dg2 = b_q * b_dq2
-    b_dq2 = b_dq2 + tl.load(p_dq, mask=m_kc, other=0.0)
+    b_dq2 = b_dq2 + b_dAqk_ii * b_k + tl.load(p_dq, mask=m_kc, other=0.0)
     tl.store(p_dq2, b_dq2.to(p_dq2.dtype.element_ty), mask=m_kc)
     tl.store(p_db, b_db_tile.to(p_db.dtype.element_ty), mask=m_db)
 
@@ -251,7 +256,7 @@ def chunk_gdn2_bwd_kernel_intra(
         b_dAqk_diag_kk = tl.load(p_dAqk, mask=m_dk, other=0.0).to(tl.float32)
         b_dAkk_diag_kk = tl.load(p_dAkk, mask=m_dk, other=0.0).to(tl.float32)
 
-        m_i_diag_kk = (o_i[:, None] <= o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
+        m_i_diag_kk = (o_i[:, None] < o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
         m_j_diag_kk = (i_ti + o_i[:, None]) < T
 
         b_dAqk_diag_kk = tl.where(m_i_diag_kk, b_dAqk_diag_kk, 0.)
@@ -274,7 +279,7 @@ def chunk_gdn2_bwd_kernel_intra(
             b_bj = tl.load(p_bj_ptr, mask=m_k, other=0).to(tl.float32)
             b_kbj = b_kj * b_bj
             b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-            m_i = o_i[:, None] <= j
+            m_i = o_i[:, None] < j
             b_gkq = exp2(b_gkj[None, :] - b_g)
             b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
             b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
@@ -290,6 +295,7 @@ def chunk_gdn2_bwd_kernel_intra(
     p_dg2 = dg2 + o_c[:, None] * (H * K) + o_k[None, :]
 
     b_dg2 += (b_dk2 - b_dkt) * b_k + tl.load(p_dg, mask=m_kc, other=0.0)
+    b_dk2 += b_dAqk_ii * b_q
     b_dk2 += tl.load(p_dk, mask=m_kc, other=0.0)
     b_dk2 += b_dkt
 

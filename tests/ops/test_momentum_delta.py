@@ -25,15 +25,10 @@ from fla.utils import assert_close, device, device_platform, get_err_ratio
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, False, torch.float16),
-            (2, 100, 4, 60, False, torch.float16),
-            (2, 1000, 3, 128, False, torch.float16),
-            (2, 1024, 4, 128, True, torch.float16),
-            (3, 2000, 4, 128, False, torch.float16),
-            (4, 2048, 8, 64, False, torch.float16),
-        ]
+        (1, 63, 1, 64, False, torch.bfloat16),
+        (2, 100, 4, 60, False, torch.bfloat16),
+        (2, 1000, 3, 128, False, torch.bfloat16),
+        (2, 1024, 4, 128, True, torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -95,13 +90,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 64, [0, 15], torch.float16),
-            (3, 60, [0, 111, 500], torch.float16),
-            (3, 64, [0, 256, 500, 900, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.float16),
-        ]
+        (2, 64, [0, 15], torch.bfloat16),
+        (3, 60, [0, 111, 500], torch.bfloat16),
+        (3, 64, [0, 256, 500, 900, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

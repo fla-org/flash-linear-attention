@@ -215,6 +215,7 @@ jobs:
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \
             tests/modules/test_token_shift.py \
+            tests/ops/test_attnres.py \
             tests/ops/test_backends.py \
             tests/ops/test_cache.py \
             tests/ops/test_comba.py \
@@ -233,6 +234,7 @@ jobs:
             tests/ops/test_parallax.py \
             tests/ops/test_simple_gla.py \
             tests/ops/test_solve_tril.py \
+            tests/ops/test_ttt.py \
             tests/ops/test_wall_attn.py \
             tests/ops/utils/test_csr.py \
             tests/ops/utils/test_cumsum.py \
@@ -241,6 +243,7 @@ jobs:
             tests/ops/utils/test_pooling.py \
             tests/ops/utils/test_rounding.py \
             tests/ops/test_gka.py \
+            tests/ops/test_linear_attn.py \
             tests/test_dependency_finder.py \
             tests/test_dispatch.py \
             tests/test_public_api.py

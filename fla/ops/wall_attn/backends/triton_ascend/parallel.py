@@ -26,7 +26,17 @@ implementation; the Ascend adaptations are host-side and launch-configuration:
   ``bwd_dkv`` kernel. The forward keeps upstream's ``BT=128``, so the backward
   always rebuilds its chunk map instead of trusting a caller-supplied one.
 - Every attention kernel launch passes ``ascend_compile_kwargs()`` (disables
-  auto-multi-buffer) to bound UB usage.
+  auto-multi-buffer) to bound UB usage and ``ascend_disable_dynamiccv()``: on
+  Ascend 950 the default DynamicCV pipeline crashes BiShengIR while compiling
+  the ``bwd_dkv`` kernel.
+- On Ascend 950 a runtime-masked load can leak non-finite padding into the
+  backward kernels on tail blocks. On 950 only (``ZERO_MASKED=IS_ASCEND_950``),
+  both backward kernels explicitly zero every masked lane with ``tl.where``
+  after loading (instead of relying only on the load ``other`` value) and the
+  ``dq`` ``b_pq`` mask uses the block reference ``b_R`` (mirroring the
+  ``dkv`` fix), so padded rows/columns cannot contaminate the last valid
+  token's ``dq``/``dk``/``dv``/``dg`` under strong decay. Other Ascend
+  targets keep the upstream code path unchanged.
 - The backward ``dq`` kernel selects its off-diagonal term by whether the
   off-diagonal loop ran: on some Ascend targets a zero-trip loop does not honor
   the ``tl.zeros`` initializer of ``b_dq_til``, and reading the uninitialized
@@ -43,7 +53,7 @@ from einops import reduce
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, log2, unflatten_program_id
-from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs
+from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, ascend_disable_dynamiccv, autotune_cache_kwargs
 
 # Set WALL_ATTN_DKV_DIAG_BF16=0 to force fp32 tensor cores in the diagonal loop
 # of parallel_wall_attn_bwd_kernel_dkv (precision over speed).
@@ -319,6 +329,7 @@ def parallel_wall_attn_bwd_kernel_dq(
     USE_WINDOW: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
+    ZERO_MASKED: tl.constexpr,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -361,6 +372,8 @@ def parallel_wall_attn_bwd_kernel_dq(
     b_q = tl.load(p_q, mask=m_qk, other=0.0)
     b_pq = tl.load(p_pq, mask=m_qk, other=0.0).to(tl.float32)
     b_R = tl.load(p_R, mask=(o_r[:, None] < T) & (o_d[None, :] < K), other=0.0).to(tl.float32)
+    if ZERO_MASKED:
+        b_pq = tl.where(m_qk, b_pq, tl.broadcast_to(b_R, (BT, BK)))
     # Off-diagonal q_til (bf16 tensor cores, exp2 <= 1).
     b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_R)).to(b_q.dtype)
 
@@ -386,8 +399,14 @@ def parallel_wall_attn_bwd_kernel_dq(
         p_pk = g_cumsum + (bos * HQ + i_hq) * K + o_d[:, None] + o_k[None, :] * (HQ*K)
 
         b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
+        b_k = tl.where(m_k[None, :], b_k, 0.0).to(b_k.dtype)
         b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
         b_v = tl.load(p_v, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
+        if ZERO_MASKED:
+            m_dk = (o_d[:, None] < K) & m_k[None, :]
+            m_vk = (o_v[:, None] < V) & m_k[None, :]
+            b_pk = tl.where(m_dk, b_pk, 0.0).to(tl.float32)
+            b_v = tl.where(m_vk, b_v, 0.0).to(b_v.dtype)
         b_k_til = (b_k.to(tl.float32) * exp2(b_R_t - b_pk)).to(b_k.dtype)
         b_s = tl.dot(b_q_til, b_k_til) * scale * RCP_LN2
 
@@ -421,8 +440,14 @@ def parallel_wall_attn_bwd_kernel_dq(
         b_R_local_t = tl.trans(b_R_local)
 
         b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
+        b_k = tl.where(m_k[None, :], b_k, 0.0).to(b_k.dtype)
         b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
         b_v = tl.load(p_v, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
+        if ZERO_MASKED:
+            m_dk = (o_d[:, None] < K) & m_k[None, :]
+            m_vk = (o_v[:, None] < V) & m_k[None, :]
+            b_pk = tl.where(m_dk, b_pk, 0.0).to(tl.float32)
+            b_v = tl.where(m_vk, b_v, 0.0).to(b_v.dtype)
 
         # Local-ref k_til: exp2 arg bounded by BS positions <= 110 (fp32-safe with BK dot).
         b_exp_k = b_R_local_t - b_pk
@@ -516,6 +541,7 @@ def parallel_wall_attn_bwd_kernel_dkv(
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
     DIAG_BF16: tl.constexpr,
+    ZERO_MASKED: tl.constexpr,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -556,6 +582,10 @@ def parallel_wall_attn_bwd_kernel_dkv(
     b_pk = tl.load(p_pk, mask=m_kk, other=0.0).to(tl.float32)
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
     b_v = tl.load(p_v, mask=m_kv, other=0.0)
+    if ZERO_MASKED:
+        b_k = tl.where(m_kk, b_k, 0.0).to(b_k.dtype)
+        b_pk = tl.where(m_kk, b_pk, 0.0).to(tl.float32)
+        b_v = tl.where(m_kv, b_v, 0.0).to(b_v.dtype)
     b_dv = tl.zeros([BT, BV], dtype=tl.float32)
 
     if USE_SCALAR_G:
@@ -581,6 +611,8 @@ def parallel_wall_attn_bwd_kernel_dkv(
         m_pq = m_q[:, None] & (o_d[None, :] < K)
         b_pq = tl.load(p_pq, mask=m_pq, other=0.0).to(tl.float32)
         b_pq = tl.where(m_pq, b_pq, b_Rq_bc_q)
+        if ZERO_MASKED:
+            b_q = tl.where(m_pq, b_q, 0.0).to(b_q.dtype)
         b_exp_k = b_Rq_bc_k - b_pk
         # Non-causal keys (key_pos > last query in sub-block) can have
         # exp_k >> 110, overflowing the gradient headroom.  The causal mask
@@ -600,6 +632,10 @@ def parallel_wall_attn_bwd_kernel_dkv(
         b_do = tl.load(p_do, mask=m_q[:, None] & (o_v[None, :] < V), other=0.0)
         b_lse = tl.load(p_lse, mask=m_q, other=0.0)
         b_delta = tl.load(p_delta, mask=m_q, other=0.0)
+        if ZERO_MASKED:
+            b_do = tl.where(m_q[:, None] & (o_v[None, :] < V), b_do, 0.0).to(b_do.dtype)
+            b_lse = tl.where(m_q, b_lse, 0.0)
+            b_delta = tl.where(m_q, b_delta, 0.0)
         b_s = tl.dot(b_k_til, tl.trans(b_q_til)) * scale * RCP_LN2
         if USE_SCALAR_G:
             b_cq = tl.load(g_scalar_cumsum + (bos + o_q) * HQ + i_hq, mask=m_q, other=0).to(tl.float32)
@@ -642,6 +678,8 @@ def parallel_wall_attn_bwd_kernel_dkv(
         m_pq = m_q[:, None] & (o_d[None, :] < K)
         b_pq = tl.load(p_pq, mask=m_pq, other=0.0).to(tl.float32)
         b_pq = tl.where(m_pq, b_pq, b_Rq_bc_q)
+        if ZERO_MASKED:
+            b_q = tl.where(m_pq, b_q, 0.0).to(b_q.dtype)
         b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_Rq_bc_q)).to(b_q.dtype)
         b_exp_k_off = b_Rq_bc_k - b_pk
         b_exp_k_off_val = exp2(b_exp_k_off)  # CSE: reused for k_til and final dk scaling
@@ -649,6 +687,10 @@ def parallel_wall_attn_bwd_kernel_dkv(
         b_do = tl.load(p_do, mask=m_q[:, None] & (o_v[None, :] < V), other=0.0)
         b_lse = tl.load(p_lse, mask=m_q, other=0.0)
         b_delta = tl.load(p_delta, mask=m_q, other=0.0)
+        if ZERO_MASKED:
+            b_do = tl.where(m_q[:, None] & (o_v[None, :] < V), b_do, 0.0).to(b_do.dtype)
+            b_lse = tl.where(m_q, b_lse, 0.0)
+            b_delta = tl.where(m_q, b_delta, 0.0)
         b_s = tl.dot(b_k_til, tl.trans(b_q_til)) * scale * RCP_LN2
         if USE_SCALAR_G:
             b_cq = tl.load(g_scalar_cumsum + (bos + o_q) * HQ + i_hq, mask=m_q, other=0).to(tl.float32)
@@ -735,6 +777,7 @@ def parallel_wall_attn_fwd_npu(
             B=B, T=T, T_BUCKET=1, W=window_size, H=H, HQ=HQ, G=G, K=K, V=V,
             BT=BT, BS=BS, BK=BK, BV=BV,
             **ascend_compile_kwargs(),
+            **ascend_disable_dynamiccv(),
         )
         return (o[..., :V_orig] if pad_v else o), lse
 
@@ -769,6 +812,7 @@ def parallel_wall_attn_fwd_npu(
         BK=BK,
         BV=BV,
         **ascend_compile_kwargs(),
+        **ascend_disable_dynamiccv(),
     )
     return (o[..., :V_orig] if pad_v else o), lse
 
@@ -895,8 +939,10 @@ def parallel_wall_attn_bwd_npu(
         V=V,
         BK=BK,
         BV=BV,
+        ZERO_MASKED=IS_ASCEND_950,
         **extra,
         **ascend_compile_kwargs(),
+        **ascend_disable_dynamiccv(),
     )
     # reduce query-side partials before allocating key-side partials to bound peak temporary memory
     if NV > 1:
@@ -946,8 +992,10 @@ def parallel_wall_attn_bwd_npu(
         BK=BK,
         BV=BV,
         DIAG_BF16=_DKV_DIAG_BF16,
+        ZERO_MASKED=IS_ASCEND_950,
         **extra,
         **ascend_compile_kwargs(),
+        **ascend_disable_dynamiccv(),
     )
     if NV > 1:
         dk = dk.sum(0)

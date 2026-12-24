@@ -107,6 +107,7 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             state_v_first=state_v_first,
         )
+        del u_wy
 
     dAqk, dv = chunk_kda_bwd_dAv(
         q=q,
@@ -177,6 +178,7 @@ def chunk_gdn2_bwd(
         scale=scale,
         **layout,
     )
+    del w_wy, qg, kg
 
     if transpose_state:
         dh = dh.transpose(-1, -2).contiguous()
@@ -202,6 +204,7 @@ def chunk_gdn2_bwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
+    del v_new, h, dh
 
     dq, dk, db, dg = chunk_gdn2_bwd_intra(
         q=q,
@@ -219,6 +222,7 @@ def chunk_gdn2_bwd(
         chunk_size=chunk_size,
         safe_gate=safe_gate,
     )
+    del dAqk, dAkk, g
 
     store_dg_bf16 = (
         not use_gate_in_kernel and cu_seqlens is None and k.dtype == dg_dtype == torch.bfloat16
