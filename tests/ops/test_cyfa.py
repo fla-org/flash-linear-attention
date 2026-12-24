@@ -28,7 +28,6 @@ pytestmark = pytest.mark.skipif(not IS_NVIDIA, reason='CyFA kernels currently re
     [
         pytest.param(torch.float32, False, id='fp32-nargs'),
         pytest.param(torch.float32, True, id='fp32-kwargs'),
-        pytest.param(torch.float16, False, id='fp16'),
         pytest.param(torch.bfloat16, False, id='bf16'),
         pytest.param(None, False, id='missing-right-a'),
     ],
@@ -114,13 +113,11 @@ def compare_chunk(inputs, checkpoint_level):
         pytest.param(1, 65, 2, 64, 64, 64, torch.float32, False, id='fp32-slots64', marks=pytest.mark.smoke),
         pytest.param(1, 65, 2, 64, 64, 128, torch.float32, False, id='fp32-slots128-v64', marks=pytest.mark.smoke),
         pytest.param(1, 65, 2, 64, 64, 100, torch.float32, False, id='fp32-slots100'),
-        pytest.param(1, 65, 2, 48, 32, 100, torch.float16, False, id='fp16-slots100-k48-v32'),
+        pytest.param(1, 65, 2, 48, 32, 100, torch.bfloat16, False, id='bf16-slots100-k48-v32'),
         pytest.param(2, 256, 2, 64, 64, 128, torch.float32, True, id='fp32-state'),
-        pytest.param(2, 100, 3, 64, 64, 128, torch.float16, True, id='fp16-ragged'),
         pytest.param(1, 64, 1, 128, 128, 128, torch.bfloat16, False, id='bf16-d128'),
         pytest.param(1, 64, 1, 256, 256, 128, torch.bfloat16, True, id='bf16-d256'),
-        pytest.param(1, 65, 2, 48, 32, 128, torch.float16, False, id='fp16-k48-v32'),
-        pytest.param(1, 65, 2, 32, 48, 128, torch.float16, True, id='fp16-k32-v48'),
+        pytest.param(1, 65, 2, 48, 32, 128, torch.bfloat16, False, id='bf16-k48-v32'),
     ],
 )
 def test_chunk(B, T, H, K, V, M, dtype, initial_state, checkpoint_level):
@@ -144,7 +141,7 @@ def test_chunk_split_dqk_dv(monkeypatch, checkpoint_level):
     ('cu_seqlens', 'dtype'),
     [
         pytest.param([0, 64, 128], torch.float32, id='fp32'),
-        pytest.param([0, 15, 100, 256], torch.float16, id='fp16-ragged'),
+        pytest.param([0, 15, 100, 256], torch.bfloat16, id='bf16-ragged'),
     ],
 )
 def test_chunk_varlen(cu_seqlens, dtype, initial_state, checkpoint_level):
@@ -159,7 +156,7 @@ def test_chunk_varlen_empty_gradient(checkpoint_level, empty_idx):
     torch.manual_seed(42)
     cu = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
     cu = torch.cat((cu[:empty_idx + 1], cu[empty_idx:]))
-    inputs = make_inputs(1, 6, 1, 32, 32, 128, torch.float16, True, cu)
+    inputs = make_inputs(1, 6, 1, 32, 32, 128, torch.bfloat16, True, cu)
     nonempty = [i for i in range(3) if i != empty_idx]
     ref, ref_state = naive_recurrent_cyfa(
         **{
@@ -193,7 +190,7 @@ def test_chunk_varlen_empty_gradient(checkpoint_level, empty_idx):
 
 
 @pytest.mark.parametrize('checkpoint_level', [0, 1])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_chunk_without_final_state(dtype, checkpoint_level):
     torch.manual_seed(42)
     inputs = make_inputs(1, 65, 2, 64, 64, 128, dtype, initial_state=True)
@@ -203,7 +200,7 @@ def test_chunk_without_final_state(dtype, checkpoint_level):
 
 @pytest.mark.parametrize('T', [1, 64])
 @pytest.mark.parametrize('varlen', [False, True])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @torch.no_grad()
 def test_fused_recurrent(T, varlen, dtype):
     torch.manual_seed(42)

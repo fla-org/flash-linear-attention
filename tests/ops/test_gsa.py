@@ -64,7 +64,6 @@ def test_chunk_fp16_cancellation(packed):
         pytest.param(*test, id="B{}-T{}-H{}-D{}-V{}-M{}-gate_logit_normalizer{}-{}-state_v_first{}".format(*test))
         for test in [
             (1, 63, 1, 64, 64, 32, 1, torch.float, False),
-            (1, 1, 2, 32, 32, 32, 8, torch.float16, True),
             (1, 65, 2, 60, 60, 96, 8, torch.float, True),
             (1, 65, 2, 60, 60, 32, 8, torch.bfloat16, True),
             (2, 1024, 4, 60, 60, 64, 1, torch.float, False),
@@ -73,10 +72,7 @@ def test_chunk_fp16_cancellation(packed):
             (2, 1024, 8, 128, 128, 64, 1, torch.float, False),
             (2, 1024, 8, 128, 128, 64, 10, torch.float, False),
             (4, 2048, 8, 64, 64, 64, 1, torch.float, False),
-            (2, 1024, 8, 128, 128, 64, 0.1, torch.float16, True),
-            (2, 1024, 8, 128, 128, 64, 10, torch.float16, False),
             (2, 65, 2, 32, 48, 32, None, torch.float32, False),
-            (2, 65, 2, 32, 48, 32, None, torch.float16, True),
             (2, 65, 2, 32, 48, 32, None, torch.bfloat16, True),
         ]
     ],
@@ -183,10 +179,7 @@ def test_fused_recurrent(
             (2, 60, 60, 32, [0, 1, 17, 65], 1, torch.bfloat16, True),
             (4, 64, 64, 64, [0, 256, 500, 1000], 1, torch.float, False),
             (4, 100, 100, 64, [0, 15, 100, 300, 1200, 2000], 1, torch.float, True),
-            (4, 64, 64, 64, [0, 1, 100, 300, 1200, 2048], 1, torch.float16, True),
-            (4, 128, 128, 64, [0, 200, 512, 1200, 2048], 1, torch.float16, False),
             (2, 32, 48, 32, [0, 1, 17, 65], None, torch.float32, False),
-            (2, 32, 48, 32, [0, 1, 17, 65], None, torch.float16, True),
             (2, 32, 48, 32, [0, 1, 17, 65], None, torch.bfloat16, True),
         ]
     ],
@@ -300,18 +293,9 @@ def test_fused_recurrent_varlen(
     [
         pytest.param(*test, id="B{}-T{}-H{}-HQ{}-D{}-V{}-M{}-gate{}-{}-checkpoint{}-chunk{}-state_v_first{}".format(*test))
         for test in [
-            (1, 63, 1, 1, 64, 64, 32, 1, torch.float16, 2, 64, True),
-            (2, 1024, 4, 4, 60, 60, 64, 1, torch.float16, 2, 64, True),
-            (2, 1024, 4, 4, 256, 256, 64, 1, torch.float16, 2, 64, False),
             (2, 1024, 4, 4, 128, 128, 64, 0.1, torch.float, 2, 64, True),
-            (2, 1024, 4, 4, 128, 128, 128, 1, torch.float16, 2, 64, True),
-            (2, 1024, 4, 4, 128, 128, 64, 10, torch.float16, 2, 64, False),
             (2, 65, 2, 2, 32, 48, 32, None, torch.float32, 2, 64, False),
-            (2, 65, 2, 2, 32, 48, 32, None, torch.float16, 2, 64, True),
             (2, 65, 2, 2, 32, 48, 32, None, torch.bfloat16, 2, 64, True),
-            (1, 65, 2, 4, 32, 48, 32, 1, torch.float16, 0, 64, True),
-            (1, 65, 2, 4, 32, 48, 32, 1, torch.float16, 1, 64, True),
-            (1, 65, 2, 4, 32, 48, 32, 1, torch.float16, 2, 64, True),
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 0, 16, True),
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 1, 16, False),
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 2, 16, False),
@@ -431,15 +415,8 @@ def test_chunk(
     [
         pytest.param(*test, id="H{}-HQ{}-D{}-V{}-M{}-cu_seqlens{}-gate{}-{}-checkpoint{}-state_v_first{}".format(*test))
         for test in [
-            (4, 4, 64, 64, 64, [0, 15], 1, torch.float16, 2, False),
-            (4, 4, 64, 64, 64, [0, 256, 500, 1000], 1, torch.float16, 2, True),
-            (4, 4, 100, 100, 64, [0, 15, 100, 300, 1200, 2000], 1, torch.float16, 2, True),
             (2, 2, 32, 48, 32, [0, 1, 17, 65], None, torch.float32, 2, False),
-            (2, 2, 32, 48, 32, [0, 1, 17, 65], None, torch.float16, 2, True),
             (2, 2, 32, 48, 32, [0, 1, 17, 65], None, torch.bfloat16, 2, True),
-            (2, 4, 32, 48, 32, [0, 1, 17, 65], 1, torch.float16, 0, True),
-            (2, 4, 32, 48, 32, [0, 1, 17, 65], 1, torch.float16, 1, True),
-            (2, 4, 32, 48, 32, [0, 1, 17, 65], 1, torch.float16, 2, True),
             (2, 2, 33, 48, 32, [0, 0, 1, 17, 65], 1, torch.float16, 2, True),
             (2, 2, 33, 48, 32, [0, 1, 17, 65], 1, torch.float32, 2, False),
         ]

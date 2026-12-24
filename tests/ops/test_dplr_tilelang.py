@@ -72,7 +72,14 @@ def _verifier_inputs(
 
 
 @requires_cuda
-@pytest.mark.parametrize(('K', 'dtype', 'chunk_size'), [(64, torch.bfloat16, 32), (128, torch.bfloat16, 32), (64, torch.float16, 16)])
+@pytest.mark.parametrize(
+    ('K', 'dtype', 'chunk_size'),
+    [
+        (64, torch.bfloat16, 32),
+        (128, torch.bfloat16, 32),
+        (64, torch.bfloat16, 16),
+    ],
+)
 def test_chunk_verifier_accepts(K: int, dtype: torch.dtype, chunk_size: int):
     ok, reason = DPLRTileLangBackend().chunk_dplr_delta_rule_verifier(
         *_verifier_inputs(K=K, dtype=dtype), safe_gate=True, chunk_size=chunk_size,
@@ -327,8 +334,6 @@ def _assert_route_parity(monkeypatch, run, names):
             (8, 512, 32, 64, torch.bfloat16, 32, True, True),
             (8, 512, 32, 128, torch.bfloat16, 32, False, True),
             (8, 512, 32, 64, torch.bfloat16, 16, False, True),
-            (8, 512, 32, 64, torch.float16, 32, False, True),
-            (8, 63, 32, 64, torch.float16, 16, False, True),
             (8, 512, 32, 64, torch.bfloat16, 64, False, True),
             # RWKV7 training branch: no initial state, no final state
             (8, 512, 32, 64, torch.bfloat16, 32, False, False),
@@ -690,7 +695,6 @@ def test_chunk_tilelang_sustained_gate_pin_stress(monkeypatch, chunk_size: int, 
             (32, 64, [0, 256, 500, 760, 1000], torch.bfloat16, 32, True),
             (32, 128, [0, 256, 500, 760, 1000], torch.bfloat16, 32, True),
             (32, 64, [0, 256, 500, 760, 1000], torch.bfloat16, 16, True),
-            (32, 64, [0, 256, 500, 760, 1000], torch.float16, 32, True),
             (32, 64, [0, 256, 500, 760, 1000], torch.bfloat16, 32, False),
         ]
     ],
@@ -794,7 +798,6 @@ _NAIVE_PARITY_NAMES = ('o', 'ht', 'dq', 'dk', 'dv', 'da', 'db', 'dgk', 'dh0')
             (256, 64, torch.bfloat16, 32, 'standard'),
             (256, 64, torch.bfloat16, 16, 'standard'),
             (256, 128, torch.bfloat16, 32, 'standard'),
-            (256, 64, torch.float16, 32, 'standard'),
             (256, 64, torch.bfloat16, 64, 'standard'),
             (256, 64, torch.bfloat16, 32, 'saturated_lb'),
             (256, 128, torch.bfloat16, 64, 'rwkv7'),

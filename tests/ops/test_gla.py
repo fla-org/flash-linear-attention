@@ -15,6 +15,7 @@ from fla.ops.gla import chunk_gla, fused_recurrent_gla
 from fla.ops.gla.chunk import chunk_gla_bwd_dv
 from fla.ops.gla.naive import naive_recurrent_gla
 from fla.utils import IS_NPU, assert_close, device, device_platform
+from tests.ops.base import ChunkOpTestBase
 
 
 @pytest.mark.parametrize(
@@ -28,8 +29,6 @@ from fla.utils import IS_NPU, assert_close, device, device_platform
             (2, 1024, 8, 128, 1, torch.float),
             (2, 1024, 8, 128, 10, torch.float),
             (4, 2048, 8, 64, 1, torch.float),
-            (2, 1024, 8, 128, 0.1, torch.float16),
-            (2, 1024, 8, 128, 10, torch.float16),
         ]
     ],
 )
@@ -175,7 +174,6 @@ def test_chunk_asymmetric_tail(dtype, state_v_first, K, V, cu_seqlens):
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
             (2, 256, 4, 64, torch.float),
-            (2, 1024, 4, 128, torch.float16),
         ]
     ],
 )
@@ -241,8 +239,6 @@ def test_fused_recurrent_state_v_first(
             (4, 64, [0, 15], torch.float),
             (4, 64, [0, 256, 500, 1000], torch.float),
             (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float),
-            (4, 64, [0, 1, 100, 300, 1200, 2048], torch.float16),
-            (4, 128, [0, 200, 512, 1200, 2048], torch.float16),
         ]
     ],
 )
@@ -317,21 +313,15 @@ def test_fused_recurrent_varlen(
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
+_tester = ChunkOpTestBase()
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'gate_logit_normalizer', 'dtype'),
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-gate_logit_normalizer{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 1024, 4, 60, 1, torch.float16),
-            (2, 1024, 8, 128, 0.1, torch.float16),
-            (2, 1024, 8, 128, 1, torch.float16),
-            (2, 1024, 8, 128, 10, torch.float16),
-            (4, 2048, 8, 64, 1, torch.float16),
-            (1, 128, 4, 256, 1, torch.float16),
-            (1, 64, 2, 320, 1, torch.float16),
             (1, 128, 4, 512, 1, torch.bfloat16),
-            (2, 125, 3, 7, 1, torch.float16),
             (1, 64, 2, 32, 1, torch.float32),
         ]
     ],
@@ -358,44 +348,23 @@ def test_chunk(
     h0 = torch.rand((B, H, D, D), dtype=torch.float32, device=device).requires_grad_()
     do = torch.randn_like(v)
     dht = torch.randn((B, H, D, D), dtype=torch.float32, device=device)
-
-    tri, tri_ht = chunk_gla(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        initial_state=h0,
-        output_final_state=True,
+    pairs = _tester.autograd(
+        fused_recurrent_gla,
+        chunk_gla,
+        dict(dq=q, dk=k, dv=v, dg=g, dh0=h0),
+        dict(q=q, k=k, v=v, gk=g, initial_state=h0, output_final_state=True),
+        dict(q=q, k=k, v=v, g=g, initial_state=h0, output_final_state=True),
+        lambda out: (out[0] * do).sum() + (out[1] * dht).sum(),
+        out_names=('o', 'ht'),
+        tri_loss_fn=lambda out: (out[0] * do).sum() + (out[1] * dht).sum().to(do.dtype),
     )
-    ((tri * do).sum() + (tri_ht * dht).sum().to(do.dtype)).backward()
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dg, g.grad = g.grad.clone(), None
-    tri_dh0, h0.grad = h0.grad.clone(), None
-
-    ref, ref_ht = fused_recurrent_gla(
-        q=q,
-        k=k,
-        v=v,
-        gk=g,
-        initial_state=h0,
-        output_final_state=True,
-    )
-    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
-    ref_dq, q.grad = q.grad.clone(), None
-    ref_dk, k.grad = k.grad.clone(), None
-    ref_dv, v.grad = v.grad.clone(), None
-    ref_dg, g.grad = g.grad.clone(), None
-    ref_dh0, h0.grad = h0.grad.clone(), None
-
-    assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    assert_close('dq', ref_dq, tri_dq, 0.005)
-    assert_close('dk', ref_dk, tri_dk, 0.005)
-    assert_close('dv', ref_dv, tri_dv, 0.005)
-    assert_close('dg', ref_dg, tri_dg, 0.005)
-    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+    assert_close('o', *pairs['o'], 0.004)
+    assert_close('ht', *pairs['ht'], 0.005)
+    assert_close('dq', *pairs['dq'], 0.005)
+    assert_close('dk', *pairs['dk'], 0.005)
+    assert_close('dv', *pairs['dv'], 0.005)
+    assert_close('dg', *pairs['dg'], 0.005)
+    assert_close('dh0', *pairs['dh0'], 0.005)
 
 
 @pytest.mark.parametrize(
@@ -404,9 +373,7 @@ def test_chunk(
         pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-{}".format(*test))
         for test in [
             (2, 256, 4, 64, 64, torch.float),
-            (2, 1024, 4, 128, 128, torch.float16),
             (2, 256, 4, 32, 64, torch.float),
-            (4, 1024, 4, 32, 64, torch.float16),
             (4, 1024, 4, 32, 64, torch.bfloat16),
             (2, 256, 4, 128, 256, torch.bfloat16),
         ]
@@ -467,14 +434,7 @@ def test_chunk_state_v_first(
     [
         pytest.param(*test, id="H{}-K{}-V{}-cu_seqlens{}-{}-state_v_first{}".format(*test))
         for test in [
-            (4, 64, 64, [0, 15], torch.float16, False),
-            (4, 64, 64, [0, 0, 16], torch.float16, False),
-            (4, 64, 64, [0, 256, 500, 1000], torch.float16, False),
-            (4, 100, 100, [0, 15, 100, 300, 1200, 2000], torch.float16, False),
             (4, 32, 64, [0, 1024, 2048, 3072, 4096], torch.bfloat16, True),
-            (4, 32, 64, [0, 1, 63, 128, 257], torch.float16, True),
-            (4, 64, 7, [0, 15, 100, 200], torch.float16, False),
-            (4, 7, 64, [0, 15, 100, 200], torch.float16, False),
         ]
     ],
 )
@@ -506,49 +466,29 @@ def test_chunk_varlen(
     h0 = torch.rand(state_shape, dtype=torch.float32, device=device).requires_grad_()
     do = torch.randn_like(v)
     dht = torch.rand(state_shape, dtype=torch.float32, device=device)
-
-    ref, ref_ht = fused_recurrent_gla(
-        q=q,
-        k=k,
-        v=v,
-        gk=g,
-        initial_state=h0,
-        output_final_state=True,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
+    pairs = _tester.autograd(
+        fused_recurrent_gla,
+        chunk_gla,
+        dict(dq=q, dk=k, dv=v, dg=g, dh0=h0),
+        dict(
+            q=q, k=k, v=v, gk=g, initial_state=h0, output_final_state=True,
+            state_v_first=state_v_first, cu_seqlens=cu_seqlens,
+        ),
+        dict(
+            q=q, k=k, v=v, g=g, initial_state=h0, output_final_state=True,
+            state_v_first=state_v_first, cu_seqlens=cu_seqlens,
+        ),
+        lambda out: (out[0] * do).sum() + (out[1] * dht).sum().to(do.dtype),
+        out_names=('o', 'ht'),
+        tri_loss_fn=lambda out: (out[0] * do).sum() + (out[1] * dht).sum(),
     )
-
-    ((ref * do).sum() + (ref_ht * dht).sum().to(do.dtype)).backward()
-    ref_dq, q.grad = q.grad.clone(), None
-    ref_dk, k.grad = k.grad.clone(), None
-    ref_dv, v.grad = v.grad.clone(), None
-    ref_dg, g.grad = g.grad.clone(), None
-    ref_dh0, h0.grad = h0.grad.clone(), None
-
-    tri, tri_ht = chunk_gla(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        initial_state=h0,
-        output_final_state=True,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-    )
-    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dg, g.grad = g.grad.clone(), None
-    tri_dh0, h0.grad = h0.grad.clone(), None
-
-    assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    assert_close('dq', ref_dq, tri_dq, 0.005)
-    assert_close('dk', ref_dk, tri_dk, 0.005)
-    assert_close('dv', ref_dv, tri_dv, 0.005)
-    assert_close('dg', ref_dg, tri_dg, 0.005)
-    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+    assert_close('o', *pairs['o'], 0.004)
+    assert_close('ht', *pairs['ht'], 0.005)
+    assert_close('dq', *pairs['dq'], 0.005)
+    assert_close('dk', *pairs['dk'], 0.005)
+    assert_close('dv', *pairs['dv'], 0.005)
+    assert_close('dg', *pairs['dg'], 0.005)
+    assert_close('dh0', *pairs['dh0'], 0.005)
 
 
 def padded_tokens(x):

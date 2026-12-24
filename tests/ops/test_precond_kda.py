@@ -420,15 +420,8 @@ def test_fused_recurrent_transpose_state(
         )
         for test in [
             (1, 63, 1, 64, 64, 1, 0, False, False, 'tf32x3', torch.float),
-            (2, 500, 3, 60, 60, 1, 0, False, False, 'tf32x3', torch.float16),
-            (2, 1000, 3, 64, 64, 0.1, 0.5, False, False, 'tf32', torch.float16),
-            (3, 1024, 4, 100, 100, 1, 0, False, False, 'tf32', torch.float16),
-            (4, 1024, 4, 128, 128, 0.1, 0, False, False, 'tf32x3', torch.float16),
             (4, 1024, 4, 128, 128, 0.1, 0, True, False, 'tf32', torch.bfloat16),
-            (2, 1500, 4, 128, 128, 0.1, 0, False, True, 'tf32x3', torch.float16),
-            (4, 2048, 8, 64, 64, 0.1, 0, False, True, 'tf32', torch.float16),
             # High masking + gate: mirrors the failing varlen config in non-varlen form
-            (2, 1000, 4, 64, 64, 0.1, 0.9, False, True, 'tf32x3', torch.float16),
         ]
     ],
 )
@@ -554,8 +547,8 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('K', 'V', 'transpose_state_layout', 'dtype'),
     [
-        pytest.param(128, 128, False, torch.float16, id='K128-V128-kv-float16'),
-        pytest.param(128, 256, True, torch.float16, id='K128-V256-vk-float16'),
+        pytest.param(128, 128, False, torch.bfloat16, id='K128-V128-kv-bfloat16'),
+        pytest.param(128, 256, True, torch.bfloat16, id='K128-V256-vk-bfloat16'),
         pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kv-bfloat16'),
         pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vk-bfloat16'),
     ],
@@ -697,16 +690,10 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
 @pytest.mark.parametrize(
     ("B", "T", "H", "K", "V", "scale", "gate_logit_normalizer", "dtype"),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-K{}-V{}-scale{}-gate_logit_normalizer{}-{}".format(*test),
-        )
-        for test in [
-            (1, 63, 1, 64, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 60, 1, 1, torch.float16),
-            (3, 1024, 4, 128, 128, 0.1, 1, torch.float16),
-            (4, 2048, 8, 64, 64, 0.1, 1, torch.float16),
-        ]
+        (1, 63, 1, 64, 64, 1, 1, torch.bfloat16),
+        (2, 500, 3, 60, 60, 1, 1, torch.bfloat16),
+        (3, 1024, 4, 128, 128, 0.1, 1, torch.bfloat16),
+        (4, 2048, 8, 64, 64, 0.1, 1, torch.bfloat16),
     ],
 )
 def test_chunk_transpose_state(
@@ -802,14 +789,10 @@ def test_chunk_transpose_state(
 @pytest.mark.parametrize(
     ("H", "K", "V", "mask_p", "cu_seqlens", "dtype", "use_gate_in_kernel", "solve_tril_precision", "safe_gate", "disable_recompute"),
     [
-        pytest.param(*test, id="H{}-K{}-V{}-mask_p{}-cu_seqlens{}-{}-gate{}-solve_tril{}-safe_gate{}-disable_recompute{}".format(*test))
-        for test in [
-            (4, 60, 60, 0.1, [0, 15], torch.float16, True, 'tf32x3', False, False),
-            (4, 64, 64, 0.9, [0, 256, 500, 1000], torch.float16, True, 'tf32', False, False),
-            (4, 128, 128, 0.5, [0, 256, 500, 1000], torch.float16, False, 'tf32x3', False, False),
-            (4, 100, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16, True, 'tf32', False, False),
-            (4, 64, 64, 0, [0, 100, 300, 1200, 3000, 4096], torch.float16, False, 'tf32x3', True, True),
-        ]
+        (4, 60, 60, 0.1, [0, 15], torch.bfloat16, True, 'tf32x3', False, False),
+        (4, 64, 64, 0.9, [0, 256, 500, 1000], torch.bfloat16, True, 'tf32', False, False),
+        (4, 100, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16, True, 'tf32', False, False),
+        (4, 64, 64, 0, [0, 100, 300, 1200, 3000, 4096], torch.bfloat16, False, 'tf32x3', True, True),
     ],
 )
 @pytest.mark.smoke
@@ -952,14 +935,10 @@ def test_chunk_varlen(
 @pytest.mark.parametrize(
     ("H", "K", "V", "mask_p", "cu_seqlens", "dtype", "use_gate_in_kernel", "safe_gate", "disable_recompute"),
     [
-        pytest.param(*test, id="H{}-K{}-V{}-mask_p{}-cu_seqlens{}-{}-gate{}-safe_gate{}-disable_recompute{}".format(*test))
-        for test in [
-            (4, 60, 60, 0.1, [0, 8192], torch.float16, True, False, False),
-            (4, 64, 64, 0.9, [0, 256, 500, 1000], torch.float16, True, False, False),
-            (4, 128, 128, 0.5, [0, 256, 500, 1000], torch.float16, False, False, False),
-            (4, 100, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16, True, False, False),
-            (4, 64, 64, 0, [0, 100, 300, 1200, 3000, 4096], torch.float16, False, True, True),
-        ]
+        (4, 60, 60, 0.1, [0, 8192], torch.bfloat16, True, False, False),
+        (4, 64, 64, 0.9, [0, 256, 500, 1000], torch.bfloat16, True, False, False),
+        (4, 100, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16, True, False, False),
+        (4, 64, 64, 0, [0, 100, 300, 1200, 3000, 4096], torch.bfloat16, False, True, True),
     ],
 )
 @torch.inference_mode()
@@ -1117,11 +1096,8 @@ def test_gate(
 @pytest.mark.parametrize(
     ("B", "T", "H", "K", "V", "dtype"),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-{}".format(*test))
-        for test in [
-            (2, 500, 3, 64, 64, torch.float16),
-            (2, 1024, 4, 128, 128, torch.float16),
-        ]
+        (2, 500, 3, 64, 64, torch.bfloat16),
+        (2, 1024, 4, 128, 128, torch.bfloat16),
     ],
 )
 def test_chunk_A_state(

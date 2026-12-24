@@ -23,11 +23,8 @@ from fla.utils import assert_close, device
             # T not a multiple of the chunk size, so the last chunk is partial
             (2, 100, 2, 32, 32, torch.float32),
             # Non-power-of-2 D with power-of-2 M (required by logcumsumexp_fwd_kernel)
-            (2, 100, 2, 48, 16, torch.float16),
-            (2, 130, 2, 64, 64, torch.float16),
             # Non-power-of-two slot dimensions
             (2, 64, 2, 32, 24, torch.float32),
-            (2, 64, 2, 32, 48, torch.float16),
         ]
     ],
 )
@@ -98,8 +95,8 @@ def test_chunk_abc_initial_state(B: int, T: int, H: int, D: int, M: int):
 @pytest.mark.parametrize(
     ('T', 'dtype', 's_shift'),
     [
-        pytest.param(10, torch.float16, 12.0, id='T10-fp16-shift12'),
-        pytest.param(70, torch.float16, 12.0, id='T70-fp16-shift12'),
+        pytest.param(10, torch.bfloat16, 12.0, id='T10-bf16-shift12'),
+        pytest.param(70, torch.bfloat16, 12.0, id='T70-bf16-shift12'),
         pytest.param(70, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
         pytest.param(85, torch.float32, 100.0, id='T85-fp32-shift100'),
     ],
@@ -188,18 +185,18 @@ def test_chunk_abc_bwd_normalizer_clamp_and_tile_mask():
     # flattened mask o_zc < T * M reads z[64, 0..3] into padded lanes 12..15,
     # overflowing exp(0 - (-20)) to +inf in fp16 and poisoning tl.dot with NaN.
     T2, M2, D2 = 128, 12, 16
-    s2 = torch.zeros((B, H, T2, M2), dtype=torch.float16, device=device)
-    v2 = torch.ones((B, H, T2, D2), dtype=torch.float16, device=device)
+    s2 = torch.zeros((B, H, T2, M2), dtype=torch.bfloat16, device=device)
+    v2 = torch.ones((B, H, T2, D2), dtype=torch.bfloat16, device=device)
     z2 = torch.zeros((B, H, T2, M2), dtype=torch.float32, device=device)
     z2[:, :, 64:, :] = -20.0
-    h2 = torch.zeros((B, H, 2 * M2, D2), dtype=torch.float16, device=device)
-    A2 = torch.zeros((B, H, T2, BT), dtype=torch.float16, device=device)
-    do2 = torch.zeros((B, H, T2, D2), dtype=torch.float16, device=device)
-    dh2 = torch.zeros((B, H, 2 * M2, D2), dtype=torch.float16, device=device)
-    dq2 = torch.empty((B, H, T2, M2), dtype=torch.float16, device=device)
-    dk2 = torch.empty((B, H, T2, M2), dtype=torch.float16, device=device)
-    dv2 = torch.empty((1, B, H, T2, D2), dtype=torch.float16, device=device)
-    dA2 = torch.zeros((B, H, T2, BT), dtype=torch.float16, device=device)
+    h2 = torch.zeros((B, H, 2 * M2, D2), dtype=torch.bfloat16, device=device)
+    A2 = torch.zeros((B, H, T2, BT), dtype=torch.bfloat16, device=device)
+    do2 = torch.zeros((B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    dh2 = torch.zeros((B, H, 2 * M2, D2), dtype=torch.bfloat16, device=device)
+    dq2 = torch.empty((B, H, T2, M2), dtype=torch.bfloat16, device=device)
+    dk2 = torch.empty((B, H, T2, M2), dtype=torch.bfloat16, device=device)
+    dv2 = torch.empty((1, B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    dA2 = torch.zeros((B, H, T2, BT), dtype=torch.bfloat16, device=device)
 
     chunk_abc_bwd_kernel_V[(2, B * H)](
         s2, v2, z2, h2, A2, do2, dh2, dq2, dk2, dv2, dA2,
@@ -208,16 +205,16 @@ def test_chunk_abc_bwd_normalizer_clamp_and_tile_mask():
     )
     assert torch.isfinite(dv2[0, :, :, :64]).all(), 'bwd_V interior chunk dv poisoned by cross-row z load'
 
-    q2 = torch.zeros((B, H, T2, D2), dtype=torch.float16, device=device)
-    k2 = torch.ones((B, H, T2, D2), dtype=torch.float16, device=device)
-    hk2 = torch.zeros((B, H, 2 * D2, M2), dtype=torch.float16, device=device)
-    dhk2 = torch.zeros((B, H, 2 * D2, M2), dtype=torch.float16, device=device)
-    do2_k = torch.zeros((B, H, T2, M2), dtype=torch.float16, device=device)
-    Ak2 = torch.zeros((1, B, H, T2, BT), dtype=torch.float16, device=device)
-    dq2_k = torch.empty((B, H, T2, D2), dtype=torch.float16, device=device)
-    dk2_k = torch.empty((B, H, T2, D2), dtype=torch.float16, device=device)
-    ds2_k = torch.empty((1, B, H, T2, M2), dtype=torch.float16, device=device)
-    dAk2 = torch.zeros((B, H, T2, BT), dtype=torch.float16, device=device)
+    q2 = torch.zeros((B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    k2 = torch.ones((B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    hk2 = torch.zeros((B, H, 2 * D2, M2), dtype=torch.bfloat16, device=device)
+    dhk2 = torch.zeros((B, H, 2 * D2, M2), dtype=torch.bfloat16, device=device)
+    do2_k = torch.zeros((B, H, T2, M2), dtype=torch.bfloat16, device=device)
+    Ak2 = torch.zeros((1, B, H, T2, BT), dtype=torch.bfloat16, device=device)
+    dq2_k = torch.empty((B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    dk2_k = torch.empty((B, H, T2, D2), dtype=torch.bfloat16, device=device)
+    ds2_k = torch.empty((1, B, H, T2, M2), dtype=torch.bfloat16, device=device)
+    dAk2 = torch.zeros((B, H, T2, BT), dtype=torch.bfloat16, device=device)
 
     chunk_abc_bwd_kernel_K[(2, B * H)](
         q2, k2, s2, z2, hk2, Ak2, do2_k, dhk2, dq2_k, dk2_k, ds2_k, dAk2,

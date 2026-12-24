@@ -215,6 +215,7 @@ jobs:
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \
             tests/modules/test_token_shift.py \
+            tests/ops/test_abc.py \
             tests/ops/test_attnres.py \
             tests/ops/test_backends.py \
             tests/ops/test_cache.py \
@@ -237,6 +238,7 @@ jobs:
             tests/ops/test_gla.py \
             tests/ops/common/test_chunk_h.py \
             tests/ops/test_solve_tril.py \
+            tests/ops/test_softplus_stability.py \
             tests/ops/test_ttt.py \
             tests/ops/test_wall_attn.py \
             tests/ops/utils/test_csr.py \
