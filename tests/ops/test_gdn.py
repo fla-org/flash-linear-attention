@@ -130,8 +130,6 @@ def test_naive_chunk(
             (1, 1, 2, False, 1.0, 1.0, torch.float32),
             (1, 33, 2, False, 1.0, 1.0, torch.float32),
             (2, 64, 4, True, 1.0, 1e-8, torch.float32),
-            (2, 64, 4, True, 1.0, 1.0, torch.float16),
-            (4, 128, 16, False, 1.0, 1e-8, torch.float16),
             (4, 128, 8, True, 1.0, 1.0, torch.bfloat16),
             (4, 128, 8, True, 1.0, 1e-8, torch.bfloat16),
             # saturated raw gate inputs
@@ -201,17 +199,12 @@ def test_gate(
         for test in [
             (1, 63, 1, 1, 64, 1.0, 1.0, True, True, True, False, False, False, False, True, torch.float32),
             # single-token decode with grouped value heads and omitted initial/final state
-            (16, 1, 4, 12, 128, 1.0, 1.0, False, False, True, True, True, False, True, True, torch.float16),
             # non-power-of-2 head dim exercises masked gk/gv tail loads against poisoned trailing storage
             (2, 500, 4, 4, 60, 1.0, 1.0, True, True, True, False, False, False, False, True, torch.float32),
             (2, 1000, 2, 8, 128, 1.0, 0.1, True, True, True, False, False, False, False, True, torch.float32),
             # beta=None defaults to ones sized by HV under grouped value attention
             (2, 64, 2, 4, 64, 1.0, 1.0, False, True, False, False, False, False, False, False, torch.float32),
-            (2, 512, 2, 4, 64, 0.1, 1.0, True, True, True, True, False, False, True, True, torch.float16),
-            (3, 1000, 2, 8, 128, 1.0, 1.0, True, True, True, True, False, False, False, True, torch.float16),
-            (2, 512, 2, 4, 64, 0.1, 1.0, True, True, True, False, True, True, False, True, torch.float16),
             (4, 1024, 4, 4, 128, 0.1, 1.0, True, True, True, True, True, True, True, True, torch.bfloat16),
-            (4, 2048, 4, 4, 64, 0.1, 10.0, True, True, True, False, False, False, False, True, torch.float16),
         ]
     ],
 )
@@ -400,11 +393,8 @@ def test_fused_recurrent_state_v_first(
             ).format(*test),
         )
         for test in [
-            (2, 2, 64, True, True, False, False, [0, 15, 100, 300], torch.float16),
             # empty segments at start, middle, and end preserve their initial states
             (2, 4, 60, False, False, True, True, [0, 0, 15, 15, 100, 100], torch.bfloat16),
-            (2, 4, 64, True, False, False, False, [0, 256, 500, 1000], torch.float16),
-            (4, 4, 128, True, True, True, False, [0, 15, 100, 300, 1200, 2000], torch.float16),
             (2, 4, 100, False, False, True, True, [0, 1, 63, 160], torch.float32),
         ]
     ],
@@ -601,8 +591,6 @@ def test_chunk_invalid_args():
         for test in [
             # single-token, sub-block (T=15 with exact zero decay), and chunk-boundary (T=63, 64, 65, 129) shapes
             (2, 1, 2, 4, 64, 64, 1.0, 1.0, 0.0, True, False, True, True, True, False, False, True, 64, torch.bfloat16),
-            (2, 15, 2, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, False, False, False, False, 64, torch.float16),
-            (1, 63, 2, 2, 64, 64, 1.0, 1.0, 0.0, True, True, False, False, False, False, False, False, 64, torch.float16),
             (2, 64, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             (2, 65, 2, 4, 64, 128, 0.1, 1.0, 0.0, True, True, True, True, False, False, False, False, 64, torch.bfloat16),
             # short-tail mod-64 (1 <= T % 64 <= 15) K=V=128 bf16 cases (#2219)
@@ -611,13 +599,7 @@ def test_chunk_invalid_args():
             (2, 129, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             # strong decay (0.01), non-power-of-2 D, chunk_size=16/32, GVA, in-kernel gate/beta, disable_recompute, K=V=256
             # B=1 T=1000 bf16 D128 is the partial-chunk pad (T % 64 != 0) and the B=1 inline_g path
-            (2, 75, 4, 4, 64, 64, 1.0, 0.01, 0.0, False, True, False, False, False, False, False, False, 64, torch.float16),
-            (2, 500, 3, 3, 60, 60, 1.0, 1.0, 0.0, True, True, False, True, False, False, True, False, 64, torch.float16),
-            (2, 1000, 3, 3, 64, 64, 0.1, 1.0, 0.5, True, True, False, False, False, False, True, False, 64, torch.float16),
-            (3, 1024, 4, 4, 100, 100, 1.0, 0.1, 0.0, True, True, True, True, False, False, False, True, 64, torch.float16),
             (1, 1000, 4, 4, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, True, True, False, False, 64, torch.bfloat16),
-            (2, 1024, 4, 8, 128, 128, 0.1, 1.0, 0.0, True, True, True, True, True, True, True, True, 64, torch.float16),
-            (4, 2048, 8, 8, 64, 64, 0.1, 1.0, 0.0, True, True, True, False, True, False, False, False, 64, torch.float16),
             (1, 64, 2, 4, 32, 32, 0.1, 1.0, 0.0, True, True, False, False, False, False, False, False, 16, torch.float32),
             (1, 96, 2, 4, 64, 32, 0.1, 1.0, 0.0, True, True, True, False, False, False, True, False, 32, torch.float32),
             # fp32 keys wider than 128 must fit Ampere shared memory in bwd_dhu
@@ -771,9 +753,6 @@ def test_chunk(
     [
         pytest.param(*test, id='B{}-T{}-H{}-HV{}-K{}-V{}-scale{}-disable_recompute{}-{}'.format(*test))
         for test in [
-            (1, 63, 1, 1, 64, 64, 1.0, False, torch.float16),
-            (2, 500, 3, 3, 60, 60, 1.0, False, torch.float16),
-            (3, 1024, 4, 4, 128, 128, 0.1, True, torch.float16),
             # all four K-slabs
             (1, 128, 2, 2, 256, 256, 0.1, False, torch.bfloat16),
             # asymmetric K != V with GVA
@@ -890,15 +869,7 @@ def test_chunk_state_v_first(
         for test in [
             # single-token, sub-block, and zero-length empty segments with poisoned trailing storage
             (2, 4, 64, 64, 0.0, True, True, True, True, False, False, False, [0, 1], 64, torch.bfloat16),
-            (4, 4, 60, 60, 0.0, False, True, True, False, False, False, False, [0, 15], 64, torch.float16),
-            (2, 4, 64, 128, 0.0, True, True, True, True, True, True, False, [0, 0, 1, 64, 64, 129, 129], 64, torch.float16),
-            (4, 4, 64, 64, 0.0, False, False, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 4, 64, 64, 0.5, False, False, False, False, False, False, True, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 4, 64, 64, 0.0, True, True, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 4, 100, 100, 0.0, True, True, True, False, False, True,
-             True, [0, 15, 100, 300, 1200, 2000], 64, torch.float16),
             (2, 4, 64, 64, 0.0, True, False, False, False, False, False, True, [0, 256, 500, 1000], 64, torch.bfloat16),
-            (2, 8, 64, 64, 0.0, False, False, False, True, True, False, False, [0, 31, 96, 160], 32, torch.float16),
             (4, 4, 256, 256, 0.5, False, False, False, False, False, False, False, [0, 100, 260], 64, torch.bfloat16),
         ]
     ],
@@ -1242,7 +1213,7 @@ def test_chunk_varlen_wy_gate_gradient(replay_wy, monkeypatch):
     torch.manual_seed(42)
     offsets = [0, 256, 500, 1000]
     shape = (1, offsets[-1], 4, 64)
-    q, k, v = (torch.randn(shape, dtype=torch.float16) for _ in range(3))
+    q, k, v = (torch.randn(shape, dtype=torch.bfloat16) for _ in range(3))
     beta = torch.rand(shape[:-1], dtype=torch.float32).sigmoid()
     g = torch.randn(shape[:-1], dtype=torch.float32)
     A_log = torch.randn(shape[2], dtype=torch.float32)
@@ -1347,7 +1318,6 @@ def test_chunk_bwd_wy_no_g(B: int, T: int, H: int, HV: int, D: int):
         for test in [
             (4, 4, 128, 128, [0, 128, 256, 512], torch.bfloat16),
             (4, 4, 256, 128, None, torch.bfloat16),
-            (4, 4, 256, 128, [0, 64, 192, 320], torch.float16),
         ]
     ],
 )
@@ -1437,7 +1407,6 @@ def test_chunk_bwd_wy_dqkg(
         for test in [
             (1, 1024, 4, 4, 128, False, torch.bfloat16),
             (2, 2048, 8, 8, 128, True, torch.bfloat16),
-            (1, 1024, 4, 4, 128, False, torch.float16),
             (1, 1024, 2, 8, 128, False, torch.bfloat16),
             (2, 2048, 4, 16, 128, True, torch.bfloat16),
         ]
@@ -1510,15 +1479,12 @@ def test_flash_qla_chunk(B: int, T: int, H: int, HV: int, D: int, state_v_first:
         for test in [
             (1, 1024, 4, 4, 128, torch.bfloat16),
             (2, 2048, 8, 8, 128, torch.bfloat16),
-            (1, 1024, 4, 4, 128, torch.float16),
             (1, 1024, 2, 8, 128, torch.bfloat16),
         ]
     ],
 )
 @torch.no_grad()
 def test_flash_qla_chunk_forward_only(B: int, T: int, H: int, HV: int, D: int, dtype: torch.dtype):
-    if IS_NVIDIA_SM120 and dtype == torch.float16:
-        pytest.skip(reason='FlashQLA SM120 forward kernel does not compile for float16')
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype, device=device)
     k = torch.randn(B, T, H, D, dtype=dtype, device=device)

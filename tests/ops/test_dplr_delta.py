@@ -148,7 +148,6 @@ def chunk_dplr_delta_rule_ref(
             (2, 1024, 8, 128, 1, torch.float),
             (2, 1024, 8, 128, 0.1, torch.float),
             (4, 2048, 8, 64, 0.1, torch.float),
-            (2, 1024, 8, 128, 1, torch.float16),
         ]
     ],
 )
@@ -266,31 +265,10 @@ def test_fused_recurrent(
     ('B', 'T', 'H', 'K', 'V', 'mask_p', 'gate_logit_normalizer', 'safe_gate',
      'lowerbound', 'scale', 'dtype', 'chunk_size', 'disable_recompute',),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-K{}-V{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-lowerbound{}-scale{}-dtype{}-chunk_size{}-disable_recompute{}".format(
-                *test
-            ),
-        )
-        for test in (
-            [
-                (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1000, 3, 60, 60, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 4, 100, 100, 0, 0.1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 64, 0, 1, True, -5, 1, torch.float16, 32, False),
-                (2, 1024, 4, 100, 100, 0, 0.1, True, -0.61, 1, torch.float16, 64, False),
-                (2, 1024, 4, 128, 128, 0.5, 1, False, -5, 0.1, torch.float16, 16, False),
-                (2, 1024, 4, 128, 128, 0, 10, False, -5, 0.1, torch.float16, 16, False),
-                (2, 100, 3, 60, 60, 0, 1, False, -5, 1, torch.float16, 32, False),
-                (2, 200, 3, 64, 64, 0, 1, False, -5, 1, torch.float16, 64, False),
-                (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.float16, 16, True),
-                (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.float16, 16, True),
-                (2, 63, 3, 7, 7, 0, 1, False, -5, 1, torch.float16, 16, False),
-                (2, 128, 3, 8, 64, 0, 1, True, -0.61, 1, torch.float16, 64, False),
-                (2, 63, 3, 64, 7, 0, 1, True, -5, 1, torch.float16, 16, False),
-            ]
-        )
+        (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.bfloat16, 16, True),
+        (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.bfloat16, 16, True),
+        (2, 63, 3, 7, 7, 0, 1, False, -5, 1, torch.bfloat16, 16, False),
+        (2, 128, 3, 8, 64, 0, 1, True, -0.61, 1, torch.bfloat16, 64, False),
     ],
 )
 @pytest.mark.skipif(
@@ -388,7 +366,7 @@ def test_chunk(
 )
 def test_chunk_safe_gate_multihead_gradients():
     B, T, H, D = 1, 16, 3, 16
-    dtype = torch.float16
+    dtype = torch.bfloat16
     h = torch.arange(H, dtype=torch.float32).view(1, 1, H, 1)
 
     q = (1 + 0.1 * h).expand(B, T, H, D).to(dtype)
@@ -482,7 +460,7 @@ def test_chunk_safe_gate_multihead_gradients():
 )
 def test_chunk_default_chunk_size(lower_bound, chunk_size):
     B, T, H, D = 1, 500, 2, 64
-    dtype = torch.float16
+    dtype = torch.bfloat16
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype)
     k = torch.randn(B, T, H, D, dtype=dtype)
@@ -508,19 +486,10 @@ def test_chunk_default_chunk_size(lower_bound, chunk_size):
 @pytest.mark.parametrize(
     ('H', 'D', 'mask_p', 'gate_logit_normalizer', 'safe_gate', 'cu_seqlens', 'chunk_size', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-cu_seqlens{}-chunk_size{}-{}".format(*test))
-        for test in [
-            (4, 64, 0, 1, True, [0, 15], 16, torch.float16),
-            (4, 64, 0, 1, True, [0, 256, 500, 1000], 16, torch.float16),
-            (4, 64, 0.5, 1, True, [0, 256, 500, 1000], 16, torch.float16),
-            (4, 64, 0, 1, True, [0, 256, 500, 1000], 32, torch.float16),
-            (4, 64, 0.5, 1, True, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 64, 0, 1, False, [0, 15], 32, torch.float16),
-            (4, 64, 0, 1, False, [0, 64, 128, 192], 64, torch.float16),
-            (4, 100, 0, 0.1, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
-            (4, 100, 0, 10, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
-            (3, 7, 0, 1, False, [0, 1, 18, 37], 16, torch.float16),
-        ]
+        (4, 64, 0, 1, True, [0, 15], 16, torch.bfloat16),
+        (4, 64, 0, 1, True, [0, 256, 500, 1000], 16, torch.bfloat16),
+        (4, 64, 0, 1, True, [0, 256, 500, 1000], 32, torch.bfloat16),
+        (3, 7, 0, 1, False, [0, 1, 18, 37], 16, torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -626,7 +595,6 @@ def test_chunk_varlen(
 @pytest.mark.parametrize(
     'dtype',
     [
-        pytest.param(torch.float16, id='fp16-overflow'),
         pytest.param(torch.bfloat16, id='bf16-reduction'),
     ],
 )

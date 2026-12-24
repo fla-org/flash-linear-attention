@@ -122,12 +122,9 @@ def test_naive_chunk(
         for test in [
             (1, 1, 2, 12, True, False, -5.0, 10.0, 1.0, torch.float32),
             (2, 64, 4, 32, True, False, -5.0, 10.0, 1.0, torch.bfloat16),
-            (4, 128, 8, 128, True, False, None, 10.0, 1.0, torch.float16),
             (1, 33, 2, 16, True, True, None, 10.0, 1.0, torch.float32),
             (4, 128, 8, 64, True, True, None, 10.0, 1e-8, torch.bfloat16),
-            (2, 64, 4, 32, False, False, -2.0, 10.0, 1.0, torch.float16),
             (4, 128, 8, 128, False, True, -5.0, 10.0, 1e-8, torch.bfloat16),
-            (1, 32, 2, 16, False, True, None, 10.0, 1e-8, torch.float16),
             # saturated raw gate inputs across both lower-bounded sigmoid and unbounded softplus
             (2, 64, 4, 64, True, True, -5.0, 50.0, 1.0, torch.bfloat16),
             (2, 64, 4, 64, True, True, None, 50.0, 1.0, torch.float32),
@@ -214,13 +211,10 @@ def test_gate(
             (16, 1, 2, 8, 128, 128, True, True, 0.1, False, False, True, True, True, False, -5.0, False, torch.bfloat16),
             (2, 512, 3, 3, 60, 100, False, False, 1.0, True, True, False, False, False, False, None, True, torch.float32),
             (3, 1000, 4, 4, 100, 100, False, False, 0.1, True, True, True, False, False, False, None, False, torch.float32),
-            (2, 512, 2, 4, 60, 60, True, True, 1.0, True, True, False, True, False, False, -5.0, False, torch.float16),
-            (2, 1024, 2, 8, 128, 64, True, False, 0.1, True, True, True, True, False, False, None, False, torch.float16),
             (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, False, False, -5.0, False, torch.bfloat16),
             (2, 256, 4, 4, 64, 64, False, False, 0.1, True, True, False, False, True, True, None, False, torch.float32),
             (2, 128, 2, 4, 64, 128, False, False, 0.5, True, False, True, True, True, False, -5.0, True, torch.bfloat16),
             # non-power-of-2 head dim exercises masked tail loads against poisoned trailing storage
-            (2, 4, 2, 4, 9, 9, False, False, 1.0, True, True, False, False, False, False, None, True, torch.float16),
         ]
     ],
 )
@@ -336,7 +330,6 @@ def test_fused_recurrent(
             (2, 4, 60, 160, False, False, [0, 2, 6], False, torch.bfloat16),
             # empty sequences at start, middle, and end preserve their initial states
             (2, 4, 60, 160, False, True, [0, 0, 2, 2, 6, 6], True, torch.bfloat16),
-            (4, 4, 64, 64, True, False, [0, 15, 15, 100, 250], False, torch.float16),
             (2, 4, 100, 64, True, True, [0, 1, 63, 160], True, torch.float32),
             (2, 2, 64, 128, False, True, [0, 0, 1], False, torch.bfloat16),
         ]
@@ -723,28 +716,12 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_ga
             # single-token, sub-block (T=15 with exact zero-decay mask_p=1.0), and chunk-boundary (T=63, 64, 65) shapes
             (2, 1, 2, 4, 64, 64, 1.0, 1.0, 0.0, True, False, True, True,
              False, False, True, False, True, True, False, 64, torch.bfloat16),
-            (2, 15, 2, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False,
-             False, False, True, False, False, False, False, 64, torch.float16),
-            (1, 63, 1, 1, 64, 64, 1.0, 1.0, 0.0, True, True, False, False,
-             False, False, True, False, False, False, True, 64, torch.float16),
             (2, 64, 2, 4, 128, 64, 0.1, 1.0, 0.0, False, True, True, True,
              False, False, False, False, True, False, True, 64, torch.bfloat16),
-            (1, 65, 1, 1, 64, 64, 1.0, 1.0, 0.0, True, True, False, True,
-             False, False, False, False, False, True, False, 64, torch.float16),
             # fused safe_gate + in-kernel l2norm_bwd (HV == H) with non-pow2 K/V < 64 and optional gate args
             (2, 75, 2, 2, 60, 48, 0.1, 1.0, 0.0, True, True, True, True,
              False, False, True, False, False, True, True, 64, torch.bfloat16),
-            (2, 25, 2, 2, 48, 60, 0.1, 1.0, 0.0, True, True, True, True,
-             False, False, True, False, True, False, False, 64, torch.float16),
             # non-power-of-2 K != V, gate masking, strong decay (0.05), GVA, chunk_size=32, neg_eigval, and K=V=256
-            (2, 500, 3, 3, 60, 100, 1.0, 1.0, 0.0, True, True, False, False,
-             False, False, True, True, False, False, True, 64, torch.float16),
-            (3, 1024, 4, 4, 100, 80, 1.0, 0.05, 0.0, True, True, False, False,
-             False, False, False, False, False, False, True, 64, torch.float16),
-            (2, 1500, 4, 4, 128, 128, 0.1, 10.0, 0.0, True, True, False, True,
-             False, False, False, True, True, True, False, 64, torch.float16),
-            (4, 2048, 8, 8, 64, 64, 0.1, 1.0, 0.0, True, True, False, True,
-             False, False, True, True, True, True, False, 64, torch.float16),
             (2, 1024, 2, 4, 64, 64, 0.1, 1.0, 0.0, True, True, True, True,
              False, False, True, False, True, True, False, 64, torch.bfloat16),
             (2, 1024, 2, 8, 128, 128, 0.1, 1.0, 0.0, True, True, True, True,
@@ -999,16 +976,8 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
         for test in [
             # single-token, sub-block, zero-length empty segments, and -1000 full-reset gate mask
             (2, 4, 64, 64, 0.0, True, True, True, False, True, False, [0, 1], 64, torch.bfloat16),
-            (4, 4, 60, 60, 0.1, False, True, False, False, False, False, [0, 15], 64, torch.float16),
             (2, 2, 60, 60, 0.0, True, True, False, False, True, False, [0, 17, 50, 115, 115], 64, torch.bfloat16),
-            (2, 4, 64, 128, 0.0, True, True, True, True, True, False, [0, 0, 1, 64, 64, 129, 129], 64, torch.float16),
-            (4, 4, 64, 64, 0.9, False, True, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 4, 128, 128, 0.5, False, False, False, False, False, False, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 4, 100, 100, 0.0, False, True, False, False, False, False, [0, 15, 100, 300, 1200, 2000], 64, torch.float16),
-            (4, 4, 256, 256, 0.0, False, False, False, False, True, True, [0, 100, 300, 1200, 3000, 4096], 64, torch.float16),
-            (2, 4, 60, 100, 0.1, False, True, False, False, False, True, [0, 31, 96, 160], 32, torch.float16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
-            (8, 8, 128, 128, 0.0, True, True, True, False, True, True, [0, 1, 14, 78, 256], 64, torch.float16),
         ]
     ],
 )

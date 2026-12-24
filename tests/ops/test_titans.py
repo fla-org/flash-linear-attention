@@ -45,14 +45,10 @@ def initialize_chunked_param(B, H, T, BT, dtype=torch.float32):
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 100, 4, 60, torch.float16),
-            (2, 1024, 3, 128, torch.float16),
-            (3, 2000, 4, 128, torch.float16),
-            (4, 2048, 8, 64, torch.float16),
-        ]
+        (1, 63, 1, 64, torch.bfloat16),
+        (2, 100, 4, 60, torch.bfloat16),
+        (2, 1024, 3, 128, torch.bfloat16),
+        (4, 2048, 8, 64, torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

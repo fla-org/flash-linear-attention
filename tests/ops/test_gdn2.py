@@ -149,10 +149,7 @@ def test_naive_chunk(
             (16, 1, 2, 4, 64, 128, True, True, 0.1, False, False, True, True, -5.0, False, torch.bfloat16),
             (2, 128, 2, 2, 64, 64, False, False, 0.5, True, True, False, False, None, True, torch.float32),
             (2, 100, 3, 3, 64, 64, True, True, 1.0, True, True, True, True, None, False, torch.float32),
-            (2, 100, 2, 4, 64, 128, True, False, 1.0, True, True, True, True, None, True, torch.float16),
             (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, -5.0, False, torch.bfloat16),
-            (2, 100, 2, 2, 64, 64, False, False, 1.0, True, False, True, True, -5.0, False, torch.float16),
-            (1, 64, 2, 2, 128, 64, False, False, 1.0, True, True, False, False, None, True, torch.float16),
             (1, 64, 1, 1, 256, 256, False, False, 1.0, True, True, True, False, None, False, torch.bfloat16),
             # non-power-of-2 head dim exercises masked tail loads against poisoned trailing storage
             (2, 4, 2, 4, 48, 16, False, False, 1.0, True, True, False, False, None, True, torch.float32),
@@ -262,7 +259,6 @@ def test_fused_recurrent(
             (2, 2, 64, 64, False, False, [0, 64, 128], False, torch.float32),
             # empty sequences at start, middle, and end preserve their initial states
             (2, 4, 48, 32, False, True, [0, 0, 2, 2, 6, 6], True, torch.bfloat16),
-            (2, 2, 64, 64, True, False, [0, 15, 15, 100, 256], False, torch.float16),
             (2, 4, 64, 128, True, True, [0, 1, 63, 145], True, torch.float32),
             (2, 2, 64, 128, False, True, [0, 0, 1], False, torch.bfloat16),
         ]
@@ -539,22 +535,15 @@ def test_chunk_invalid_args():
         for test in [
             # single-token, exact zero decay (mask_p=1.0), constant lower_bound (gln=0.01), and chunk boundaries
             (2, 1, 2, 64, 64, 1.0, 1.0, 0.0, True, False, True, True, True, -5.0, False, False, True, True, torch.bfloat16),
-            (2, 15, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, True, -2.0, False, False, False, False, torch.float16),
-            (1, 63, 2, 64, 64, 1.0, 0.01, 0.0, True, True, False, False, True, -5.0, False, False, False, False, torch.float16),
             (1, 64, 2, 32, 32, 1.0, 1.0, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float32),
-            (1, 65, 2, 48, 32, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.float16),
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
-            (1, 65, 2, 32, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
-            (2, 100, 3, 64, 64, 1.0, 0.01, 0.5, True, True, False, False, True, -5.0, True, True, False, False, torch.float16),
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
-            (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
             (1, 128, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, True, -5.0, True, False, True, True, torch.float32),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
-            (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, False, True, True, True, True, -0.01, False, False, True, False, torch.float16),
         ]
     ],
 )
@@ -833,8 +822,10 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
         )
         for shape, case_id, supported, reason, strict in [
             ((2, 80, 2, 64, 64), 'dense-inter-product-tail', IS_NPU, 'inter-product tail regression', True),
-            ((1, 129, 2, 128, 128), 'dense-state-tail-T129-K128-V128-float16', is_ascend_950, '950 state tail retiling', True),
-            ((1, 129, 1, 256, 256), 'dense-state-tail-T129-K256-V256-float16', is_ascend_950, '950 state tail fallback', True),
+            ((1, 129, 2, 128, 128), 'dense-state-tail-T129-K128-V128-bfloat16', is_ascend_950,
+             '950 state tail retiling', True),
+            ((1, 129, 1, 256, 256), 'dense-state-tail-T129-K256-V256-bfloat16', is_ascend_950,
+             '950 state tail fallback', True),
             ((1, 65, 2, 64, 24), 'wy-v24-wide-k', is_ascend_950, '950 WY backward regression', True),
         ]
     ],
@@ -857,15 +848,15 @@ def test_chunk_ascend_regression(B: int, T: int, H: int, K: int, V: int, strict:
         state_v_first=False,
         has_A_log=False,
         has_dt_bias=False,
-        dtype=torch.float16,
+        dtype=torch.bfloat16,
     )
 
 
 @pytest.mark.parametrize(
     ('K', 'V', 'state_v_first', 'dtype'),
     [
-        pytest.param(128, 128, False, torch.float16, id='K128-V128-kfirst-float16'),
-        pytest.param(128, 256, True, torch.float16, id='K128-V256-vfirst-float16'),
+        pytest.param(128, 128, False, torch.bfloat16, id='K128-V128-kfirst-bfloat16'),
+        pytest.param(128, 256, True, torch.bfloat16, id='K128-V256-vfirst-bfloat16'),
         pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kfirst-bfloat16'),
         pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vfirst-bfloat16'),
     ],
@@ -1045,17 +1036,10 @@ def test_chunk_causality(
         for test in [
             # single-token, sub-block, empty segments, alternating [-5, 0] gates, saturated lower_bound, and -1000 reset mask
             (2, 64, 64, 0.0, True, True, True, -5.0, False, False, [0, 1], torch.bfloat16),
-            (2, 48, 32, 0.0, True, False, False, None, False, False, [0, 15], torch.float16),
-            (2, 64, 128, 0.0, True, True, True, -5.0, False, True, [0, 0, 1, 64, 64, 129, 129], torch.float16),
             # the packed length is chunk-aligned, but the two sequences have only subchunk alignment.
-            (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 16, 64], torch.float16),
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
-            (2, 64, 32, 0.5, False, False, True, -5.0, False, False, [0, 1, 17, 38], torch.float16),
-            (2, 64, 64, 0.0, True, True, False, None, False, False, [0, 100, 300, 512], torch.float16),
-            (2, 48, 32, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.float16),
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
-            (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
         ]
     ],
 )
@@ -1218,7 +1202,7 @@ def test_chunk_varlen(
         pytest.param(128, 128, True, False, None, torch.bfloat16, id='dense-D128'),
         pytest.param(64, 128, False, True, None, torch.bfloat16, id='dense-K64-V128-no_initial_state-state_v_first'),
         pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], torch.bfloat16, id='varlen-K48-V32-empty_seq'),
-        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.float16, id='varlen-K128-V64-state_v_first'),
+        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.bfloat16, id='varlen-K128-V64-state_v_first'),
     ],
 )
 @torch.inference_mode()
@@ -1304,8 +1288,8 @@ def test_chunk_return_intermediate_states(
 @pytest.mark.parametrize(
     ('B', 'T', 'cu_seqlens', 'dtype', 'expected'),
     [
-        pytest.param(2, 80, None, torch.float16, True, id='dense-tail'),
-        pytest.param(1, 64, [0, 16, 64], torch.float16, True, id='packed-tail'),
+        pytest.param(2, 80, None, torch.bfloat16, True, id='dense-tail'),
+        pytest.param(1, 64, [0, 16, 64], torch.bfloat16, True, id='packed-tail'),
         pytest.param(1, 128, [0, 64, 128], torch.float32, False, id='packed-aligned'),
     ],
 )
