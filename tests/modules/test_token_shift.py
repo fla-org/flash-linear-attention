@@ -117,6 +117,30 @@ def test_token_shift_cache_varlen(cu_seqlens, cache):
     assert_close('cache', ref_cache, tri_cache, 1e-3)
 
 
+@pytest.mark.parametrize('use_cache', [True, False], ids=['with-cache', 'without-cache'])
+def test_token_shift_varlen_empty_sequence(use_cache):
+    torch.manual_seed(42)
+    cu_seqlens = torch.tensor([0, 3, 3, 6], dtype=torch.int32, device=device)
+    x = torch.randn(1, 6, 16, device=device, requires_grad=True)
+    cache = torch.randn(3, 16, device=device, requires_grad=True) if use_cache else None
+    dy, dcache_out = torch.randn_like(x), torch.randn(3, 16, device=device)
+
+    ref, ref_cache = naive_token_shift(x, cu_seqlens, cache=cache, output_cache=True)
+    ((ref * dy).sum() + (ref_cache * dcache_out).sum()).backward()
+    ref_dx, x.grad = x.grad.clone(), None
+    if use_cache:
+        ref_dcache, cache.grad = cache.grad.clone(), None
+
+    tri, tri_cache = token_shift(x, cu_seqlens, cache=cache, output_cache=True)
+    ((tri * dy).sum() + (tri_cache * dcache_out).sum()).backward()
+
+    assert_close(' o', ref, tri, 1e-3)
+    assert_close('cache', ref_cache, tri_cache, 1e-3)
+    assert_close('dx', ref_dx, x.grad, 1e-3)
+    if use_cache:
+        assert_close('dcache', ref_dcache, cache.grad, 1e-3)
+
+
 def _packed_cu_seqlens(total_tokens: int, doc_len: int) -> torch.Tensor:
     n_docs = (total_tokens + doc_len - 1) // doc_len
     lens = torch.full((n_docs,), doc_len, device=device, dtype=torch.long)
