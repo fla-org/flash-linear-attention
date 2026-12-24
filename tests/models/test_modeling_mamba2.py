@@ -120,6 +120,40 @@ def test_generation(
     check_generation(L, B, T, H, D, Mamba2Config, dtype, model=model, config=config)
 
 
+@pytest.mark.parametrize("n_groups", [1, 2, 4, 8])
+@torch.no_grad()
+def test_mamba2_grouped_torch_prefill_matches_decode(n_groups):
+    from fla.layers.mamba2 import Mamba2
+
+    torch.manual_seed(42)
+    layer = Mamba2(
+        hidden_size=32,
+        head_dim=8,
+        state_size=16,
+        n_groups=n_groups,
+        # ReLU keeps this fallback regression on CPU without launching a Triton activation.
+        hidden_act='relu',
+        chunk_size=8,
+        rmsnorm=False,
+    ).eval()
+    hidden_states = torch.randn(2, 17, 32)
+    prefill, conv, state = layer.torch_forward(hidden_states, use_cache=True)
+
+    _, conv_step, state_step = layer.torch_forward(hidden_states[:, :1], use_cache=True)
+    outputs = []
+    for token in hidden_states[:, 1:].split(1, dim=1):
+        output, conv_step, state_step = layer.torch_forward(
+            token,
+            last_state={'conv_state': conv_step, 'recurrent_state': state_step},
+            use_cache=True,
+        )
+        outputs.append(output)
+
+    torch.testing.assert_close(prefill[:, 1:], torch.cat(outputs, dim=1), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(state, state_step, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(conv, conv_step, atol=1e-6, rtol=1e-5)
+
+
 @pytest.mark.skipif(device != 'cuda', reason='Mamba2 fast path requires CUDA')
 def test_mamba2_triton_conv_prefill_and_cached_decode(monkeypatch):
     pytest.importorskip("mamba_ssm")
