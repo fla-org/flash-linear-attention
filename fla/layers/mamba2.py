@@ -40,6 +40,12 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 
+@torch.compiler.assume_constant_result
+def _is_autocast_available(device_type: str) -> bool:
+    # Dynamo cannot trace the availability check. Support is fixed for a given device type.
+    return torch.amp.autocast_mode.is_autocast_available(device_type)
+
+
 def apply_mask_to_padding_states(hidden_states, attention_mask):
     """
     Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
@@ -630,10 +636,7 @@ class Mamba2(nn.Module):
             X, B, C = (t.permute(0, 3, 1, 2, 4) for t in (hidden_states, B, C))
             # keep the scan in its original precision under autocast
             device_type = X.device.type
-            with (
-                torch.autocast(device_type, enabled=False)
-                if torch.amp.autocast_mode.is_autocast_available(device_type) else nullcontext()
-            ):
+            with torch.autocast(device_type, enabled=False) if _is_autocast_available(device_type) else nullcontext():
                 Y_diag = ((C @ B.transpose(-1, -2)) * L) @ X
 
                 decay_states = torch.exp(A_cumsum[..., -1:] - A_cumsum)

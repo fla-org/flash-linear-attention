@@ -590,3 +590,18 @@ def test_mamba2_torch_prefill_gradients(dtype):
     expected = torch.autograd.grad((reference, state_step), inputs, grad_outputs)
     for grad, ref in zip(grads, expected, strict=True):
         torch.testing.assert_close(grad, ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize('autocast', [False, True])
+@torch.no_grad()
+def test_mamba2_torch_prefill_fullgraph(autocast):
+    from fla.layers.mamba2 import Mamba2
+
+    torch.manual_seed(42)
+    layer = Mamba2(hidden_size=16, head_dim=8, state_size=7, hidden_act='relu', rmsnorm=False, chunk_size=4).eval()
+    x = torch.randn(1, 9, 16)
+    compiled = torch.compile(layer, backend='eager', fullgraph=True)
+    with torch.autocast('cpu', dtype=torch.bfloat16, enabled=autocast):
+        expected = layer(x)[0]
+        actual = compiled(x)[0]
+    torch.testing.assert_close(actual, expected)
