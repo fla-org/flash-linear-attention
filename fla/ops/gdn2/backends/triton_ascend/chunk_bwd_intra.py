@@ -202,6 +202,10 @@ def chunk_gdn2_bwd_kernel_intra_npu(
             b_dq2 = tl.zeros([BC, BK], dtype=tl.float32)
             b_dk2 = tl.zeros([BC, BK], dtype=tl.float32)
 
+            # the diagonal has zero gate derivative. Keep it out of both sums to avoid cancellation under strong decay.
+            p_diag = dAqk_l + o_c * (H * BT) + a_row
+            b_diag = tl.load(p_diag, mask=m_row, other=0.0).to(tl.float32)[:, None]
+
             if i_i > 0:
                 p_gn = g_l + i_ti * (H * K) + o_k64
                 b_gn = tl.load(p_gn, mask=m_k, other=0.0).to(tl.float32)[None, :]
@@ -240,7 +244,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
                 p_dAkk = dAkk_l + o_c[:, None] * (H * BT) + (i_i64 * BC + o_i64)[None, :]
                 b_dAqk = tl.load(p_dAqk, mask=m_dA, other=0.0).to(tl.float32)
                 b_dAkk = tl.load(p_dAkk, mask=m_dA, other=0.0).to(tl.float32)
-                m_causal = (o_i[:, None] >= o_i[None, :]) & m_row[:, None] & m_row[None, :]
+                m_causal = (o_i[:, None] > o_i[None, :]) & m_row[:, None] & m_row[None, :]
                 b_dAqk = tl.where(m_causal, b_dAqk, 0.0)
                 b_dAkk = tl.where(m_causal, b_dAkk, 0.0)
                 b_gate = tl.where(m_row[:, None], b_g - b_gm, 0.0)
@@ -260,7 +264,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
                     row_j = i_ti + j
                     b_kj = tl.load(k_l + row_j * (H * K) + o_k64, mask=m_k, other=0.0).to(tl.float32)
                     b_gkj = tl.load(g_l + row_j * (H * K) + o_k64, mask=m_k, other=0.0).to(tl.float32)
-                    m_causal = (o_i[:, None] >= j) & m_ik
+                    m_causal = (o_i[:, None] > j) & m_ik
                     b_gate_delta = tl.where(m_causal, b_g - b_gkj[None, :], 0.0)
                     b_gate = tl.where(m_causal, exp2(b_gate_delta), 0.0)
                     b_dq2 += b_dAqk[:, None] * b_kj[None, :] * b_gate
@@ -273,6 +277,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
             p_dq = dq_l + o_c[:, None] * (H * K) + o_k64[None, :]
             p_dq2 = dq2_l + o_c[:, None] * (H * K) + o_k64[None, :]
             p_db = db_l + o_c[:, None] * (H * K) + o_k64[None, :]
+            b_dq2 += b_diag * b_k
             b_dq2 += tl.load(p_dq, mask=m_ik, other=0.0).to(tl.float32)
             b_db += tl.load(p_db, mask=m_ik, other=0.0).to(tl.float32)
             tl.store(p_dq2, b_dq2.to(p_dq2.dtype.element_ty), mask=m_ik)
@@ -322,7 +327,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
                 p_dAkk = dAkk_l + b_col[None, :] * (H * BT) + a_row[:, None]
                 b_dAqk = tl.load(p_dAqk, mask=m_dA, other=0.0).to(tl.float32)
                 b_dAkk = tl.load(p_dAkk, mask=m_dA, other=0.0).to(tl.float32)
-                m_causal = (o_i[:, None] <= o_i[None, :]) & m_row[:, None] & m_row[None, :]
+                m_causal = (o_i[:, None] < o_i[None, :]) & m_row[:, None] & m_row[None, :]
                 b_dAqk = tl.where(m_causal, b_dAqk, 0.0)
                 b_dAkk = tl.where(m_causal, b_dAkk, 0.0)
                 b_gate = tl.where(m_row[:, None], b_g - b_gm, 0.0)
@@ -344,7 +349,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
                     b_kj = tl.load(k_l + row_j * (H * K) + o_k64, mask=m_k, other=0.0).to(tl.float32)
                     b_bj = tl.load(b_l + row_j * (H * K) + o_k64, mask=m_k, other=0.0).to(tl.float32)
                     b_gkj = tl.load(g_l + row_j * (H * K) + o_k64, mask=m_k, other=0.0).to(tl.float32)
-                    m_causal = (o_i[:, None] <= j) & m_ik
+                    m_causal = (o_i[:, None] < j) & m_ik
                     b_gate_delta = tl.where(m_causal, b_gkj[None, :] - b_g, 0.0)
                     b_gate = tl.where(m_causal, exp2(b_gate_delta), 0.0)
                     b_dkt += b_dAqk[:, None] * b_qj[None, :] * b_gate
@@ -356,6 +361,7 @@ def chunk_gdn2_bwd_kernel_intra_npu(
             p_dg2 = dg2_l + o_c[:, None] * (H * K) + o_k64[None, :]
             b_dg2 += (b_dk2 - b_dkt) * b_k
             b_dg2 += tl.load(p_dg, mask=m_ik, other=0.0).to(tl.float32)
+            b_dk2 += b_diag * b_q
             b_dk2 += tl.load(p_dk, mask=m_ik, other=0.0).to(tl.float32)
             b_dk2 += b_dkt
             tl.store(p_dk2, b_dk2.to(p_dk2.dtype.element_ty), mask=m_ik)
@@ -382,19 +388,25 @@ def chunk_gdn2_bwd_kernel_dense_npu(
         b_k = tl.load(k + i_start + o_x).to(tl.float32)
         b_b = tl.load(b + i_start + o_x).to(tl.float32)
         b_q = tl.load(q + i_start + o_x).to(tl.float32)
-        # the range check verifies that both upper triangles are zero.
-        b_aq = tl.load(dAqk + i_base * BT + o_a).to(tl.float32)
+        # only dq and dk depend on the diagonal, which would otherwise round differently in the two dots.
+        p_aq = dAqk + i_base * BT
+        o_diag = tl.cast(o_t, tl.int64) * (H * BT + 1)
+        b_diag = tl.load(p_aq + o_diag).to(tl.float32)[:, None]
+        b_aq = tl.load(p_aq + o_a).to(tl.float32)
+        b_aq = tl.where(o_t[:, None] > o_t[None, :], b_aq, 0.0)
         b_ak = tl.load(dAkk + i_base * BT + o_a).to(tl.float32)
         b_kg = b_k * b_neg
         b_dq = tl.dot(b_aq, b_kg, allow_tf32=False) * b_pos
         b_dkb = tl.dot(b_ak, b_kg, allow_tf32=False) * b_pos
-        tl.store(dq2 + i_start + o_x, (b_dq + tl.load(dq + i_start + o_x)).to(dq2.dtype.element_ty))
+        b_dq_out = b_dq + b_diag * b_k + tl.load(dq + i_start + o_x)
+        tl.store(dq2 + i_start + o_x, b_dq_out.to(dq2.dtype.element_ty))
         tl.store(db2 + i_start + o_x, (b_dkb * b_k + tl.load(db + i_start + o_x)).to(db2.dtype.element_ty))
         b_dkt = tl.dot(tl.trans(b_aq), b_q * b_pos, allow_tf32=False)
         b_dkt = tl.dot(tl.trans(b_ak), b_k * b_b * b_pos, b_dkt, allow_tf32=False) * b_neg
         b_dg = b_q * b_dq + (b_dkb * b_b - b_dkt) * b_k
         tl.store(dg2 + i_start + o_x, b_dg + tl.load(dg + i_start + o_x))
-        tl.store(dk2 + i_start + o_x, (b_dkb * b_b + tl.load(dk + i_start + o_x) + b_dkt).to(dk2.dtype.element_ty))
+        b_dk_out = b_dkb * b_b + b_diag * b_q + tl.load(dk + i_start + o_x) + b_dkt
+        tl.store(dk2 + i_start + o_x, b_dk_out.to(dk2.dtype.element_ty))
 
 
 @register(chunk_gdn2_bwd_intra, backend=TritonAscendBackend, verifier=chunk_gdn2_bwd_intra_verifier)
