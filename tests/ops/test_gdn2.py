@@ -812,6 +812,48 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
     assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
 
 
+@pytest.mark.skipif(
+    not IS_NPU or is_ascend_950 or backends._DISPATCH_DISABLED,
+    reason='requires Ascend intra backward dispatch',
+)
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'decay', 'safe_gate'),
+    [
+        pytest.param(2, 128, 8, 128, 5., False, id='strong-decay'),
+        pytest.param(1, 129, 2, 48, 5., True, id='safe-tail'),
+        pytest.param(2, 128, 8, 128, 1., False, id='dense-eligible'),
+    ],
+)
+def test_chunk_bwd_intra_ascend_dg(B: int, T: int, H: int, K: int, decay: float, safe_gate: bool):
+    torch.manual_seed(42)
+    BT = 64
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1).bfloat16() for _ in range(2))
+    b = torch.rand_like(k)
+    row = torch.arange(T, device=device) % BT
+    g = (row + 1).float().mul(-decay / math.log(2))[None, :, None, None].expand_as(q).contiguous()
+    # for a diagonal score the two gate terms cancel exactly, even under strong decay.
+    diag = torch.randn(B, T, H, 1, device=device)
+    dAqk = diag * (row[:, None] == torch.arange(BT, device=device))[None, :, None]
+    dq, dk, db, dg = chunk_gdn2_bwd_intra(
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=torch.zeros_like(dAqk),
+        dq=torch.zeros_like(g),
+        dk=torch.zeros_like(g),
+        db=torch.zeros_like(g),
+        dg=torch.zeros_like(g),
+        chunk_size=BT,
+        safe_gate=safe_gate,
+    )
+    assert torch.equal(dg, torch.zeros_like(dg))
+    assert torch.equal(db, torch.zeros_like(db))
+    assert torch.equal(dq, (diag * k.float()).to(q.dtype))
+    assert torch.equal(dk, (diag * q.float()).to(k.dtype))
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'strict'),
     [
