@@ -1228,3 +1228,56 @@ register_op(OpConfig(
     category='nsa',
     test_file='tests/ops/test_nsa.py',
 ))
+
+
+# --- Fused GEMM utilities (fla.ops.utils.matmul / addmm) ---
+
+def shape_MK(B, T, H, D, **kw):
+    return (T, H * D)
+
+
+def shape_KN(B, T, H, D, **kw):
+    return (H * D, H * D)
+
+
+def shape_MN(B, T, H, D, **kw):
+    return (T, H * D)
+
+
+_matmul_shapes = {
+    'M2048_K2048_N2048': {'B': 1, 'T': 2048, 'H': 16, 'D': 128},
+    'M4096_K4096_N4096': {'B': 1, 'T': 4096, 'H': 32, 'D': 128},
+    'M8192_K2048_N2048': {'B': 1, 'T': 8192, 'H': 16, 'D': 128},
+    'M1024_K512_N512':   {'B': 1, 'T': 1024, 'H': 4,  'D': 128},
+    'M2048_K256_N256':   {'B': 1, 'T': 2048, 'H': 2,  'D': 128},
+    'M8192_K64_N64':     {'B': 1, 'T': 8192, 'H': 1,  'D': 64},
+}
+
+register_op(OpConfig(
+    name='matmul',
+    import_path='fla.ops.utils',
+    inputs={
+        'a': TensorSpec(shape_MK, requires_grad=False),
+        'b': TensorSpec(shape_KN, requires_grad=False),
+    },
+    output_is_tuple=False,
+    skip_backward=True,
+    default_shapes=_matmul_shapes,
+    category='utils',
+    test_file='tests/ops/utils/test_matmul.py',
+))
+
+register_op(OpConfig(
+    name='addmm',
+    import_path='fla.ops.utils',
+    inputs={
+        'x': TensorSpec(shape_MN, requires_grad=False),
+        'a': TensorSpec(shape_MK, requires_grad=False),
+        'b': TensorSpec(shape_KN, requires_grad=False),
+    },
+    output_is_tuple=False,
+    skip_backward=True,
+    default_shapes=_matmul_shapes,
+    category='utils',
+    test_file='tests/ops/utils/test_matmul.py',
+))
