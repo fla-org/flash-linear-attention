@@ -550,3 +550,43 @@ def test_mamba2_layer_gradient_vs_official(
             diff = (cg - og).abs().max().item()
             assert torch.allclose(cg, og, atol=atol, rtol=0), \
                 f"Param '{name}' grad mismatch: max diff = {diff}"
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_mamba2_torch_prefill_gradients(dtype):
+    """Check the chunked scan and its gradients against the single-step recurrence."""
+    from fla.layers.mamba2 import Mamba2
+
+    torch.manual_seed(42)
+    layer = Mamba2(
+        hidden_size=16,
+        head_dim=8,
+        state_size=7,
+        hidden_act='relu',
+        rmsnorm=False,
+        chunk_size=4,
+    ).to(dtype=dtype)
+    x = torch.randn(2, 9, 16, dtype=dtype, requires_grad=True)
+    output, conv, state = layer.torch_forward(x, use_cache=True)
+
+    conv_step = torch.zeros_like(conv)
+    state_step = torch.zeros_like(state)
+    steps = []
+    for token in x.split(1, dim=1):
+        step, conv_step, state_step = layer.torch_forward(
+            token,
+            last_state={'conv_state': conv_step, 'recurrent_state': state_step},
+            use_cache=True,
+        )
+        steps.append(step)
+    reference = torch.cat(steps, dim=1)
+    torch.testing.assert_close(output, reference, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(conv, conv_step, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(state, state_step, atol=1e-6, rtol=1e-5)
+
+    inputs = (x, *layer.parameters())
+    grad_outputs = (torch.randn_like(output), torch.randn_like(state))
+    grads = torch.autograd.grad((output, state), inputs, grad_outputs)
+    expected = torch.autograd.grad((reference, state_step), inputs, grad_outputs)
+    for grad, ref in zip(grads, expected, strict=True):
+        torch.testing.assert_close(grad, ref, atol=1e-6, rtol=1e-5)
