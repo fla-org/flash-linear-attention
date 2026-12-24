@@ -113,3 +113,55 @@ def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
     dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
     assert dx_out.shape == y_out.shape
     assert_close('dx', dx_ref, dx_out, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('shape', 'grad_kind', 'max_rel_l2'),
+    [
+        ((65, 128), 'parallel', 0.01),
+        ((65, 128), 'near_parallel', 0.01),
+        ((65, 513), 'parallel', 0.01),
+        ((65, 513), 'near_parallel', 0.01),
+        ((1, 64), 'constant_small', 0.01),
+        ((1, 160, 4, 128), 'radial_stress', 0.05),
+    ],
+    ids=[
+        'tiled-D128-parallel',
+        'tiled-D128-near-parallel',
+        'row-D513-parallel',
+        'row-D513-near-parallel',
+        'tiled-D64-constant-small',
+        'tiled-D128-radial-stress',
+    ],
+)
+def test_l2norm_bf16_radial_gradients(shape: tuple[int, ...], grad_kind: str, max_rel_l2: float):
+    """BF16 L2Norm backward must preserve radial gradients by reconstructing y in FP32 from saved x."""
+    torch.manual_seed(42)
+    eps = 1e-6
+    if grad_kind == 'constant_small':
+        x_cpu = torch.full(shape, 0.0056625, dtype=torch.bfloat16)
+        g_cpu = torch.full(shape, 0.5, dtype=torch.bfloat16)
+    elif grad_kind == 'radial_stress':
+        x_cpu = (0.03 * torch.randn(shape)).bfloat16()
+        g_cpu = x_cpu.clone()
+    else:
+        x_cpu = (0.003 * torch.randn(shape)).bfloat16()
+        z_cpu = torch.randn(shape)
+        if grad_kind == 'parallel':
+            g_cpu = x_cpu.clone()
+        else:
+            g_cpu = (x_cpu.float() + 0.005 * 0.003 * z_cpu).bfloat16()
+
+    x = x_cpu.to(device).requires_grad_(True)
+    g = g_cpu.to(device)
+    y = l2_norm(x, eps=eps)
+    (dx,) = torch.autograd.grad(y, x, g)
+
+    x_ref = x_cpu.double().requires_grad_(True)
+    y_ref = x_ref * torch.rsqrt(x_ref.square().sum(-1, keepdim=True) + eps)
+    (dx_ref,) = torch.autograd.grad(y_ref, x_ref, g_cpu.double())
+
+    dx_fp64 = dx.detach().cpu().double()
+    rel_l2 = (dx_fp64 - dx_ref).norm() / dx_ref.norm()
+    assert dx.dtype == torch.bfloat16
+    assert rel_l2.item() < max_rel_l2, f"rel_l2={rel_l2.item():.6f} >= {max_rel_l2}"
