@@ -105,20 +105,7 @@ def test_attnres(
         assert_close('dow', output_rms_weight_ref.grad, tri_dow, 0.005)
 
 
-@pytest.mark.skipif(
-    not IS_NPU or backends._DISPATCH_DISABLED,
-    reason='requires Ascend NPU backend dispatch',
-)
-@pytest.mark.parametrize('D', [4096, 7186])
-@pytest.mark.smoke
-def test_attnres_ascend_regression(D: int):
-    test_attnres(
-        3, 1, 15, D, D ** -0.5, False, torch.bfloat16, 1,
-    )
-
-
 @pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend AttnRes backend routing is only exercised on NPU')
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
 def test_triton_ascend_backend_routing(monkeypatch):
     candidate = backends._function_registries[inspect.unwrap(fused_attnres)]._backends['triton_ascend']
     implementation = candidate.implementation

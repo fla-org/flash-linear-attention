@@ -89,10 +89,7 @@ class RWKV6FeedForward(nn.Module):
 
         if state is not None:
             # no need to update the offset twice
-            ffn_state = x[:, -1]
-            if x.shape[1] > 1:
-                ffn_state = ffn_state.clone()
-            state.update(ffn_state=ffn_state, layer_idx=self.layer_idx, offset=0)
+            state.update(ffn_state=x[:, -1], layer_idx=self.layer_idx, offset=0)
         return receptance.sigmoid() * value, state
 
 

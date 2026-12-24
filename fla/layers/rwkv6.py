@@ -198,14 +198,11 @@ class RWKV6Attention(nn.Module):
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
 
-        conv_state = hidden_states[:, -1]
-        if past_key_values is not None and seq_len > 1:
-            conv_state = conv_state.clone()
         update_layer_cache(
             self,
             past_key_values,
             recurrent_state=recurrent_state,
-            conv_state=conv_state,
+            conv_state=hidden_states[:, -1],
             offset=seq_len,
         )
 

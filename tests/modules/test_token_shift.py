@@ -179,3 +179,56 @@ def test_token_shift_varlen_long_kernel_matches_reference():
 
     assert_close(" x", ref, tri, 1e-3)
     assert_close("dx", ref_dx, tri_dx, 1e-3)
+
+
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'with_cache'),
+    [([0, 0, 1], True), ([0, 0, 1], False), ([0, 1, 1, 3, 3], True), ([0, 1, 1, 3, 3], False)],
+    ids=['leading-empty-with-cache', 'leading-empty-without-cache',
+         'empties-inside-with-cache', 'empties-inside-without-cache'],
+)
+def test_token_shift_cache_varlen_empty_sequences(cu_seqlens, with_cache):
+    torch.manual_seed(42)
+
+    x = torch.randn(1, cu_seqlens[-1], 64, device=device, dtype=torch.float).requires_grad_(True)
+    cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    cache = torch.randn(len(cu_seqlens) - 1, 64, device=device).requires_grad_(True) if with_cache else None
+    dy = torch.randn_like(x)
+
+    ref_y, ref_cache = naive_token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache, output_cache=True)
+    tri_y, tri_cache = token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache, output_cache=True)
+    assert_close(' x', ref_y, tri_y, 1e-3)
+    assert_close('cache', ref_cache, tri_cache, 1e-3)
+
+    dh = torch.randn(len(cu_seqlens) - 1, 64, device=device)
+    targets = (x, cache) if cache is not None else (x,)
+    ref_grads = torch.autograd.grad((ref_y, ref_cache), targets, (dy, dh))
+    tri_grads = torch.autograd.grad((tri_y, tri_cache), targets, (dy, dh))
+    assert_close('dx', ref_grads[0], tri_grads[0], 1e-3)
+    if cache is not None:
+        assert_close('dc', ref_grads[1], tri_grads[1], 1e-3)
+
+        # Without output_cache the cache gradient of an empty sequence is zero: nothing
+        # downstream reads its cache_out, and y does not touch the cache either.
+        ref_dy_only = naive_token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache)
+        tri_dy_only = token_shift(x=x, cu_seqlens=cu_seqlens, cache=cache)
+        ref_dc_only, = torch.autograd.grad((ref_dy_only,), (cache,), (dy,))
+        tri_dc_only, = torch.autograd.grad((tri_dy_only,), (cache,), (dy,))
+        assert_close('dc-no-output-cache', ref_dc_only, tri_dc_only, 1e-3)
+
+
+def test_token_shift_empty_batch_with_cache():
+    torch.manual_seed(42)
+
+    x = torch.randn(3, 0, 64, device=device, dtype=torch.float)
+    cache = torch.randn(3, 64, device=device).requires_grad_(True)
+    dh = torch.randn(3, 64, device=device)
+
+    ref_y, ref_cache = naive_token_shift(x=x, cache=cache, output_cache=True)
+    tri_y, tri_cache = token_shift(x=x, cache=cache, output_cache=True)
+    assert tri_y.shape == ref_y.shape
+    assert_close('cache', ref_cache, tri_cache, 1e-3)
+
+    ref_dc, = torch.autograd.grad((ref_cache,), (cache,), (dh,))
+    tri_dc, = torch.autograd.grad((tri_cache,), (cache,), (dh,))
+    assert_close('dc', ref_dc, tri_dc, 1e-3)
