@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -296,6 +297,234 @@ register_graph_op(GraphOpConfig(
     name="chunk_kda",
     build_case=_build_kda_case,
     default_shapes=KDA_GRAPH_SHAPES,
+    supported_modes=("fwd", "fwdbwd"),
+    category="gate_beta",
+))
+
+
+def normalize_gdn_shape(shape: dict[str, Any], default_dtype: str = "float16") -> dict[str, Any]:
+    """Validate the GDN workload before the operator checks its graph capabilities."""
+    dimensions = ("B", "T", "H", "D", "N", "actual_T", "HV", "DV", "chunk_size")
+    flags = ("fused_options", "safe_gate", "allow_neg_eigval", "disable_recompute")
+    unknown = set(shape) - {*dimensions, *flags, "dtype", "sequence_profile"}
+    if unknown:
+        raise ValueError(f"Unknown graph benchmark fields: {sorted(unknown)}")
+    missing = {"B", "T", "H", "D"} - shape.keys()
+    if missing:
+        raise ValueError(f"GDN graph shape is missing required dimensions: {sorted(missing)}")
+
+    normalized = {
+        "N": shape["B"],
+        "actual_T": shape["T"],
+        "HV": shape["H"],
+        "DV": shape["D"],
+        "chunk_size": 64,
+        "dtype": default_dtype,
+        "sequence_profile": "balanced",
+        **shape,
+    }
+    for name in dimensions:
+        if type(normalized[name]) is not int or normalized[name] <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if normalized["actual_T"] > normalized["T"]:
+        raise ValueError("actual_T must satisfy 0 < actual_T <= T")
+    if not isinstance(normalized["dtype"], str) or not normalized["dtype"]:
+        raise ValueError("dtype must be a nonempty string")
+    if normalized["sequence_profile"] not in ("balanced", "ragged", "empty_tail"):
+        raise ValueError("sequence_profile must be balanced, ragged, or empty_tail")
+    for name in flags:
+        normalized[name] = _as_bool(shape, name)
+    return normalized
+
+
+def _check_gdn_error(name: str, reference, actual, tolerance: float) -> None:
+    import torch
+
+    from fla.utils.testing import get_abs_err, get_err_ratio
+
+    if not torch.isfinite(actual).all() or not torch.isfinite(reference).all():
+        raise AssertionError(f"Non-finite GDN {name}")
+    # squared differences can underflow in FP16 before the RMS reduction.
+    reference, actual = reference.float(), actual.float()
+    abs_error = get_abs_err(reference, actual)
+    rms_error = get_err_ratio(reference, actual)
+    if not math.isfinite(abs_error) or not math.isfinite(rms_error):
+        raise AssertionError(f"Non-finite GDN {name} error")
+    if abs_error > 1e-6 and rms_error >= tolerance:
+        raise AssertionError(f"GDN {name}: abs={abs_error}, RMS={rms_error}, tolerance={tolerance}")
+
+
+def _gdn_options(shape: dict[str, Any], validate_config: Callable | None) -> dict[str, Any]:
+    options = {
+        'chunk_size': shape['chunk_size'],
+        'use_qk_l2norm_in_kernel': shape['fused_options'],
+        'use_beta_sigmoid_in_kernel': shape['fused_options'],
+        'use_gate_in_kernel': shape['fused_options'],
+        'allow_neg_eigval': shape['allow_neg_eigval'],
+    }
+    for name in ('safe_gate', 'disable_recompute'):
+        if shape[name]:
+            options[name] = True
+    if validate_config is not None:
+        validate_config(
+            q_shape=(shape['B'], shape['T'], shape['H'], shape['D']),
+            v_shape=(shape['B'], shape['T'], shape['HV'], shape['DV']),
+            dtype=shape['dtype'],
+            options=options,
+        )
+    return options
+
+
+def select_gdn_shapes(shapes: dict[str, dict[str, Any]], default_dtype: str) -> dict[str, dict[str, Any]]:
+    """Keep custom workloads accepted by GDN when benchmarking all graph operators."""
+    from fla.ops.gated_delta_rule.graph import _validate_graph_config
+
+    selected = {}
+    for name, shape in shapes.items():
+        normalized = normalize_gdn_shape(shape, default_dtype)
+        normalize_kda_shape(shape, default_dtype)
+        try:
+            _gdn_options(normalized, _validate_graph_config)
+        except ValueError as error:
+            print(f"Skipping chunk_gdn for {name}: {error}", flush=True)
+        else:
+            selected[name] = shape
+    return selected
+
+
+def _build_gdn_case(shape: dict[str, Any], mode: str, device: str, seed: int) -> GraphBenchmarkCase:
+    if mode not in ("fwd", "fwdbwd"):
+        raise ValueError(f"Unsupported GDN graph benchmark mode: {mode}")
+
+    from importlib import import_module
+
+    import torch
+    import torch.nn.functional as F
+
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    # eager baselines may predate the graph module or its shared config validator.
+    module_name = 'fla.ops.gated_delta_rule.graph'
+    try:
+        graph_module = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        graph_module = None
+    validate_config = getattr(graph_module, '_validate_graph_config', None)
+    shape = normalize_gdn_shape(shape)
+    options = _gdn_options(shape, validate_config)
+    if torch.device(device).type != "npu":
+        raise ValueError("GDN graph benchmark requires NPU")
+    B, T, H, D = (shape[name] for name in ('B', 'T', 'H', 'D'))
+    N, actual_t, HV, V = (shape[name] for name in ('N', 'actual_T', 'HV', 'DV'))
+    dtype = getattr(torch, shape["dtype"])
+    requires_grad = mode == "fwdbwd"
+
+    def make_inputs(input_seed: int) -> tuple[torch.Tensor, ...]:
+        gen = torch.Generator(device).manual_seed(input_seed)
+        size = (B, T, H, D)
+        q, k = [
+            F.normalize(torch.randn(size, dtype=torch.float32, device=device, generator=gen), dim=-1).to(dtype)
+            for _ in range(2)
+        ]
+        v = torch.randn((B, T, HV, V), dtype=dtype, device=device, generator=gen)
+        g = F.logsigmoid(torch.randn((B, T, HV), dtype=torch.float32, device=device, generator=gen)) / 8
+        beta = torch.rand((B, T, HV), dtype=dtype, device=device, generator=gen)
+        h0 = torch.randn(N, HV, D, V, dtype=torch.float32, device=device, generator=gen)
+        return tuple(x.requires_grad_(requires_grad) for x in (q, k, v, g, beta, h0))
+
+    capture_cu = torch.tensor(make_cu_seqlens(T, N, "balanced"), device=device)
+    live_cu = torch.tensor(make_cu_seqlens(actual_t, N, shape["sequence_profile"]), device=device)
+    capture_args = make_inputs(seed) + (capture_cu,)
+    graph_args = make_inputs(seed + 1) + (live_cu,)
+    eager_inputs = tuple(
+        (x[:, :actual_t] if i < 5 else x).detach().clone().requires_grad_(requires_grad)
+        for i, x in enumerate(graph_args[:-1])
+    )
+    eager_args = eager_inputs + (live_cu.clone(),)
+    if requires_grad:
+        generator = torch.Generator(device).manual_seed(seed + 2)
+        do = torch.randn((B, T, HV, V), dtype=dtype, device=device, generator=generator)
+        dht = torch.randn((N, HV, D, V), dtype=torch.float32, device=device, generator=generator)
+    input_names = ("q", "k", "v", "g", "beta", "h0")
+
+    def call(q, k, v, g, beta, h0, cu, use_graph):
+        return chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+            cu_seqlens=cu,
+            use_graph=use_graph,
+            **options,
+        )
+
+    def eager_step(*args):
+        return call(*args, use_graph=False)
+
+    def graph_step(*args):
+        if graph_module is None:
+            raise RuntimeError('This revision does not support GDN graph replay')
+        return call(*args, use_graph=True)
+
+    def run_once(step: Callable, args: tuple[Any, ...], collect: bool) -> dict[str, torch.Tensor]:
+        o, ht = step(*args)
+        grads = None
+        if requires_grad:
+            grads = torch.autograd.grad((o, ht), args[:-1], (do[:, :o.shape[1]].contiguous(), dht))
+        if not collect:
+            return {}
+        if o.shape != args[2].shape:
+            raise AssertionError(f"Expected GDN output shape {args[2].shape}, got {o.shape}")
+        if o.shape[1] > actual_t and torch.count_nonzero(o[:, actual_t:]):
+            raise AssertionError("Nonzero GDN inactive o")
+        result = {"o": o[:, :actual_t].detach().clone(), "ht": ht.detach().clone()}
+        if grads is not None:
+            for index, (name, grad) in enumerate(zip(input_names, grads)):
+                if index < 5:
+                    if grad.shape[1] > actual_t and torch.count_nonzero(grad[:, actual_t:]):
+                        raise AssertionError(f"Nonzero GDN inactive d{name}")
+                    grad = grad[:, :actual_t]
+                result[f"d{name}"] = grad.detach().clone()
+        return result
+
+    def compare(actual: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]) -> None:
+        if actual.keys() != reference.keys():
+            raise AssertionError(f"GDN result keys differ: {actual.keys()} != {reference.keys()}")
+        tolerances = {
+            "o": 0.005, "ht": 0.005, "dq": 0.007, "dk": 0.008, "dv": 0.007, "dg": 0.015, "dbeta": 0.015, "dh0": 0.007,
+        }
+        for name in reference:
+            _check_gdn_error(name, reference[name], actual[name], tolerances[name] if requires_grad else 3e-3)
+
+    return GraphBenchmarkCase(
+        eager_step=eager_step,
+        graph_step=graph_step,
+        capture_args=capture_args,
+        eager_args=eager_args,
+        graph_args=graph_args,
+        run_once=run_once,
+        assert_close=compare,
+        metadata=shape,
+    )
+
+
+register_graph_op(GraphOpConfig(
+    name="chunk_gdn",
+    build_case=_build_gdn_case,
+    default_shapes={
+        'baseline_fp16': {'B': 1, 'T': 128, 'H': 2, 'D': 64, 'N': 2, 'dtype': 'float16'},
+        'baseline_bf16': {'B': 1, 'T': 128, 'H': 2, 'D': 64, 'N': 2, 'dtype': 'bfloat16'},
+        'full_bf16': {'B': 1, 'T': 1024, 'H': 8, 'D': 128, 'N': 4, 'dtype': 'bfloat16'},
+        'ragged_fp16': {
+            'B': 1, 'T': 512, 'H': 8, 'D': 64, 'N': 4, 'dtype': 'float16',
+            'actual_T': 129, 'sequence_profile': 'ragged',
+        },
+    },
     supported_modes=("fwd", "fwdbwd"),
     category="gate_beta",
 ))

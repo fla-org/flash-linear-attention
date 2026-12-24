@@ -40,7 +40,7 @@ import time
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from graph_registry import GraphBenchmarkCase, get_graph_op, list_graph_ops  # noqa: E402
+from graph_registry import GraphBenchmarkCase, get_graph_op, list_graph_ops, select_gdn_shapes  # noqa: E402
 
 logger = logging.getLogger(__name__)
 _WORKER_ENV = "FLA_GRAPH_BENCH_WORKER"
@@ -241,12 +241,12 @@ def benchmark_graph_op(
                 synchronize=torch.npu.synchronize,
             )
             results.append({
-                "op": op_name,
-                "shape": shape_name,
-                "mode": mode,
                 **shape,
                 **case.metadata,
                 **measured,
+                "op": op_name,
+                "shape": shape_name,
+                "mode": mode,
             })
             del case
             torch.npu.empty_cache()
@@ -256,21 +256,22 @@ def benchmark_graph_op(
 def _worker_command(
     runner: str,
     op_names: list[str],
-    shapes: dict[str, dict[str, Any]],
+    shapes: dict[str, dict[str, Any]] | None,
     modes: tuple[str, ...],
     engines: tuple[str, ...],
     args,
     output: str,
 ) -> list[str]:
+    op_args = ["all"] if shapes is None else [*op_names, "--custom-shapes", json.dumps(shapes)]
+    if args.worker_shapes is not None:
+        op_args.extend(["--worker-shapes", json.dumps(args.worker_shapes)])
     return [
         sys.executable,
         runner,
         "--graph",
         "--worker",
         "--op",
-        *op_names,
-        "--custom-shapes",
-        json.dumps(shapes),
+        *op_args,
         "--modes",
         *modes,
         "--engines",
@@ -293,6 +294,7 @@ def _worker_command(
 def _run_subprocess(cwd: str, command: list[str]) -> None:
     environment = os.environ.copy()
     environment[_WORKER_ENV] = "1"
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, (cwd, environment.get("PYTHONPATH"))))
     subprocess.run(command, cwd=cwd, env=environment, check=True)
 
 
@@ -382,8 +384,12 @@ def print_results(current, current_info, baseline=None, baseline_info=None) -> N
     title = f"{old_label} eager / {new_label} eager / {new_label} graph (ms)"
     print(f"\n{title}")
     print(f"Device: {current_info['device']} | torch {current_info['torch']} | torch_npu {current_info['torch_npu']}")
+    multi_op = len({row["op"] for row in current}) > 1
+    case_width = 24
+    if multi_op:
+        case_width = max(case_width, max(len(row["op"]) + 1 + len(row["shape"]) for row in current))
     header = (
-        f"{'mode':<8} {'case':<24} {'stat':<5} {'B':>3} {'T':>6} {'H':>4} {'D':>4} {'N':>4} "
+        f"{'mode':<8} {'case':<{case_width}} {'stat':<5} {'B':>3} {'T':>6} {'H':>4} {'D':>4} {'N':>4} "
         f"{'base eager':>12} {'HEAD eager':>12} {'HEAD graph':>12} {'eager x':>9} {'graph x':>9}    "
         f"config"
     )
@@ -391,6 +397,7 @@ def print_results(current, current_info, baseline=None, baseline_info=None) -> N
     print("-" * len(header))
     for row in current:
         old = baseline_map.get(_result_key(row))
+        case = f"{row['op']}/{row['shape']}" if multi_op else row["shape"]
         for statistic in ("p50", "p95"):
             base_metrics = old.get("eager") if old else None
             eager_metrics = row.get("eager")
@@ -402,7 +409,7 @@ def print_results(current, current_info, baseline=None, baseline_info=None) -> N
             if eager_metrics and graph_metrics:
                 graph_speedup = f"{eager_metrics[f'{statistic}_ms'] / graph_metrics[f'{statistic}_ms']:.2f}x"
             print(
-                f"{row['mode']:<8} {row['shape']:<24} {statistic:<5} "
+                f"{row['mode']:<8} {case:<{case_width}} {statistic:<5} "
                 f"{row['B']:>3} {row['T']:>6} {row['H']:>4} {row['D']:>4} {row.get('N', row['B']):>4} "
                 f"{_format_latency(base_metrics, statistic):>12} "
                 f"{_format_latency(eager_metrics, statistic):>12} "
@@ -428,7 +435,10 @@ def _parse_args(argv=None):
     parser.add_argument("--json", dest="json_file")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-shapes", type=json.loads, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.worker_shapes is not None and not args.worker:
+        parser.error("--worker-shapes is reserved for benchmark workers")
     if args.base and args.no_base:
         parser.error("--base and --no-base are mutually exclusive")
     return parser, args
@@ -449,23 +459,35 @@ def run_graph_benchmark(argv=None):
         get_graph_op(op_name)
     if args.custom_shapes:
         shapes = json.loads(args.custom_shapes)
+        if not isinstance(shapes, dict) or not shapes:
+            parser.error("--custom-shapes must be a non-empty JSON object")
+    elif args.op == ["all"]:
+        shapes = None
     elif len(op_names) == 1:
         shapes = get_graph_op(op_names[0]).default_shapes
     else:
         parser.error("--custom-shapes is required when benchmarking multiple graph ops")
-    if not isinstance(shapes, dict) or not shapes:
-        parser.error("--custom-shapes must be a non-empty JSON object")
 
     modes = tuple(args.modes)
     engines = tuple(dict.fromkeys(args.engines))
     is_worker = args.worker or os.environ.get(_WORKER_ENV) == "1"
+    if args.op == ["all"] and shapes is not None:
+        # select once so an eager baseline predating GDN graph support runs the same workloads.
+        gdn_shapes = select_gdn_shapes(shapes, args.dtype)
+        if len(gdn_shapes) != len(shapes):
+            args.worker_shapes = {"chunk_gdn": gdn_shapes}
     if is_worker:
         info = _machine_info(args.device)
         results = []
         for op_name in op_names:
+            op_shapes = shapes if shapes is not None else get_graph_op(op_name).default_shapes
+            if args.worker_shapes is not None:
+                op_shapes = args.worker_shapes.get(op_name, op_shapes)
+                if not op_shapes:
+                    continue
             results.extend(benchmark_graph_op(
                 op_name=op_name,
-                shapes=shapes,
+                shapes=op_shapes,
                 modes=modes,
                 engines=engines,
                 default_dtype=args.dtype,

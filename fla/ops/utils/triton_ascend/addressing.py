@@ -30,6 +30,12 @@ def mstore(ptr, val, mask, MASK: tl.constexpr):
 
 
 @triton.jit
+def load_chunk_indices(chunk_indices, i_t):
+    p_chunk = chunk_indices + tl.cast(i_t, tl.int64) * 2
+    return tl.load(p_chunk).to(tl.int64), tl.load(p_chunk + 1).to(tl.int32)
+
+
+@triton.jit
 def chunk_token_rows(i_t, T, BT: tl.constexpr):
     """In-chunk token offsets with an int64 chunk base.
 

@@ -286,10 +286,21 @@ def chunk_gated_delta_rule(
             which is beneficial for training small models at the cost of increased memory usage.
             Only the Triton path recomputes; fused backends such as FlashQLA ignore it. Default: `False`.
         use_graph (bool, Optional):
-            Whether to build a fixed-shape varlen chunk list on-device for graph capture.
-            Pad `cu_seqlens` with zero-length tail sequences to `max_num_seqs + 1` entries, shape `initial_state`
-            as `[max_num_seqs, ...]`, and warm up eagerly before capture; output rows past `cu_seqlens[-1]` are undefined.
-            Supports the Triton forward path only, without Ascend, `cp_context`, or `chunk_indices`. Default: `False`.
+            Build a fixed-capacity varlen chunk list on-device for graph capture. Pad `cu_seqlens`
+            with empty tail sequences to `max_num_seqs + 1` entries and shape any `initial_state`
+            as `[max_num_seqs, ...]`. Warm up before capture. CP and precomputed indices are unsupported.
+            On Ascend, use contiguous packed fp16/bf16 q, k, v and post-sigmoid beta, fp32 log-space g,
+            optional fp32 initial state and device offsets on a single NPU. Requires B=1, equal head counts,
+            K=V in {64, 128}, chunk_size=64 and backend dispatch.
+            Active `g` values and their within-chunk prefix sums must be finite (see #1758 and #2081).
+            Offsets must start at zero, be nondecreasing and end at most at T. Shapes and addresses stay fixed across replays.
+            Inactive token outputs and gradients are zero. Empty sequences preserve initial states and pass through
+            final-state gradients. Only first-order backward is supported.
+            With `torch.npu.make_graphed_callables`, wrap the operator to return only `o` when `output_final_state=False`.
+            Replay reuses output and gradient storage. Finish each backward and clone any results to retain before replaying.
+            To accumulate gradients across replays with `backward()`, preallocate independent `.grad` buffers
+            for all trainable leaves and clear them in place with `zero_()` or `zero_grad(set_to_none=False)`.
+            Other accelerators support forward only and leave output rows past the last offset undefined. Default: `False`.
         max_num_seqs (int, Optional):
             Static upper bound of the sequence count used together with `use_graph`.
             Uses `cu_seqlens.shape[0] - 1` when omitted. Default: `None`.
@@ -339,6 +350,44 @@ def chunk_gated_delta_rule(
             cu_seqlens=cu_seqlens
         )
     """
+    if use_graph and IS_NPU and q.device.type == 'npu':
+        from fla import backends
+        from fla.ops.gated_delta_rule.graph import _validate_graph_inputs
+
+        if backends._DISPATCH_DISABLED:
+            raise RuntimeError("NPU graph mode requires Triton Ascend backend dispatch")
+        _validate_graph_inputs(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            max_num_seqs=max_num_seqs,
+            options=dict(
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                allow_neg_eigval=allow_neg_eigval,
+                state_v_first=state_v_first,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                chunk_indices=chunk_indices,
+                cp_context=cp_context,
+                return_intermediate_states=return_intermediate_states,
+                disable_recompute=disable_recompute,
+                **kwargs,
+            ),
+        )
+        from fla.ops.gated_delta_rule.backends.triton_ascend.graph import ChunkGatedDeltaRuleNPUGraphFunction
+
+        if scale is None:
+            scale = k.shape[-1] ** -0.5
+        return ChunkGatedDeltaRuleNPUGraphFunction.apply(
+            q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens,
+        )
+
     if return_intermediate_states:
         assert not torch.is_grad_enabled(), 'return_intermediate_states requires gradients to be disabled'
         assert disable_recompute is False, 'return_intermediate_states must be used with disable_recompute=False'
@@ -379,7 +428,7 @@ def chunk_gated_delta_rule(
 
     if use_graph and (IS_NPU or cp_context is not None or chunk_indices is not None):
         raise NotImplementedError(
-            'GDN graph mode is not supported on Ascend, with context parallelism, or with precomputed chunk_indices.',
+            'GDN graph mode requires supported device inputs without context parallelism or precomputed chunk_indices.',
         )
 
     if cp_context is not None:

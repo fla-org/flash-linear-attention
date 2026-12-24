@@ -619,6 +619,13 @@ _FWD_H_HEURISTICS = {
 }
 
 
+@triton.jit
+def _load_transposed_tail(base, row_base, rows, cols, m_rows, m_cols, stride):
+    # keep the token mask on the row axis and load contiguous head dimensions.
+    ptr = add_token_rows(base, row_base, rows[:, None], stride, True) + cols[None, :]
+    return tl.trans(tl.load(ptr, mask=m_rows[:, None] & m_cols[None, :], other=0))
+
+
 @triton.heuristics(_FWD_H_HEURISTICS)
 @triton.jit(do_not_specialize=["T", "task_num", "num_core"])
 def chunk_gated_delta_rule_h_fwd_kernel(
@@ -657,6 +664,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
     FP32_DOT: tl.constexpr,
+    USE_GRAPH: tl.constexpr = False,
 ):
     core_id = tl.program_id(0)
     MASK_KV: tl.constexpr = K % BK != 0 or V % BV != 0
@@ -836,7 +844,9 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                         p_h4 = h_base + o_k[:, None] * V + o_v[None, :]
                         mstore(p_h4, b_h4.to(p_h4.dtype.element_ty), m_p_h4, MASK_KV)
 
-                if not (MASK_DMA and phase == 1):
+                if USE_GRAPH and MASK_DMA and phase == 1:
+                    row_base, rows, m_rows = chunk_token_rows(i_t, T, BT)
+                elif not (MASK_DMA and phase == 1):
                     row_base = tl.cast(i_t, tl.int64) * BT
                     rows = tl.arange(0, BT)
                     m_rows = tl.full((BT,), True, tl.int1)
@@ -960,8 +970,11 @@ def chunk_gated_delta_rule_h_fwd_kernel(
                     else:
                         b_h1 *= b_gk_last1[:, None]
                 m_p_k1 = m_i[:, None] & m_rows[None, :]
-                p_k1 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
-                b_k = mload(p_k1, m_p_k1, (MASK_DMA and phase == 1) or MASK_KV)
+                if USE_GRAPH and MASK_DMA and phase == 1:
+                    b_k = _load_transposed_tail(k_base, row_base, rows, o_i, m_rows, m_i, stride_k)
+                else:
+                    p_k1 = add_token_rows(k_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
+                    b_k = mload(p_k1, m_p_k1, (MASK_DMA and phase == 1) or MASK_KV)
                 if FP32_DOT:
                     b_k = b_k.to(tl.float32)
                 if STATE_V_FIRST:
@@ -1452,6 +1465,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
     cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
+    use_graph: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
     BT = chunk_size
@@ -1466,7 +1480,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
         w = _pad_dense_tail_tokens(w, T)
         u = _pad_dense_tail_tokens(u, T)
         g = _pad_dense_tail_tokens(g, T, repeat_last=True)
-    cu_seqlens_cpu = _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
+    cu_seqlens_cpu = None if use_graph else _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(
             cu_seqlens=cu_seqlens,
@@ -1481,8 +1495,8 @@ def chunk_gated_delta_rule_fwd_h_npu(
             chunk_offsets = prepare_chunk_offsets(cu_seqlens=cu_seqlens, chunk_size=BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
-    # blockdim64 keeps T/K/V masks (and inline exp2 when T % BT != 0).
-    masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+    # replayed lengths can acquire tails after an aligned warmup.
+    masked = use_graph or time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     tail_tiles = None
     if T % BT != 0:
         tail_tiles = _select_dense_single_slab_tail_tiles(
@@ -1491,7 +1505,11 @@ def chunk_gated_delta_rule_fwd_h_npu(
             state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
         )
     dense_tail = tail_tiles is not None
-    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
+    # only the first K slab uses the linear tail load, so D128 must fit in one slab.
+    if use_graph and K == 128:
+        BK, BV = 128, 128
+    else:
+        BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
@@ -1501,7 +1519,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
     v_pad = triton.cdiv(V, BV) * BV
     if (
         not state_v_first
-        and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+        and not masked
         and k_pad <= 256
         and (k_pad != K or v_pad != V)
     ):
@@ -1524,7 +1542,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
         h = k.new_empty(B, NT, HV, K, V)
         final_state = k.new_zeros(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    v_new = (torch.zeros_like if use_graph else torch.empty_like)(u) if save_new_value else None
     oneslab = (
         cu_seqlens is None
         and not state_v_first
@@ -1597,9 +1615,8 @@ def chunk_gated_delta_rule_fwd_h_npu(
                 "cu_seqlens": cu_seqlens,
                 "chunk_offsets": chunk_offsets,
                 "STATE_V_FIRST": state_v_first,
-                "MASK_DMA": need_dma_mask(
-                    T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens, cu_seqlens_cpu,
-                ),
+                "USE_GRAPH": use_graph,
+                "MASK_DMA": masked or need_kv_dma_mask(K, BK, V, BV),
                 "FP32_DOT": not is_ascend_950,
             },
             **_FWD_H_COMPILE,
@@ -1656,8 +1673,10 @@ def chunk_gated_delta_rule_h_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
     SKIP_LAST_STATE: tl.constexpr = False,
+    SPLIT_GRAPH_TAIL: tl.constexpr = False,
 ):
     tl.static_assert(not SKIP_LAST_STATE or (K <= BK and not IS_VARLEN and not MASK_DMA and not USE_INITIAL_STATE))
+    SINGLE_PASS: tl.constexpr = IS_VARLEN and not SPLIT_GRAPH_TAIL
     core_id = tl.program_id(0)
     MASK_KV: tl.constexpr = K % BK != 0 or V % BV != 0
     T_max = T
@@ -1807,8 +1826,9 @@ def chunk_gated_delta_rule_h_bwd_kernel(
             DH_CS: tl.constexpr = HV * K * V
             dh_chunk = dh_base + (NT - 1).to(tl.int64) * DH_CS
 
-            for phase in tl.static_range(1 if IS_VARLEN else (3 if SKIP_LAST_STATE else 2)):
-                if IS_VARLEN:
+            # handle the live tail first so full chunks can use unmasked token loads on replay.
+            for phase in tl.static_range(1 if SINGLE_PASS else (3 if SKIP_LAST_STATE else 2)):
+                if SINGLE_PASS:
                     chunk_start, chunk_end = NT - 1, -1
                 elif phase == 0:
                     chunk_start, chunk_end = NT - 1, T // BT - 1
@@ -1997,11 +2017,15 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                         b_do = b_do * scale
                     # dh0 is unobserved without an initial state; the last dv2 is already stored.
                     if not SKIP_LAST_STATE or phase != 2:
-                        m_p_w = m_i[:, None] & m_rows[None, :]
-                        p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i[:, None]
-                        p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
-                        b_w = mload(p_w, m_p_w, (MASK_DMA and phase == 0) or MASK_KV)
-                        b_q = mload(p_q, m_p_w, (MASK_DMA and phase == 0) or MASK_KV)
+                        if SPLIT_GRAPH_TAIL and phase == 0:
+                            b_q = _load_transposed_tail(q_base, row_base, rows, o_i, m_rows, m_i, stride_k)
+                            b_w = _load_transposed_tail(w_base, row_base, rows, o_i, m_rows, m_i, stride_w)
+                        else:
+                            m_p_w = m_i[:, None] & m_rows[None, :]
+                            p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i[:, None]
+                            p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i[:, None]
+                            b_w = mload(p_w, m_p_w, (MASK_DMA and phase == 0) or MASK_KV)
+                            b_q = mload(p_q, m_p_w, (MASK_DMA and phase == 0) or MASK_KV)
                         if USE_GK:
                             if STATE_V_FIRST:
                                 b_dh1 *= exp2(b_gk_last1)[None, :]
@@ -2019,11 +2043,15 @@ def chunk_gated_delta_rule_h_bwd_kernel(
                     if K > BK and (not SKIP_LAST_STATE or phase != 2):
                         o_i_2 = BK + tl.arange(0, BK)
                         m_i_2 = (o_i_2 >= 0) & (o_i_2 < K)
-                        m_p_q = m_i_2[:, None] & m_rows[None, :]
-                        p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i_2[:, None]
-                        p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i_2[:, None]
-                        b_q = mload(p_q, m_p_q, (MASK_DMA and phase == 0) or MASK_KV)
-                        b_w = mload(p_w, m_p_q, (MASK_DMA and phase == 0) or MASK_KV)
+                        if SPLIT_GRAPH_TAIL and phase == 0:
+                            b_q = _load_transposed_tail(q_base, row_base, rows, o_i_2, m_rows, m_i_2, stride_k)
+                            b_w = _load_transposed_tail(w_base, row_base, rows, o_i_2, m_rows, m_i_2, stride_w)
+                        else:
+                            m_p_q = m_i_2[:, None] & m_rows[None, :]
+                            p_q = add_token_rows(q_base, row_base, rows[None, :], stride_k, True) + o_i_2[:, None]
+                            p_w = add_token_rows(w_base, row_base, rows[None, :], stride_w, True) + o_i_2[:, None]
+                            b_q = mload(p_q, m_p_q, (MASK_DMA and phase == 0) or MASK_KV)
+                            b_w = mload(p_w, m_p_q, (MASK_DMA and phase == 0) or MASK_KV)
                         if USE_GK:
                             if STATE_V_FIRST:
                                 b_dh2 *= exp2(b_gk_last2)[None, :]
@@ -2209,7 +2237,9 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
     BT = chunk_size
-    cu_seqlens_cpu = _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
+    # KDA also passes use_graph, but its vector gate uses the existing recurrence path.
+    use_graph = use_graph and g is not None and gk is None
+    cu_seqlens_cpu = None if use_graph else _recurrence_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
     assert K <= 256, "current kernel does not support head dimension being larger than 256."
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size)
@@ -2236,7 +2266,8 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # masked image still overflows (D=100 / two slabs). Pad onto the power-of-two
     # tile the aligned kernel already compiles and slice the gradients back.
     K_orig, V_orig = K, V
-    if not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu):
+    masked = use_graph or time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+    if not masked:
         k_pad = triton.next_power_of_2(K)
         v_pad = triton.next_power_of_2(V)
         if k_pad <= 256 and v_pad <= 256 and (k_pad != K or v_pad != V):
@@ -2264,10 +2295,10 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     if state_v_first:
         dh = q.new_empty(B, NT, HV, V, K)
     else:
-        dh = q.new_empty(B, NT, HV, K, V)
-    dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
+        dh = (q.new_zeros if use_graph else q.new_empty)(B, NT, HV, K, V)
+    dh0 = (torch.zeros_like if use_graph else torch.empty_like)(h0, dtype=torch.float32) if h0 is not None else None
     # keep the caller's dv unchanged while updating the value gradient.
-    dv2 = torch.empty_like(dv)
+    dv2 = (torch.zeros_like if use_graph else torch.empty_like)(dv)
     g_log, g_exp, g_ratio, g_last_exp, use_g_precomp = _prepare_dhu_gate_tensors(
         g=g,
         B=B,
@@ -2277,7 +2308,6 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
         cu_seqlens=cu_seqlens,
     )
     gate_inline = g is not None and not use_g_precomp
-    masked = time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
     min_nv = triton.cdiv(get_npu_properties()["num_aicore"], N * HV)
     # fp32 stays on 64-wide slabs. fp16 D256 stops at 128; only bf16 may use 256.
     wide_k = (
@@ -2370,6 +2400,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "STATE_V_FIRST": state_v_first,
             "IS_VARLEN": cu_seqlens is not None,
             "MASK_DMA": mask_dma,
+            "SPLIT_GRAPH_TAIL": use_graph,
             "SKIP_LAST_STATE": is_ascend_950 and BK == K == 256 and BT == 64 and not masked
             and h0 is None and gk is None and cu_seqlens is None,
         },

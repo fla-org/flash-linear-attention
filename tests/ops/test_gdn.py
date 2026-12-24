@@ -1221,6 +1221,267 @@ def test_chunk_varlen_graph(chunk_size: int, use_gate_in_kernel: bool, return_in
             assert torch.equal(ref[2], tri[2][:, :ref[2].shape[1]])
 
 
+SKIP_GDN_NPU_GRAPH = pytest.mark.skipif(not IS_NPU, reason='GDN graph replay requires Ascend NPU')
+
+
+@pytest.fixture
+def gdn_graph_inputs(monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setattr('fla.utils.testing.FLA_CI_ENV', False)
+
+    def make_inputs(D=64, dtype=torch.bfloat16, active=None, requires_grad=False, capacity=193):
+        shape = (1, capacity, 2, D)
+        if active is None:
+            active = capacity
+        q, k = (F.normalize(torch.randn(shape, device=device), dim=-1).to(dtype) for _ in range(2))
+        v = torch.randn(shape, dtype=dtype, device=device)
+        g = F.logsigmoid(torch.randn(shape[:3], device=device)) / 8
+        beta = torch.rand(shape[:3], dtype=dtype, device=device)
+        h0 = torch.randn(4, 2, D, D, device=device)
+        for x in (q, k, v, g, beta):
+            x[:, active:] = float('nan')
+        return tuple(x.requires_grad_(requires_grad) for x in (q, k, v, g, beta, h0))
+
+    return make_inputs
+
+
+def _gdn_graph_step(q, k, v, g, beta, h0, cu_seqlens, *, scale=None, output_final_state=True, use_graph=True):
+    return chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        use_graph=use_graph,
+        max_num_seqs=4 if use_graph else None,
+    )
+
+
+@SKIP_GDN_NPU_GRAPH
+@pytest.mark.parametrize(
+    ('dtype', 'D', 'initial', 'final'),
+    [
+        pytest.param(torch.float16, 64, False, True, id='fp16-d64-zero-initial'),
+        pytest.param(torch.bfloat16, 128, True, False, id='bf16-d128-no-final'),
+    ],
+)
+@torch.no_grad()
+def test_chunk_varlen_graph_npu(gdn_graph_inputs, dtype, D, initial, final):
+    sample = gdn_graph_inputs(D, dtype)
+    cu = torch.tensor([0, 64, 128, 192, 193], dtype=torch.int32, device=device)
+
+    def run(inputs, offsets, use_graph=True, n=None):
+        return _gdn_graph_step(
+            *(x[:, :n] for x in inputs[:5]),
+            inputs[-1] if initial else None,
+            offsets,
+            scale=0.25,
+            output_final_state=final,
+            use_graph=use_graph,
+        )
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(3):
+            run(sample, cu)
+    torch.npu.current_stream().wait_stream(stream)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        o, ht = run(sample, cu)
+
+    for offsets in ([0, 1, 17, 64, 65], [0, 33, 96, 160, 193]):
+        n = offsets[-1]
+        inputs = gdn_graph_inputs(D, dtype, active=n)
+        live_cu = cu.new_tensor(offsets)
+        for dst, src in zip(sample, inputs):
+            dst.copy_(src)
+        cu.copy_(live_cu)
+        graph.replay()
+        ref, ref_ht = run(inputs, live_cu, use_graph=False, n=n)
+        assert_close('o', ref.float(), o[:, :n].float(), 0.003)
+        assert torch.count_nonzero(o[:, n:]) == 0
+        if final:
+            assert_close('ht', ref_ht, ht, 0.003)
+        else:
+            assert ht is None
+
+
+@SKIP_GDN_NPU_GRAPH
+@pytest.mark.parametrize(
+    ('dtype', 'D', 'cu_dtype', 'loss', 'initial', 'split_grid'),
+    [
+        pytest.param(torch.float16, 64, torch.int32, 'both', True, False, id='fp16-d64-both'),
+        pytest.param(torch.bfloat16, 128, torch.int64, 'both', True, True, id='bf16-d128-both-split-grid'),
+        pytest.param(torch.float16, 128, torch.int64, 'o', True, False, id='fp16-d128-output-only'),
+        pytest.param(torch.bfloat16, 64, torch.int32, 'ht', True, False, id='bf16-d64-state-only'),
+        pytest.param(torch.float16, 64, torch.int64, 'both', False, False, id='fp16-d64-no-initial'),
+    ],
+)
+def test_chunk_varlen_graph_npu_backward(gdn_graph_inputs, dtype, D, cu_dtype, loss, initial, split_grid, monkeypatch):
+    if split_grid:
+        from fla.ops.common.backends.triton_ascend import chunk_o
+        from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_fwd_wy
+        from fla.ops.utils.triton_ascend import solve_tril
+
+        # force multiple waves so dqkwg replays both full and tail passes at this capacity.
+        props = {**chunk_o.get_npu_properties(), 'num_aicore': 1}
+        monkeypatch.setattr(chunk_o, 'get_npu_properties', lambda: props)
+        # two chunks per launch place a valid chunk and a sentinel together on the shortened replay.
+        monkeypatch.setattr(chunk_fwd_wy, 'ASCEND_MAX_GRID_DIM', 4)
+        monkeypatch.setattr(solve_tril, 'ASCEND_MAX_GRID_DIM', 4)
+
+    def step(cu_seqlens, q, k, v, g, beta, h0=None):
+        o, ht = _gdn_graph_step(q, k, v, g, beta, h0, cu_seqlens, output_final_state=loss != 'o')
+        return o if loss == 'o' else (o, ht)
+
+    capacity = 256 if split_grid else 193
+    sample = gdn_graph_inputs(D, dtype, requires_grad=True, capacity=capacity)
+    if not initial:
+        sample = sample[:-1]
+    capture_offsets = [0, 64, 128, 192, capacity]
+    cu = torch.tensor(capture_offsets, dtype=cu_dtype, device=device)
+    replay = torch.npu.make_graphed_callables(step, (cu, *sample), allow_unused_input=True)
+
+    # use all seven chunk slots after aligned capture, then restore capacity after an empty replay.
+    first = [0, 1, 66, 131, capacity] if split_grid else [0, 1, 64, 129, capacity]
+    replays = [first, [0, 0, 17, 17, 82], [0, 0, 0, 0, 0], [0, 32, 33, 161, capacity]]
+    if split_grid:
+        replays.append(capture_offsets)
+    for offsets in replays:
+        n = offsets[-1]
+        inputs = gdn_graph_inputs(D, dtype, active=n, requires_grad=True, capacity=capacity)
+        q, k, v, g, beta, h0 = inputs
+        if offsets == capture_offsets:
+            # strong decay would overflow the exponential in the discarded triangle.
+            with torch.no_grad():
+                g.fill_(-5.0)
+        if not initial:
+            inputs = inputs[:-1]
+            h0 = torch.zeros_like(h0)
+        do = torch.randn_like(v)
+        do[:, n:] = float('nan')
+        dht = torch.randn_like(h0).transpose(-1, -2)
+        result = replay(cu.new_tensor(offsets), *inputs)
+        o, ht = (result, None) if loss == 'o' else result
+        if loss == 'ht':
+            grads = torch.autograd.grad(ht, inputs, dht)
+        elif loss == 'o':
+            grads = torch.autograd.grad(o, inputs, do)
+        else:
+            grads = torch.autograd.grad((o, ht), inputs, (do, dht))
+
+        for x in (o, *grads[:5]):
+            assert torch.count_nonzero(x[:, n:]) == 0
+        ref, ref_ht = [], []
+        for i, (s, e) in enumerate(zip(offsets, offsets[1:])):
+            if s == e:
+                if loss != 'o':
+                    assert torch.equal(ht[i], h0[i])
+                if initial:
+                    assert torch.equal(grads[-1][i], dht[i] if loss != 'o' else torch.zeros_like(dht[i]))
+                ref_ht.append(h0[i:i + 1])
+                continue
+            ref_i, ref_ht_i = naive_recurrent_gated_delta_rule(
+                q=q[:, s:e],
+                k=k[:, s:e],
+                v=v[:, s:e],
+                beta=beta[:, s:e],
+                g=g[:, s:e],
+                initial_state=h0[i:i + 1],
+                output_final_state=True,
+            )
+            ref.append(ref_i)
+            ref_ht.append(ref_ht_i)
+        if n == 0:
+            continue
+        ref, ref_ht = torch.cat(ref, dim=1), torch.cat(ref_ht, dim=0)
+        ref_do = torch.zeros_like(ref) if loss == 'ht' else do[:, :n].float()
+        ref_dht = torch.zeros_like(dht) if loss == 'o' else dht
+        ref_grads = torch.autograd.grad((ref, ref_ht), inputs, (ref_do, ref_dht))
+        assert_close('o', ref, o[:, :n].float(), 0.005)
+        if loss != 'o':
+            assert_close('ht', ref_ht, ht, 0.005)
+        for name, expected, actual, tol in zip(
+            ('dq', 'dk', 'dv', 'dg', 'db', 'dh0'), ref_grads, grads,
+            (0.007, 0.008, 0.007, 0.015, 0.015, 0.007),
+        ):
+            assert_close(name, expected.float(), actual.float(), tol)
+
+
+@SKIP_GDN_NPU_GRAPH
+def test_chunk_varlen_graph_npu_accumulation(gdn_graph_inputs):
+    inputs = gdn_graph_inputs(requires_grad=True)
+    cu = torch.tensor([0, 1, 17, 64, 193], device=device)
+    replay = torch.npu.make_graphed_callables(_gdn_graph_step, (*inputs, cu), allow_unused_input=True)
+    # the graphed callable reuses its gradient storage across replays.
+    for x in inputs:
+        x.grad = torch.zeros_like(x)
+    buffers = [x.grad for x in inputs]
+    totals = [torch.zeros_like(x) for x in inputs]
+    for i in range(3):
+        if i == 2:
+            for buffer, total in zip(buffers, totals):
+                buffer.zero_()
+                total.zero_()
+        upstream = (torch.randn_like(inputs[2]), torch.randn_like(inputs[-1]))
+        expected = torch.autograd.grad(_gdn_graph_step(*inputs, cu), inputs, upstream)
+        torch.autograd.backward(replay(*inputs, cu), upstream)
+        for leaf, buffer, total, grad in zip(inputs, buffers, totals, expected):
+            total.add_(grad)
+            assert leaf.grad.data_ptr() == buffer.data_ptr()
+            torch.testing.assert_close(leaf.grad, total, rtol=0, atol=0)
+
+
+@SKIP_GDN_NPU_GRAPH
+def test_chunk_varlen_graph_npu_invalid_args(gdn_graph_inputs):
+    q, k, v, g, beta, h0 = gdn_graph_inputs()
+    cu = torch.tensor([0, 1, 17, 64, 193], device=device)
+    args = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu, initial_state=h0, use_graph=True)
+    with pytest.raises(ValueError, match='cu_seqlens'):
+        chunk_gated_delta_rule(**{**args, 'cu_seqlens': None})
+    with pytest.raises(ValueError, match='initial_state'):
+        chunk_gated_delta_rule(**{**args, 'initial_state': h0[:1]})
+    with pytest.raises(ValueError, match='fp32 g'):
+        chunk_gated_delta_rule(**{**args, 'g': g.half()})
+    with pytest.raises(ValueError, match='contiguous'):
+        chunk_gated_delta_rule(**{**args, 'k': k.transpose(-1, -2).contiguous().transpose(-1, -2)})
+    with pytest.raises(ValueError, match='max_num_seqs'):
+        chunk_gated_delta_rule(**args, max_num_seqs=3)
+
+
+@SKIP_GDN_NPU_GRAPH
+@pytest.mark.parametrize(
+    ('name', 'value'),
+    [
+        ('cp_context', object()),
+        ('chunk_indices', object()),
+        ('cu_seqlens_cpu', object()),
+        ('return_intermediate_states', True),
+        ('use_gate_in_kernel', True),
+    ],
+    ids=['cp', 'precomputed-indices', 'host-offsets', 'intermediate-states', 'fused-gate'],
+)
+def test_chunk_varlen_graph_npu_unsupported_options(gdn_graph_inputs, name, value):
+    q, k, v, g, beta, _ = gdn_graph_inputs()
+    cu = torch.tensor([0, 1, 17, 64, 193], device=device)
+    with pytest.raises(ValueError, match=name):
+        chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu, use_graph=True, **{name: value})
+
+
+@SKIP_GDN_NPU_GRAPH
+def test_chunk_varlen_graph_npu_higher_order(gdn_graph_inputs):
+    inputs = gdn_graph_inputs(requires_grad=True)
+    cu = torch.tensor([0, 1, 17, 64, 193], device=device)
+    o, _ = _gdn_graph_step(*inputs, cu)
+    with pytest.raises(RuntimeError, match='first-order'):
+        torch.autograd.grad(o, inputs, torch.ones_like(o), create_graph=True)
+
+
 @pytest.mark.skipif(not IS_NPU, reason="Ascend WY backward regression")
 @pytest.mark.parametrize('replay_wy', [False, True], ids=['normal', 'replayed-wy'])
 def test_chunk_varlen_wy_gate_gradient(replay_wy, monkeypatch):
