@@ -11,9 +11,9 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
-from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs, check_shared_mem, maxnreg_kwargs
+from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, IS_METAX, autotune_cache_kwargs, check_shared_mem, maxnreg_kwargs
 
-NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if (IS_AMD or IS_METAX) else [2, 4, 8, 16, 32]
 
 
 @triton.heuristics({

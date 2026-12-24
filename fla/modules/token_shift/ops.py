@@ -15,12 +15,12 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import IS_AMD, IS_NPU, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_METAX, IS_NPU, autotune_cache_kwargs, input_guard
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
-NUM_WARPS = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
+NUM_WARPS = [2, 4, 8, 16] if (IS_AMD or IS_METAX) else [2, 4, 8, 16, 32]
 # cap grid size (< 65535) and UB usage (<= 192 KB) on Ascend
 BD_LIST = [64, 128] if IS_NPU else [32, 64, 128, 256]
 

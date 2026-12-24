@@ -15,9 +15,9 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, expm1, log
-from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_INTEL, IS_METAX, IS_NPU, autotune_cache_kwargs, input_guard
 
-NUM_WARPS_AUTOTUNE = [4, 8, 16] if IS_AMD else [4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [4, 8, 16] if (IS_AMD or IS_METAX) else [4, 8, 16, 32]
 # single-stage pipelining avoids Intel/XPU correctness failures with cold memory.
 NUM_STAGES_AUTOTUNE = [1] if IS_INTEL else [1, 2, 4]
 
@@ -107,7 +107,7 @@ def grpo_fwd_kernel(
 @triton.autotune(
     configs=[
         triton.Config({},  num_warps=NUM_WARPS, num_stages=NUM_STAGES)
-        for NUM_WARPS in [32]
+        for NUM_WARPS in ([16] if (IS_AMD or IS_METAX) else [32])
         for NUM_STAGES in [4]
     ],
     key=['B', 'N'],

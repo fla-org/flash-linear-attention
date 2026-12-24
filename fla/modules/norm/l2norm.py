@@ -12,10 +12,10 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import IS_AMD, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_METAX, autotune_cache_kwargs, input_guard
 
 BT_LIST = [8, 16, 32, 64, 128]
-NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if IS_AMD else [1, 2, 4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if (IS_AMD or IS_METAX) else [1, 2, 4, 8, 16, 32]
 
 
 @triton.autotune(
@@ -125,8 +125,12 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
     if D > BD:
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
+    # MetaX MACA enforces a 4 KB/thread private-memory limit; for D > 256 the
+    # 2-D tile kernel with BT=128, num_warps=1 exceeds 4 KB/thread, so route
+    # D > 256 to the per-row kernel.
+    MAX_2D_DIM = 256 if IS_METAX else 512
     rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
-    if D <= 512:
+    if D <= MAX_2D_DIM:
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 
@@ -152,7 +156,8 @@ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float
     if D > BD:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
 
-    if D <= 512:
+    MAX_2D_DIM = 256 if IS_METAX else 512
+    if D <= MAX_2D_DIM:
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 

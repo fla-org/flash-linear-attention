@@ -24,7 +24,7 @@ from torch.distributed.tensor.parallel import ParallelStyle
 from fla.backends import dispatch
 from fla.modules.fused_cross_entropy.ops import cross_entropy_bwd, cross_entropy_fwd
 from fla.ops.utils.op import exp, log, tanh
-from fla.utils import IS_AMD, input_guard
+from fla.utils import IS_AMD, IS_METAX, input_guard
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -39,7 +39,7 @@ except (ImportError, AttributeError):
 # however, setting limit as 65536 as in LayerNorm tutorial is faster because of less register spilling
 # the optimal maximum block size depends on your hardware, your kernel, and your dtype
 MAX_FUSED_SIZE = 65536 // 2
-STATIC_WARPS = 32 if not IS_AMD else 16
+STATIC_WARPS = 32 if not (IS_AMD or IS_METAX) else 16
 
 
 @triton.heuristics({

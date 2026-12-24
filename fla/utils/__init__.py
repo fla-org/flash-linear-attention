@@ -46,6 +46,7 @@ from fla.utils.hardware import (
     IS_GATHER_SUPPORTED,
     IS_INTEL,
     IS_INTEL_ALCHEMIST,
+    IS_METAX,
     IS_NPU,
     IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
@@ -82,6 +83,7 @@ is_arm = IS_ARM
 is_ascend_950 = IS_ASCEND_950
 is_intel = IS_INTEL
 is_intel_alchemist = IS_INTEL_ALCHEMIST
+is_metax = IS_METAX
 is_nvidia = IS_NVIDIA
 is_npu = IS_NPU
 is_nvidia_blackwell = IS_NVIDIA_BLACKWELL

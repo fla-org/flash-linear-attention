@@ -10,9 +10,9 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import IS_AMD, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_METAX, autotune_cache_kwargs, input_guard
 
-NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if IS_AMD else [1, 2, 4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if (IS_AMD or IS_METAX) else [1, 2, 4, 8, 16, 32]
 
 
 @triton.autotune(
