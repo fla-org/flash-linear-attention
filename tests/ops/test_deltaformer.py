@@ -160,6 +160,10 @@ def naive_deltaformer_u(q, k, v, beta):
         (2, 200, 2, 64, 48, torch.bfloat16, 'contiguous'),
         (2, 17, 2, 64, 64, torch.bfloat16, 'contiguous'),
         (2, 65, 2, 64, 64, torch.bfloat16, 'contiguous'),
+        (1, 64, 2, 12, 64, torch.bfloat16, 'contiguous'),
+        (2, 128, 2, 48, 64, torch.bfloat16, 'contiguous'),
+        (2, 130, 2, 96, 64, torch.bfloat16, 'contiguous'),
+        (1, 96, 2, 192, 48, torch.bfloat16, 'contiguous'),
     ],
 )
 @pytest.mark.skipif(
@@ -195,6 +199,65 @@ def test_parallel_deltaformer_u(
     ref_dbeta, beta.grad = beta.grad.clone(), None
 
     tri = ParallelDeltaformerFunction.apply(q, k, v, beta, C, None)
+    tri.backward(du)
+    tri_dq, q.grad = q.grad.clone(), None
+    tri_dk, k.grad = k.grad.clone(), None
+    tri_dv, v.grad = v.grad.clone(), None
+    tri_dbeta, beta.grad = beta.grad.clone(), None
+
+    assert_close('u', ref, tri, 0.006)
+    assert_close('dq', ref_dq, tri_dq, 0.008)
+    assert_close('dk', ref_dk, tri_dk, 0.008)
+    assert_close('dv', ref_dv, tri_dv, 0.008)
+    assert_close('dbeta', ref_dbeta, tri_dbeta, 0.008)
+
+
+@pytest.mark.parametrize(
+    ('H', 'D', 'C', 'cu_seqlens', 'dtype', 'layout'),
+    [
+        (2, 96, 64, [0, 35, 110, 175], torch.bfloat16, 'contiguous'),
+        (2, 192, 48, [0, 40, 100], torch.bfloat16, 'contiguous'),
+    ],
+)
+@pytest.mark.skipif(
+    IS_INTEL_ALCHEMIST,
+    reason="Skipping test on Intel Alchemist due to known issues with SRAM.",
+)
+def test_parallel_deltaformer_u_varlen(
+    H: int,
+    D: int,
+    C: int,
+    cu_seqlens: list[int],
+    dtype: torch.dtype,
+    layout: str,
+):
+    torch.manual_seed(42)
+
+    T = cu_seqlens[-1]
+    N = len(cu_seqlens) - 1
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+
+    q, k, v, beta = _make_qkv_beta(1, T, H, D, dtype, layout)
+    du = torch.randn((1, T, H, D), dtype=dtype, device=device)
+
+    refs = []
+    for i in range(N):
+        refs.append(
+            naive_deltaformer_u(
+                q[:, cu[i]:cu[i + 1]],
+                k[:, cu[i]:cu[i + 1]],
+                v[:, cu[i]:cu[i + 1]],
+                beta[:, cu[i]:cu[i + 1]],
+            )
+        )
+    ref = torch.cat(refs, dim=1)
+    ref.backward(du)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dbeta, beta.grad = beta.grad.clone(), None
+
+    tri = ParallelDeltaformerFunction.apply(q, k, v, beta, C, cu)
     tri.backward(du)
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
