@@ -234,6 +234,7 @@ jobs:
             tests/ops/test_parallax.py \
             tests/ops/test_simple_gla.py \
             tests/ops/test_solve_tril.py \
+            tests/ops/test_softplus_stability.py \
             tests/ops/test_ttt.py \
             tests/ops/test_wall_attn.py \
             tests/ops/utils/test_csr.py \
