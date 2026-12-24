@@ -2332,6 +2332,12 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     compile_opts = dict(_DHU_COMPILE)
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
+    if (
+        is_ascend_950 and not mask_dma and cu_seqlens is None
+        and K >= BV and (g is None or gk is None)
+    ):
+        # Packed/masked loops, dual gates and narrow-K/wide-V tiles lack a consistent DynamicCV win.
+        compile_opts["enable_dynamic_cv_pipeline"] = True
     _launch_core_grid(
         kernel=chunk_gated_delta_rule_h_bwd_kernel,
         task_num=N * HV * triton.cdiv(V, BV),
