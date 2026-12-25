@@ -247,6 +247,143 @@ def test_fused_cross_entropy(
 
 
 @pytest.mark.parametrize(
+    ('smoothing', 'scale', 'z_scale', 'softcap', 'inplace_backward', 'dtype'),
+    [
+        pytest.param(0.1, 0.5, 0.01, 3.0, False, torch.float32, id='z-loss-softcap-out-of-place'),
+        pytest.param(0.0, 1.0, 0.0, None, True, torch.bfloat16, id='default-inplace'),
+    ],
+)
+def test_cross_entropy_loss_npu_backward(
+    smoothing: float,
+    scale: float,
+    z_scale: float,
+    softcap: float | None,
+    inplace_backward: bool,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    """CrossEntropyLossFunctionNPU.backward returns 9 gradients matching the 9 inputs of apply."""
+    from triton.language import math as triton_math
+
+    # non-Ascend triton.language.math lacks tanh, which triton_ascend imports at module scope
+    if not hasattr(triton_math, 'tanh'):
+        monkeypatch.setattr(triton_math, 'tanh', None, raising=False)
+    from fla.modules.fused_cross_entropy import triton_ascend
+
+    if not IS_NPU or backends._DISPATCH_DISABLED:
+        # run the real autograd Function with reference bodies for the NPU kernel launchers
+        def forward_ref(
+            logits,
+            target,
+            label_smoothing=0.0,
+            logit_scale=1.0,
+            lse_square_scale=0.0,
+            logit_softcapping=None,
+            ignore_index=-100,
+            process_group=None,
+        ):
+            transformed = logits.float() * logit_scale
+            if logit_softcapping is not None:
+                transformed = logit_softcapping * torch.tanh(transformed / logit_softcapping)
+            lse = transformed.logsumexp(-1)
+            z_losses = (lse_square_scale * lse.square()).masked_fill(target == ignore_index, 0.0)
+            losses = F.cross_entropy(
+                input=transformed,
+                target=target,
+                reduction='none',
+                label_smoothing=label_smoothing,
+                ignore_index=ignore_index,
+            ) + z_losses
+            return losses, z_losses, lse, logits.shape[-1], 0
+
+        def backward_ref(
+            dlogits,
+            grad_losses,
+            logits,
+            lse,
+            target,
+            label_smoothing,
+            logit_scale,
+            lse_square_scale,
+            logit_softcapping,
+            ignore_index,
+            total_classes,
+            class_start_idx,
+        ):
+            with torch.enable_grad():
+                x = logits.detach().float().requires_grad_(True)
+                y = x * logit_scale
+                if logit_softcapping is not None:
+                    y = logit_softcapping * torch.tanh(y / logit_softcapping)
+                loss = F.cross_entropy(
+                    input=y,
+                    target=target,
+                    reduction='none',
+                    label_smoothing=label_smoothing,
+                    ignore_index=ignore_index,
+                ) + (lse_square_scale * y.logsumexp(-1).square()).masked_fill(target == ignore_index, 0.0)
+                dx, = torch.autograd.grad(loss, x, grad_outputs=grad_losses)
+            dlogits.copy_(dx.to(dlogits.dtype))
+            return dlogits
+
+        monkeypatch.setattr(triton_ascend, 'fused_cross_entropy_forward_npu', forward_ref)
+        monkeypatch.setattr(triton_ascend, 'fused_cross_entropy_backward_npu', backward_ref)
+
+    returned_grads = []
+    backward_impl = triton_ascend.CrossEntropyLossFunctionNPU.backward
+
+    def backward_spy(ctx, *args):
+        grads = backward_impl(ctx, *args)
+        returned_grads.append(grads)
+        return grads
+
+    monkeypatch.setattr(triton_ascend.CrossEntropyLossFunctionNPU, 'backward', staticmethod(backward_spy))
+
+    torch.manual_seed(42)
+    N, V = 7, 257
+    logits = torch.randn(N, V, device=device, dtype=dtype).requires_grad_(True)
+    logits_before = logits.detach().clone()
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    target = torch.randint(V, (N,), device=device)
+    target[::3] = -100
+    target[1] = V - 1
+
+    transformed = ref_logits.float() * scale
+    if softcap is not None:
+        transformed = softcap * torch.tanh(transformed / softcap)
+    ref_z_loss = (z_scale * transformed.logsumexp(-1).square()).masked_fill(target == -100, 0.0)
+    ref = F.cross_entropy(input=transformed, target=target, reduction='none', label_smoothing=smoothing) + ref_z_loss
+    do = torch.randn_like(ref)
+    ref_grad, = torch.autograd.grad(outputs=ref, inputs=ref_logits, grad_outputs=do)
+
+    tri, tri_z_loss = triton_ascend.cross_entropy_loss_npu(
+        logits=logits,
+        target=target,
+        label_smoothing=smoothing,
+        logit_scale=scale,
+        lse_square_scale=z_scale,
+        logit_softcapping=softcap,
+        inplace_backward=inplace_backward,
+    )
+    tri_grad, = torch.autograd.grad(outputs=tri, inputs=logits, grad_outputs=do)
+
+    assert len(returned_grads) == 1
+    grads = returned_grads[0]
+    assert len(grads) == 9, f'expected 9 gradients, got {len(grads)}'
+    assert all(grad is None for grad in grads[1:])
+    assert not tri_z_loss.requires_grad
+    if inplace_backward:
+        assert tri_grad.data_ptr() == logits.data_ptr()
+    else:
+        torch.testing.assert_close(logits, logits_before, rtol=0, atol=0)
+    assert tri.dtype == torch.float32
+    assert tri_grad.dtype == dtype
+    assert_close('loss', ref, tri, ratio=1e-2)
+    assert_close('dlogits', ref_grad, tri_grad, ratio=1e-2)
+    assert_close('z_loss', ref_z_loss, tri_z_loss, ratio=1e-2)
+
+
+@pytest.mark.parametrize(
     ('B', 'T', 'D', 'V', 'smoothing', 'scale', 'softcap', 'num_chunks', 'reduction',
      'with_bias', 'strided', 'ignore_all', 'confident_target', 'accumulate_grad_in_fp32', 'dtype'),
     [

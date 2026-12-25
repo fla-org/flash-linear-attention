@@ -455,7 +455,7 @@ class CrossEntropyLossFunctionNPU(torch.autograd.Function):
             total_classes=ctx.total_classes,
             class_start_idx=ctx.class_start_idx,
         )
-        return dlogits, None, None, None, None, None, None, None, None, None
+        return dlogits, None, None, None, None, None, None, None, None
 
 
 @register(cross_entropy_loss, backend=TritonAscendBackend)
