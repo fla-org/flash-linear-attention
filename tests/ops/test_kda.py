@@ -978,6 +978,10 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (2, 4, 64, 64, 0.0, True, True, True, False, True, False, [0, 1], 64, torch.bfloat16),
             (2, 2, 60, 60, 0.0, True, True, False, False, True, False, [0, 17, 50, 115, 115], 64, torch.bfloat16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
+            # Long sequences eight slots apart map to the same cores under round-robin scheduling.
+            (4, 4, 128, 128, 0.0, True, True, True, False, True, False,
+             [0, 2048, 2112, 2176, 2240, 2304, 2368, 2432, 2496, 4544, 4608, 4672, 4736, 4800, 4864, 4928, 4992],
+             64, torch.bfloat16),
         ]
     ],
 )

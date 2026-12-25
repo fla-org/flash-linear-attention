@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import heapq
+import math
 from functools import lru_cache
 
 import torch
@@ -596,6 +598,70 @@ def _select_bwd_dhu_tiles(
     return best[1], best[2]
 
 
+@lru_cache(maxsize=4)
+def _packed_task_order(offsets: tuple[int, ...], BT: int, width: int, cores: int) -> torch.Tensor | None:
+    """Balance independent (sequence, head, V tile) tasks by their number of recurrent updates."""
+    chunks = [(b - a + BT - 1) // BT for a, b in zip(offsets, offsets[1:])]
+    if min(chunks) == max(chunks):
+        return None
+    # Identical tasks in a sequence let us plan gcd(width, cores) lanes together.
+    lanes = math.gcd(width, cores)
+    width, cores = width // lanes, cores // lanes
+    # Each full wave contributes equally to all cores. Only the remainder rotates.
+    total = sum(chunks)
+    loads = [total * (width // cores)] * cores
+    for i, count in enumerate(chunks):
+        for j in range(width % cores):
+            loads[(i * width + j) % cores] += count
+    peak = max(loads)
+    # Require >5% estimated peak reduction to pay for the upload and indirect loads.
+    # Even a perfect schedule cannot beat the longest task or the average load.
+    threshold = 0.95 * peak
+    if max(max(chunks), triton.cdiv(total * width, cores)) >= threshold:
+        return None
+
+    queues = [[] for _ in range(cores)]
+    heap = [(0, i) for i in range(cores)]
+    for i in sorted(range(len(chunks)), key=chunks.__getitem__, reverse=True):
+        for task in range(i * width, (i + 1) * width):
+            load, core = heap[0]
+            queues[core].append(task)
+            heapq.heapreplace(heap, (load + chunks[i], core))
+    if max(heap)[0] >= threshold:
+        return None
+
+    # Prefix offsets delimit the per-core lists of original (sequence, head, V tile) IDs.
+    order = [cores * lanes + 1]
+    for queue in queues:
+        for _ in range(lanes):
+            order.append(order[-1] + len(queue))
+    for queue in queues:
+        for lane in range(lanes):
+            order.extend([task * lanes + lane for task in queue])
+    return torch.tensor(order, dtype=torch.int32, device='cpu', pin_memory=True)
+
+
+@lru_cache(maxsize=4)
+def _upload_task_order(order: torch.Tensor, device: torch.device, stream: int) -> torch.Tensor:
+    # Cache a separate copy per stream so the upload always precedes its consumers.
+    return order.to(device, non_blocking=True)
+
+
+def _recurrence_task_order(cu_seqlens_cpu, BT: int, width: int, device: torch.device, N: int) -> torch.Tensor | None:
+    if not is_ascend_950 or N <= 1 or cu_seqlens_cpu is None or cu_seqlens_cpu.device.type != 'cpu':
+        return None
+    cores = get_npu_properties()["num_aicore"]
+    # Bound host work and plan storage. Full waves already distribute every sequence evenly.
+    if width % cores == 0 or not cores < N * width <= 4096 or len(cu_seqlens_cpu) != N + 1:
+        return None
+    if torch.npu.is_current_stream_capturing():
+        return None
+    order = _packed_task_order(tuple(cu_seqlens_cpu.tolist()), BT, width, cores)
+    if order is None:
+        return None
+    return _upload_task_order(order, device, torch.npu.current_stream(device).npu_stream)
+
+
 def _launch_core_grid(kernel, *, task_num: int, kernel_kwargs: dict, **compile_opts) -> None:
     num_core = min(get_npu_properties()["num_aicore"], max(1, task_num))
     compile_kwargs = ascend_disable_dynamiccv()
@@ -636,6 +702,7 @@ def chunk_gated_delta_rule_h_fwd_kernel(
     ht,
     cu_seqlens,
     chunk_offsets,
+    task_order,
     T,
     task_num,
     num_core,
@@ -666,7 +733,11 @@ def chunk_gated_delta_rule_h_fwd_kernel(
     stride_k: tl.constexpr = H * K
     stride_w: tl.constexpr = HV * K
     T_max = T
-    for task_id in tl.range(core_id, task_num, num_core):
+    start, end, step = core_id, task_num, num_core
+    if task_order is not None:
+        start, end, step = tl.load(task_order + core_id), tl.load(task_order + core_id + 1), 1
+    for slot in tl.range(start, end, step):
+        task_id = tl.load(task_order + slot) if task_order is not None else slot
         i_v, i_nh = task_id % NV, (task_id // NV).to(tl.int64)
         i_n, i_h = i_nh // HV, i_nh % HV
         if IS_VARLEN:
@@ -1501,7 +1572,7 @@ def chunk_gated_delta_rule_fwd_h_npu(
     v_pad = triton.cdiv(V, BV) * BV
     if (
         not state_v_first
-        and not time_axis_needs_mask(T, BT, cu_seqlens, cu_seqlens_cpu)
+        and not masked
         and k_pad <= 256
         and (k_pad != K or v_pad != V)
     ):
@@ -1596,9 +1667,12 @@ def chunk_gated_delta_rule_fwd_h_npu(
                 "gk": gk,
                 "cu_seqlens": cu_seqlens,
                 "chunk_offsets": chunk_offsets,
+                "task_order": _recurrence_task_order(
+                    cu_seqlens_cpu, BT, HV * triton.cdiv(V, BV), k.device, N if cu_seqlens is not None else 0,
+                ),
                 "STATE_V_FIRST": state_v_first,
                 "MASK_DMA": need_dma_mask(
-                    T, BT, K, BK, V, BV, cu_seqlens is not None, cu_seqlens, cu_seqlens_cpu,
+                    T, BT, K, BK, V, BV, cu_seqlens is not None, time_dma=masked,
                 ),
                 "FP32_DOT": not is_ascend_950,
             },
@@ -1636,6 +1710,7 @@ def chunk_gated_delta_rule_h_bwd_kernel(
     dv2,
     cu_seqlens,
     chunk_offsets,
+    task_order,
     scale,
     T,
     task_num,
@@ -1662,7 +1737,11 @@ def chunk_gated_delta_rule_h_bwd_kernel(
     MASK_KV: tl.constexpr = K % BK != 0 or V % BV != 0
     T_max = T
     NV: tl.constexpr = tl.cdiv(V, BV)
-    for task_id in tl.range(core_id, task_num, num_core):
+    start, end, step = core_id, task_num, num_core
+    if task_order is not None:
+        start, end, step = tl.load(task_order + core_id), tl.load(task_order + core_id + 1), 1
+    for slot in tl.range(start, end, step):
+        task_id = tl.load(task_order + slot) if task_order is not None else slot
         i_nh = (task_id // NV).to(tl.int64)
         i_v_task = task_id % NV
         i_n, i_h = i_nh // HV, i_nh % HV
@@ -2359,6 +2438,9 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "dv2": dv2,
             "cu_seqlens": cu_seqlens,
             "chunk_offsets": chunk_offsets,
+            "task_order": _recurrence_task_order(
+                cu_seqlens_cpu, BT, HV * triton.cdiv(V, BV), k.device, N if cu_seqlens is not None else 0,
+            ),
             "scale": float(scale),
             "T": T,
             "H": H,
