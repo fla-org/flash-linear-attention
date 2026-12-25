@@ -5,7 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from fla.backends import TileLangBackend
+from fla.backends import TileLangBackend, TritonAscendBackend
 
 from .chunk import chunk_rwkv6
 from .fused_recurrent import fused_recurrent_rwkv6
@@ -18,3 +18,6 @@ __all__ = [
 
 if TileLangBackend.is_available():
     from fla.ops.rwkv6.backends import tilelang  # noqa: F401
+
+if TritonAscendBackend.is_available():
+    from fla.ops.rwkv6.backends import triton_ascend  # noqa: F401
