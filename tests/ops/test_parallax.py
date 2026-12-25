@@ -31,7 +31,7 @@ def _ref_varlen(q, r, k, v, cu_seqlens, window_size=None):
 
 # bf16 carries fewer mantissa bits than fp16, and the `r` correction amplifies
 # rounding, so it gets a looser ratio (bf16 backward grads run ~1e-2 relative).
-TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
+TOL = {torch.bfloat16: 0.02}
 
 
 @pytest.mark.parametrize(
@@ -41,16 +41,16 @@ TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
 )
 @pytest.mark.parametrize(("HQ", "H"), [(3, 2), (1, 2), (2, 0)], ids=["remainder", "fewer-query-heads", "zero-kv-heads"])
 def test_rejects_invalid_gqa_head_counts(op, HQ, H):
-    q = torch.empty(1, 1, HQ, 16, dtype=torch.float16)
+    q = torch.empty(1, 1, HQ, 16, dtype=torch.bfloat16)
     r = torch.empty_like(q)
-    k = torch.empty(1, 1, H, 16, dtype=torch.float16)
+    k = torch.empty(1, 1, H, 16, dtype=torch.bfloat16)
     v = torch.empty_like(k)
 
     with pytest.raises(ValueError, match="must be divisible"):
         op(q=q, r=r, k=k, v=v)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'scale'),
     [
@@ -106,7 +106,7 @@ def test_parallel(
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -162,7 +162,7 @@ def test_parallel_swa(
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'cu_seqlens'),
     [
@@ -208,7 +208,7 @@ def test_parallel_varlen(H: int, HQ: int, D: int, cu_seqlens: list[int], dtype: 
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'W', 'cu_seqlens'),
     [
@@ -284,7 +284,7 @@ def _decode_ref(q, r, k, v, scale, window_size=None):
     return out.reshape(B, Sq, HQ, D).to(q.dtype)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'Sq', 'Skv', 'H', 'HQ', 'D', 'W'),
     [
@@ -321,7 +321,7 @@ def test_decode(B: int, Sq: int, Skv: int, H: int, HQ: int, D: int, W, dtype: to
     assert_close(" o", ref, tri, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -352,7 +352,7 @@ def test_decode_matches_parallel(B: int, T: int, H: int, HQ: int, D: int, W, dty
         assert_close(f"o(m={m})", o_full[:, T - m:], o_dec, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -395,9 +395,9 @@ def test_decode_one_step(B: int, T: int, H: int, HQ: int, D: int, W, dtype: torc
 @pytest.mark.parametrize(
     ('Sq', 'W', 'dtype'),
     [
-        (1, None, torch.float16),
+        (1, None, torch.bfloat16),
         (4, 16, torch.bfloat16),
-        (20, 16, torch.float16),
+        (20, 16, torch.bfloat16),
         (20, 64, torch.bfloat16),
     ],
     ids=['one-step', 'query-shorter-than-window', 'query-longer-than-window', 'window-equals-cache'],

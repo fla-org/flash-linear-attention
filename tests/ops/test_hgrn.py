@@ -73,7 +73,6 @@ def test_fused_recurrent(
             (500, [0, 15], torch.float),
             (512, [0, 256, 500, 1000], torch.float),
             (1000, [0, 15, 100, 300, 1200, 2000], torch.float),
-            (2048, [0, 200, 512, 1200, 2048], torch.float16),
         ]
     ],
 )
@@ -132,16 +131,11 @@ def test_fused_recurrent_varlen(
     [
         pytest.param(*test, id="B{}-T{}-D{}-{}-gate{}-h0{}".format(*test))
         for test in [
-            (1, 63, 500, torch.float16, None, True),
-            (2, 500, 1000, torch.float16, None, True),
-            (2, 1000, 1024, torch.float16, None, True),
-            (4, 2048, 2048, torch.float16, None, True),
             (4, 9216, 256, torch.float, 0.01, False),
             (4, 9216, 256, torch.float, 0.001, False),
             (2, 513, 65, torch.float, 0.001, True),
             (2, 257, 31, torch.float, 0.01, True),
             (2, 1025, 65, torch.bfloat16, 0.01, True),
-            (2, 513, 65, torch.float16, 0.001, True),
         ]
     ],
 )

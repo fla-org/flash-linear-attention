@@ -1656,6 +1656,7 @@ def chunk_gated_delta_rule_h_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
     SKIP_LAST_STATE: tl.constexpr = False,
+    SPLIT_VARLEN_TAIL: tl.constexpr = False,
 ):
     tl.static_assert(not SKIP_LAST_STATE or (K <= BK and not IS_VARLEN and not MASK_DMA and not USE_INITIAL_STATE))
     core_id = tl.program_id(0)
@@ -1807,8 +1808,10 @@ def chunk_gated_delta_rule_h_bwd_kernel(
             DH_CS: tl.constexpr = HV * K * V
             dh_chunk = dh_base + (NT - 1).to(tl.int64) * DH_CS
 
-            for phase in tl.static_range(1 if IS_VARLEN else (3 if SKIP_LAST_STATE else 2)):
-                if IS_VARLEN:
+            # Keep clamped tail addresses out of full chunks in the masked GVA specialization.
+            SINGLE_PHASE: tl.constexpr = IS_VARLEN and not SPLIT_VARLEN_TAIL
+            for phase in tl.static_range(1 if SINGLE_PHASE else (3 if SKIP_LAST_STATE else 2)):
+                if SINGLE_PHASE:
                     chunk_start, chunk_end = NT - 1, -1
                 elif phase == 0:
                     chunk_start, chunk_end = NT - 1, T // BT - 1
@@ -2330,14 +2333,24 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
     compile_opts = dict(_DHU_COMPILE)
-    # Template-SIMT loads for partial GVA chunks can exceed UB on Ascend 950.
-    if (
+    # On 950, masked BF16 GVA can exceed the 216 KiB template UB even with BV=16.
+    split_varlen_tail = (
         is_ascend_950 and not use_graph and cu_seqlens is not None and masked
         and gate_inline and gk is None and H != HV and K == V == 128 and BT == 64 and q.dtype == torch.bfloat16
-    ):
-        compile_opts["compile_mode"] = "simd"
+    )
+    if split_varlen_tail:
+        if h0 is not None and dht is not None and dht.dtype == torch.float32:
+            BV = min(BV, 16)
+        else:
+            compile_opts["compile_mode"] = "simd"
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
+    if (
+        is_ascend_950 and not mask_dma and cu_seqlens is None
+        and K >= BV and (g is None or gk is None)
+    ):
+        # Packed/masked loops, dual gates and narrow-K/wide-V tiles lack a consistent DynamicCV win.
+        compile_opts["enable_dynamic_cv_pipeline"] = True
     _launch_core_grid(
         kernel=chunk_gated_delta_rule_h_bwd_kernel,
         task_num=N * HV * triton.cdiv(V, BV),
@@ -2374,6 +2387,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "USE_INITIAL_STATE": h0 is not None,
             "USE_FINAL_STATE_GRADIENT": dht is not None,
             "STATE_V_FIRST": state_v_first,
+            "SPLIT_VARLEN_TAIL": split_varlen_tail,
             "IS_VARLEN": cu_seqlens is not None,
             "MASK_DMA": mask_dma,
             "SKIP_LAST_STATE": is_ascend_950 and BK == K == 256 and BT == 64 and not masked

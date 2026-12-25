@@ -119,7 +119,6 @@ def cross_entropy_kernel(
     if HAS_SOFTCAPPING:
         b_t_y = tanh(b_l / logit_softcapping)
         b_l = logit_softcapping * b_t_y
-        b_softcap_deriv_y = 1.0 - b_t_y * b_t_y
     b_lse = tl.load(lse + i_n)
 
     b_loss = b_lse - b_l
@@ -136,7 +135,8 @@ def cross_entropy_kernel(
             b_capped = b_logits
         if label_smoothing > 0:
             b_z += tl.sum(tl.where(o_v < V, -eps * b_capped, 0.0))
-        b_p = (exp(b_capped - b_lse) - eps) * logit_scale
+        b_p = exp(b_capped - b_lse) - eps
+        b_p = tl.where(o_v == b_y, b_p - (1.0 - label_smoothing), b_p) * logit_scale
         if HAS_SOFTCAPPING:
             b_p = b_p * (1.0 - b_t * b_t)
         if reduction == "mean":
@@ -146,21 +146,9 @@ def cross_entropy_kernel(
     if label_smoothing > 0:
         b_loss = b_loss * (1 - label_smoothing) + (b_z + label_smoothing * b_lse)
 
-    b_l = tl.load(logits + b_y)
-
-    if HAS_SOFTCAPPING:
-        b_sc_factor = b_softcap_deriv_y
-    else:
-        b_sc_factor = 1.0
-
-    if reduction == 'mean':
+    if reduction == "mean":
         b_loss = b_loss / b_total
-        b_l += (label_smoothing - 1) / b_total * logit_scale * b_sc_factor
-    else:
-        b_l += (label_smoothing - 1) * logit_scale * b_sc_factor
-
     tl.store(loss + i_n, b_loss)
-    tl.store(logits + b_y, b_l)
 
 
 @triton.jit
