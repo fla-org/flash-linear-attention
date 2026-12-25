@@ -102,6 +102,80 @@ def test_chunk_kda_cache(monkeypatch):
     assert torch.allclose(o1, o2, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason='requires NVIDIA Ampere or newer, or Ascend')
+@pytest.mark.parametrize(('op', 'create_in_inference'), [
+    pytest.param(chunk_gated_delta_rule, False, id='gdn-ordinary'),
+    pytest.param(chunk_gated_delta_rule, True, id='gdn-inference'),
+    pytest.param(chunk_kda, True, id='kda-inference'),
+])
+def test_intracard_cache_invalidation_on_inplace_mutation(monkeypatch, op, create_in_inference: bool):
+    """Invalidate the cached split plan when cu_seqlens is mutated in place."""
+    monkeypatch.setenv('FLA_INTRACARD_CP', '1')
+    monkeypatch.setattr(IntraCardCPBackend, 'priority', -1)
+    for name in ('FLA_FLASH_QLA', 'FLA_FLASH_KDA', 'FLA_TILELANG'):
+        monkeypatch.setenv(name, '0')
+
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    B, T, H, D = 1, 32768, 2, 32
+
+    q = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    k = F.normalize(torch.randn(B, T, H, D, device=device, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    beta = torch.sigmoid(torch.randn(B, T, H, device=device, dtype=dtype))
+    extra_kwargs = {}
+    if op is chunk_kda:
+        g = torch.full((B, T, H, D), -0.05, device=device, dtype=dtype)
+        extra_kwargs["use_gate_in_kernel"] = True
+        extra_kwargs["A_log"] = torch.log(torch.randn(1, 1, H, 1, dtype=torch.float32, device=device).uniform_(1, 16))
+        extra_kwargs["dt_bias"] = torch.randn(H * D, dtype=torch.float32, device=device)
+    else:
+        g = torch.full((B, T, H), -0.05, device=device, dtype=torch.float32)
+
+    req1_bounds = torch.tensor([0, 1024, T], device=device, dtype=torch.int32)
+    req2_bounds = torch.tensor([0, 24576, T], device=device, dtype=torch.int32)
+
+    call_count = 0
+    original_precompute = intracard_cp._precompute_intracard_indices
+
+    def counted_precompute(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return original_precompute(*args, **kwargs)
+
+    monkeypatch.setattr(intracard_cp, "_precompute_intracard_indices", counted_precompute)
+
+    if not create_in_inference:
+        cu_buf = req1_bounds.clone()
+
+    with torch.inference_mode():
+        if create_in_inference:
+            cu_buf = req1_bounds.clone()
+            assert cu_buf.is_inference()
+        else:
+            assert not cu_buf.is_inference()
+
+        _ = op(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, **extra_kwargs)
+        _ = op(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, **extra_kwargs)
+        assert call_count == 1, "unchanged cu_seqlens should reuse the cached split plan"
+
+        cu_buf.copy_(req2_bounds)
+        o_mut, ht_mut = op(
+            q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, output_final_state=True, **extra_kwargs,
+        )
+        assert call_count == 2, "in-place cu_seqlens mutation must recompute the split plan"
+        assert len(_intracard_cache) == 1, "recomputed plan should replace the stale cache entry"
+
+        _intracard_cache.clear()
+        o_fresh, ht_fresh = op(
+            q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=req2_bounds.clone(), output_final_state=True, **extra_kwargs,
+        )
+
+    assert torch.equal(o_mut, o_fresh)
+    assert torch.equal(ht_mut, ht_fresh)
+
+
 def test_backend_default():
     """Verify that IntraCardCPBackend is disabled by default."""
     assert IntraCardCPBackend.default_enable is False
