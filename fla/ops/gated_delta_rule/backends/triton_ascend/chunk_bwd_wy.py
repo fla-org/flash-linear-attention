@@ -215,13 +215,13 @@ def chunk_gated_delta_rule_bwd_kernel_wy_kv_npu(
             mstore(p_dg, b_dg.to(p_dg.dtype.element_ty), m_t, MASK_DMA)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu(
     A, dA_scr, dA_mid,
     cu_seqlens, chunk_indices, T,
     HV: tl.constexpr, BT: tl.constexpr,
     IS_VARLEN: tl.constexpr, MASK_DMA: tl.constexpr,
-    NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    NT_OFFSET, BH_OFFSET,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
@@ -269,13 +269,13 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu(
         tl.store(p_out, b_outT.to(p_out.dtype.element_ty))
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     A, dA_mid, dA_out,
     cu_seqlens, chunk_indices, T,
     HV: tl.constexpr, BT: tl.constexpr,
     IS_VARLEN: tl.constexpr, MASK_DMA: tl.constexpr,
-    NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    NT_OFFSET, BH_OFFSET,
     g=None, USE_G: tl.constexpr = False, G_T_CONTIG: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
@@ -334,13 +334,13 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
         tl.store(p_out, b_outT.to(dA_out.dtype.element_ty))
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu(
     g, dA_out,
     cu_seqlens, chunk_indices, T,
     HV: tl.constexpr, BT: tl.constexpr,
     IS_VARLEN: tl.constexpr, G_T_CONTIG: tl.constexpr,
-    NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    NT_OFFSET, BH_OFFSET,
     MASK_DMA: tl.constexpr,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
@@ -509,7 +509,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu(
         mstore(p_db, b_db.to(p_db.dtype.element_ty), m_t, MASK_DMA)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
     k, beta, dA_out, dg, dg_out,
     cu_seqlens, chunk_indices, T,
@@ -517,7 +517,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu(
     BT: tl.constexpr, BK: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DG_T_CONTIG: tl.constexpr,
     MASK_DMA: tl.constexpr, MASK_T: tl.constexpr,
-    NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    NT_OFFSET, BH_OFFSET,
 ):
     """Fuse A2 = (k k^T) * beta with an out-of-place update of dg.
 
