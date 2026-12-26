@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,6 +38,12 @@ if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
 
 logger = logging.get_logger(__name__)
+
+
+@torch.compiler.assume_constant_result
+def _is_autocast_available(device_type: str) -> bool:
+    # Dynamo cannot trace the availability check. Support is fixed for a given device type.
+    return torch.amp.autocast_mode.is_autocast_available(device_type)
 
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
@@ -625,43 +632,24 @@ class Mamba2(nn.Module):
             # This is the analog of a causal mask
             L = torch.exp(segment_sum(A))
 
-            # Contraction of C and B to get G (attention-weights like)
-            # shape: (b, c, l, s, h, n)
-            G_intermediate = C[:, :, :, None, :, :] * B[:, :, None, :, :, :]
-            G = G_intermediate.sum(dim=-1)  # shape: (b, c, l, s, h)
+            # keep the contraction axes last to avoid materializing pairwise feature products
+            X, B, C = (t.permute(0, 3, 1, 2, 4) for t in (hidden_states, B, C))
+            # keep the scan in its original precision under autocast
+            device_type = X.device.type
+            with torch.autocast(device_type, enabled=False) if _is_autocast_available(device_type) else nullcontext():
+                Y_diag = ((C @ B.transpose(-1, -2)) * L) @ X
 
-            # Compute M, equivalent to applying attention mask to weights
-            M_intermediate = G[..., None] * L.permute(0, 2, 3, 4, 1)[..., None]
-            M = M_intermediate.sum(dim=-1)
+                decay_states = torch.exp(A_cumsum[..., -1:] - A_cumsum)
+                states = X.transpose(-1, -2) @ (B * decay_states[..., None])
 
-            # Compute Y_diag (apply to values)
-            Y_diag = (M[..., None] * hidden_states[:, :, None]).sum(dim=3)
+                # prepend the initial state before propagating across chunk boundaries
+                states = torch.cat([torch.zeros_like(states[:, :, :1]), states], dim=2)
+                decay_chunk = torch.exp(segment_sum(nn.functional.pad(A_cumsum[..., -1], (1, 0))))
+                states = (decay_chunk @ states.flatten(-2)).reshape_as(states)
+                states, ssm_state = states[:, :, :-1], states[:, :, -1].contiguous()
 
-            # 2. Compute the state for each intra-chunk
-            # (right term of low-rank factorization of off-diagonal blocks; B terms)
-            decay_states = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum)
-            B_decay = B * decay_states.permute(0, -2, -1, 1)[..., None]
-            states = (B_decay[..., None, :] * hidden_states[..., None]).sum(dim=2)
-
-            # 3. Compute the inter-chunk SSM recurrence; produces correct SSM states at chunk boundaries
-            # (middle term of factorization of off-diag blocks; A terms)
-            previous_states = torch.zeros_like(states[:, :1])
-            states = torch.cat([previous_states, states], dim=1)
-            decay_chunk = torch.exp(segment_sum(nn.functional.pad(A_cumsum[:, :, :, -1], (1, 0))))
-            decay_chunk = decay_chunk.transpose(1, 3)
-            new_states = (decay_chunk[..., None, None] * states[:, :, None, ...]).sum(dim=1)
-            states, ssm_state = new_states[:, :-1], new_states[:, -1]
-
-            # 4. Compute state -> output conversion per chunk
-            # (left term of low-rank factorization of off-diagonal blocks; C terms)
-            state_decay_out = torch.exp(A_cumsum)
-            C_times_states = (C[..., None, :] * states[:, :, None, ...])
-            state_decay_out_permuted = state_decay_out.permute(0, 2, 3, 1)
-            Y_off = (C_times_states.sum(-1) * state_decay_out_permuted[..., None])
-
-            # Add output of intra-chunk and inter-chunk terms (diagonal and off-diagonal blocks)
-            y = Y_diag + Y_off
-            # [bsz, -1, self.chunk_size, num_heads, head_dim] -> [bsz, (padded) seq_len, num_heads, head_dim]
+                Y_off = (C.to(states.dtype) @ states.transpose(-1, -2)) * torch.exp(A_cumsum)[..., None]
+                y = (Y_diag + Y_off).permute(0, 2, 3, 1, 4)
             y = y.reshape(batch_size, -1, self.num_heads, self.head_dim)
 
             y = y + D_residual
