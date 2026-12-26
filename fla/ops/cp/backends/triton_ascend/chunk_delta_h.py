@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.cp.comm import all_gather_into_tensor
+from fla.ops.cp.recursive_doubling import recursive_doubling
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
@@ -797,6 +798,36 @@ def pre_process_bwd_kernel_merged_npu(
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), mask=(row < K)[:, None] & (col < K)[None, :])
 
 
+@triton.jit
+def _compose_maps_kernel(current, received, output, K: tl.constexpr, V: tl.constexpr,
+                         BK: tl.constexpr, BW: tl.constexpr):
+    """Compose current o received in IEEE FP32, retaining sequence order."""
+    i_h = tl.program_id(1).to(tl.int64)
+    o_k = tl.arange(0, BK)
+    o_x = tl.program_id(0).to(tl.int64) * BW + tl.arange(0, BW)
+    o_base = i_h * K * (V + K)
+    b_m = tl.load(current + o_base + V + o_k[:, None] * (V + K) + o_k[None, :],
+                  mask=(o_k < K)[:, None] & (o_k < K)[None, :], other=0.0)
+    b_left = tl.load(received + o_base + o_k[:, None] * (V + K) + o_x[None, :],
+                     mask=(o_k < K)[:, None] & (o_x < V + K)[None, :], other=0.0)
+    b_s = tl.load(current + o_base + o_k[:, None] * (V + K) + o_x[None, :],
+                  mask=(o_k < K)[:, None] & (o_x < V)[None, :], other=0.0)
+    b_out = tl.dot(b_m, b_left, input_precision="ieee") + b_s
+    tl.store(output + o_base + o_k[:, None] * (V + K) + o_x[None, :], b_out,
+             mask=(o_k < K)[:, None] & (o_x < V + K)[None, :])
+
+
+def _compose_maps(current, received):
+    heads, K, width = current.shape
+    V = width - K
+    output = torch.empty_like(current)
+    block = _get_block_size(K, V)
+    _compose_maps_kernel[(triton.cdiv(width, block), heads)](
+        current, received, output, K, V, triton.next_power_of_2(K), block, **ascend_compile_kwargs(),
+    )
+    return output
+
+
 @input_guard
 def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     k: torch.Tensor,
@@ -817,6 +848,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
+    if context.state_method == 'recursive_doubling' and (use_graph or bg is not None):
+        raise NotImplementedError("Recursive doubling supports eager KDA/GDN CP without graph capture.")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(group=context.group)
@@ -952,6 +985,9 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
+    if context.state_method == 'recursive_doubling':
+        recursive_doubling(context, hm, initial_state[0], _compose_maps, True, state_v_first)
+        return initial_state
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
     # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
     if use_graph or not context.is_first_rank:
@@ -988,6 +1024,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."
+    if context.state_method == 'recursive_doubling' and (use_graph or bg is not None):
+        raise NotImplementedError("Recursive doubling supports eager KDA/GDN CP without graph capture.")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(context.group)
@@ -1104,6 +1142,9 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if use_graph or not context.is_first_rank:
         launch_bwd(dhm, cu_seqlens[:2])
 
+    if context.state_method == 'recursive_doubling':
+        recursive_doubling(context, dhm, dht[-1], _compose_maps, False, state_v_first)
+        return dht, None
     ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
 
     # a zero num_ranks merge just re-stores the zeros dht already holds
