@@ -168,6 +168,8 @@ def fused_kl_div_fwd(
             BV=BV,
             num_warps=STATIC_WARPS,
         )
+        # Avoid keeping both [C, V] projections live through the gradient GEMMs.
+        del c_tl
 
         # gradient of logits is computed in-place by the above triton kernel and is of shape: C x V
         # thus dx[start: end] should be of shape: C x H
@@ -187,6 +189,7 @@ def fused_kl_div_fwd(
                 alpha=dw_fwd_scale,
                 out=dw,
             )
+        del c_sl
 
     loss = loss.sum()
     if dw is not None and not defer_grad_scale:

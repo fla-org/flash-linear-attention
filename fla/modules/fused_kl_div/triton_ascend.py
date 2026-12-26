@@ -155,6 +155,8 @@ def fused_kl_div_fwd_npu(
             BV=BV,
             num_warps=STATIC_WARPS,
         )
+        # Avoid keeping both [C, V] projections live through the gradient GEMMs.
+        del c_tl
 
         c_grad = c_sl if c_sl.is_contiguous() else c_sl.contiguous()
         if dx is not None:
@@ -167,6 +169,8 @@ def fused_kl_div_fwd_npu(
             grad_w = c_grad.t().to(dtype=grad_dtype)
             grad_x = c_sx if c_sx.dtype == grad_dtype else c_sx.to(dtype=grad_dtype)
             dw.add_(grad_w @ grad_x, alpha=dw_fwd_scale)
+            del grad_w, grad_x
+        del c_sl, c_grad
 
     loss = loss.sum()
     if dw is not None and not defer_grad_scale:

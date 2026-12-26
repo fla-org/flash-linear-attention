@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import weakref
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -100,6 +102,28 @@ def test_fused_grad_requirements(n, x_grad, weight_grad, context):
             assert actual is None
         else:
             assert_close(name, expected, actual, 1e-2)
+
+
+@pytest.mark.parametrize('weight_grad', [False, True], ids=['frozen-head', 'trainable-head'])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_releases_chunk_logits(monkeypatch, weight_grad):
+    torch.manual_seed(42)
+    x = torch.randn(31, 32, device=device, requires_grad=True)
+    weight = torch.randn(256, 32, device=device, requires_grad=weight_grad)
+    target_x, target_weight = torch.randn_like(x), torch.randn_like(weight)
+    linear = F.linear
+    projections = []
+
+    def track_projection(*args, **kwargs):
+        out = linear(*args, **kwargs)
+        projections.append(weakref.ref(out))
+        # Only the current chunk's student and teacher logits should overlap.
+        assert sum(ref() is not None for ref in projections) <= 2
+        return out
+
+    monkeypatch.setattr(F, 'linear', track_projection)
+    FusedKLDivLoss()(x, target_x, weight, target_weight).backward()
+    assert len(projections) > 2  # Exercise more than one chunk.
 
 
 def test_fused_rejects_trainable_teacher():
