@@ -683,6 +683,7 @@ class MomAttention(nn.Module):
         if origin_cu_seqlens is not None:
             indices, _ = get_unpad_indices_and_cu(attention_mask, seq_len)
             o = index_first_axis(rearrange(o, "b s ... -> (b s) ..."), indices).unsqueeze(0)
+            router_logits = index_first_axis(router_logits.flatten(0, 1), indices)
 
         return o, None, past_key_values, router_logits.view(-1, self.num_memories)
 
