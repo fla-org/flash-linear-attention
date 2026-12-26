@@ -61,6 +61,10 @@ def shape_D(B, T, H, D, **kw):
     return (D,)
 
 
+def shape_HDD(B, T, H, D, **kw):
+    return (H, D, D)
+
+
 def shape_LBTD(B, T, H, D, L=None, **kw):
     """AttnRes-style residuals stack: [L, B, T, D] where L is the number of residual sources."""
     if L is None:
@@ -476,6 +480,35 @@ register_op(OpConfig(
     func_name='chunk_ttt_linear',
     category='ttt',
     test_file='tests/ops/test_ttt.py',
+))
+
+
+def rms_norm_transform(t):
+    return t * torch.rsqrt(t.float().square().mean(-1, keepdim=True) + 1e-8).to(t.dtype)
+
+
+def fan_in_transform(t):
+    return t * t.shape[-1] ** -0.5
+
+
+register_op(OpConfig(
+    name='chunk_parattt',
+    import_path='fla.ops.parattt',
+    test_file='tests/ops/test_parattt.py',
+    inputs={
+        'q': TensorSpec(shape_BTHD, transform=rms_norm_transform),
+        'k': TensorSpec(shape_BTHD, transform=rms_norm_transform),
+        'v': TensorSpec(shape_BTHD),
+        'g': TensorSpec(shape_BTH, transform=logsigmoid),
+        'lr_readout': TensorSpec(shape_BTH, transform=sigmoid_transform),
+        'lr_hidden': TensorSpec(shape_BTH, transform=sigmoid_transform),
+        # the slow weights of the memory MLP, which has D hidden units
+        'W1': TensorSpec(shape_HDD, transform=fan_in_transform),
+        'b1': TensorSpec(shape_HD),
+        'W2': TensorSpec(shape_HDD, transform=fan_in_transform),
+        'gain': TensorSpec(shape_H, transform=lambda t: t.abs() + 0.5),
+    },
+    category='ttt',
 ))
 
 register_op(OpConfig(

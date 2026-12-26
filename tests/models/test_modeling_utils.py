@@ -24,7 +24,7 @@ CAUSAL_LM_CONFIGS = [
     models.ForgettingTransformerConfig, models.GatedDeltaNetConfig, models.GatedDeltaProductConfig,
     models.GLAConfig, models.GSA2Config, models.GSAConfig, models.HGRNConfig, models.HGRN2Config,
     models.IsoKDNConfig, models.KDAConfig, models.LightNetConfig, models.LinearAttentionConfig,
-    models.MesaNetConfig, models.MLAConfig, models.MoBAConfig, models.NSAConfig, models.ParallaxConfig,
+    models.MesaNetConfig, models.MLAConfig, models.MoBAConfig, models.NSAConfig, models.ParallaxConfig, models.ParaTTTConfig,
     models.PaTHAttentionConfig, models.PrecondGatedDeltaNetConfig, models.RavenConfig, models.RetNetConfig,
     models.RodimusConfig, models.RWKV6Config, models.TransformerConfig, models.WallTransformerConfig,
 ]
@@ -34,7 +34,7 @@ DECODER_CONFIGS = [
     models.ForgettingTransformerConfig,
     models.GatedDeltaNetConfig, models.GatedDeltaProductConfig, models.GLAConfig, models.GSA2Config, models.GSAConfig,
     models.IsoKDNConfig, models.KDAConfig, models.LightNetConfig, models.LinearAttentionConfig, models.MesaNetConfig,
-    models.MLAConfig, models.MoBAConfig, models.NSAConfig, models.ParallaxConfig, models.PaTHAttentionConfig,
+    models.MLAConfig, models.MoBAConfig, models.NSAConfig, models.ParallaxConfig, models.ParaTTTConfig, models.PaTHAttentionConfig,
     models.RavenConfig, models.RetNetConfig, models.TransformerConfig, models.WallTransformerConfig,
 ]
 
