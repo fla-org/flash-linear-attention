@@ -31,6 +31,7 @@ def chunk_gated_delta_rule_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     cp_context: FLACPContext | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    chunk_offsets: torch.LongTensor | None = None,
     use_gate_in_kernel: bool = False,
     g_input: torch.Tensor | None = None,
     A_log: torch.Tensor | None = None,
@@ -39,6 +40,7 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    use_graph: bool = False,
 ):
     # w, v_new, and h are the forward intermediates saved when `disable_recompute=True`
     if h is None:
@@ -50,6 +52,7 @@ def chunk_gated_delta_rule_bwd(
             g=g,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            use_graph=use_graph,
         )
 
     if cp_context is not None:
@@ -67,6 +70,7 @@ def chunk_gated_delta_rule_bwd(
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
         )
         del u
     dv = chunk_bwd_dv_local(
@@ -78,6 +82,7 @@ def chunk_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
 
     if cp_context is not None:
@@ -95,6 +100,7 @@ def chunk_gated_delta_rule_bwd(
             initial_state=initial_state,
             context=cp_context,
             chunk_size=chunk_size,
+            use_graph=use_graph,
         )
 
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
@@ -111,6 +117,8 @@ def chunk_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        use_graph=use_graph,
     )
     del w
     dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
@@ -130,6 +138,7 @@ def chunk_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        use_graph=use_graph,
     )
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
@@ -140,5 +149,6 @@ def chunk_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         use_gate=use_gate_in_kernel,
+        use_graph=use_graph,
     )
     return dq, dk, dv, db, dg, dh0, dA_log, ddt_bias

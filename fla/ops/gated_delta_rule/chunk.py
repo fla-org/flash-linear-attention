@@ -60,8 +60,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         if use_beta_sigmoid_in_kernel:
             beta = fused_beta_sigmoid(x=beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
+        use_graph = use_graph and cu_seqlens is not None
         chunk_offsets = None
-        if cu_seqlens is not None and use_graph:
+        if use_graph:
             nt_max = triton.cdiv(q.shape[1], chunk_size) + len(cu_seqlens) - 2
             chunk_indices, chunk_offsets = prepare_chunk_indices_static(
                 cu_seqlens=cu_seqlens,
@@ -90,7 +91,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
-            use_graph=use_graph and cu_seqlens is not None,
+            use_graph=use_graph,
         )
         if return_intermediate_states:
             return o.to(q.dtype), final_state, h
@@ -109,6 +110,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state,
             cu_seqlens,
             chunk_indices,
+            chunk_offsets,
             g_input,
             A_log,
             dt_bias,
@@ -135,8 +137,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         do: torch.Tensor,
         dht: torch.Tensor,
     ):
-        if ctx.use_graph:
-            raise NotImplementedError('GDN graph mode supports the forward pass only.')
         (
             q,
             q_rstd,
@@ -150,6 +150,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state,
             cu_seqlens,
             chunk_indices,
+            chunk_offsets,
             g_input,
             A_log,
             dt_bias,
@@ -172,6 +173,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             cp_context=ctx.cp_context,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             use_gate_in_kernel=ctx.use_gate_in_kernel,
             g_input=g_input,
             A_log=A_log,
@@ -180,12 +182,16 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w=w,
             v_new=v_new,
             h=h,
+            use_graph=ctx.use_graph,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
+        # dh0 comes from a shared graph scratch buffer (dhu_dh0) that may be reused before autograd accumulates it.
+        if dh0 is not None and ctx.use_graph:
+            dh0 = dh0.clone()
         return (
             dq.to(q), dk.to(k), dv.to(v), dg.to(g), db.to(beta_raw),
             None, dh0, None, None, None, None, None, None, None, dA_log, ddt_bias,
@@ -288,8 +294,9 @@ def chunk_gated_delta_rule(
         use_graph (bool, Optional):
             Whether to build a fixed-shape varlen chunk list on-device for graph capture.
             Pad `cu_seqlens` with zero-length tail sequences to `max_num_seqs + 1` entries, shape `initial_state`
-            as `[max_num_seqs, ...]`, and warm up eagerly before capture; output rows past `cu_seqlens[-1]` are undefined.
-            Supports the Triton forward path only, without Ascend, `cp_context`, or `chunk_indices`. Default: `False`.
+            as `[max_num_seqs, ...]`, and warm up eagerly before capture; output rows past `cu_seqlens[-1]` are zeroed.
+            Supports Triton forward/backward and contiguous `cp_context`, without Ascend or precomputed `chunk_indices`.
+            Default: `False`.
         max_num_seqs (int, Optional):
             Static upper bound of the sequence count used together with `use_graph`.
             Uses `cu_seqlens.shape[0] - 1` when omitted. Default: `None`.
@@ -377,9 +384,13 @@ def chunk_gated_delta_rule(
     if chunk_size not in (16, 32, 64):
         raise ValueError(f"`chunk_size` must be 16, 32, or 64 for Gated Delta Rule, got {chunk_size}.")
 
-    if use_graph and (IS_NPU or cp_context is not None or chunk_indices is not None):
+    if use_graph and (IS_NPU or chunk_indices is not None):
         raise NotImplementedError(
-            'GDN graph mode is not supported on Ascend, with context parallelism, or with precomputed chunk_indices.',
+            'GDN graph mode is not supported on Ascend or with precomputed chunk_indices.',
+        )
+    if use_graph and cp_context is not None and cp_context.layout != 'contiguous':
+        raise NotImplementedError(
+            'GDN graph mode with context parallelism is only supported for contiguous layout.',
         )
 
     if cp_context is not None:

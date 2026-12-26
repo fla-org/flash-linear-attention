@@ -548,8 +548,15 @@ def test_chunk_invalid_args():
     ):
         chunk_gated_delta_rule(q=q, k=q, v=v, g=g, beta=beta, return_intermediate_states=True, disable_recompute=True)
     if IS_NVIDIA or IS_AMD:
+        from fla.ops.cp import FLACPContext
+
         with pytest.raises(ValueError, match=r'max_num_seqs \+ 1 entries'):
             chunk_gated_delta_rule(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, use_graph=True, max_num_seqs=3)
+        with pytest.raises(NotImplementedError, match='contiguous layout'):
+            chunk_gated_delta_rule(
+                q=q, k=q, v=v, g=g, beta=beta, use_graph=True,
+                cp_context=FLACPContext(group=None, cu_seqlens=cu_seqlens, layout='zigzag'),
+            )
 
 
 @pytest.mark.parametrize(
@@ -1253,6 +1260,157 @@ def test_chunk_varlen_wy_gate_gradient(replay_wy, monkeypatch):
         (0.008, 0.008, 0.008, 0.02, 0.02, 0.02, 0.008),
     ):
         assert_close(name, expected, result, tolerance)
+
+
+@pytest.mark.parametrize(
+    ('chunk_size', 'use_gate', 'use_beta_sigmoid', 'neg_eigval', 'state_v_first', 'disable_recompute'),
+    [
+        pytest.param(64, False, False, False, False, False, id='chunk64'),
+        pytest.param(32, True, True, True, False, False, id='chunk32-gate-beta-neg'),
+        pytest.param(64, False, False, False, True, True, id='chunk64-vfirst-norecompute'),
+        pytest.param(16, True, False, False, False, False, id='chunk16-gate'),
+    ],
+)
+@pytest.mark.skipif(not IS_NVIDIA, reason='CUDA graph capture requires CUDA')
+def test_chunk_varlen_graph_bwd(
+    chunk_size: int,
+    use_gate: bool,
+    use_beta_sigmoid: bool,
+    neg_eigval: bool,
+    state_v_first: bool,
+    disable_recompute: bool,
+):
+    torch.manual_seed(42)
+    T, N, H, HV, D, dtype = 256, 4, 2, 4, 64, torch.bfloat16
+    cu_seqlens = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
+
+    leaves = {
+        'q': torch.randn(1, T, H, D, dtype=dtype, device=device, requires_grad=True),
+        'k': torch.randn(1, T, H, D, dtype=dtype, device=device, requires_grad=True),
+        'v': torch.randn(1, T, HV, D, dtype=dtype, device=device, requires_grad=True),
+        'g': torch.empty(1, T, HV, device=device).uniform_(-1, 0).requires_grad_(True),
+        'beta': torch.rand(1, T, HV, dtype=dtype, device=device, requires_grad=True),
+        'h0': torch.randn(N, HV, D, D, device=device, requires_grad=True),
+    }
+    if use_gate:
+        leaves['A_log'] = torch.log(torch.empty(HV, device=device).uniform_(1, 16)).requires_grad_(True)
+        leaves['dt_bias'] = torch.randn(HV, device=device, requires_grad=True)
+    do = torch.randn(1, T, HV, D, dtype=dtype, device=device)
+    dht = torch.randn(N, HV, D, D, device=device)
+
+    def run_step(src, n: int, cu: torch.Tensor, use_graph: bool):
+        for t in src.values():
+            if t.grad is not None:
+                t.grad.zero_()
+        o, ht = chunk_gated_delta_rule(
+            q=src['q'][:, :n],
+            k=src['k'][:, :n],
+            v=src['v'][:, :n],
+            g=src['g'][:, :n],
+            beta=src['beta'][:, :n],
+            initial_state=src['h0'],
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid,
+            allow_neg_eigval=neg_eigval,
+            state_v_first=state_v_first,
+            disable_recompute=disable_recompute,
+            cu_seqlens=cu,
+            use_graph=use_graph,
+            use_gate_in_kernel=use_gate,
+            A_log=src.get('A_log'),
+            dt_bias=src.get('dt_bias'),
+            chunk_size=chunk_size,
+        )
+        ((o * do[:, :n]).sum() + (ht * dht).sum()).backward()
+        return o, ht
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run_step(leaves, T, cu_seqlens, use_graph=True)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tri_o, tri_ht = run_step(leaves, T, cu_seqlens, use_graph=True)
+
+    for offsets in ([0, 37, 110, 110, 110], [0, 75, 75, 205, 256]):
+        n = offsets[-1]
+        cu_ref = torch.tensor(offsets, dtype=torch.int32, device=device)
+        with torch.no_grad():
+            for name in ('q', 'k', 'v', 'h0'):
+                leaves[name].normal_()
+            leaves['g'].uniform_(-1, 0)
+            leaves['beta'].uniform_(0, 1)
+            do.normal_()
+            dht.normal_()
+            for name in ('q', 'k', 'v', 'g', 'beta'):
+                leaves[name][:, n:].fill_(float('nan'))
+            do[:, n:].zero_()
+            cu_seqlens.copy_(cu_ref)
+
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_leaves = {k: v.detach().clone().requires_grad_(True) for k, v in leaves.items()}
+        ref_o, ref_ht = run_step(ref_leaves, n, cu_ref, use_graph=False)
+
+        assert_close('o', ref_o, tri_o[:, :n], 2e-3)
+        assert_close('ht', ref_ht, tri_ht, 2e-3)
+        if n < T:
+            assert (tri_o[:, n:] == 0).all()
+        for name in ('q', 'k', 'v', 'g', 'beta'):
+            assert_close(f'd{name}', ref_leaves[name].grad[:, :n], leaves[name].grad[:, :n], 5e-3)
+        if n < T:
+            assert (leaves['v'].grad[:, n:] == 0).all()
+            assert (leaves['g'].grad[:, n:] == 0).all()
+        assert_close('dh0', ref_leaves['h0'].grad, leaves['h0'].grad, 5e-3)
+        if use_gate:
+            assert_close('dA_log', ref_leaves['A_log'].grad, leaves['A_log'].grad, 5e-3)
+            assert_close('ddt_bias', ref_leaves['dt_bias'].grad, leaves['dt_bias'].grad, 5e-3)
+
+
+@pytest.mark.skipif(not IS_NVIDIA, reason='CUDA graph capture requires CUDA')
+def test_chunk_varlen_graph_bwd_multi_call():
+    """Two GDN calls sharing leaves in one CUDA graph must not alias gradient buffers."""
+    torch.manual_seed(42)
+    T, N, H, D, dtype = 128, 2, 2, 64, torch.bfloat16
+    cu = torch.tensor([0, 64, 128], dtype=torch.int32, device=device)
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn(1, T, H, D, dtype=dtype, device=device, requires_grad=True)
+    g = torch.empty(1, T, H, device=device).uniform_(-1, 0).requires_grad_(True)
+    beta = torch.rand(1, T, H, dtype=dtype, device=device, requires_grad=True)
+    h0 = torch.randn(N, H, D, D, device=device, requires_grad=True)
+    do1 = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    do2 = torch.randn(1, T, H, D, dtype=dtype, device=device)
+
+    def run_pair(src, use_graph: bool):
+        for t in src:
+            if t.grad is not None:
+                t.grad.zero_()
+        o1, _ = chunk_gated_delta_rule(*src[:5], initial_state=src[5], cu_seqlens=cu, use_graph=use_graph)
+        o2, _ = chunk_gated_delta_rule(*src[:5], initial_state=src[5], cu_seqlens=cu, use_graph=use_graph)
+        ((o1 * do1).sum() + (o2 * do2).sum()).backward()
+
+    leaves = (q, k, v, g, beta, h0)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run_pair(leaves, use_graph=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run_pair(leaves, use_graph=True)
+
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_leaves = tuple(t.detach().clone().requires_grad_(True) for t in leaves)
+    run_pair(ref_leaves, use_graph=False)
+    for name, ref, got in zip(('q', 'k', 'v', 'g', 'beta', 'h0'), ref_leaves, leaves):
+        assert_close(f'd{name}', ref.grad, got.grad, 5e-3)
 
 
 @pytest.mark.parametrize(
