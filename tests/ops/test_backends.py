@@ -206,7 +206,10 @@ def test_ascendc_kda_and_cp_verifiers(monkeypatch):
         _chunk_kda_bwd_verifier,
         _chunk_kda_fwd_verifier,
         _fused_recurrent_kda_fwd_verifier,
+        _host_ints,
     )
+
+    assert _host_ints(torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.int64)) == (0, 0, 0, 1, 1, 0)
 
     npu_t = SimpleNamespace(device=SimpleNamespace(type='npu'), ndim=4)
     cpu_t = SimpleNamespace(device=SimpleNamespace(type='cpu'), ndim=4)

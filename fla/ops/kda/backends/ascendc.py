@@ -29,8 +29,14 @@ def _host_ints(value, fallback=None):
     if source is None:
         return None
     if hasattr(source, 'detach'):
-        source = source.detach().cpu().tolist()
-    return tuple(int(item) for item in source)
+        source = source.detach().reshape(-1).cpu().tolist()
+    flat: list[int] = []
+    for item in source:
+        if isinstance(item, (list, tuple)):
+            flat.extend(int(sub) for sub in item)
+        else:
+            flat.append(int(item))
+    return tuple(flat)
 
 
 def _swap_seq_head(tensor: torch.Tensor | None, role: str) -> torch.Tensor | None:
@@ -364,6 +370,8 @@ def _fused_recurrent_kda_fwd_ascendc(
 
     if A_log is not None and A_log.ndim == 0 and hv == 1:
         A_log = A_log.reshape(1)
+    if ssm_state_indices is not None and not ssm_state_indices.is_contiguous():
+        ssm_state_indices = ssm_state_indices.contiguous()
     out_buf = out if out is not None else (torch.zeros_like(v) if cu_seqlens is not None else None)
 
     attn_out, final_state = npu_recurrent_kda(
