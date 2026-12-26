@@ -24,9 +24,9 @@ NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if IS_AMD else [1, 2, 4, 8, 16, 32]
     **autotune_cache_kwargs,
 )
 @triton.jit
-def l2norm_fwd_kernel_row(x, y, rstd, eps, D, BD: tl.constexpr):
+def l2norm_fwd_kernel_row(x, y, rstd, eps, stride_x, D, BD: tl.constexpr):
     i_t = tl.program_id(0).to(tl.int64)
-    x += i_t * D
+    x += i_t * stride_x
     y += i_t * D
 
     o_d = tl.arange(0, BD)
@@ -72,13 +72,13 @@ def l2norm_bwd_kernel_row(y, rstd, dy, dx, eps, D, BD: tl.constexpr):
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=["T"])
-def l2norm_fwd_kernel(x, y, rstd, eps, T, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
+def l2norm_fwd_kernel(x, y, rstd, eps, stride_x, T, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
     i_t = tl.program_id(0).to(tl.int64)
     o_t = i_t * BT + tl.arange(0, BT)
     o_d = tl.arange(0, BD)
     m_t = o_t < T
     m_x = m_t[:, None] & (o_d[None, :] < D)
-    p_x = x + o_t[:, None] * D + o_d[None, :]
+    p_x = x + o_t[:, None] * stride_x + o_d[None, :]
     p_y = y + o_t[:, None] * D + o_d[None, :]
     p_rstd = rstd + o_t
 
@@ -123,13 +123,11 @@ def l2norm_bwd_kernel(y, rstd, dy, dx, eps, T, D: tl.constexpr, BD: tl.constexpr
 @dispatch
 def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None):
     x_shape_og = x.shape
-    x = x.reshape(-1, x.shape[-1]).contiguous()
-
-    if output_dtype is None:
-        y = torch.empty_like(x)
-    else:
-        y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
+    # Packed projections have contiguous features but gaps between rows.
+    x = x.reshape(-1, x.shape[-1])
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    y = torch.empty_like(x, dtype=output_dtype, memory_format=torch.contiguous_format)
     T, D = x.shape[0], x.shape[-1]
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -142,9 +140,9 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
 
-        l2norm_fwd_kernel[grid](x=x, y=y, rstd=rstd, eps=eps, T=T, D=D, BD=BD)
+        l2norm_fwd_kernel[grid](x=x, y=y, rstd=rstd, eps=eps, stride_x=x.stride(0), T=T, D=D, BD=BD)
     else:
-        l2norm_fwd_kernel_row[(T,)](x=x, y=y, rstd=rstd, eps=eps, D=D, BD=BD)
+        l2norm_fwd_kernel_row[(T,)](x=x, y=y, rstd=rstd, eps=eps, stride_x=x.stride(0), D=D, BD=BD)
     return y.view(x_shape_og), rstd.view(x_shape_og[:-1])
 
 
@@ -177,7 +175,7 @@ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float
 
 class L2NormFunction(torch.autograd.Function):
     @staticmethod
-    @input_guard
+    @input_guard(no_guard_contiguous=True)
     def forward(ctx, x, eps=1e-6, output_dtype=None):
         y, rstd = l2norm_fwd(x=x, eps=eps, output_dtype=output_dtype)
         ctx.eps = eps
