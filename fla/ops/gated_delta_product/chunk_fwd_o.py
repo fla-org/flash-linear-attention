@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_ASCEND_950, IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
@@ -19,6 +19,7 @@ NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
 
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
+    'COPY_Q_LHS': lambda args: IS_ASCEND_950,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
@@ -52,6 +53,7 @@ def chunk_gated_delta_product_fwd_kernel_o(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_G: tl.constexpr,
+    COPY_Q_LHS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
@@ -92,6 +94,10 @@ def chunk_gated_delta_product_fwd_kernel_o(
         b_q = tl.load(p_q, mask=m_q, other=0.0)
         # [BK, BV]
         b_h = tl.load(p_h, mask=m_h, other=0.0)
+        if COPY_Q_LHS:
+            # Add a Vector-to-Cube dependency to avoid premature QH buffer reuse across programs.
+            # Remove once AscendNPU-IR#1417 (triton-lang/triton-ascend#4004) is fixed.
+            b_q = b_q + 0.0
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         b_o = tl.dot(b_q, b_h, b_o)
 
