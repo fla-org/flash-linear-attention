@@ -16,11 +16,13 @@ from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
 from fla.utils import (
     IS_INTEL,
+    IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
     TRITON_ABOVE_3_8_0,
     autotune_cache_kwargs,
     check_shared_mem,
+    get_device_capability,
 )
 
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
@@ -338,6 +340,15 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
             config for config in configs
             if not (config.kwargs['BV'] == 64 and config.num_warps == 4 and config.num_stages >= 2)
         ]
+    # triton's process-local tuning key does not distinguish devices.
+    if (
+        not single_stage and args['K'] == 128 and args['BT'] == 64 and args['USE_G'] and not args['USE_GK']
+        and args['q'].dtype == torch.bfloat16 and IS_NVIDIA and torch.cuda.device_count() == 1
+        and get_device_capability(args['q'].device.index) == (8, 0)
+    ):
+        extra = triton.Config({'BV': 16}, num_warps=4, num_stages=2)
+        if extra not in configs:
+            configs.append(extra)
     return configs
 
 
