@@ -613,22 +613,21 @@ def test_chunk_invalid_args():
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=None, use_graph=True, max_num_seqs=2)
 
 
-@pytest.mark.skipif(IS_NPU, reason='Ascend intra backend supports only chunk sizes 32 and 64')
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'K', 'safe_gate'),
+    ('B', 'T', 'H', 'K', 'safe_gate', 'chunk_size'),
     [
-        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}'.format(*test))
+        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}-chunk_size{}'.format(*test))
         for test in [
-            (1, 64, 1, 128, False),
-            (2, 40, 2, 48, False),
-            (1, 33, 2, 64, True),
-            (2, 40, 2, 48, True),
+            (1, 64, 1, 128, False, 64 if IS_NPU else 16),
+            (2, 40, 2, 48, False, 32 if IS_NPU else 16),
+            (1, 33, 2, 64, True, 64 if IS_NPU else 16),
+            (2, 40, 2, 48, True, 32 if IS_NPU else 16),
         ]
     ],
 )
-def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool):
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool, chunk_size: int):
     torch.manual_seed(42)
-    BT = 16
+    BT = chunk_size
     q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1) for _ in range(2))
     beta = torch.rand(B, T, H, device=device)
     row = torch.arange(T, device=device) % BT
