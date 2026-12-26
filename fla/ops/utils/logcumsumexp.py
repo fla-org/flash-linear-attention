@@ -49,7 +49,7 @@ def logcumsumexp_fwd_kernel(
         p_z = z + i_bh * T*S + o_t[:, None] * S + o_d[None, :]
 
         # [BT, BS]
-        b_s = tl.load(p_s, mask=m_td, other=0.0).to(tl.float32)
+        b_s = tl.load(p_s, mask=m_td, other=float('-inf')).to(tl.float32)
         # [BS,]
         b_mc = tl.max(b_s, 0)
         b_mc = tl.maximum(b_mp, b_mc)
