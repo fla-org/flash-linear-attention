@@ -149,6 +149,11 @@ def _get_dqkwg_full_tiles(
     for BK in _FULL_BT_BK_CANDIDATES:
         if k_cap < BK:
             continue
+        if not is_ascend_950 and BT >= 64:
+            # avoid single-trip K/V loop collapse on 192 KiB cores, which reverts sub-block
+            # binding and overflows UB when BK >= 32 (K <= BK) or BK >= 64 with V <= 64.
+            if (BK >= 32 and K <= BK) or (BK >= 64 and V <= 64):
+                continue
         for BV in _FULL_BT_BV_CANDIDATES:
             if v_cap < BV:
                 continue
