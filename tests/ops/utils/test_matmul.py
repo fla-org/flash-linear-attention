@@ -47,6 +47,7 @@ def test_matmul_tanh(shape, n, dtype, noncontiguous):
         pytest.param((2, 65, 17), 33, torch.bfloat16, 'relu', id='relu-batched'),
         pytest.param((63, 65), 17, torch.float16, 'sigmoid', id='sigmoid'),
         pytest.param((129, 17), 65, torch.float32, 'leaky_relu', id='leaky-relu'),
+        pytest.param((257, 129), 1024, torch.bfloat16, '', id='multi-col-tile'),
     ],
 )
 def test_matmul_activation(shape, n, dtype, activation):
@@ -65,6 +66,7 @@ def test_matmul_activation(shape, n, dtype, activation):
     [
         pytest.param((65, 33), 17, torch.float32, (17,), id='vector-bias'),
         pytest.param((2, 63, 65), 33, torch.bfloat16, (63, 33), id='batched-matrix-bias'),
+        pytest.param((2, 257, 129), 1024, torch.bfloat16, (257, 1024), id='multi-col-tile-bias'),
     ],
 )
 def test_addmm(shape, n, dtype, bias_shape):

@@ -5,4 +5,4 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-from fla.ops.utils.triton_ascend import cumsum, solve_tril  # noqa: F401
+from fla.ops.utils.triton_ascend import cumsum, matmul, solve_tril  # noqa: F401
