@@ -10,6 +10,7 @@ import os
 import torch
 import triton
 
+from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_fwd
 from fla.ops.cp import FLACPContext
@@ -24,6 +25,7 @@ from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 FWD_SAFE_MAX_CHUNKS = 1280 if IS_NVIDIA_BLACKWELL else 1024
 
 
+@dispatch
 def chunk_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,

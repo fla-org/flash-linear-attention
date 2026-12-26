@@ -111,6 +111,45 @@ class TritonAscendBackend(BaseBackend):
         return IS_NPU
 
 
+ASCENDC_SOURCE_COMMIT = "6f7ea1c6d08fe6589fe491fe4d07a8b73ba3ef1c"
+
+
+class AscendCBackend(BaseBackend):
+    """Opt-in Ascend C backend backed by a source-built ``fla_npu`` provider."""
+
+    backend_type = 'ascendc'
+    package_name = 'fla_npu'
+    env_var = 'FLA_ASCENDC'
+    default_enable = False
+    priority = -1
+
+    @classmethod
+    def is_available(cls) -> bool:
+        from fla.utils import IS_NPU
+        return IS_NPU and super().is_available()
+
+    @staticmethod
+    def get_npu_arch(device: torch.device) -> str | None:
+        """Classify an Ascend NPU device into the ``fla_npu`` architecture family."""
+        if device.type != 'npu':
+            return None
+        npu = getattr(torch, 'npu', None)
+        if npu is None or not hasattr(npu, 'get_device_name'):
+            return None
+        index = device.index
+        if index is None:
+            current_device = getattr(npu, 'current_device', None)
+            index = current_device() if current_device is not None else 0
+        name = str(npu.get_device_name(index))
+        if name.startswith(('Ascend910B', 'Ascend910C', 'Ascend910_93')):
+            return 'arch22'
+        if 'Ascend950' in name:
+            return 'arch35'
+        if 'Ascend960' in name:
+            return 'arch92'
+        return None
+
+
 class TileLangBackend(BaseBackend):
     """Shared availability and selection policy for TileLang implementations."""
 

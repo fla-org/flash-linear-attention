@@ -78,5 +78,7 @@ __all__ = [
 ]
 
 
+from fla.ops.utils import ascendc  # noqa: F401
+
 if TritonAscendBackend.is_available():
     from fla.ops.utils import triton_ascend  # noqa: F401

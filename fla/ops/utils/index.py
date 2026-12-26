@@ -10,6 +10,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.utils import autotune_cache_kwargs, tensor_cache
 
 
@@ -232,6 +233,7 @@ def partition_chunk_indices_full_tail(
     return full_t, tail_t
 
 
+@dispatch
 def prepare_chunk_indices_static(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
