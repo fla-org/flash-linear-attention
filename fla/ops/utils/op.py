@@ -20,13 +20,14 @@ def barrier():
 
 
 @triton.jit
-def unflatten_program_id(X: tl.constexpr, Y: tl.constexpr = None):
+def unflatten_program_id(X, Y=None):
     """Recover int64 x-fastest 2D/3D indices without using CUDA's limited y/z grid dimensions."""
     pid = tl.program_id(0).to(tl.int64)
     if Y is None:
         return pid % X, pid // X
     else:
-        return pid % X, (pid // X) % Y, pid // (X * Y)
+        q = pid // X
+        return pid % X, q % Y, q // Y
 
 
 if os.environ.get('FLA_USE_FAST_OPS', '0') == '1':

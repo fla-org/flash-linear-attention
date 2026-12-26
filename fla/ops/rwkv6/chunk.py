@@ -41,7 +41,7 @@ BV_LIST = [32, 64] if check_shared_mem() else [16, 32]
     key=['S', 'BT', 'HAS_SCALE'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_fwd_cumsum_kernel(
     s,
     oi,
@@ -50,6 +50,7 @@ def chunk_rwkv6_fwd_cumsum_kernel(
     cu_seqlens,
     chunk_indices,
     T,
+    NT,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
@@ -57,8 +58,7 @@ def chunk_rwkv6_fwd_cumsum_kernel(
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_s, i_t, i_bh = unflatten_program_id(tl.cdiv(S, BS), NT)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -105,7 +105,7 @@ def chunk_rwkv6_fwd_cumsum(
     gi, ge = torch.empty_like(g, dtype=torch.float), torch.empty_like(g, dtype=torch.float)
 
     def grid(meta):
-        return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
+        return (triton.cdiv(meta['S'], meta['BS']) * NT * B * H,)
 
     # keep cumulative normalizer in fp32
     chunk_rwkv6_fwd_cumsum_kernel[grid](
@@ -116,6 +116,7 @@ def chunk_rwkv6_fwd_cumsum(
         cu_seqlens,
         chunk_indices,
         T=T,
+        NT=NT,
         H=H,
         S=S,
         BT=BT,
@@ -136,7 +137,7 @@ def chunk_rwkv6_fwd_cumsum(
     key=['BC'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_fwd_A_kernel_intra_sub_inter(
     q,
     k,
@@ -147,6 +148,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_inter(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -155,7 +157,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_inter(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_t, i_c, i_bh = unflatten_program_id(NT, NC * NC)
     i_b, i_h = i_bh // H, i_bh % H
     i_i, i_j = i_c // NC, i_c % NC
     if IS_VARLEN:
@@ -217,7 +219,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_inter(
     key=['BK', 'BT'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_fwd_A_kernel_intra_sub_intra(
     q,
     k,
@@ -229,6 +231,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -236,7 +239,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_t, i_i, i_bh = unflatten_program_id(NT, tl.cdiv(BT, BC))
     i_b, i_h = i_bh // H, i_bh % H
     i_j = i_i
     if IS_VARLEN:
@@ -293,7 +296,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra(
     key=['BC', 'BK'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_split(
     q,
     k,
@@ -306,6 +309,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_split(
     scale,
     B: tl.constexpr,
     T,
+    NT,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -314,8 +318,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_split(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_tc = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_tc, i_bh = unflatten_program_id(tl.cdiv(K, BK), NT * NC)
     i_b, i_h = i_bh // H, i_bh % H
     i_t, i_i = i_tc // NC, i_tc % NC
     i_j = i_i
@@ -376,13 +379,14 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_split(
     key=['BC'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_merge(
     A,
     A2,
     cu_seqlens,
     chunk_indices,
     T,
+    NT,
     B: tl.constexpr,
     H: tl.constexpr,
     BT: tl.constexpr,
@@ -390,7 +394,7 @@ def chunk_rwkv6_fwd_A_kernel_intra_sub_intra_merge(
     NK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_t, i_c, i_bh = unflatten_program_id(NT, tl.cdiv(BT, BC))
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -519,7 +523,7 @@ def chunk_rwkv6_bwd_kernel_dh(
     key=['BK', 'NC', 'BT'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_bwd_kernel_intra(
     q,
     k,
@@ -531,6 +535,7 @@ def chunk_rwkv6_bwd_kernel_intra(
     cu_seqlens,
     chunk_indices,
     T,
+    NT,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -539,8 +544,7 @@ def chunk_rwkv6_bwd_kernel_intra(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_c = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_c, i_bh = unflatten_program_id(tl.cdiv(K, BK), NT * NC)
     i_b, i_h = i_bh // H, i_bh % H
     i_t, i_i = i_c // NC, i_c % NC
     if IS_VARLEN:
@@ -666,7 +670,7 @@ def chunk_rwkv6_bwd_kernel_intra(
     key=['BT'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_rwkv6_bwd_kernel_inter(
     q,
     k,
@@ -688,6 +692,7 @@ def chunk_rwkv6_bwd_kernel_inter(
     chunk_indices,
     scale,
     T,
+    NT,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -696,8 +701,7 @@ def chunk_rwkv6_bwd_kernel_inter(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_t, i_bh = unflatten_program_id(tl.cdiv(K, BK), NT)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -805,7 +809,7 @@ def chunk_rwkv6_fwd_intra(
     NC = triton.cdiv(BT, BC)
 
     A = q.new_empty(B, T, H, BT, dtype=torch.float)
-    grid = (NT, NC * NC, B * H)
+    grid = (NT * NC * NC * B * H,)
     chunk_rwkv6_fwd_A_kernel_intra_sub_inter[grid](
         q,
         k,
@@ -816,6 +820,7 @@ def chunk_rwkv6_fwd_intra(
         chunk_indices,
         scale,
         T=T,
+        NT=NT,
         H=H,
         K=K,
         BT=BT,
@@ -823,7 +828,7 @@ def chunk_rwkv6_fwd_intra(
         NC=NC,
     )
 
-    grid = (NT, NC, B * H)
+    grid = (NT * NC * B * H,)
     # load the entire [BC, K] blocks into SRAM at once
     if K <= 256:
         BK = max(triton.next_power_of_2(K), 16)
@@ -838,6 +843,7 @@ def chunk_rwkv6_fwd_intra(
             chunk_indices,
             scale,
             T=T,
+            NT=NT,
             H=H,
             K=K,
             BT=BT,
@@ -850,7 +856,7 @@ def chunk_rwkv6_fwd_intra(
         NK = triton.cdiv(K, BK)
         A_intra = q.new_empty(NK, B, T, H, BC, dtype=torch.float)
 
-        grid = (NK * NT * NC, B * H)
+        grid = (NK * NT * NC * B * H,)
         chunk_rwkv6_fwd_A_kernel_intra_sub_intra_split[grid](
             q,
             k,
@@ -863,6 +869,7 @@ def chunk_rwkv6_fwd_intra(
             scale,
             B=B,
             T=T,
+            NT=NT,
             H=H,
             K=K,
             BT=BT,
@@ -871,7 +878,7 @@ def chunk_rwkv6_fwd_intra(
             NC=NC,
         )
 
-        grid = (NT, NC, B * H)
+        grid = (NT * NC * B * H,)
         chunk_rwkv6_fwd_A_kernel_intra_sub_intra_merge[grid](
             A_intra,
             A,
@@ -879,6 +886,7 @@ def chunk_rwkv6_fwd_intra(
             chunk_indices,
             B=B,
             T=T,
+            NT=NT,
             H=H,
             BT=BT,
             BC=BC,
@@ -963,7 +971,7 @@ def chunk_rwkv6_bwd_dqk_intra(
 
     dq = torch.empty_like(q, dtype=torch.float)
     dk = torch.empty_like(k, dtype=torch.float)
-    grid = (NK * NT * NC, B * H)
+    grid = (NK * NT * NC * B * H,)
     chunk_rwkv6_bwd_kernel_intra[grid](
         q,
         k,
@@ -975,6 +983,7 @@ def chunk_rwkv6_bwd_dqk_intra(
         cu_seqlens,
         chunk_indices,
         T=T,
+        NT=NT,
         H=H,
         K=K,
         BT=BT,
@@ -1015,7 +1024,7 @@ def chunk_rwkv6_bwd_dqkgu(
     dk2 = torch.empty_like(dk)
     dg = torch.empty_like(g)
     du = u.new_empty(B * NT, H, K, dtype=torch.float)
-    def grid(meta): return (triton.cdiv(K, meta['BK']) * NT, B * H)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * NT * B * H,)
     chunk_rwkv6_bwd_kernel_inter[grid](
         q,
         k,
@@ -1037,6 +1046,7 @@ def chunk_rwkv6_bwd_dqkgu(
         chunk_indices,
         scale,
         T=T,
+        NT=NT,
         H=H,
         K=K,
         V=V,
