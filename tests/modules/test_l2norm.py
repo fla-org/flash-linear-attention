@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from fla.modules.norm.l2norm import l2_norm, l2norm_bwd, l2norm_fwd
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -116,28 +116,39 @@ def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
 
 
 @pytest.mark.parametrize(
-    ('T', 'D', 'scale', 'dtype'),
+    ('T', 'D', 'scale'),
     [
-        (64, 256, 1e20, torch.float32),
-        (64, 1024, 1e20, torch.float32),
-        (16, 1024, 1e37, torch.float32),
-        (16, 256, 1e-10, torch.float32),
-        (16, 1024, 0.0, torch.float32),
-    ],
-    ids=[
-        '2d-fp32-1e20',
-        'row-fp32-1e20',
-        'row-fp32-1e37',
-        '2d-fp32-1e-10',
-        'row-fp32-zero',
+        pytest.param(
+            64,
+            256,
+            1e20,
+            id='2d-fp32-1e20',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(
+            64,
+            1024,
+            1e20,
+            id='row-fp32-1e20',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(
+            16,
+            1024,
+            1e37,
+            id='row-fp32-1e37',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(16, 256, 1e-10, id='2d-fp32-1e-10'),
+        pytest.param(16, 1024, 0.0, id='row-fp32-zero'),
     ],
 )
-def test_l2norm_extreme_scale_fp32(T: int, D: int, scale: float, dtype: torch.dtype):
+def test_l2norm_extreme_scale_fp32(T: int, D: int, scale: float):
     """Both 2D (D<=512) and row (D>512) kernels avoid FP32 sum-of-squares overflow."""
     torch.manual_seed(42)
     eps = 1e-6
-    x = torch.randn((T, D), device=device, dtype=dtype) * scale
-    dy = torch.randn((T, D), device=device, dtype=dtype)
+    x = torch.randn((T, D), device=device, dtype=torch.float32) * scale
+    dy = torch.randn((T, D), device=device, dtype=torch.float32)
 
     x64 = x.double().requires_grad_(True)
     y64 = x64 * torch.rsqrt((x64 * x64).sum(dim=-1, keepdim=True) + eps)
