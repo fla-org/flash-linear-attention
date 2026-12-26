@@ -257,3 +257,19 @@ def test_ascendc_kda_and_cp_verifiers(monkeypatch):
         context=cp_ctx,
         use_graph=True,
     )[0] is False
+
+
+def test_build_ascendc_dry_run(tmp_path):
+    from scripts.build_ascendc import REPO_ROOT, SUBMODULE_REL, build_and_install
+
+    (tmp_path / 'fla').mkdir()
+    (tmp_path / 'fla' / 'backends.py').write_text(
+        (REPO_ROOT / 'fla' / 'backends.py').read_text(encoding='utf-8'),
+        encoding='utf-8',
+    )
+    submodule = tmp_path / SUBMODULE_REL
+    submodule.mkdir(parents=True)
+    (submodule / 'setup.py').write_text('# stub\n', encoding='utf-8')
+    cmds = build_and_install(repo_root=tmp_path, soc='ascend910_93', dry_run=True)
+    assert len(cmds) == 1
+    assert '--no-build-isolation' in cmds[0] and str(submodule) in cmds[0]
