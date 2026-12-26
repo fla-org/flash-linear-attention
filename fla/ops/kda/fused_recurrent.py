@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
+from fla.ops.kda.gauge import gauge_last, gauge_state, kda_sign_cumprod
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import IS_NVIDIA_HOPPER, input_guard
@@ -359,6 +360,7 @@ def fused_recurrent_kda(
     lower_bound: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    sign: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
@@ -410,6 +412,10 @@ def fused_recurrent_kda(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        sign (Optional[torch.Tensor]):
+            Signs of the decay in `{-1, +1}` of shape `[B, T, HV, K]`, for Complex KDA
+            (`alpha in [-1, 1]`); see `chunk_kda`. Requires `HV == H` and
+            `use_gate_in_kernel=False`. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -472,6 +478,25 @@ def fused_recurrent_kda(
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
 
+    # decode-length sign gauge; the kernel's L2-norm commutes with it
+    p = None
+    if sign is not None:
+        if use_gate_in_kernel:
+            raise ValueError("`sign` cannot be used with `use_gate_in_kernel=True`.")
+        B, T, H, K = q.shape
+        HV = v.shape[2]
+        if sign.shape != (B, T, HV, K):
+            raise ValueError(
+                f"sign must have shape [B, T, HV, K]={[B, T, HV, K]}, got {list(sign.shape)}"
+            )
+        if HV != H:
+            raise ValueError(
+                f"`sign` is per value head but q/k are shared across a GVA group "
+                f"(HV={HV} > H={H}). Expand q/k to HV heads, or tie the sign."
+            )
+        p = kda_sign_cumprod(sign, cu_seqlens)
+        q, k = q * p.to(q.dtype), k * p.to(k.dtype)
+
     o, final_state = fused_recurrent_kda_fwd(
         q=q,
         k=k,
@@ -492,4 +517,6 @@ def fused_recurrent_kda(
         cu_seqlens=cu_seqlens,
         state_v_first=state_v_first,
     )
+    if p is not None and final_state is not None:
+        final_state = gauge_state(final_state, gauge_last(p, cu_seqlens), state_v_first)
     return o, final_state

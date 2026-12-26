@@ -17,6 +17,13 @@ from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
+from fla.ops.kda.gauge import (
+    gauge_last,
+    gauge_state,
+    kda_sign_cumprod,
+    l2norm_gauge_bwd,
+    l2norm_gauge_fwd,
+)
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
 from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -52,11 +59,19 @@ class ChunkKDAFunction(torch.autograd.Function):
         cp_context: FLACPContext | None = None,
         use_graph: bool = False,
         max_num_seqs: int | None = None,
+        sign: torch.Tensor | None = None,
     ):
+        p = kda_sign_cumprod(sign, cu_seqlens) if sign is not None else None
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
-            q, q_rstd = l2norm_fwd(q)
-            k, k_rstd = l2norm_fwd(k)
+            if p is not None:
+                q, q_rstd = l2norm_gauge_fwd(q, p)
+                k, k_rstd = l2norm_gauge_fwd(k, p)
+            else:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+        elif p is not None:
+            q, k = q * p.to(q.dtype), k * p.to(k.dtype)
 
         beta_raw = beta
         if use_beta_sigmoid_in_kernel:
@@ -113,6 +128,12 @@ class ChunkKDAFunction(torch.autograd.Function):
             use_graph=use_graph,
         )
 
+        # recurrence runs in the gauged frame; return the final state in the true frame
+        p_last = None
+        if p is not None and final_state is not None:
+            p_last = gauge_last(p, cu_seqlens)
+            final_state = gauge_state(final_state, p_last, state_v_first)
+
         if return_intermediate_states:
             return o.type_as(q), final_state, h
 
@@ -140,6 +161,8 @@ class ChunkKDAFunction(torch.autograd.Function):
             cu_seqlens,
             chunk_indices,
             chunk_offsets,
+            p,
+            p_last,
         )
         ctx.use_graph = use_graph
         ctx.chunk_size = chunk_size
@@ -162,10 +185,15 @@ class ChunkKDAFunction(torch.autograd.Function):
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
         (q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
          w, u, qg, kg, v_new, h,
-         initial_state, cu_seqlens, chunk_indices, chunk_offsets) = (
+         initial_state, cu_seqlens, chunk_indices, chunk_offsets, p, p_last) = (
             ctx.saved_tensors
         )
 
+        # gauge_state is its own inverse, so this re-enters the gauged frame
+        if p_last is not None and dht is not None:
+            dht = gauge_state(dht, p_last, ctx.state_v_first)
+
+        keep_fp32_qk = ctx.use_qk_l2norm_in_kernel or p is not None or ctx.use_graph or q.dtype != k.dtype
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
@@ -181,8 +209,8 @@ class ChunkKDAFunction(torch.autograd.Function):
             g_org=g_input if ctx.use_gate_in_kernel else None,
             A_log=A_log,
             dt_bias=dt_bias,
-            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
-            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            q_rstd=q_rstd if (ctx.use_qk_l2norm_in_kernel and p is None) else None,
+            k_rstd=k_rstd if (ctx.use_qk_l2norm_in_kernel and p is None) else None,
             w=w,
             u=u,
             qg=qg,
@@ -200,8 +228,14 @@ class ChunkKDAFunction(torch.autograd.Function):
             chunk_size=ctx.chunk_size,
             cp_context=ctx.cp_context,
             use_graph=ctx.use_graph,
-            output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
+            output_dtype=None if keep_fp32_qk else q.dtype,
         )
+        if p is not None:
+            if ctx.use_qk_l2norm_in_kernel:
+                dq = l2norm_gauge_bwd(q, q_rstd, dq, p)
+                dk = l2norm_gauge_bwd(k, k_rstd, dk, p)
+            else:
+                dq, dk = dq * p.to(dq.dtype), dk * p.to(dk.dtype)
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
 
@@ -211,7 +245,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         return (dq.to(q, copy=ctx.use_graph), dk.to(k, copy=ctx.use_graph), dv.to(v, copy=ctx.use_graph),
                 dg.to(ctx.g_dtype), db.to(beta_raw), dA, dbias, None, dh0,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None)
+                None, None, None)
 
 
 @torch.compiler.disable
@@ -239,6 +273,7 @@ def chunk_kda(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     max_num_seqs: int | None = None,
+    sign: torch.Tensor | None = None,
     **kwargs,
 ):
     r"""
@@ -342,6 +377,13 @@ def chunk_kda(
         max_num_seqs (int, Optional):
             Static upper bound of the sequence count used together with ``use_graph``.
             Uses ``cu_seqlens.shape[0] - 1`` when omitted. Default: ``None``.
+        sign (torch.Tensor, Optional):
+            Signs of the decay in ``{-1, +1}`` of shape ``[B, T, HV, K]``, for Complex KDA
+            (``alpha in [-1, 1]``). ``g`` then carries ``log|alpha|`` and the sign is applied
+            as a running product ``P_t = prod_{u<=t} s_u`` on ``q``/``k`` (fused into the
+            KDA L2-norm epilogue when ``use_qk_l2norm_in_kernel=True``), with the final state
+            returned un-gauged. Requires ``HV == H`` and ``use_gate_in_kernel=False``.
+            Default: ``None``.
 
     Returns:
         - Normal mode (return_intermediate_states=False): A tuple (o, final_state)
@@ -501,6 +543,22 @@ def chunk_kda(
     )
     assert g.shape == (B, T, HV, K), f"g must have shape [B, T, HV, K]={[B, T, HV, K]}, got {list(g.shape)}"
     assert beta.shape == (B, T, HV), f"beta must have shape [B, T, HV]={[B, T, HV]}, got {list(beta.shape)}"
+    if sign is not None:
+        if cp_context is not None:
+            raise NotImplementedError("`sign` is not supported with `cp_context`.")
+        if use_graph:
+            raise NotImplementedError("`sign` is not supported with `use_graph=True`.")
+        if return_intermediate_states:
+            raise NotImplementedError("`sign` is not supported with `return_intermediate_states=True`.")
+        if use_gate_in_kernel:
+            raise ValueError("`sign` cannot be used with `use_gate_in_kernel=True`.")
+        assert sign.shape == (B, T, HV, K), (
+            f"sign must have shape [B, T, HV, K]={[B, T, HV, K]}, got {list(sign.shape)}"
+        )
+        assert HV == H, (
+            f"`sign` is per value head but q/k are shared across a GVA group (HV={HV} > H={H}). "
+            f"Expand q/k to HV heads, or tie the sign within each group."
+        )
 
     if scale is None:
         scale = K ** -0.5
@@ -530,4 +588,5 @@ def chunk_kda(
         cp_context,
         use_graph,
         max_num_seqs,
+        sign,
     )
