@@ -204,20 +204,23 @@ def test_layernorm_fn_rms_extreme_scale(norm_before_gate: bool, x_scale: float, 
     w = torch.ones(256, device=device, requires_grad=True)
     do = torch.randn(32, 256, device=device)
 
-    x64, z64, w64 = (t.detach().double().requires_grad_(True) for t in (x, z, w))
+    # Compute the fp64 reference and errors on CPU: NPU fp64 math can run in fp32 internally,
+    # and dx is ~1e-20 here, so its squares would leave the fp32 range.
+    x64, z64, w64 = (t.detach().cpu().double().requires_grad_(True) for t in (x, z, w))
     h64 = x64 if norm_before_gate else x64 * F.silu(z64)
     ref = h64 * torch.rsqrt(h64.square().mean(-1, keepdim=True) + eps) * w64
     if norm_before_gate:
         ref = ref * F.silu(z64)
-    ref_grads = torch.autograd.grad(ref, (x64, z64, w64), do.double())
+    ref_grads = torch.autograd.grad(ref, (x64, z64, w64), do.cpu().double())
 
     tri = layernorm_fn(x, w, None, z=z, eps=eps, norm_before_gate=norm_before_gate, is_rms_norm=True)
     tri_grads = torch.autograd.grad(tri, (x, z, w), do)
 
     assert tri.count_nonzero().item() == tri.numel()
     for name, r, t in zip(('y', 'dx', 'dz', 'dw'), (ref, *ref_grads), (tri, *tri_grads)):
+        t = t.detach().cpu().double()
         assert torch.isfinite(t).all(), name
-        rel = ((t.double() - r).norm() / r.norm()).item()
+        rel = ((t - r).norm() / r.norm()).item()
         assert rel < 1e-5, f'{name} rel_l2={rel:.3e}'
 
 
