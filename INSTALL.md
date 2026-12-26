@@ -72,17 +72,17 @@ The `[npu]` extra pins `torch==2.10.0`, `torch_npu==2.10.0.post7`, `torchvision=
 and `triton-ascend==3.6.0` (CANN 9.1.0 stack tested on A2). Install
 `triton-ascend` with `--extra-index-url` as shown above.
 
-### Optional Ascend C backend (source build)
+### Optional Ascend C backend (source build, A2/A3)
 
-The optional Ascend C provider (`fla_npu`) is pinned as a git submodule at
-`third_party/flash-linear-attention-npu` (`6f7ea1c6d08fe6589fe491fe4d07a8b73ba3ef1c`).
-After activating CANN and installing `[npu]`, initialize the submodule and build
-`fla_npu` directly from this repository:
+The optional Ascend C provider (`fla_npu`, currently targeting Ascend A2/A3: `ascend910b` / `ascend910_93`)
+is pinned as a git submodule at `third_party/flash-linear-attention-npu`
+(`6f7ea1c6d08fe6589fe491fe4d07a8b73ba3ef1c`). After activating CANN and installing `[npu]`,
+initialize the submodule and build `fla_npu` directly from this repository:
 
 ```sh
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git submodule update --init third_party/flash-linear-attention-npu
-python scripts/build_ascendc.py --soc ascend910_93  # or ascend910b / ascend950
+python scripts/build_ascendc.py --soc ascend910_93  # or ascend910b
 ```
 
 Enable the Ascend C backend explicitly at runtime with `FLA_ASCENDC=1` (or per-domain

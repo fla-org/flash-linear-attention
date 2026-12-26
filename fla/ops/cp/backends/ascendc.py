@@ -52,8 +52,8 @@ def _verify_cp_common(
     if k.device.type != 'npu':
         return False, 'AscendC CP pre-process requires NPU tensors'
     arch = AscendCBackend.get_npu_arch(k.device)
-    if arch not in ('arch22', 'arch35'):
-        return False, f'AscendC CP pre-process requires Ascend 910B/910C/910_93/950, got {k.device}'
+    if arch != 'arch22':
+        return False, f'AscendC CP pre-process currently supports Ascend A2/A3 (910B/910C/910_93) only, got {k.device}'
     if context is None or context.group is None:
         return False, 'AscendC CP pre-process requires an active CP context'
     if use_graph:

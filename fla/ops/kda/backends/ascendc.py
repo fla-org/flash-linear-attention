@@ -98,22 +98,20 @@ def _verify_chunk_kda_common(
     chunk_size: int,
     cp_context: FLACPContext | None,
     use_graph: bool,
-    *,
-    require_bwd_compat: bool,
-) -> tuple[str | None, str | None]:
+) -> tuple[bool, str | None]:
     if q.device.type != 'npu':
-        return None, 'AscendC KDA requires NPU tensors'
+        return False, 'AscendC KDA requires NPU tensors'
     arch = AscendCBackend.get_npu_arch(q.device)
-    if arch not in ('arch22', 'arch35'):
-        return None, f'AscendC KDA requires Ascend 910B/910C/910_93/950, got unsupported device {q.device}'
+    if arch != 'arch22':
+        return False, f'AscendC KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
     if not _same_device(q.device, k, v, beta, initial_state, A_log, dt_bias):
-        return None, 'AscendC KDA requires all non-metadata tensors on q.device'
+        return False, 'AscendC KDA requires all non-metadata tensors on q.device'
     if cp_context is not None:
-        return None, 'AscendC KDA defers CP orchestration to staged dispatch'
+        return False, 'AscendC KDA defers CP orchestration to staged dispatch'
     if use_graph or chunk_offsets is not None:
-        return None, 'AscendC KDA requires host chunk metadata and is not graph-capturable'
+        return False, 'AscendC KDA requires host chunk metadata and is not graph-capturable'
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or beta.ndim != 3:
-        return None, 'AscendC KDA requires 4D BSND q/k/v and 3D beta'
+        return False, 'AscendC KDA requires 4D BSND q/k/v and 3D beta'
 
     batch, seqlen, hk, k_dim = q.shape
     hv, v_dim = v.shape[2], v.shape[3]
@@ -122,83 +120,49 @@ def _verify_chunk_kda_common(
         or tuple(v.shape[:2]) != (batch, seqlen)
         or tuple(beta.shape) != (batch, seqlen, hv)
     ):
-        return None, 'AscendC KDA input shapes must match BSND contract'
+        return False, 'AscendC KDA input shapes must match BSND contract'
     if min(batch, seqlen, hk, hv, k_dim, v_dim) <= 0:
-        return None, 'AscendC KDA requires positive batch, sequence, head, and feature dimensions'
+        return False, 'AscendC KDA requires positive batch, sequence, head, and feature dimensions'
     if hv < hk or hv % hk != 0:
-        return None, f'AscendC KDA requires HV divisible by HK, got HK={hk}, HV={hv}'
+        return False, f'AscendC KDA requires HV divisible by HK, got HK={hk}, HV={hv}'
     if cu_seqlens is not None and batch != 1:
-        return None, f'AscendC KDA varlen requires B=1, got B={batch}'
+        return False, f'AscendC KDA varlen requires B=1, got B={batch}'
     if not math.isfinite(float(scale)):
-        return None, 'AscendC KDA requires finite scale'
+        return False, 'AscendC KDA requires finite scale'
     if lower_bound is not None and not math.isfinite(float(lower_bound)):
-        return None, 'AscendC KDA requires finite lower_bound'
+        return False, 'AscendC KDA requires finite lower_bound'
     if not use_gate_in_kernel and (A_log is not None or dt_bias is not None):
-        return None, 'A_log and dt_bias require use_gate_in_kernel=True'
+        return False, 'A_log and dt_bias require use_gate_in_kernel=True'
     if A_log is not None and (A_log.ndim != 1 or A_log.shape[0] != hv):
-        return None, f'AscendC KDA expects 1D A_log of length {hv}'
+        return False, f'AscendC KDA expects 1D A_log of length {hv}'
     if dt_bias is not None and dt_bias.numel() != hv * k_dim:
-        return None, f'AscendC KDA expects dt_bias with {hv * k_dim} elements'
+        return False, f'AscendC KDA expects dt_bias with {hv * k_dim} elements'
     if not _is_valid_state_tensor(initial_state, hv, k_dim, v_dim, state_v_first):
-        return None, 'AscendC KDA requires FP32 4D initial_state matching [N, HV, K/V, V/K]'
+        return False, 'AscendC KDA requires FP32 4D initial_state matching [N, HV, K/V, V/K]'
     if q.dtype != k.dtype or q.dtype != v.dtype:
-        return None, 'AscendC KDA requires q, k, and v to share the same dtype'
+        return False, 'AscendC KDA requires q, k, and v to share the same dtype'
+    if chunk_size not in (32, 64):
+        return False, f'AscendC KDA on A2/A3 supports chunk_size 32 or 64, got {chunk_size}'
+    if q.dtype not in _FLOAT_DTYPES or beta.dtype not in _FLOAT_DTYPES:
+        return False, f'AscendC KDA on A2/A3 requires FP16/BF16/FP32 inputs, got q={q.dtype}, beta={beta.dtype}'
 
+    is_kv256 = k_dim == 256 and v_dim == 256
+    if not (is_kv256 or (1 <= k_dim <= 128 and 1 <= v_dim <= 128)):
+        return False, f'AscendC KDA on A2/A3 supports 1<=K,V<=128 or K=V=256, got K={k_dim}, V={v_dim}'
+    if is_kv256:
+        if hv != hk:
+            return False, f'AscendC KDA KV256 on A2/A3 requires equal heads, got HK={hk}, HV={hv}'
+        if chunk_size == 64 and not disable_recompute and use_gate_in_kernel and not safe_gate:
+            return False, 'AscendC KDA KV256 C64 recompute with raw gate requires safe_gate=True'
+        if chunk_size == 64 and state_v_first and not disable_recompute:
+            return False, 'AscendC KDA KV256 C64 recompute requires state_v_first=False'
     effective_lb = -5.0 if lower_bound is None else float(lower_bound)
-    if arch == 'arch22':
-        if chunk_size not in (32, 64):
-            return None, f'AscendC KDA on A2/A3 supports chunk_size 32 or 64, got {chunk_size}'
-        if q.dtype not in _FLOAT_DTYPES or beta.dtype not in _FLOAT_DTYPES:
-            return None, f'AscendC KDA on A2/A3 requires FP16/BF16/FP32 inputs, got q={q.dtype}, beta={beta.dtype}'
-        is_kv256 = k_dim == 256 and v_dim == 256
-        if not (is_kv256 or (1 <= k_dim <= 128 and 1 <= v_dim <= 128)):
-            return None, f'AscendC KDA on A2/A3 supports 1<=K,V<=128 or K=V=256, got K={k_dim}, V={v_dim}'
-        if is_kv256:
-            if hv != hk:
-                return None, f'AscendC KDA KV256 on A2/A3 requires equal heads, got HK={hk}, HV={hv}'
-            if chunk_size == 64 and not disable_recompute and use_gate_in_kernel and not safe_gate:
-                return None, 'AscendC KDA KV256 C64 recompute with raw gate requires safe_gate=True'
-            if chunk_size == 64 and state_v_first and not disable_recompute:
-                return None, 'AscendC KDA KV256 C64 recompute requires state_v_first=False'
-        if use_gate_in_kernel and safe_gate:
-            if is_kv256 and not (effective_lb < 0.0):
-                return None, f'AscendC KDA KV256 safe_gate requires lower_bound < 0, got {effective_lb}'
-            if not is_kv256 and chunk_size == 64 and not (-5.0 <= effective_lb < 0.0):
-                return None, f'AscendC KDA safe_gate requires -5 <= lower_bound < 0, got {effective_lb}'
-        return arch, None
-
-    # arch35 (Ascend 950 / A5): chunk_size=32 requires fused norm/sigmoid that ChunkKDAFunction runs externally.
-    if chunk_size != 64:
-        return None, f'AscendC KDA on A5 supports chunk_size=64 only, got {chunk_size}'
-    if hv != hk:
-        return None, f'AscendC KDA on A5 requires equal heads, got HK={hk}, HV={hv}'
-    if beta.dtype not in _BF16_FP32_DTYPES:
-        return None, f'AscendC KDA on A5 requires BF16/FP32 beta, got {beta.dtype}'
-    if require_bwd_compat:
-        if k_dim != 128 or v_dim != 128:
-            return None, f'AscendC KDA training on A5 requires K=V=128, got K={k_dim}, V={v_dim}'
-        if q.dtype != torch.bfloat16:
-            return None, f'AscendC KDA training on A5 requires BF16 q/k/v, got {q.dtype}'
-        if not (use_gate_in_kernel and safe_gate) or A_log is None:
-            return None, 'AscendC KDA training on A5 requires use_gate_in_kernel=True, safe_gate=True, and A_log'
-        if not (-5.0 <= effective_lb < 0.0):
-            return None, f'AscendC KDA on A5 requires -5 <= lower_bound < 0, got {effective_lb}'
-        if state_v_first:
-            return None, 'AscendC KDA training on A5 requires state_v_first=False'
-        if initial_state is not None:
-            return None, 'AscendC KDA training on A5 does not support initial_state'
-        if not disable_recompute and (hv > 256 or hv % 8 != 0):
-            return None, f'AscendC KDA recompute on A5 requires H<=256 and H%8==0, got H={hv}'
-    else:
-        if k_dim != v_dim or k_dim not in (64, 128):
-            return None, f'AscendC KDA inference on A5 requires K=V in {{64, 128}}, got K={k_dim}, V={v_dim}'
-        if q.dtype not in (torch.bfloat16, torch.float16):
-            return None, f'AscendC KDA inference on A5 requires BF16/FP16 q/k/v, got {q.dtype}'
-        if use_gate_in_kernel and A_log is None:
-            return None, 'AscendC KDA on A5 requires A_log when use_gate_in_kernel=True'
-        if use_gate_in_kernel and safe_gate and not (-5.0 <= effective_lb < 0.0):
-            return None, f'AscendC KDA on A5 requires -5 <= lower_bound < 0, got {effective_lb}'
-    return arch, None
+    if use_gate_in_kernel and safe_gate:
+        if is_kv256 and not (effective_lb < 0.0):
+            return False, f'AscendC KDA KV256 safe_gate requires lower_bound < 0, got {effective_lb}'
+        if not is_kv256 and chunk_size == 64 and not (-5.0 <= effective_lb < 0.0):
+            return False, f'AscendC KDA safe_gate requires -5 <= lower_bound < 0, got {effective_lb}'
+    return True, None
 
 
 def _chunk_kda_fwd_verifier(
@@ -226,9 +190,7 @@ def _chunk_kda_fwd_verifier(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
 ) -> tuple[bool, str | None]:
-    # keep forward and backward acceptance symmetric in grad-enabled runs so saved caches stay compatible.
-    require_bwd = torch.is_grad_enabled() and not return_intermediate_states
-    arch, reason = _verify_chunk_kda_common(
+    ok, reason = _verify_chunk_kda_common(
         q=q,
         k=k,
         v=v,
@@ -247,17 +209,13 @@ def _chunk_kda_fwd_verifier(
         chunk_size=chunk_size,
         cp_context=cp_context,
         use_graph=use_graph,
-        require_bwd_compat=require_bwd,
     )
-    if arch is None:
+    if not ok:
         return False, reason
-    if arch == 'arch35' and require_bwd and output_final_state:
-        return False, 'AscendC KDA training on A5 does not support dht from output_final_state=True'
     if g.device != q.device or g.ndim != 4 or tuple(g.shape) != (q.shape[0], q.shape[1], v.shape[2], q.shape[3]):
         return False, 'AscendC KDA forward requires 4D g matching [B, T, HV, K] on q.device'
-    allowed_g = _FLOAT_DTYPES if arch == 'arch22' else _BF16_FP32_DTYPES
-    if g.dtype not in allowed_g:
-        return False, f'AscendC KDA forward does not support g dtype {g.dtype} on {arch}'
+    if g.dtype not in _FLOAT_DTYPES:
+        return False, f'AscendC KDA forward requires FP16/BF16/FP32 g, got {g.dtype}'
     if (
         cu_seqlens is not None
         and torch.is_inference_mode_enabled()
@@ -366,7 +324,7 @@ def _chunk_kda_bwd_verifier(
     output_dtype: torch.dtype | None = None,
     **kwargs,
 ) -> tuple[bool, str | None]:
-    arch, reason = _verify_chunk_kda_common(
+    ok, reason = _verify_chunk_kda_common(
         q=q,
         k=k,
         v=v,
@@ -385,9 +343,8 @@ def _chunk_kda_bwd_verifier(
         chunk_size=chunk_size,
         cp_context=cp_context,
         use_graph=use_graph,
-        require_bwd_compat=True,
     )
-    if arch is None:
+    if not ok:
         return False, reason
     if do is None or Aqk is None or Akk is None:
         return False, 'AscendC KDA backward requires non-None do, Aqk, and Akk'
@@ -405,30 +362,12 @@ def _chunk_kda_bwd_verifier(
     if use_gate_in_kernel:
         if g_org is None or g_org.ndim != 4 or tuple(g_org.shape) != (batch, seqlen, hv, k_dim):
             return False, 'AscendC KDA backward requires 4D g_org matching [B, T, HV, K] when use_gate_in_kernel=True'
-        allowed_g = _FLOAT_DTYPES if arch == 'arch22' else _BF16_FP32_DTYPES
-        if g_org.dtype not in allowed_g:
-            return False, f'AscendC KDA backward does not support g_org dtype {g_org.dtype} on {arch}'
+        if g_org.dtype not in _FLOAT_DTYPES:
+            return False, f'AscendC KDA backward requires FP16/BF16/FP32 g_org, got {g_org.dtype}'
     if g is not None and (g.ndim != 4 or tuple(g.shape) != (batch, seqlen, hv, k_dim)):
         return False, 'AscendC KDA backward requires 4D g matching [B, T, HV, K]'
-
-    if arch == 'arch22':
-        if Aqk.dtype != torch.float32 and ((k_dim == 256 and v_dim == 256) or Aqk.dtype != v.dtype):
-            return False, f'AscendC KDA backward on A2/A3 rejected Aqk dtype {Aqk.dtype} for v dtype {v.dtype}'
-        return True, None
-
-    # arch35 (Ascend 950 / A5) single-layout optimized backward contract.
-    if dht is not None:
-        return False, 'AscendC KDA backward on A5 does not support dht'
-    if Aqk.dtype != torch.bfloat16:
-        return False, f'AscendC KDA backward on A5 requires BF16 Aqk/Akk, got {Aqk.dtype}'
-    saved = (g, w, qg, kg, v_new, h)
-    if disable_recompute:
-        if any(tensor is None for tensor in saved):
-            return False, 'AscendC KDA backward on A5 with disable_recompute=True requires saved g/w/qg/kg/v_new/h'
-        if g.dtype != torch.float32 or any(t.dtype != torch.bfloat16 for t in (w, qg, kg, v_new, h)):
-            return False, 'AscendC KDA backward on A5 requires FP32 g and BF16 w/qg/kg/v_new/h'
-    elif any(tensor is not None for tensor in saved):
-        return False, 'AscendC KDA backward on A5 with recompute requires g/w/qg/kg/v_new/h to be None'
+    if Aqk.dtype != torch.float32 and ((k_dim == 256 and v_dim == 256) or Aqk.dtype != v.dtype):
+        return False, f'AscendC KDA backward on A2/A3 rejected Aqk dtype {Aqk.dtype} for v dtype {v.dtype}'
     return True, None
 
 
@@ -543,8 +482,8 @@ def _fused_recurrent_kda_fwd_verifier(
     if q.device.type != 'npu':
         return False, 'AscendC recurrent KDA requires NPU tensors'
     arch = AscendCBackend.get_npu_arch(q.device)
-    if arch not in ('arch22', 'arch35', 'arch92'):
-        return False, f'AscendC recurrent KDA requires Ascend 910B/910C/910_93/950/960, got {q.device}'
+    if arch != 'arch22':
+        return False, f'AscendC recurrent KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
     if not _same_device(
         q.device,
         k,
@@ -603,18 +542,10 @@ def _fused_recurrent_kda_fwd_verifier(
     if g.dtype not in _FLOAT_DTYPES or beta.dtype not in _FLOAT_DTYPES:
         return False, f'AscendC recurrent KDA requires FP16/BF16/FP32 g and beta, got g={g.dtype}, beta={beta.dtype}'
 
-    if arch == 'arch22':
-        if not (1 <= k_dim <= 128 and 1 <= v_dim <= 256):
-            return False, f'AscendC recurrent KDA on A2/A3 supports 1<=K<=128 and 1<=V<=256, got K={k_dim}, V={v_dim}'
-        if q.dtype not in _FLOAT_DTYPES:
-            return False, f'AscendC recurrent KDA on A2/A3 requires FP16/BF16/FP32 q/k/v, got {q.dtype}'
-    else:
-        if k_dim != 128 or v_dim not in (128, 256):
-            return False, f'AscendC recurrent KDA on A5/A6 requires K=128 and V in {{128, 256}}, got K={k_dim}, V={v_dim}'
-        if q.dtype != torch.bfloat16:
-            return False, f'AscendC recurrent KDA on A5/A6 requires BF16 q/k/v, got {q.dtype}'
-        if use_gate_in_kernel and A_log is None:
-            return False, 'AscendC recurrent KDA on A5/A6 requires A_log when use_gate_in_kernel=True'
+    if not (1 <= k_dim <= 128 and 1 <= v_dim <= 256):
+        return False, f'AscendC recurrent KDA on A2/A3 supports 1<=K<=128 and 1<=V<=256, got K={k_dim}, V={v_dim}'
+    if q.dtype not in _FLOAT_DTYPES:
+        return False, f'AscendC recurrent KDA on A2/A3 requires FP16/BF16/FP32 q/k/v, got {q.dtype}'
 
     if cu_seqlens is not None:
         if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or cu_seqlens.dtype not in _INT_DTYPES:
@@ -641,8 +572,7 @@ def _fused_recurrent_kda_fwd_verifier(
         )
         if not (packed_1d or speculative_2d):
             return False, 'AscendC recurrent KDA requires ssm_state_indices shaped [T] or [N, max_step]'
-        needs_per_token_idx = inplace_final_state or (arch != 'arch22' and output_final_state)
-        if speculative_2d and cu_seqlens is None and needs_per_token_idx and ssm_state_indices.shape[1] < seqlen:
+        if speculative_2d and cu_seqlens is None and inplace_final_state and ssm_state_indices.shape[1] < seqlen:
             return False, 'AscendC recurrent KDA dense 2D ssm_state_indices width must be >= T'
 
     if num_accepted_tokens is not None:

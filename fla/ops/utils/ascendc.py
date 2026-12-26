@@ -22,6 +22,8 @@ def _prepare_chunk_indices_static_verifier(
 ) -> tuple[bool, str | None]:
     if cu_seqlens.device.type != 'npu':
         return False, 'fla_npu static chunk-index builder requires an NPU tensor'
+    if AscendCBackend.get_npu_arch(cu_seqlens.device) != 'arch22':
+        return False, 'fla_npu static chunk-index builder currently supports Ascend A2/A3 (910B/910C/910_93) only'
     if cu_seqlens.ndim != 1 or cu_seqlens.numel() == 0:
         return False, 'cu_seqlens must be a nonempty 1D tensor'
     if cu_seqlens.dtype not in (torch.int32, torch.int64):

@@ -177,6 +177,11 @@ def test_ascendc_graph_index_dispatch_and_fallback(monkeypatch):
     monkeypatch.setitem(sys.modules, 'fla_npu.ops.triton', fake_triton)
     monkeypatch.setattr(utils, 'IS_NPU', True)
     monkeypatch.setattr(backends, 'find_spec_cached', lambda name: object() if name == 'fla_npu' else None)
+    monkeypatch.setattr(
+        backends.AscendCBackend,
+        'get_npu_arch',
+        staticmethod(lambda dev: 'arch22' if dev.type == 'npu' else None),
+    )
 
     cpu_cu = torch.tensor([0, 64, 64], dtype=torch.int64)
     npu_stub = SimpleNamespace(
@@ -192,7 +197,7 @@ def test_ascendc_graph_index_dispatch_and_fallback(monkeypatch):
     idx, off = prepare_chunk_indices_static(cpu_cu, 64, 2)
     assert calls == [] and idx.shape == (2, 2) and off.tolist() == [0, 1, 1]
 
-    # enabled + valid NPU tensor -> routed to fla_npu.ops.triton.prepare_chunk_indices_static
+    # enabled + valid A2/A3 NPU tensor -> routed to fla_npu.ops.triton.prepare_chunk_indices_static
     monkeypatch.setenv('FLA_GRAPH_ASCENDC', '1')
     assert prepare_chunk_indices_static(npu_stub, 64, 2) == ('ascendc_indices', 'ascendc_offsets')
     assert calls == [(64, 2)]
@@ -200,6 +205,15 @@ def test_ascendc_graph_index_dispatch_and_fallback(monkeypatch):
     # enabled + CPU tensor -> verifier rejects and falls back cleanly
     idx2, _ = prepare_chunk_indices_static(cpu_cu, 64, 2)
     assert calls == [(64, 2)] and idx2.shape == (2, 2)
+
+    # enabled + A5 (arch35) -> verifier rejects so unsupported SoCs fall back cleanly
+    from fla.ops.utils.ascendc import _prepare_chunk_indices_static_verifier
+    monkeypatch.setattr(
+        backends.AscendCBackend,
+        'get_npu_arch',
+        staticmethod(lambda dev: 'arch35' if dev.type == 'npu' else None),
+    )
+    assert _prepare_chunk_indices_static_verifier(npu_stub, 64, 2)[0] is False
 
 
 def test_ascendc_kda_and_cp_verifier_contracts(monkeypatch):
@@ -275,45 +289,27 @@ def test_ascendc_kda_and_cp_verifier_contracts(monkeypatch):
     assert _chunk_kda_bwd_verifier(q256, q256, q256, b2, aqk2, aqk2, 0.1, None, q256, None, g=q256)[0] is True
     assert _chunk_kda_fwd_verifier(q256, q256, q256, q256, b2, 0.1, None, False, state_v_first=True)[0] is False
 
-    # A5 (arch35) enforces its narrow single-layout contract for both fwd and bwd
+    # A5 (arch35) is currently out of scope and must reject cleanly so callers fall back to triton_ascend
     monkeypatch.setattr(backends.AscendCBackend, 'get_npu_arch', staticmethod(lambda dev: 'arch35'))
     q128 = fake_tensor((1, 64, 8, 128), dtype=torch.bfloat16)
     g128 = fake_tensor((1, 64, 8, 128), dtype=torch.bfloat16)
     b8 = fake_tensor((1, 64, 8), dtype=torch.bfloat16)
     a_log8 = fake_tensor((8,), dtype=torch.float32)
     aqk8 = fake_tensor((1, 64, 8, 64), dtype=torch.bfloat16)
-    with torch.enable_grad():
-        assert _chunk_kda_fwd_verifier(
-            q128,
-            q128,
-            q128,
-            g128,
-            b8,
-            0.1,
-            None,
-            False,
-            A_log=a_log8,
-            use_gate_in_kernel=True,
-            safe_gate=True,
-            lower_bound=-5.0,
-        )[0] is True
-        assert _chunk_kda_fwd_verifier(
-            q128,
-            q128,
-            q128,
-            g128,
-            b8,
-            0.1,
-            None,
-            False,
-            A_log=a_log8,
-            use_gate_in_kernel=True,
-            safe_gate=True,
-            chunk_size=32,
-        )[0] is False
-        assert _chunk_kda_fwd_verifier(
-            q128, q128, q128, g128, b8, 0.1, None, False, use_gate_in_kernel=False
-        )[0] is False
+    assert _chunk_kda_fwd_verifier(
+        q128,
+        q128,
+        q128,
+        g128,
+        b8,
+        0.1,
+        None,
+        False,
+        A_log=a_log8,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+    )[0] is False
     assert _chunk_kda_bwd_verifier(
         q128,
         q128,
@@ -330,30 +326,30 @@ def test_ascendc_kda_and_cp_verifier_contracts(monkeypatch):
         use_gate_in_kernel=True,
         safe_gate=True,
         lower_bound=-5.0,
-    )[0] is True
-    assert _chunk_kda_bwd_verifier(
-        q128,
-        q128,
-        q128,
-        b8,
-        aqk8,
-        aqk8,
-        0.1,
-        None,
-        q128,
-        None,
-        g_org=g128,
-        A_log=a_log8,
-        use_gate_in_kernel=True,
-        safe_gate=True,
-        state_v_first=True,
     )[0] is False
-    # A5 recurrent rejects FP32, K=64, and 4D headwise beta; accepts BF16 K=128, V=128/256
-    assert _fused_recurrent_kda_fwd_verifier(q128, q128, q128, g128, b8, inplace_final_state=False)[0] is True
-    assert _fused_recurrent_kda_fwd_verifier(
-        q128, q128, q128, g128, fake_tensor((1, 64, 8, 128)), inplace_final_state=False
+    assert _fused_recurrent_kda_fwd_verifier(q128, q128, q128, g128, b8, inplace_final_state=False)[0] is False
+    cp_backend = AscendCCPBackend()
+    k128 = fake_tensor((1, 64, 2, 128), dtype=torch.bfloat16)
+    u128 = fake_tensor((1, 64, 4, 128), dtype=torch.bfloat16)
+    gk128 = fake_tensor((1, 64, 4, 128), dtype=torch.float32)
+    assert cp_backend.chunk_gated_delta_rule_fwd_h_pre_process_verifier(
+        k=k128,
+        w=u128,
+        u=u128,
+        gk=gk128,
+        cu_seqlens=cu_npu,
+        context=cp_ctx,
     )[0] is False
-    assert _fused_recurrent_kda_fwd_verifier(q64, q64, v64, g64, beta, inplace_final_state=False)[0] is False
+    assert cp_backend.chunk_gated_delta_rule_bwd_dhu_pre_process_verifier(
+        q=k128,
+        k=k128,
+        w=u128,
+        do=u128,
+        dv=u128,
+        gk=gk128,
+        cu_seqlens=cu_npu,
+        context=cp_ctx,
+    )[0] is False
 
     # A2/A3 recurrent rejects 4D headwise beta, mismatched head counts, and missing inplace state
     monkeypatch.setattr(backends.AscendCBackend, 'get_npu_arch', staticmethod(lambda dev: 'arch22'))
@@ -366,11 +362,7 @@ def test_ascendc_kda_and_cp_verifier_contracts(monkeypatch):
         q64, q64, q64, q64, beta, inplace_final_state=False
     )[0] is False
 
-    # CP pre-process requires B=1, K=V=128, BF16 (fwd) / BF16-FP16 (bwd), chunk_size=64, and non-DPLR
-    cp_backend = AscendCCPBackend()
-    k128 = fake_tensor((1, 64, 2, 128), dtype=torch.bfloat16)
-    u128 = fake_tensor((1, 64, 4, 128), dtype=torch.bfloat16)
-    gk128 = fake_tensor((1, 64, 4, 128), dtype=torch.float32)
+    # CP pre-process requires A2/A3, B=1, K=V=128, BF16 (fwd) / BF16-FP16 (bwd), chunk_size=64, and non-DPLR
     assert cp_backend.chunk_gated_delta_rule_fwd_h_pre_process_verifier(
         k=k128,
         w=u128,
