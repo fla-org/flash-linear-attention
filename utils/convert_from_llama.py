@@ -45,6 +45,68 @@ def sizeof_fmt(num, suffix='B'):
     return f'{num:.2f}Yi{suffix}'
 
 
+@torch.no_grad()
+def _copy_weights(llama, model, vocab_size: int) -> None:
+    required_parameters = {'model.embeddings.weight': 'model.embed_tokens.weight'}
+    optional_parameters = {}
+    norm_modules = {'model.norm': 'model.norm'}
+
+    for i in range(model.config.num_hidden_layers):
+        layer = f'model.layers.{i}'
+        for target, source in (
+            ('attn_norm', 'input_layernorm'),
+            ('attn.norm', 'input_layernorm'),
+            ('mlp_norm', 'post_attention_layernorm'),
+            ('mlp.norm', 'post_attention_layernorm'),
+        ):
+            norm_modules[f'{layer}.{target}'] = f'{layer}.{source}'
+
+        for name in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
+            required_parameters[f'{layer}.attn.{name}.weight'] = f'{layer}.self_attn.{name}.weight'
+        for name in ('q_proj', 'k_proj', 'v_proj'):
+            optional_parameters[f'{layer}.attn.{name}.bias'] = f'{layer}.self_attn.{name}.bias'
+        for name in ('gate_proj', 'up_proj', 'down_proj'):
+            key = f'{layer}.mlp.{name}.weight'
+            required_parameters[key] = key
+
+    if not model.config.tie_word_embeddings:
+        required_parameters['lm_head.weight'] = 'lm_head.weight'
+    for target, source in norm_modules.items():
+        for name in ('weight', 'bias'):
+            optional_parameters[f'{target}.{name}'] = f'{source}.{name}'
+
+    parameters = required_parameters | optional_parameters
+    renames = model._get_residual_key_renames(parameters)
+    source_state = llama.state_dict()
+    target_state = model.state_dict()
+    for legacy_key, source_key in parameters.items():
+        target_key = renames.get(legacy_key, legacy_key)
+        if legacy_key in optional_parameters and (source_key not in source_state or target_key not in target_state):
+            continue
+
+        source = source_state[source_key]
+        target = target_state[target_key]
+        if legacy_key in ('model.embeddings.weight', 'lm_head.weight'):
+            source = source[:vocab_size]
+            target = target[:vocab_size]
+        if source.shape != target.shape:
+            raise ValueError(f'Cannot copy {source_key} to {target_key}: shape {source.shape} does not match {target.shape}')
+        print(f'llama.{source_key} -> model.{target_key}')
+        target.copy_(source)
+        torch.testing.assert_close(target, source)
+
+    for legacy_name, source_name in norm_modules.items():
+        legacy_key = f'{legacy_name}.weight'
+        target_name = renames.get(legacy_key, legacy_key).rpartition('.')[0]
+        try:
+            target_norm = model.get_submodule(target_name)
+        except AttributeError:
+            if legacy_key in renames or legacy_name == 'model.norm':
+                raise
+            continue
+        target_norm.eps = llama.get_submodule(source_name).variance_epsilon
+
+
 def convert(
     llama: str,
     config: str,
@@ -73,113 +135,12 @@ def convert(
                       f"({vocab_size} vs {model.model.embeddings.weight.shape[0]}), "
                       f"the model embeddings will be extended with randomly initialized values or truncated")
         vocab_size = min(model.model.embeddings.weight.shape[0], vocab_size)
-    print("llama.model.embed_tokens                        -> model.model.embeddings")
-    model.model.embeddings.weight.data[:vocab_size].copy_(llama.model.embed_tokens.weight[:vocab_size])
-    torch.testing.assert_close(model.model.embeddings.weight[:vocab_size], llama.model.embed_tokens.weight[:vocab_size])
-    for i in range(config.num_hidden_layers):
-        if hasattr(model.model.layers[i], 'attn_norm'):
-            if model.model.layers[i].attn_norm.weight is not None:
-                print(f"llama.model.layers{i}.input_layernorm.weight -> model.model.layers{i}.attn_norm.weight")
-                model.model.layers[i].attn_norm.weight.data.copy_(llama.model.layers[i].input_layernorm.weight)
-                torch.testing.assert_close(model.model.layers[i].attn_norm.weight,
-                                           llama.model.layers[i].input_layernorm.weight)
-            if model.model.layers[i].attn_norm.bias is not None:
-                print(f"llama.model.layers{i}.input_layernorm.bias -> model.model.layers{i}.attn_norm.bias")
-                model.model.layers[i].attn_norm.bias.data.copy_(llama.model.layers[i].input_layernorm.bias)
-                torch.testing.assert_close(model.model.layers[i].attn_norm.bias,
-                                           llama.model.layers[i].input_layernorm.bias)
-            model.model.layers[i].attn_norm.eps = llama.model.layers[i].input_layernorm.variance_epsilon
-        if hasattr(model.model.layers[i].attn, 'norm'):
-            if model.model.layers[i].attn.norm.weight is not None:
-                print(f"llama.model.layers{i}.input_layernorm.weight -> model.model.layers{i}.attn.norm.weight")
-                model.model.layers[i].attn.norm.weight.data.copy_(llama.model.layers[i].input_layernorm.weight)
-                torch.testing.assert_close(model.model.layers[i].attn.norm.weight,
-                                           llama.model.layers[i].input_layernorm.weight)
-            if model.model.layers[i].attn.norm.bias is not None:
-                print(f"llama.model.layers{i}.input_layernorm.bias -> model.model.layers{i}.attn.norm.bias")
-                model.model.layers[i].attn.norm.bias.data.copy_(llama.model.layers[i].input_layernorm.bias)
-                torch.testing.assert_close(model.model.layers[i].attn.norm.bias,
-                                           llama.model.layers[i].input_layernorm.bias)
-            model.model.layers[i].attn.norm.eps = llama.model.layers[i].input_layernorm.variance_epsilon
+    _copy_weights(llama, model, vocab_size)
 
-        print(f"llama.model.layers{i}.attn.q_proj.weight  -> model.model.layers{i}.attn.q_proj.weight")
-        model.model.layers[i].attn.q_proj.weight.data.copy_(llama.model.layers[i].self_attn.q_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].attn.q_proj.weight, llama.model.layers[i].self_attn.q_proj.weight)
-        if hasattr(llama.model.layers[i].self_attn.q_proj, 'bias') and hasattr(model.model.layers[i].attn.q_proj, 'bias'):
-            print(f"llama.model.layers{i}.attn.q_proj.bias  -> model.model.layers{i}.attn.q_proj.bias")
-            model.model.layers[i].attn.q_proj.bias.data.copy_(llama.model.layers[i].self_attn.q_proj.bias)
-            torch.testing.assert_close(model.model.layers[i].attn.q_proj.bias, llama.model.layers[i].self_attn.q_proj.bias)
-        print(f"llama.model.layers.{i}.attn.k_proj.weight -> model.model.layers.{i}.attn.k_proj.weight")
-        model.model.layers[i].attn.k_proj.weight.data.copy_(llama.model.layers[i].self_attn.k_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].attn.k_proj.weight, llama.model.layers[i].self_attn.k_proj.weight)
-        if hasattr(llama.model.layers[i].self_attn.k_proj, 'bias') and hasattr(model.model.layers[i].attn.k_proj, 'bias'):
-            print(f"llama.model.layers{i}.attn.k_proj.bias  -> model.model.layers{i}.attn.k_proj.bias")
-            model.model.layers[i].attn.k_proj.bias.data.copy_(llama.model.layers[i].self_attn.k_proj.bias)
-            torch.testing.assert_close(model.model.layers[i].attn.k_proj.bias, llama.model.layers[i].self_attn.k_proj.bias)
-        print(f"llama.model.layers.{i}.attn.v_proj.weight -> model.model.layers.{i}.attn.v_proj.weight")
-        model.model.layers[i].attn.v_proj.weight.data.copy_(llama.model.layers[i].self_attn.v_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].attn.v_proj.weight, llama.model.layers[i].self_attn.v_proj.weight)
-        if hasattr(llama.model.layers[i].self_attn.v_proj, 'bias') and hasattr(model.model.layers[i].attn.v_proj, 'bias'):
-            print(f"llama.model.layers{i}.attn.v_proj.bias  -> model.model.layers{i}.attn.v_proj.bias")
-            model.model.layers[i].attn.v_proj.bias.data.copy_(llama.model.layers[i].self_attn.v_proj.bias)
-            torch.testing.assert_close(model.model.layers[i].attn.v_proj.bias, llama.model.layers[i].self_attn.v_proj.bias)
-
-        print(f"llama.model.layers.{i}.attn.o_proj.weight -> model.model.layers.{i}.attn.o_proj.weight")
-        model.model.layers[i].attn.o_proj.weight.data.copy_(llama.model.layers[i].self_attn.o_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].attn.o_proj.weight, llama.model.layers[i].self_attn.o_proj.weight)
-
-        if hasattr(model.model.layers[i], 'mlp_norm'):
-            if model.model.layers[i].mlp_norm.weight is not None:
-                print(f"llama.model.layers{i}.post_attention_layernorm.weight -> model.model.layers{i}.mlp_norm.weight")
-                model.model.layers[i].mlp_norm.weight.data.copy_(llama.model.layers[i].post_attention_layernorm.weight)
-                torch.testing.assert_close(model.model.layers[i].mlp_norm.weight,
-                                           llama.model.layers[i].post_attention_layernorm.weight)
-            if model.model.layers[i].mlp_norm.bias is not None:
-                print(f"llama.model.layers{i}.post_attention_layernorm.bias -> model.model.layers{i}.mlp_norm.bias")
-                model.model.layers[i].mlp_norm.bias.data.copy_(llama.model.layers[i].post_attention_layernorm.bias)
-                torch.testing.assert_close(model.model.layers[i].mlp_norm.bias,
-                                           llama.model.layers[i].post_attention_layernorm.bias)
-            model.model.layers[i].mlp_norm.eps = llama.model.layers[i].post_attention_layernorm.variance_epsilon
-        if hasattr(model.model.layers[i].mlp, 'norm'):
-            if model.model.layers[i].mlp.norm.weight is not None:
-                print(f"llama.model.layers{i}.post_attention_layernorm.weight -> model.model.layers{i}.mlp.norm.weight")
-                model.model.layers[i].mlp.norm.weight.data.copy_(llama.model.layers[i].post_attention_layernorm.weight)
-                torch.testing.assert_close(model.model.layers[i].mlp.norm.weight,
-                                           llama.model.layers[i].post_attention_layernorm.weight)
-            if model.model.layers[i].mlp.norm.bias is not None:
-                print(f"llama.model.layers{i}.post_attention_layernorm.bias -> model.model.layers{i}.mlp.norm.bias")
-                model.model.layers[i].mlp.norm.bias.data.copy_(llama.model.layers[i].post_attention_layernorm.bias)
-                torch.testing.assert_close(model.model.layers[i].mlp.norm.bias,
-                                           llama.model.layers[i].post_attention_layernorm.bias)
-            model.model.layers[i].mlp.norm.eps = llama.model.layers[i].post_attention_layernorm.variance_epsilon
-
-        print(f"llama.model.layers.{i}.mlp.gate_proj.weight -> model.model.layers.{i}.mlp.gate_proj.weight")
-        model.model.layers[i].mlp.gate_proj.weight.data.copy_(llama.model.layers[i].mlp.gate_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].mlp.gate_proj.weight, llama.model.layers[i].mlp.gate_proj.weight)
-        print(f"llama.model.layers.{i}.mlp.up_proj.weight -> model.model.layers.{i}.mlp.up_proj.weight")
-        model.model.layers[i].mlp.up_proj.weight.data.copy_(llama.model.layers[i].mlp.up_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].mlp.up_proj.weight, llama.model.layers[i].mlp.up_proj.weight)
-
-        print(f"llama.model.layers.{i}.mlp.down_proj.weight -> model.model.layers.{i}.mlp.down_proj.weight")
-        model.model.layers[i].mlp.down_proj.weight.data.copy_(llama.model.layers[i].mlp.down_proj.weight)
-        torch.testing.assert_close(model.model.layers[i].mlp.down_proj.weight,
-                                   llama.model.layers[i].mlp.down_proj.weight)
-
-    if model.model.norm.weight is not None:
-        print("llama.model.norm.weight -> model.model.norm.weight")
-        model.model.norm.weight.data.copy_(llama.model.norm.weight)
-        torch.testing.assert_close(model.model.norm.weight, llama.model.norm.weight)
-    if model.model.norm.bias is not None:
-        print("llama.model.norm.bias -> model.model.norm.bias")
-        model.model.norm.bias.data.copy_(llama.model.norm.bias)
-        torch.testing.assert_close(model.model.norm.bias, llama.model.norm.bias)
-    model.model.norm.eps = llama.model.norm.variance_epsilon
-
-    if not model.config.tie_word_embeddings:
-        print("llama.model.lm_head.weight -> model.lm_head.weight")
-        model.lm_head.weight.data[:vocab_size].copy_(llama.lm_head.weight[:vocab_size])
-        torch.testing.assert_close(model.lm_head.weight[:vocab_size], llama.lm_head.weight[:vocab_size])
-    model.config.rope_theta = llama.config.rope_theta
+    rope_theta = getattr(llama.config, 'rope_theta', None)
+    if rope_theta is None:
+        rope_theta = llama.config.rope_parameters['rope_theta']
+    model.config.rope_theta = rope_theta
 
     print(f"Saving converted model to {output} ...\n{model}")
     model.save_pretrained(output)
