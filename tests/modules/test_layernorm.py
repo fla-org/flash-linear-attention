@@ -14,8 +14,8 @@ from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
 from fla.modules import GroupNorm, GroupNormLinear, LayerNorm, LayerNormLinear, RMSNorm, RMSNormLinear
 from fla.modules.fused_bitlinear import activation_quant, layer_norm_linear_quant, weight_quant
-from fla.modules.norm.layernorm import GroupNormRef, rms_norm_ref
-from fla.utils import assert_close, device
+from fla.modules.norm.layernorm import GroupNormRef, layer_norm, rms_norm, rms_norm_ref
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize("B", [2])
@@ -470,3 +470,57 @@ def test_groupnorm_small_t(T: int, D: int, G: int, is_rms_norm: bool):
     ref_db = torch.autograd.grad(ref(ref_x).sum(), ref.bias)[0]
     tri_db = torch.autograd.grad(tri(x).sum(), tri.bias)[0]
     assert_close('db', ref_db, tri_db, 1e-3)
+
+
+@pytest.mark.parametrize(
+    ('T', 'D', 'scale', 'is_rms_norm'),
+    [
+        pytest.param(32, 256, 1e20, True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate layernorm kernels'), id='rms-2d-1e20'),
+        pytest.param(16, 1024, 1e20, True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate layernorm kernels'), id='rms-row-1e20'),
+        pytest.param(16, 300, 1e37, True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate layernorm kernels'), id='rms-nonpow2-1e37'),
+        pytest.param(16, 256, 1e20, False, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate layernorm kernels'), id='ln-2d-1e20'),
+        pytest.param(16, 300, 0.0, True, id='rms-zero'),
+    ],
+)
+def test_norm_extreme_scale(T: int, D: int, scale: float, is_rms_norm: bool):
+    torch.manual_seed(42)
+    eps = 1e-5
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * scale).requires_grad_(True)
+    w = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True)
+    b = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True) if not is_rms_norm else None
+    dy = torch.randn(T, D, device=device, dtype=torch.float32)
+
+    inputs = [t for t in (x, w, b) if t is not None]
+    if is_rms_norm:
+        y = rms_norm(x, w, None, eps=eps)
+    else:
+        y = layer_norm(x, w, b, eps=eps)
+    tri_grads = torch.autograd.grad(y, inputs, dy)
+
+    ref_x = x.detach().cpu().double().requires_grad_(True)
+    ref_w = w.detach().cpu().double().requires_grad_(True)
+    ref_b = b.detach().cpu().double().requires_grad_(True) if b is not None else None
+    ref_inputs = [t for t in (ref_x, ref_w, ref_b) if t is not None]
+    if is_rms_norm:
+        ref_y = F.rms_norm(ref_x, (D,), ref_w, eps)
+    else:
+        ref_y = F.layer_norm(ref_x, (D,), ref_w, ref_b, eps)
+    ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu().double())
+
+    assert torch.isfinite(y).all()
+    if scale > 0:
+        assert y.count_nonzero() > 0
+        assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
+    else:
+        assert torch.equal(y, torch.zeros_like(y))
+    names = ('dx', 'dw') if is_rms_norm else ('dx', 'dw', 'db')
+    for name, ref_g, tri_g in zip(names, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(tri_g).all()
+        if ref_g.abs().max() == 0:
+            assert torch.equal(tri_g, torch.zeros_like(tri_g))
+        else:
+            assert_close(name, ref_g.to(device=device, dtype=torch.float32), tri_g, 1e-4, err_atol=0)
