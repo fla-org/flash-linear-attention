@@ -15,7 +15,31 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from fla.ops.utils.op import exp
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, autotune_cache_kwargs, input_guard
+
+# Ascend NPU has a 192 KiB UB; larger (BM, BN) tiles overflow UB in fp32 addmm epilogues.
+MATMUL_CONFIGS = [
+    triton.Config({'BM': 64, 'BK': 32, 'BN': 32, 'G': 4}, num_stages=5, num_warps=2),
+    triton.Config({'BM': 32, 'BK': 32, 'BN': 64, 'G': 4}, num_stages=5, num_warps=2),
+] if IS_NPU else [
+    triton.Config({'BM': 128, 'BK': 64, 'BN': 256, 'G': 4}, num_stages=3, num_warps=8),
+    triton.Config({'BM': 64, 'BK': 32, 'BN': 256, 'G': 4}, num_stages=4, num_warps=4),
+    triton.Config({'BM': 128, 'BK': 32, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
+    triton.Config({'BM': 128, 'BK': 32, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
+    triton.Config({'BM': 64, 'BK': 32, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
+    triton.Config({'BM': 128, 'BK': 32, 'BN': 32, 'G': 4}, num_stages=4, num_warps=4),
+    triton.Config({'BM': 64, 'BK': 32, 'BN': 32, 'G': 4}, num_stages=5, num_warps=2),
+    triton.Config({'BM': 32, 'BK': 32, 'BN': 64, 'G': 4}, num_stages=5, num_warps=2),
+    # Good config for fp8 inputs.
+    # triton.Config({'BM': 128, 'BK': 128, 'BN': 256, 'G': 4}, num_stages=3, num_warps=8),
+    # triton.Config({'BM': 256, 'BK': 128, 'BN': 128, 'G': 4}, num_stages=3, num_warps=8),
+    # triton.Config({'BM': 256, 'BK': 128, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
+    # triton.Config({'BM': 64, 'BK': 128, 'BN': 256, 'G': 4}, num_stages=4, num_warps=4),
+    # triton.Config({'BM': 128, 'BK': 128, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
+    # triton.Config({'BM': 128, 'BK': 64, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
+    # triton.Config({'BM': 64, 'BK': 64, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
+    # triton.Config({'BM': 128, 'BK': 64, 'BN': 32, 'G': 4}, num_stages=4, num_warps=4)
+]
 
 
 # `triton.jit`'ed functions can be auto-tuned by using the `triton.autotune` decorator, which consumes:
@@ -26,27 +50,13 @@ from fla.utils import autotune_cache_kwargs, input_guard
 @triton.heuristics({
     'HAS_ALPHA': lambda args: args['alpha'] is not None,
     'HAS_BETA': lambda args: args['beta'] is not None,
+    'IS_ALPHA_TENSOR': lambda args: isinstance(args['alpha'], torch.Tensor),
+    'IS_BETA_TENSOR': lambda args: isinstance(args['beta'], torch.Tensor),
+    'HAS_INPUT_M': lambda args: args['stride_im'] != 0,
+    'HAS_INPUT_N': lambda args: args['stride_in'] != 0,
 })
 @triton.autotune(
-    configs=[
-        triton.Config({'BM': 128, 'BK': 64, 'BN': 256, 'G': 4}, num_stages=3, num_warps=8),
-        triton.Config({'BM': 64, 'BK': 32, 'BN': 256, 'G': 4}, num_stages=4, num_warps=4),
-        triton.Config({'BM': 128, 'BK': 32, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
-        triton.Config({'BM': 128, 'BK': 32, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
-        triton.Config({'BM': 64, 'BK': 32, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
-        triton.Config({'BM': 128, 'BK': 32, 'BN': 32, 'G': 4}, num_stages=4, num_warps=4),
-        triton.Config({'BM': 64, 'BK': 32, 'BN': 32, 'G': 4}, num_stages=5, num_warps=2),
-        triton.Config({'BM': 32, 'BK': 32, 'BN': 64, 'G': 4}, num_stages=5, num_warps=2),
-        # Good config for fp8 inputs.
-        # triton.Config({'BM': 128, 'BK': 128, 'BN': 256, 'G': 4}, num_stages=3, num_warps=8),
-        # triton.Config({'BM': 256, 'BK': 128, 'BN': 128, 'G': 4}, num_stages=3, num_warps=8),
-        # triton.Config({'BM': 256, 'BK': 128, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
-        # triton.Config({'BM': 64, 'BK': 128, 'BN': 256, 'G': 4}, num_stages=4, num_warps=4),
-        # triton.Config({'BM': 128, 'BK': 128, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
-        # triton.Config({'BM': 128, 'BK': 64, 'BN': 64, 'G': 4}, num_stages=4, num_warps=4),
-        # triton.Config({'BM': 64, 'BK': 64, 'BN': 128, 'G': 4}, num_stages=4, num_warps=4),
-        # triton.Config({'BM': 128, 'BK': 64, 'BN': 32, 'G': 4}, num_stages=4, num_warps=4)
-    ],
+    configs=MATMUL_CONFIGS,
     key=['M', 'N', 'K'],
     **autotune_cache_kwargs,
 )
@@ -69,6 +79,7 @@ def matmul_kernel(
     stride_ab, stride_am, stride_ak,  # a: batch, M, K
     stride_bk, stride_bn,             # b: K, N
     stride_cb, stride_cm, stride_cn,  # c: batch, M, N
+    stride_ib, stride_im, stride_in,  # input: batch, M, N (broadcast strides)
     # Meta-parameters
     BM: tl.constexpr,
     BK: tl.constexpr,
@@ -76,10 +87,13 @@ def matmul_kernel(
     G: tl.constexpr,
     ACTIVATION: tl.constexpr,
     HAS_INPUT: tl.constexpr,
+    HAS_INPUT_M: tl.constexpr,
+    HAS_INPUT_N: tl.constexpr,
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
+    IS_ALPHA_TENSOR: tl.constexpr,
+    IS_BETA_TENSOR: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
-    X_DIM: tl.constexpr = 1,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -137,21 +151,68 @@ def matmul_kernel(
         b_c = tanh(b_c)
 
     if HAS_ALPHA:
-        b_c *= tl.load(alpha)
+        b_alpha = tl.load(alpha).to(tl.float32) if IS_ALPHA_TENSOR else alpha
+        if b_alpha == 0.0:
+            b_c = tl.zeros((BM, BN), dtype=tl.float32)
+        else:
+            b_c *= b_alpha
 
     if HAS_INPUT:
-        p_i = input + (stride_cm * o_cm[:, None] if X_DIM == 2 else 0) + stride_cn * o_cn[None, :]
-        mask_p = (o_cn[None, :] < N) if X_DIM == 1 else mask
-        b_i = tl.load(p_i, mask=mask_p, other=0.0).to(tl.float32)
         if HAS_BETA:
-            b_i *= tl.load(beta)
-        b_c += b_i
+            b_beta = tl.load(beta).to(tl.float32) if IS_BETA_TENSOR else beta
+            if b_beta != 0.0:
+                b_c = _add_input_tile(
+                    b_c, input, i_b, o_cm, o_cn, mask, M, N,
+                    stride_ib, stride_im, stride_in, b_beta,
+                    True, HAS_INPUT_M, HAS_INPUT_N,
+                )
+        else:
+            b_c = _add_input_tile(
+                b_c, input, i_b, o_cm, o_cn, mask, M, N,
+                stride_ib, stride_im, stride_in, 1.0,
+                False, HAS_INPUT_M, HAS_INPUT_N,
+            )
 
     # -----------------------------------------------------------
     # Write back the block of the output matrix C with masks.
     c_batch_ptr = c + i_b * stride_cb
     p_c = c_batch_ptr + stride_cm * o_cm[:, None] + stride_cn * o_cn[None, :]
     tl.store(p_c, b_c.to(c.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _add_input_tile(
+    b_c,
+    input,
+    i_b,
+    o_cm,
+    o_cn,
+    mask,
+    M,
+    N,
+    stride_ib,
+    stride_im,
+    stride_in,
+    b_beta,
+    HAS_BETA: tl.constexpr,
+    HAS_INPUT_M: tl.constexpr,
+    HAS_INPUT_N: tl.constexpr,
+):
+    i_batch_ptr = input + i_b * stride_ib
+    if HAS_INPUT_M and HAS_INPUT_N:
+        p_i = i_batch_ptr + o_cm[:, None] * stride_im + o_cn[None, :] * stride_in
+        b_i = tl.load(p_i, mask=mask, other=0.0).to(tl.float32)
+    elif HAS_INPUT_M:
+        p_i = i_batch_ptr + o_cm * stride_im
+        b_i = tl.load(p_i, mask=o_cm < M, other=0.0).to(tl.float32)[:, None]
+    elif HAS_INPUT_N:
+        p_i = i_batch_ptr + o_cn * stride_in
+        b_i = tl.load(p_i, mask=o_cn < N, other=0.0).to(tl.float32)[None, :]
+    else:
+        b_i = tl.load(i_batch_ptr).to(tl.float32)
+    if HAS_BETA:
+        b_i = b_i * b_beta
+    return b_c + b_i
 
 
 # We can fuse `leaky_relu` by providing it as an `ACTIVATION` meta-parameter in `matmul_kernel`.
@@ -197,6 +258,7 @@ def matmul(a, b, activation=''):
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
+        0, 0, 0,                                # stride_ib, stride_im, stride_in
         ACTIVATION=activation,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=False,
@@ -209,8 +271,8 @@ def addmm(
     x: torch.Tensor,
     a: torch.Tensor,
     b: torch.Tensor,
-    alpha: float | None = None,
-    beta: float | None = None,
+    alpha: float | int | torch.Tensor | None = None,
+    beta: float | int | torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert a.dim() in [2, 3], "a must be 2D or 3D"
     assert b.dim() == 2, "b must be 2D"
@@ -226,6 +288,29 @@ def addmm(
     B, M, K = a.shape[0], a.shape[1], a.shape[2]
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
+
+    # Validate broadcastability with PyTorch semantics (e.g. reject 3D x for 2D a).
+    torch.broadcast_to(x, (M, N) if a_dim == 2 else (B, M, N))
+    # Derive canonical contiguous strides with size-1 broadcast dims set to 0 so the
+    # kernel uses scalar/1D loads instead of 2D zero-stride block loads (which fault on Ascend MTE).
+    xb, xm, xn = (1,) * (3 - x.ndim) + x.shape
+    stride_ib = xm * xn if xb > 1 else 0
+    stride_im = xn if xm > 1 else 0
+    stride_in = 1 if xn > 1 else 0
+
+    if isinstance(alpha, torch.Tensor):
+        assert alpha.numel() == 1, f"alpha must be a scalar tensor, got shape {alpha.shape}"
+        if alpha.device.type == 'cpu':
+            alpha = alpha.item()
+        else:
+            assert alpha.device == a.device, f"alpha device {alpha.device} != input device {a.device}"
+    if isinstance(beta, torch.Tensor):
+        assert beta.numel() == 1, f"beta must be a scalar tensor, got shape {beta.shape}"
+        if beta.device.type == 'cpu':
+            beta = beta.item()
+        else:
+            assert beta.device == a.device, f"beta device {beta.device} != input device {a.device}"
+
     c = a.new_empty(B, M, N)
 
     def grid(meta): return (B, triton.cdiv(M, meta['BM']), triton.cdiv(N, meta['BN']))
@@ -235,9 +320,9 @@ def addmm(
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
+        stride_ib, stride_im, stride_in,        # stride_ib, stride_im, stride_in
         ACTIVATION=None,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=True,
-        X_DIM=x.dim(),
     )
     return c.squeeze(0) if a_dim == 2 else c
