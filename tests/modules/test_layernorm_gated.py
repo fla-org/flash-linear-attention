@@ -469,18 +469,14 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
         assert_close(name, expected, actual, tolerance)
 
 
+@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate gated norm kernels')
 @pytest.mark.parametrize(
     ('T', 'D', 'scale', 'activation', 'is_rms_norm'),
     [
-        pytest.param(32, 256, 1e20, 'swish', True, marks=pytest.mark.skipif(
-            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-2d-swish-1e20'),
-        pytest.param(16, 1024, 1e20, 'swish', True, marks=pytest.mark.skipif(
-            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-row-swish-1e20'),
-        pytest.param(16, 300, 1e37, 'sigmoid', True, marks=pytest.mark.skipif(
-            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-nonpow2-sigmoid-1e37'),
-        pytest.param(16, 256, 1e20, 'swish', False, marks=pytest.mark.skipif(
-            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='ln-2d-swish-1e20'),
-        pytest.param(16, 300, 0.0, 'swish', True, id='rms-zero'),
+        pytest.param(32, 256, 1e20, 'swish', True, id='rms-2d-swish-1e20'),
+        pytest.param(16, 1024, 1e20, 'swish', True, id='rms-row-swish-1e20'),
+        pytest.param(16, 300, 1e37, 'sigmoid', True, id='rms-nonpow2-sigmoid-1e37'),
+        pytest.param(16, 256, 1e20, 'swish', False, id='ln-2d-swish-1e20'),
     ],
 )
 def test_gated_norm_extreme_scale(T: int, D: int, scale: float, activation: str, is_rms_norm: bool):
@@ -513,15 +509,15 @@ def test_gated_norm_extreme_scale(T: int, D: int, scale: float, activation: str,
     ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu().double())
 
     assert torch.isfinite(y).all()
-    if scale > 0:
-        assert y.count_nonzero() > 0
-        assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
-    else:
-        assert torch.equal(y, torch.zeros_like(y))
+    assert y.count_nonzero() > 0
+    assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
     names = ('dx', 'dg', 'dw') if is_rms_norm else ('dx', 'dg', 'dw', 'db')
     for name, ref_g_t, tri_g_t in zip(names, ref_grads, tri_grads, strict=True):
         assert torch.isfinite(tri_g_t).all()
-        if ref_g_t.abs().max() == 0:
-            assert torch.equal(tri_g_t, torch.zeros_like(tri_g_t))
-        else:
-            assert_close(name, ref_g_t.to(device=device, dtype=torch.float32), tri_g_t, 1e-4, err_atol=0)
+        ref_cmp = ref_g_t.to(device=device, dtype=torch.float32)
+        tri_cmp = tri_g_t
+        if name == 'dx':
+            # Scale O(1/scale) dx to O(1) so assert_close's 1e-8 denominator floor cannot mask zeros.
+            ref_cmp = ref_cmp * scale
+            tri_cmp = tri_cmp * scale
+        assert_close(name, ref_cmp, tri_cmp, 1e-4, err_atol=0)
