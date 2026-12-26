@@ -596,6 +596,10 @@ def test_chunk_invalid_args():
             # short-tail mod-64 (1 <= T % 64 <= 15) K=V=128 bf16 cases (#2219)
             (1, 79, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (1, 712, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
+            # Ascend 950: fused WY gate/beta transpose at B*T*HV=262144; contiguous KKT gates.
+            (2, 4096, 32, 32, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, False, False, False, False, 64, torch.bfloat16),
+            # Same WY transpose with GVA; grouped KKT keeps gates in their native layout.
+            (2, 4096, 16, 32, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (2, 129, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             # strong decay (0.01), non-power-of-2 D, chunk_size=16/32, GVA, in-kernel gate/beta, disable_recompute, K=V=256
             # B=1 T=1000 bf16 D128 is the partial-chunk pad (T % 64 != 0) and the B=1 inline_g path

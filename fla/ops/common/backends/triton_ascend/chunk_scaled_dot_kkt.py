@@ -18,7 +18,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import mload, mstore, n
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import input_guard
+from fla.utils import input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties
 
 # peak live fp32 tiles: b_A[BT,BT], b_k[BT,BK], tl.dot buffer; post-dot gate[BT,BT]
@@ -67,6 +67,8 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     USE_G: tl.constexpr,
     MASK_DMA: tl.constexpr,
+    GROUP_SIZE: tl.constexpr = 1,
+    G_T_CONTIG: tl.constexpr = True,
 ):
     T = T.to(tl.int64)
     bt_stride = B.to(tl.int64) * T
@@ -75,28 +77,30 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     m_causal = o_i[:, None] > o_i[None, :]
 
     for task_id in tl.range(core_id, task_num, num_core):
-        bh = B.to(tl.int64) * HV
+        bh = B.to(tl.int64) * (HV // GROUP_SIZE)
         i_t = task_id.to(tl.int64) // bh
         i_bh = task_id.to(tl.int64) % bh
-        i_b, i_h = i_bh // HV, i_bh % HV
+        i_b, i_h = i_bh // (HV // GROUP_SIZE), i_bh % (HV // GROUP_SIZE) * GROUP_SIZE
         if IS_VARLEN:
             i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
             bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
             T = eos - bos
         else:
             bos = tl.cast(i_b, tl.int64) * T
-        o_t = tl.cast(i_t, tl.int64) * BT + o_i
+        chunk_start = tl.cast(i_t, tl.int64) * BT
+        o_t = chunk_start + o_i
         m_t = o_t < T
         m_A = m_causal & (m_t[:, None] & m_t)
-        # 1-token chunks: strictly-lower-tri kkt is 0.
-        if tl.cast(i_t, tl.int64) * BT + 1 < T:
-            p_b = beta + i_h * bt_stride + bos + o_t
-            b_b = mload(p_b, m_t, MASK_DMA).to(tl.float32)
-
-            if USE_G:
-                p_g = g + i_h * bt_stride + bos + o_t
-                b_g = mload(p_g, m_t, MASK_DMA).to(tl.float32)
-
+        if chunk_start + 1 < T:
+            # preserve operand lifetimes on the ungrouped fallback.
+            if GROUP_SIZE == 1:
+                if G_T_CONTIG:
+                    gate_offset = i_h * bt_stride + bos + o_t
+                else:
+                    gate_offset = (bos + o_t) * HV + i_h
+                b_b = mload(beta + gate_offset, m_t, MASK_DMA).to(tl.float32)
+                if USE_G:
+                    b_g = mload(g + gate_offset, m_t, MASK_DMA).to(tl.float32)
             b_A = tl.zeros([BT, BT], dtype=tl.float32)
             for i_k in range(tl.cdiv(K, BK)):
                 o_k = i_k * BK + tl.arange(0, BK)
@@ -106,15 +110,31 @@ def chunk_scaled_dot_kkt_fwd_kernel(
                 b_k = mload(p_k, m_p_k, MASK_DMA).to(tl.float32)
                 b_A = tl.dot(b_k, tl.trans(b_k), b_A, allow_tf32=False)
 
-            if USE_G:
-                # mask first so upper-triangle g_i-g_j cannot overflow to inf.
-                b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)
-                b_A *= exp2(b_g_diff)
-            b_A *= b_b[:, None]
-            b_A = tl.where(m_A, b_A, 0)
-
-            p_A = A + (bos * HV + i_h) * BT + o_t[:, None] * (BT * HV) + o_i[None, :]
-            mstore(p_A, b_A.to(p_A.dtype.element_ty), m_t[:, None], MASK_DMA)
+            # only the raw Gram is shared; gates and beta remain value-head specific.
+            for group in range(GROUP_SIZE):
+                head = i_h + group
+                if G_T_CONTIG:
+                    gate_offset = head * bt_stride + bos + o_t
+                else:
+                    gate_offset = (bos + o_t) * HV + head
+                if GROUP_SIZE > 1:
+                    b_b = mload(beta + gate_offset, m_t, MASK_DMA).to(tl.float32)
+                b_scaled = b_A
+                if USE_G:
+                    if GROUP_SIZE > 1:
+                        b_g = mload(g + gate_offset, m_t, MASK_DMA).to(tl.float32)
+                    # mask first so upper-triangle g_i-g_j cannot overflow to inf.
+                    b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)
+                    b_scaled = b_scaled * exp2(b_g_diff)
+                b_scaled = tl.where(m_A, b_scaled * b_b[:, None], 0)
+                p_A = A + (bos * HV + head) * BT + o_t[:, None] * (BT * HV) + o_i[None, :]
+                mstore(p_A, b_scaled.to(p_A.dtype.element_ty), m_t[:, None], MASK_DMA)
+        elif not IS_VARLEN and chunk_start < T:
+            # dense allocations are fully written, including singleton tail rows.
+            for group in range(GROUP_SIZE):
+                head = i_h + group
+                p_A = A + ((bos + chunk_start) * HV + head) * BT + o_i
+                tl.store(p_A, tl.full([BT], 0, tl.float32).to(A.dtype.element_ty))
 
 
 def chunk_scaled_dot_kkt_fwd_verifier(
@@ -179,12 +199,21 @@ def chunk_scaled_dot_kkt_fwd_npu(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    A = torch.zeros(B, T, HV, BT, device=k.device, dtype=output_dtype)
+    dense_bf16 = is_ascend_950 and k.dtype == torch.bfloat16 and BT == 64 and K == 128 and cu_seqlens is None
+    grouped = is_ascend_950 and k.dtype == torch.bfloat16 and BT == 64 and K == 128 and 1 < HV // H <= 4
+    # small dense inputs do not amortize gate transposes; large ungrouped inputs need contiguous DMA.
+    native_gates = grouped or (dense_bf16 and H == HV and B * T * HV <= 32768)
+    if dense_bf16:
+        A = torch.empty(B, T, HV, BT, device=k.device, dtype=output_dtype)
+    else:
+        # packed capacity beyond the final sequence can remain unused by all tasks.
+        A = torch.zeros(B, T, HV, BT, device=k.device, dtype=output_dtype)
     BK = _get_fwd_bk(BT=BT, K=K)
 
     num_core = get_npu_properties()['num_aicore']
-    g_arg = torch.permute(g, (2, 0, 1)).contiguous() if g is not None else g
-    beta_arg = torch.permute(beta, (2, 0, 1)).contiguous()
+    group_size = HV // H if grouped else 1
+    g_arg = g if native_gates or g is None else torch.permute(g, (2, 0, 1)).contiguous()
+    beta_arg = beta if native_gates else torch.permute(beta, (2, 0, 1)).contiguous()
     chunk_scaled_dot_kkt_fwd_kernel[(num_core,)](
         k=k,
         g=g_arg,
@@ -194,7 +223,7 @@ def chunk_scaled_dot_kkt_fwd_npu(
         chunk_indices=chunk_indices,
         T=T,
         B=B,
-        task_num=NT * B * HV,
+        task_num=NT * B * (HV // group_size),
         num_core=num_core,
         H=H,
         HV=HV,
@@ -202,5 +231,7 @@ def chunk_scaled_dot_kkt_fwd_npu(
         BT=BT,
         BK=BK,
         MASK_DMA=need_dma_mask(T, BT, K, BK, K, BK, cu_seqlens is not None, cu_seqlens),
+        GROUP_SIZE=group_size,
+        G_T_CONTIG=not native_gates,
     )
     return A
