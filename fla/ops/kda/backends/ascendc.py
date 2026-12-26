@@ -374,6 +374,16 @@ def _fused_recurrent_kda_fwd_ascendc(
         ssm_state_indices = ssm_state_indices.contiguous()
     out_buf = out if out is not None else (torch.zeros_like(v) if cu_seqlens is not None else None)
 
+    empty_cu_cpu = cu_seqlens is not None and cu_seqlens.device.type == 'cpu' and int(cu_seqlens[-1].item()) == 0
+    empty_indexed = ssm_state_indices is not None and (
+        ssm_state_indices.numel() == 0
+        or (v.shape[1] == 1 and cu_seqlens is not None and cu_seqlens.numel() == 2 and int(cu_seqlens[-1].item()) == 0)
+    )
+    if v.shape[1] == 0 or empty_cu_cpu or empty_indexed:
+        attn_out = out_buf if out_buf is not None else torch.zeros_like(v)
+        final_state = initial_state if inplace_final_state else (init_state.clone() if output_final_state else None)
+        return attn_out, final_state
+
     attn_out, final_state = npu_recurrent_kda(
         q=q,
         k=k,
