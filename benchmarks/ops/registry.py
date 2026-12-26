@@ -327,6 +327,55 @@ register_op(OpConfig(
     post_init=init_cyfa_inputs,
 ))
 
+
+def shape_interdomain_log_decay(B, T, H, D, M=64, **kw):
+    return (H, M, 2)
+
+
+def shape_interdomain_readout(B, T, H, D, M=64, **kw):
+    return (H, M, M, 2)
+
+
+def init_interdomain_inputs(inputs, **kwargs):
+    with torch.no_grad():
+        inputs['q'].copy_(F.normalize(inputs['q'].float(), p=2, dim=-1).to(inputs['q'].dtype))
+        k_norm = F.normalize(inputs['k'].float(), p=2, dim=-1)
+        inputs['k'].copy_((k_norm * torch.rsqrt(k_norm.square().mean(dim=-1, keepdim=True) + 1e-5)).to(inputs['k'].dtype))
+        v_f = inputs['v'].float()
+        inputs['v'].copy_((v_f * torch.rsqrt(v_f.square().mean(dim=-1, keepdim=True) + 1e-5)).to(inputs['v'].dtype))
+        log_decay = inputs['log_decay']
+        M = log_decay.shape[1]
+        dt = 0.05
+        a_imag = M / math.pi * (M / (2 * torch.arange(M, device=log_decay.device, dtype=torch.float32) + 1) - 1)
+        log_decay[..., 0].fill_(-0.5 * dt)
+        log_decay[..., 1].copy_(dt * a_imag)
+        readout = inputs['readout']
+        readout.mul_(0.05 / math.sqrt(M))
+
+
+_interdomain_default_shapes = {
+    'B2_T1024_H16_D64_M64': {'B': 2, 'T': 1024, 'H': 16, 'D': 64, 'M': 64},
+    'B2_T1024_H16_D96_M64': {'B': 2, 'T': 1024, 'H': 16, 'D': 96, 'M': 64},
+    'B1_T4096_H16_D64_M64': {'B': 1, 'T': 4096, 'H': 16, 'D': 64, 'M': 64},
+    'B1_T4096_H16_D96_M64': {'B': 1, 'T': 4096, 'H': 16, 'D': 96, 'M': 64},
+}
+
+register_op(OpConfig(
+    name='chunk_interdomain_attn',
+    import_path='fla.ops.interdomain_attn',
+    inputs={
+        'q': TensorSpec(shape_BTHD),
+        'k': TensorSpec(shape_BTHD),
+        'v': TensorSpec(shape_BTHD),
+        'log_decay': TensorSpec(shape_interdomain_log_decay, dtype='float32'),
+        'readout': TensorSpec(shape_interdomain_readout, dtype='float32'),
+    },
+    extra_kwargs={'output_final_state': True},
+    post_init=init_interdomain_inputs,
+    default_shapes=_interdomain_default_shapes,
+    test_file='tests/ops/test_interdomain_attn.py',
+))
+
 # --- Simple qkv (no extra inputs) ---
 
 _simple_qkv = {
