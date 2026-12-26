@@ -9,12 +9,13 @@ import math
 import warnings
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from fla.ops.deltaformer import invcum
 from fla.ops.utils.padding import pad_input, unpad_input
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import IS_NPU, ascend_compile_kwargs, autotune_cache_kwargs, input_guard
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -56,6 +57,7 @@ def parallel_deltaformer_bwd_u_chunk(
 ):
     C, H, D = q.size()
     T, _H, _D = k.size()
+    BD = max(16, triton.next_power_of_2(D))
     grad_u = torch.empty_like(q)
 
     def grid(META):
@@ -63,7 +65,8 @@ def parallel_deltaformer_bwd_u_chunk(
 
     parallel_deltaformer_bwd_kernel_u[grid](
         grad_u, q, k, grad_v, lse, beta,
-        H, T, C, triton.next_power_of_2(T), D, fa_scale,
+        H, T, C, triton.next_power_of_2(T), D, BD, fa_scale,
+        **ascend_compile_kwargs(),
     )
     return grad_u
 
@@ -79,6 +82,7 @@ def parallel_deltaformer_bwd_qk(
     beta: torch.Tensor,
 ):
     T, H, D = k.size()
+    BD = max(16, triton.next_power_of_2(D))
     row_dot_sum = torch.empty_like(lse)
 
     def grid_bp(META):
@@ -86,16 +90,18 @@ def parallel_deltaformer_bwd_qk(
 
     parallel_deltaformer_bwd_kernel_row_sum[grid_bp](
         row_dot_sum, q, k, grad_v, u, lse,
-        H, T, triton.next_power_of_2(T), D,
+        H, T, triton.next_power_of_2(T), D, BD,
         fa_scale,
+        **ascend_compile_kwargs(),
     )
     grad_k = torch.empty_like(k)
     grad_q = torch.empty_like(q)
 
     parallel_deltaformer_bwd_kernel_qk[grid_bp](
         grad_q, grad_k, q, k, grad_v, u, lse, beta, row_dot_sum,
-        H, T, triton.next_power_of_2(T), D,
+        H, T, triton.next_power_of_2(T), D, BD,
         fa_scale, qk_scale,
+        **ascend_compile_kwargs(),
     )
     return grad_q, grad_k, row_dot_sum
 
@@ -112,19 +118,27 @@ def parallel_deltaformer_kernel(
 ) -> None:
     C, H, D = q.size()
     T, _H, _D = k.size()
+    BD = max(16, triton.next_power_of_2(D))
 
     def grid(META):
         return (triton.cdiv(C, META['BLOCK_C']), H)
 
     parallel_deltaformer_fwd_kernel[grid](
         q, k, v, u, w, lse, beta,
-        H, T, C, triton.next_power_of_2(T), D, qk_scale,
+        H, T, C, triton.next_power_of_2(T), D, BD, qk_scale,
+        **ascend_compile_kwargs(),
     )
 
 
 # The kernels tune on T_BUCKET, the next power of two of T, rather than on T or C: both change with every
 # packed batch, and each tune takes seconds.
 def _config_deltaformer():
+    if IS_NPU:
+        return [
+            triton.Config({'BLOCK_C': BC, 'BLOCK_T': BT})
+            for BC in [64, 32, 16]
+            for BT in [64, 32, 16]
+        ]
     return [
         triton.Config({'BLOCK_C': BC, 'BLOCK_T': BT}, num_stages=ns, num_warps=nw)
         for BC in [128, 64]
@@ -134,7 +148,49 @@ def _config_deltaformer():
     ]
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+def _config_deltaformer_bwd_qk():
+    if IS_NPU:
+        return [triton.Config({'BLOCK_C': BC}) for BC in [64, 32, 16]]
+    return [
+        triton.Config({'BLOCK_C': BC}, num_stages=ns, num_warps=nw)
+        for BC in [64, 32, 16]
+        for ns in [4, 3, 2, 1]
+        for nw in [4]
+    ]
+
+
+def _prune_deltaformer_configs(configs, named_args, **kwargs):
+    if not IS_NPU:
+        return configs
+    args = {**(named_args or {}), **kwargs}
+    BD = args.get('BD') or 64
+    # Bound per-program tile size to stay within Ascend A2's 192 KiB UB for large BD (e.g. BD=256).
+    pruned = [
+        c for c in configs
+        if c.kwargs['BLOCK_C'] * BD <= 4096 and c.kwargs['BLOCK_T'] * BD <= 4096
+    ]
+    if pruned:
+        return pruned
+    return [min(configs, key=lambda c: (c.kwargs['BLOCK_C'], c.kwargs['BLOCK_T']))]
+
+
+def _prune_deltaformer_bwd_qk_configs(configs, named_args, **kwargs):
+    if not IS_NPU:
+        return configs
+    args = {**(named_args or {}), **kwargs}
+    BD = args.get('BD') or 64
+    pruned = [c for c in configs if c.kwargs['BLOCK_C'] * BD <= 4096]
+    if pruned:
+        return pruned
+    return [min(configs, key=lambda c: c.kwargs['BLOCK_C'])]
+
+
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_fwd_kernel(
     q_ptr,
@@ -149,6 +205,7 @@ def parallel_deltaformer_fwd_kernel(
     C,
     T_BUCKET,
     D: tl.constexpr,
+    BD: tl.constexpr,
     qk_scale: float,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -161,18 +218,19 @@ def parallel_deltaformer_fwd_kernel(
 
     rowmax = tl.zeros([BLOCK_C], dtype=tl.float32) - float('inf')
     rowsum = tl.zeros([BLOCK_C], dtype=tl.float32) + 1
-    acc = tl.zeros([BLOCK_C, D], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_C, BD], dtype=tl.float32)
 
-    o_d = tl.arange(0, D)
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
     m_c = rowid_block < C
     q_blk_ptr = q_ptr + pid_h * D + rowid_block[:, None] * (H * D) + o_d[None, :]
-    q = tl.load(q_blk_ptr, mask=m_c[:, None], other=0.0)
+    q = tl.load(q_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
 
     for kv_i in range(0, T, BLOCK_T):
         o_kv = kv_i.to(tl.int64) + colid_block
         m_kv = o_kv < T
         k_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        k = tl.load(k_blk_ptr, mask=m_kv[None, :], other=0.0)
+        k = tl.load(k_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         qk = tl.dot(q, k) * qk_scale
 
         # tiles straddling the T - C boundary need the mask too; prefix columns evaluate to false
@@ -194,7 +252,7 @@ def parallel_deltaformer_fwd_kernel(
             u_blk_ptr = u_ptr + pid_h * D + o_kv[:, None] * (H * D) + o_d[None, :]
             # rows at and past T - C are this launch's own output, not yet written
             m_u = o_kv < T - C
-            u = tl.load(u_blk_ptr, mask=m_u[:, None], other=0.0)
+            u = tl.load(u_blk_ptr, mask=m_u[:, None] & m_d[None, :], other=0.0)
             acc = tl.dot(p.to(u_ptr.dtype.element_ty), u, acc)
 
     lse = rowmax + tl.math.log2(rowsum)
@@ -209,16 +267,16 @@ def parallel_deltaformer_fwd_kernel(
     beta = tl.load(beta_ptr, mask=m_c, other=0.0)
     acc = acc * beta[:, None]
 
-    v = tl.load(v_ptr, mask=m_c[:, None], other=0.0)
+    v = tl.load(v_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
     u = v - acc.to(v_ptr.dtype.element_ty)
     o_ur = T - C + rowid_block
     u_block_ptr = u_ptr + pid_h * D + o_ur[:, None] * (H * D) + o_d[None, :]
-    tl.store(u_block_ptr, u, mask=(o_ur[:, None] < T) & (o_d[None, :] < D))
+    tl.store(u_block_ptr, u, mask=(o_ur[:, None] < T) & m_d[None, :])
 
     for kv_i in range(T - C, T, BLOCK_T):
         o_kv = kv_i.to(tl.int64) + colid_block
         k_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        k = tl.load(k_blk_ptr, mask=(o_kv < T)[None, :], other=0.0)
+        k = tl.load(k_blk_ptr, mask=m_d[:, None] & (o_kv < T)[None, :], other=0.0)
         qk = tl.dot(q, k) * qk_scale
 
         mask = (T - C - kv_i + rowid_block[:, None] - colid_block[None, :] < 1)
@@ -230,7 +288,12 @@ def parallel_deltaformer_fwd_kernel(
         tl.store(w_blk_ptr, p.to(w_ptr.dtype.element_ty), mask=m_c[:, None] & (o_wc[None, :] < C))
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_u(
     o_ptr,
@@ -244,6 +307,7 @@ def parallel_deltaformer_bwd_kernel_u(
     C,
     T_BUCKET,
     D: tl.constexpr,
+    BD: tl.constexpr,
     fa_scale,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -251,19 +315,20 @@ def parallel_deltaformer_bwd_kernel_u(
     pid_c = tl.program_id(axis=0).to(tl.int64)
     pid_h = tl.program_id(axis=1).to(tl.int64)
 
-    acc = tl.zeros([BLOCK_C, D], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_C, BD], dtype=tl.float32)
 
     o_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    o_d = tl.arange(0, D)
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
     m_c = o_c < C
     q_blk_ptr = q_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    q = tl.load(q_blk_ptr, mask=m_c[:, None], other=0.0)
+    q = tl.load(q_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
 
     for kv_i in range(0, T, BLOCK_T):
         o_kv = kv_i.to(tl.int64) + tl.arange(0, BLOCK_T)
         m_kv = o_kv < T
         k_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        k = tl.load(k_blk_ptr, mask=m_kv[None, :], other=0.0)
+        k = tl.load(k_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         qk = tl.dot(q, k) * fa_scale
 
         lse_blk_ptr = lse_ptr + pid_h + o_kv * H
@@ -274,14 +339,19 @@ def parallel_deltaformer_bwd_kernel_u(
         p = tl.math.exp2(qk - lse[None, :]) * beta[None, :]
 
         v_blk_ptr = v_ptr + pid_h * D + o_kv[:, None] * (H * D) + o_d[None, :]
-        v = tl.load(v_blk_ptr, mask=m_kv[:, None], other=0.0)
+        v = tl.load(v_blk_ptr, mask=m_kv[:, None] & m_d[None, :], other=0.0)
         acc = tl.dot(p.to(v_ptr.dtype.element_ty), v, acc)
 
     o_blk_ptr = o_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    tl.store(o_blk_ptr, acc.to(o_ptr.dtype.element_ty), mask=m_c[:, None])
+    tl.store(o_blk_ptr, acc.to(o_ptr.dtype.element_ty), mask=m_c[:, None] & m_d[None, :])
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_row_sum(
     row_dot_ptr,
@@ -294,6 +364,7 @@ def parallel_deltaformer_bwd_kernel_row_sum(
     T,
     T_BUCKET,
     D: tl.constexpr,
+    BD: tl.constexpr,
     fa_scale,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -306,25 +377,26 @@ def parallel_deltaformer_bwd_kernel_row_sum(
 
     acc = tl.zeros([BLOCK_C], dtype=tl.float32)
 
-    o_d = tl.arange(0, D)
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
     m_r = rowid_block < T
     k_row_blk_ptr = q_ptr + pid_h * D + rowid_block[:, None] * (H * D) + o_d[None, :]
-    k_row = tl.load(k_row_blk_ptr, mask=m_r[:, None], other=0.0)
+    k_row = tl.load(k_row_blk_ptr, mask=m_r[:, None] & m_d[None, :], other=0.0)
     lse_blk_ptr = lse_ptr + pid_h + rowid_block * H
     lse = tl.load(lse_blk_ptr, mask=m_r, other=0.0)
     grad_v_blk_ptr = grad_v_ptr + pid_h * D + rowid_block[:, None] * (H * D) + o_d[None, :]
-    grad_v_row = -tl.load(grad_v_blk_ptr, mask=m_r[:, None], other=0.0)
+    grad_v_row = -tl.load(grad_v_blk_ptr, mask=m_r[:, None] & m_d[None, :], other=0.0)
 
     for kv_i in range(0, (pid_c + 1) * BLOCK_C, BLOCK_T):
         o_kv = kv_i.to(tl.int64) + colid_block
         m_kv = o_kv < T
         k_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        k = tl.load(k_blk_ptr, mask=m_kv[None, :], other=0.0)
+        k = tl.load(k_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         qk = tl.dot(k_row, k) * fa_scale
         p = tl.math.exp2(qk - lse[:, None])
 
         u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        ut = tl.load(u_blk_ptr, mask=m_kv[None, :], other=0.0)
+        ut = tl.load(u_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         dp = tl.dot(grad_v_row, ut)
         if kv_i + BLOCK_T >= pid_c * BLOCK_C:
             mask = (rowid_block[:, None] <= colid_block[None, :] + kv_i)
@@ -335,10 +407,12 @@ def parallel_deltaformer_bwd_kernel_row_sum(
     tl.store(row_dot_block_ptr, acc, mask=m_r)
 
 
-@triton.autotune(configs=[triton.Config({'BLOCK_C': BC}, num_stages=ns, num_warps=nw)
-                          for BC in [64, 32]
-                          for ns in [4, 3]
-                          for nw in [4]], key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.autotune(
+    configs=_config_deltaformer_bwd_qk(),
+    key=['T_BUCKET', 'D'],
+    prune_configs_by={'early_config_prune': _prune_deltaformer_bwd_qk_configs},
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_qk(
     grad_q_ptr,
@@ -354,6 +428,7 @@ def parallel_deltaformer_bwd_kernel_qk(
     T,
     T_BUCKET,
     D: tl.constexpr,
+    BD: tl.constexpr,
     fa_scale: tl.constexpr,
     qk_scale: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -362,42 +437,43 @@ def parallel_deltaformer_bwd_kernel_qk(
     pid_h = tl.program_id(axis=1).to(tl.int64)
     block_i = tl.arange(0, BLOCK_C)
 
-    acc = tl.zeros([BLOCK_C, D], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_C, BD], dtype=tl.float32)
 
     o_c = pid_c * BLOCK_C + block_i
-    o_d = tl.arange(0, D)
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
     m_c = o_c < T
     k_row_blk_ptr = q_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    k_row = tl.load(k_row_blk_ptr, mask=m_c[:, None], other=0.0)
+    k_row = tl.load(k_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
     lse_blk_ptr = lse_ptr + pid_h + o_c * H
     lse = tl.load(lse_blk_ptr, mask=m_c, other=0.0)
     beta_blk_ptr = beta_ptr + pid_h + o_c * H
     beta = tl.load(beta_blk_ptr, mask=m_c, other=0.0)
     grad_v_blk_ptr = grad_v_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    grad_v_row = -tl.load(grad_v_blk_ptr, mask=m_c[:, None], other=0.0)
+    grad_v_row = -tl.load(grad_v_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
     row_dot_blk_ptr = row_dot_ptr + pid_h + o_c * H
     row_dot_row = tl.load(row_dot_blk_ptr, mask=m_c, other=0.0).to(k_ptr.dtype.element_ty)
 
     for kv_i in range(0, pid_c * BLOCK_C, BLOCK_C):
         o_kv = kv_i.to(tl.int64) + block_i
         k_blk_ptr = k_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        kt = tl.load(k_blk_ptr, mask=(o_kv < T)[None, :], other=0.0)
+        kt = tl.load(k_blk_ptr, mask=m_d[:, None] & (o_kv < T)[None, :], other=0.0)
         qk = tl.dot(k_row, kt) * fa_scale
         p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
 
         u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        ut = tl.load(u_blk_ptr, mask=(o_kv < T)[None, :], other=0.0)
+        ut = tl.load(u_blk_ptr, mask=m_d[:, None] & (o_kv < T)[None, :], other=0.0)
         dp = tl.dot(grad_v_row, ut)
         da = p * (dp - row_dot_row[:, None])
         k = tl.trans(kt, 1, 0)
         acc = tl.dot(da.to(k.dtype), k, acc)
 
     k_row_blk_ptr = k_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
-    k_row_true = tl.load(k_row_blk_ptr, mask=m_c[:, None], other=0.0)
+    k_row_true = tl.load(k_row_blk_ptr, mask=m_c[:, None] & m_d[None, :], other=0.0)
     qk = tl.dot(k_row, tl.trans(k_row_true, 1, 0)) * fa_scale
     p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
     u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_c[None, :] * (H * D)
-    ut = tl.load(u_blk_ptr, mask=m_c[None, :], other=0.0)
+    ut = tl.load(u_blk_ptr, mask=m_d[:, None] & m_c[None, :], other=0.0)
     dp = tl.dot(grad_v_row, ut)
     dpm = dp - row_dot_row[:, None]
     mask = block_i[None, :] < block_i[:, None]
@@ -409,7 +485,7 @@ def parallel_deltaformer_bwd_kernel_qk(
 
     grad_q_blk_ptr = grad_q_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
     acc = acc * qk_scale
-    tl.store(grad_q_blk_ptr, acc.to(grad_q_ptr.dtype.element_ty), mask=m_c[:, None])
+    tl.store(grad_q_blk_ptr, acc.to(grad_q_ptr.dtype.element_ty), mask=m_c[:, None] & m_d[None, :])
 
     daat = tl.trans(da, 1, 0)
     acc = tl.dot(daat.to(k_row.dtype), k_row)
@@ -419,7 +495,7 @@ def parallel_deltaformer_bwd_kernel_qk(
         o_kv = kv_i.to(tl.int64) + block_i
         m_kv = o_kv < T
         k_blk_ptr = q_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        kt = tl.load(k_blk_ptr, mask=m_kv[None, :], other=0.0)
+        kt = tl.load(k_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         lse_blk_ptr = lse_ptr + pid_h + o_kv * H
         lse = tl.load(lse_blk_ptr, mask=m_kv, other=0.0)
         beta_blk_ptr = beta_ptr + pid_h + o_kv * H
@@ -428,7 +504,7 @@ def parallel_deltaformer_bwd_kernel_qk(
         p = tl.math.exp2(qk - lse[None, :]) * beta[None, :]
 
         grad_vt_blk_ptr = grad_v_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        grad_vt = tl.load(grad_vt_blk_ptr, mask=m_kv[None, :], other=0.0)
+        grad_vt = tl.load(grad_vt_blk_ptr, mask=m_d[:, None] & m_kv[None, :], other=0.0)
         row_dot_blk_ptr = row_dot_ptr + pid_h + o_kv * H
         row_dot = tl.load(row_dot_blk_ptr, mask=m_kv, other=0.0).to(k_ptr.dtype.element_ty)
         dp = tl.dot(nu, grad_vt)
@@ -438,7 +514,7 @@ def parallel_deltaformer_bwd_kernel_qk(
 
     grad_k_blk_ptr = grad_k_ptr + pid_h * D + o_c[:, None] * (H * D) + o_d[None, :]
     acc = acc * qk_scale
-    tl.store(grad_k_blk_ptr, acc.to(grad_k_ptr.dtype.element_ty), mask=m_c[:, None])
+    tl.store(grad_k_blk_ptr, acc.to(grad_k_ptr.dtype.element_ty), mask=m_c[:, None] & m_d[None, :])
 
 
 class ParallelDeltaformerFunction(torch.autograd.Function):
@@ -457,24 +533,40 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C = min(C, T)
         ctx.C = C
         ctx.cu_seqlens = cu_seqlens
+        ctx.D_orig = D
+        qk_scale = 1.0 / math.sqrt(D)
+        need_aux = (
+            qo.requires_grad
+            or ko.requires_grad
+            or vo.requires_grad
+            or (betao is not None and betao.requires_grad)
+        )
+
+        # On Ascend NPU, zero-pad non-power-of-two head dims on the host so in-kernel
+        # head-dim masks fold (avoids Triton-Ascend masked head-dim load defects in backward).
+        pad_d = (max(16, triton.next_power_of_2(D)) - D) if IS_NPU else 0
+        if pad_d:
+            qo = F.pad(qo, (0, pad_d))
+            ko = F.pad(ko, (0, pad_d))
+            vo = F.pad(vo, (0, pad_d))
 
         if cu_seqlens is not None:
-            need_aux = qo.requires_grad or ko.requires_grad or vo.requires_grad or (betao is not None and betao.requires_grad)
             u, ws, lses = ParallelDeltaformerFunction._forward_impl(
-                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens)
+                qo, ko, vo, betao, C, need_aux=need_aux, cu_seqlens=cu_seqlens, qk_scale=qk_scale)
             saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
             ctx.beta_is_none = betao is None
             if need_aux:
                 ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
             else:
                 ctx.save_for_backward()
-            return u
+            return u[..., :D].contiguous() if pad_d else u
 
-        u, ws, lses = ParallelDeltaformerFunction._forward_impl(qo, ko, vo, betao, C, need_aux=True)
+        u, ws, lses = ParallelDeltaformerFunction._forward_impl(
+            qo, ko, vo, betao, C, need_aux=True, qk_scale=qk_scale)
         saved_beta = betao if betao is not None else torch.ones(B, T, H, device=ko.device, dtype=ko.dtype)
         ctx.save_for_backward(qo, ko, vo, u, ws, lses, saved_beta)
         ctx.beta_is_none = betao is None
-        return u
+        return u[..., :D].contiguous() if pad_d else u
 
     @staticmethod
     @input_guard
@@ -482,11 +574,15 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         ctx,
         grad_u: torch.Tensor,
     ):
+        D_orig = ctx.D_orig
         if getattr(ctx, 'cu_seqlens', None) is not None:
             cu = ctx.cu_seqlens
             qo, ko, vo, u_full, ws, lses, betao = ctx.saved_tensors
             B, T_max, H, D = ko.size()
-            qk_scale = 1.0 / math.sqrt(D)
+            pad_d = D - D_orig
+            if pad_d:
+                grad_u = F.pad(grad_u, (0, pad_d))
+            qk_scale = 1.0 / math.sqrt(D_orig)
             fa_scale = qk_scale / math.log(2)
 
             dq = torch.zeros_like(qo)
@@ -548,17 +644,24 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
                 if dbeta is not None:
                     dbeta[0, seq_start:seq_end, :].copy_(gbeta)
 
+            if pad_d:
+                dq = dq[..., :D_orig].contiguous()
+                dk = dk[..., :D_orig].contiguous()
+                dv = dv[..., :D_orig].contiguous()
             return dq, dk, dv, dbeta, None, None
         qo, ko, vo, u, ws, lses, betao = ctx.saved_tensors
         C = ctx.C
         B, T, H, D = ko.size()
+        pad_d = D - D_orig
+        if pad_d:
+            grad_u = F.pad(grad_u, (0, pad_d))
 
         grad_q = torch.zeros_like(qo)
         grad_k = torch.zeros_like(ko)
         grad_v = torch.zeros_like(vo)
         grad_beta_out = None if ctx.beta_is_none else torch.zeros_like(betao)
 
-        qk_scale = 1.0 / math.sqrt(D)
+        qk_scale = 1.0 / math.sqrt(D_orig)
         fa_scale = qk_scale / math.log(2)
 
         chunk_base = 0
@@ -601,6 +704,10 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
 
             chunk_base += (T + C - 1) // C
 
+        if pad_d:
+            grad_q = grad_q[..., :D_orig].contiguous()
+            grad_k = grad_k[..., :D_orig].contiguous()
+            grad_v = grad_v[..., :D_orig].contiguous()
         return grad_q, grad_k, grad_v, grad_beta_out, None, None
 
     @staticmethod
@@ -612,10 +719,12 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         C: int,
         need_aux: bool,
         cu_seqlens: torch.LongTensor | None = None,
+        qk_scale: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         B, T_max, H, D = ko.size()
         C = min(C, T_max)
-        qk_scale = 1.0 / math.sqrt(D)
+        if qk_scale is None:
+            qk_scale = 1.0 / math.sqrt(D)
         fa_scale = qk_scale / math.log(2)
 
         if cu_seqlens is None:
