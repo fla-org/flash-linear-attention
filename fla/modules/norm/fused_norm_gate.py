@@ -77,11 +77,16 @@ def layer_norm_gated_fwd_kernel(
         p_mean = mean + o_t
         tl.store(p_mean, b_mean.to(p_mean.dtype.element_ty), mask=m_t)
         b_xbar = tl.where(m_d[None, :], b_x - b_mean[:, None], 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
     else:
         b_xbar = tl.where(m_d[None, :], b_x, 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+    b_max = tl.max(tl.abs(b_xbar), axis=1)
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_xbar_scaled = b_xbar * inv_scale[:, None]
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_var_scaled = tl.sum(b_xbar_scaled * b_xbar_scaled, axis=1) / D
+    b_rstd_scaled = 1 / tl.sqrt(b_var_scaled + b_eps_scaled)
+    b_rstd = b_rstd_scaled * inv_scale
 
     p_rstd = rstd + o_t
     tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
@@ -90,7 +95,7 @@ def layer_norm_gated_fwd_kernel(
         b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
-    b_x_hat = (b_x - b_mean[:, None]) * b_rstd[:, None] if not IS_RMS_NORM else b_x * b_rstd[:, None]
+    b_x_hat = b_xbar_scaled * b_rstd_scaled[:, None]
     b_y = b_x_hat * b_w[None, :] if HAS_WEIGHT else b_x_hat
     if HAS_BIAS:
         b_y = b_y + b_b[None, :]
@@ -161,18 +166,23 @@ def layer_norm_gated_fwd_kernel_row(
         b_mean = tl.sum(b_x, axis=0) / D
         tl.store(mean + i_t, b_mean)
         b_xbar = tl.where(m_d, b_x - b_mean, 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
     else:
         b_xbar = tl.where(m_d, b_x, 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+    b_max = tl.max(tl.abs(b_xbar), axis=0)
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_xbar_scaled = b_xbar * inv_scale
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_var_scaled = tl.sum(b_xbar_scaled * b_xbar_scaled, axis=0) / D
+    b_rstd_scaled = 1 / tl.sqrt(b_var_scaled + b_eps_scaled)
+    b_rstd = b_rstd_scaled * inv_scale
     tl.store(rstd + i_t, b_rstd)
 
     if HAS_WEIGHT:
         b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
-    b_x_hat = (b_x - b_mean) * b_rstd if not IS_RMS_NORM else b_x * b_rstd
+    b_x_hat = b_xbar_scaled * b_rstd_scaled
     b_y = b_x_hat * b_w if HAS_WEIGHT else b_x_hat
     if HAS_BIAS:
         b_y = b_y + b_b
