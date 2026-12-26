@@ -195,3 +195,45 @@ def test_chunk(
                 assert torch.isfinite(h0.grad).all()
                 assert torch.equal(h0.grad, tri_dh0)
                 h0.grad = None
+
+
+@pytest.mark.parametrize(
+    ('op', 'T', 'D', 'update'),
+    [
+        pytest.param(fused_recurrent_hgrn, 512, 512, -0.998, id='fused_recurrent-T512-D512'),
+        pytest.param(chunk_hgrn, 4097, 65, -0.9995, id='chunk-T4097-D65'),
+    ],
+)
+def test_near_unit_decay_fp64(op, T: int, D: int, update: float):
+    torch.manual_seed(42)
+    x = torch.randn(1, T, D)
+    g = torch.empty_like(x).uniform_(-1e-3, -1e-4)
+    h0 = torch.randn(1, D)
+    do, dht = torch.randn(T, 2), torch.randn(2)
+
+    # exp(-2**-27) rounds to one in FP32, but its decay over a full chunk is representable
+    g[0, :, 0] = -(2 ** -27)
+    h0[0, 0] = 1
+    x[0, :, 0] = 0
+    # nearly cancel the carry so the last output and gate gradient expose lost decay
+    x[0, -2, 0] = update
+
+    inputs = [t.to(device).requires_grad_() for t in (x, g, h0)]
+    tri, tri_ht = op(*inputs, output_final_state=True)
+    tri, tri_ht = tri[0, :, :2], tri_ht[0, :2]
+    dx, dg, dh0 = torch.autograd.grad((tri, tri_ht), inputs, (do.to(device), dht.to(device)))
+
+    # dividing the recurrence by its cumulative decay turns the updates into a prefix sum
+    x, g, h0 = (t.double().requires_grad_() for t in (x[0, :, :2], g[0, :, :2], h0[0, :2]))
+    decay = g.cumsum(0).exp()
+    ref = decay * (h0 + (x / decay).cumsum(0))
+    ref_dx, ref_dg, ref_dh0 = torch.autograd.grad((ref, ref[-1]), (x, g, h0), (do.double(), dht.double()))
+
+    steps = [127, T // 2, T - 1]
+    for name, expected, actual in [('o', ref, tri), ('dx', ref_dx, dx[0, :, :2]), ('dg', ref_dg, dg[0, :, :2])]:
+        actual = actual.detach().cpu().double()
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected, actual, 0.005)
+        torch.testing.assert_close(actual[steps], expected[steps], rtol=0.004, atol=1e-6, msg=lambda msg: f'{name}: {msg}')
+    assert_close('ht', ref[-1], tri_ht.cpu(), 0.005)
+    assert_close('dh0', ref_dh0, dh0[0, :2].cpu(), 0.005)
