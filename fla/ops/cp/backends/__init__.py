@@ -7,6 +7,7 @@
 
 """CP backends. Importing this package registers them with ``@dispatch('cp')``."""
 
+from fla.ops.cp.backends.ascendc import AscendCCPBackend
 from fla.ops.cp.backends.triton_ascend import TritonAscendCPBackend
 
-__all__ = ['TritonAscendCPBackend']
+__all__ = ['AscendCCPBackend', 'TritonAscendCPBackend']
