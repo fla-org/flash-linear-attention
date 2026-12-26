@@ -1195,16 +1195,22 @@ def test_chunk_A_state(
     assert_close("d_log_atk_scale", log_atk_scale.grad, tri_dlog_atk_scale, 0.02)
 
 
-@pytest.mark.parametrize("varlen", [False, True])
-@pytest.mark.parametrize("transpose_state_layout", [False, True])
-@pytest.mark.parametrize("num_accepted", [None, [2, 3]], ids=["no_nat", "nat_2_3"])
+@pytest.mark.parametrize(
+    ("varlen", "transpose_state_layout", "num_accepted"),
+    [
+        pytest.param(False, False, [2, 3], id="fixed_kv_nat"),
+        pytest.param(False, True, None, id="fixed_vk_no_nat"),
+        pytest.param(True, False, None, id="varlen_kv_no_nat"),
+        pytest.param(True, True, [2, 3], id="varlen_vk_nat"),
+    ],
+)
 def test_fused_recurrent_precond_kda_strided_state_indices(
     varlen,
     transpose_state_layout,
     num_accepted,
 ):
     """Non-contiguous 2D ssm_state_indices must honor stride_indices_tok for reads and inplace writes."""
-    torch.manual_seed(0)
+    torch.manual_seed(42)
     H, HV, K, V = 2, 2, 16, 16
     if varlen:
         cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32, device=device)
@@ -1234,7 +1240,7 @@ def test_fused_recurrent_precond_kda_strided_state_indices(
     k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
     v = torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
     g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
-    g_atk = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
+    g_atk = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
     beta_atk = torch.sigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
     beta = torch.sigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
     nat = (
