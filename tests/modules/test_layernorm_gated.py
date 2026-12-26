@@ -20,6 +20,7 @@ from fla.modules import (
     FusedRMSNormSwishGateLinear,
 )
 from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.fused_norm_gate import layer_norm_gated, rms_norm_gated
 from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
@@ -466,3 +467,61 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
     names = [name for name, t in zip(('dx', 'dw', 'db', 'dz'), (x, weight, bias, z)) if t is not None]
     for name, expected, actual in zip(names, ref_grads, tri_grads):
         assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.parametrize(
+    ('T', 'D', 'scale', 'activation', 'is_rms_norm'),
+    [
+        pytest.param(32, 256, 1e20, 'swish', True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-2d-swish-1e20'),
+        pytest.param(16, 1024, 1e20, 'swish', True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-row-swish-1e20'),
+        pytest.param(16, 300, 1e37, 'sigmoid', True, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='rms-nonpow2-sigmoid-1e37'),
+        pytest.param(16, 256, 1e20, 'swish', False, marks=pytest.mark.skipif(
+            IS_NPU, reason='Ascend uses separate gated norm kernels'), id='ln-2d-swish-1e20'),
+        pytest.param(16, 300, 0.0, 'swish', True, id='rms-zero'),
+    ],
+)
+def test_gated_norm_extreme_scale(T: int, D: int, scale: float, activation: str, is_rms_norm: bool):
+    torch.manual_seed(42)
+    eps = 1e-5
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * scale).requires_grad_(True)
+    g = torch.randn(T, D, device=device, dtype=torch.float32).requires_grad_(True)
+    w = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True)
+    b = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True) if not is_rms_norm else None
+    dy = torch.randn(T, D, device=device, dtype=torch.float32)
+
+    inputs = [t for t in (x, g, w, b) if t is not None]
+    if is_rms_norm:
+        y = rms_norm_gated(x, g, w, None, activation=activation, eps=eps)
+    else:
+        y = layer_norm_gated(x, g, w, b, activation=activation, eps=eps)
+    tri_grads = torch.autograd.grad(y, inputs, dy)
+
+    ref_x = x.detach().cpu().double().requires_grad_(True)
+    ref_g = g.detach().cpu().double().requires_grad_(True)
+    ref_w = w.detach().cpu().double().requires_grad_(True)
+    ref_b = b.detach().cpu().double().requires_grad_(True) if b is not None else None
+    ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
+    if is_rms_norm:
+        ref_norm = F.rms_norm(ref_x, (D,), ref_w, eps)
+    else:
+        ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, eps)
+    act_fn = F.silu if activation == 'swish' else torch.sigmoid
+    ref_y = ref_norm * act_fn(ref_g)
+    ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu().double())
+
+    assert torch.isfinite(y).all()
+    if scale > 0:
+        assert y.count_nonzero() > 0
+        assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
+    else:
+        assert torch.equal(y, torch.zeros_like(y))
+    names = ('dx', 'dg', 'dw') if is_rms_norm else ('dx', 'dg', 'dw', 'db')
+    for name, ref_g_t, tri_g_t in zip(names, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(tri_g_t).all()
+        if ref_g_t.abs().max() == 0:
+            assert torch.equal(tri_g_t, torch.zeros_like(tri_g_t))
+        else:
+            assert_close(name, ref_g_t.to(device=device, dtype=torch.float32), tri_g_t, 1e-4, err_atol=0)
