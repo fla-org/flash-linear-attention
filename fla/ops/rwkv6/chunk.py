@@ -589,6 +589,7 @@ def chunk_rwkv6_bwd_kernel_intra(
     p_gkj = gi + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_dq = dq + (bos*H + i_h) * K + o_r[:, None] * (H*K) + o_k[None, :]
 
+    b_dq_d = tl.zeros_like(b_dq)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
@@ -599,9 +600,10 @@ def chunk_rwkv6_bwd_kernel_intra(
         m_i = o_i[:, None] > j
         # [BC, BK]
         # (SY 09/17) important to not use bf16 here to have a good precision.
-        b_dq += tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp2(b_ge - b_gkj[None, :]), 0.)
+        b_dq_d += tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp2(b_ge - b_gkj[None, :]), 0.)
         p_kj += H*K
         p_gkj += H*K
+    b_dq += b_dq_d
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_rk)
 
     tl.debug_barrier()
@@ -639,6 +641,7 @@ def chunk_rwkv6_bwd_kernel_intra(
     p_qj = q + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_gqj = ge + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_dk = dk + (bos*H+i_h)*K + o_r[:, None] * (H*K) + o_k[None, :]
+    b_dk_d = tl.zeros_like(b_dk)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_dA = tl.load(dA + o_dA + j * H*BT)
@@ -647,9 +650,10 @@ def chunk_rwkv6_bwd_kernel_intra(
         b_gqj = tl.load(p_gqj, mask=m_k, other=0).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] < j
-        b_dk += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_gk), 0.)
+        b_dk_d += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_gk), 0.)
         p_qj += H*K
         p_gqj += H*K
+    b_dk += b_dk_d
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_rk)
 
 

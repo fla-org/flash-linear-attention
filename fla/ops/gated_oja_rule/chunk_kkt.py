@@ -386,6 +386,7 @@ def chunk_scaled_dot_kkt_bwd_kernel_gk(
     p_gkj = g + (i_t * BT + i_i * BC) * H*K + o_k
     p_bj = beta + (i_t * BT + i_i * BC) * H
 
+    b_dkt_d = tl.zeros_like(b_dkt)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_dA = tl.load(dA + o_dA + j * H*BT)
@@ -395,11 +396,12 @@ def chunk_scaled_dot_kkt_bwd_kernel_gk(
         b_kbgj = b_kbj[None, :] * exp(b_gkj[None, :] - b_g)
         # [BC, BK]
         m_i = o_i[:, None] <= j
-        b_dkt += tl.where(m_i, b_dA[:, None] * b_kbgj, 0.)
+        b_dkt_d += tl.where(m_i, b_dA[:, None] * b_kbgj, 0.)
 
         p_kj += H*K
         p_gkj += H*K
         p_bj += H
+    b_dkt += b_dkt_d
     b_dg = (b_dk - b_dkt) * b_k
     b_dk += b_dkt
 
