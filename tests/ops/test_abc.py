@@ -10,6 +10,7 @@ import torch
 
 from fla.ops.abc import chunk_abc
 from fla.ops.abc.naive import naive_recurrent_abc
+from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
 from fla.utils import assert_close, device
 
 
@@ -222,3 +223,49 @@ def test_chunk_abc_bwd_normalizer_clamp_and_tile_mask():
         num_warps=2, num_stages=1,
     )
     assert torch.isfinite(dk2_k[:, :, :64]).all(), 'bwd_K interior chunk dk poisoned by cross-row z load'
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+def test_chunk_abc_continuation(dtype):
+    torch.manual_seed(42)
+    q, k, v = (torch.randn(2, 67, 2, 32, dtype=dtype, device=device) for _ in range(3))
+    s = torch.randn(2, 67, 2, 24, dtype=dtype, device=device)
+    ref, (hk, hv) = naive_recurrent_abc(
+        *(x.float().transpose(1, 2) for x in (q, k, v, s)),
+        output_final_state=True,
+    )
+    state = None
+    for start, end in [(0, 1), (1, 66), (66, 67)]:
+        o, state = chunk_abc(
+            *(x[:, start:end] for x in (q, k, v, s)),
+            initial_state=state,
+            output_final_state=True,
+            output_normalizer=True,
+        )
+        assert_close('o', ref.transpose(1, 2)[:, start:end], o, 0.005)
+        torch.testing.assert_close(state[2], s[:, :end].float().logsumexp(1, keepdim=True))
+    assert_close('hk', hk, state[0], 0.005)
+    assert_close('hv', hv, state[1], 0.005)
+
+
+@pytest.mark.parametrize("op", [chunk_abc, chunk_gsa, fused_recurrent_gsa])
+def test_slot_weight_in_single_token_decode(op):
+    # both prefixes produce zero keys and values, but their total weights are 1 and 3.
+    x = torch.zeros(2, 1, 1, 16, device=device)
+    s = torch.ones_like(x)
+    s[1] = 3
+    _, state = op(x, x, x, s.log(), output_final_state=True, output_normalizer=True)
+    o, _ = op(x, x, torch.ones_like(x), x, initial_state=state)
+    torch.testing.assert_close(o, (1 + s).reciprocal())
+
+
+@pytest.mark.parametrize("op", [chunk_abc, chunk_gsa, fused_recurrent_gsa])
+def test_slot_normalizer_validation(op):
+    x = torch.zeros(1, 1, 1, 16, device=device)
+    h = torch.zeros(1, 1, 16, 16, device=device)
+    with pytest.raises(ValueError, match="output_final_state"):
+        op(x, x, x, x, output_normalizer=True)
+    with pytest.raises(ValueError, match="FP32"):
+        op(x, x, x, x, initial_state=(h, h, x.half()))
+    with pytest.raises(ValueError, match="shape"):
+        op(x, x, x, x, initial_state=(h, h, x.squeeze(1)))

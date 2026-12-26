@@ -28,6 +28,7 @@ from fla.utils import autotune_cache_kwargs
 def logcumsumexp_fwd_kernel(
     s,
     z,
+    z0,
     T,
     S: tl.constexpr,
     BT: tl.constexpr,
@@ -39,8 +40,13 @@ def logcumsumexp_fwd_kernel(
 
     o_d = tl.arange(0, BS)
     m_d = o_d < S
-    b_mp = tl.full([BS], float('-inf'), dtype=tl.float32)
-    b_zp = tl.zeros([BS], dtype=tl.float32)
+    if z0 is not None:
+        # the prefix contributes one term whose log-weight is its log-normalizer.
+        b_mp = tl.load(z0 + i_bh * S + o_d, mask=m_d, other=float('-inf'))
+        b_zp = (b_mp != float('-inf')).to(tl.float32)
+    else:
+        b_mp = tl.full([BS], float('-inf'), dtype=tl.float32)
+        b_zp = tl.zeros([BS], dtype=tl.float32)
     for i_t in range(tl.cdiv(T, BT)):
         o_t = i_t * BT + tl.arange(0, BT)
         m_t = o_t < T

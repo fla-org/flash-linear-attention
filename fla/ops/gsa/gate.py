@@ -317,3 +317,35 @@ def fused_additive_gate(
         if initial_state.shape != expected_shape:
             raise ValueError(f"initial_state must have shape {expected_shape}, got {tuple(initial_state.shape)}.")
     return FusedAdditiveGateFunction.apply(x, initial_state, cu_seqlens, output_dtype, gate_dtype)
+
+
+def prepare_gsa_gate(
+    s: torch.Tensor,
+    g: torch.Tensor | None,
+    initial_state: tuple[torch.Tensor, ...] | None,
+    output_final_state: bool,
+    output_normalizer: bool,
+    cu_seqlens: torch.Tensor | None,
+    output_dtype: torch.dtype,
+    reverse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None, torch.Tensor | None]:
+    z0 = None
+    if initial_state is not None and len(initial_state) == 3:
+        z0 = initial_state[2]
+        initial_state = initial_state[:2]
+        if z0.dtype != torch.float32 or z0.device != s.device:
+            raise ValueError("Expected an FP32 log-normalizer on the same device as s.")
+    if output_normalizer and not output_final_state:
+        raise ValueError("output_normalizer requires output_final_state=True.")
+    if (output_normalizer or z0 is not None) and (g is not None or reverse):
+        raise ValueError("Slot log-normalizers require g=None and forward traversal.")
+    z = None
+    if g is None:
+        s, g, z = fused_additive_gate(
+            x=s,
+            initial_state=z0,
+            cu_seqlens=cu_seqlens,
+            output_dtype=output_dtype,
+            gate_dtype=torch.float32,
+        )
+    return s, g, initial_state, z
