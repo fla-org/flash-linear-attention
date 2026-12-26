@@ -51,11 +51,11 @@ def logcumsumexp_fwd_kernel(
         # [BT, BS]
         b_s = tl.load(p_s, mask=m_td, other=float('-inf')).to(tl.float32)
         # [BS,]
-        b_mc = tl.max(b_s, 0)
+        b_mc = tl.max(tl.where(m_td, b_s, float('-inf')), 0)
         b_mc = tl.maximum(b_mp, b_mc)
-        b_zp = b_zp * exp(b_mp - b_mc)
+        b_zp = tl.where(b_mp > float('-inf'), b_zp * exp(b_mp - b_mc), 0.0)
         # [BT, BS]
-        b_s = exp(b_s - b_mc)
+        b_s = tl.where(m_td & (b_mc[None, :] > float('-inf')), exp(b_s - b_mc[None, :]), 0.0)
         b_z = tl.dot(m_s, b_s, allow_tf32=False) + b_zp
         # [BS,]
         b_zc = tl.max(b_z, 0)
