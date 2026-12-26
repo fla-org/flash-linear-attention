@@ -113,3 +113,19 @@ def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
     dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
     assert dx_out.shape == y_out.shape
     assert_close('dx', dx_ref, dx_out, 0.005)
+
+
+@pytest.mark.parametrize('D', [128, 513])
+def test_l2norm_packed_projection(D: int):
+    torch.manual_seed(42)
+    packed = torch.randn(2, 137, 3 * D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x = packed[..., D:2 * D]
+    y = l2_norm(x, output_dtype=torch.float32)
+    ref = x.float() * torch.rsqrt(x.float().square().sum(-1, keepdim=True) + 1e-6)
+    dy = torch.randn_like(ref)
+    dx = torch.autograd.grad(y, packed, dy)[0]
+    ref_dx = torch.autograd.grad(ref, packed, dy)[0]
+    assert y.is_contiguous()
+    assert y.dtype == torch.float32
+    assert_close('y', ref, y, 1e-5)
+    assert_close('dx', ref_dx, dx, 0.005)
