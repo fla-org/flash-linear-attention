@@ -27,7 +27,7 @@ from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_f
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import (
-    ASCEND_MAX_GRID_DIM,
+    ASCEND_LAUNCH_BLOCK_BUDGET,
     compute_row_tile_block_size,
     get_npu_properties,
     max_grid_axis_chunks,
@@ -93,22 +93,24 @@ def get_row_ptr(base, row_base, rows, CONTIG: tl.constexpr, HV: tl.constexpr, SP
 def launch_wy_kernel(
     kernel, *, NT: int, bh_total: int, kernel_kwargs: dict, compile_kwargs: dict | None = None,
 ) -> None:
-    max_nt = max_grid_axis_chunks(NT, bh_total, max_grid=ASCEND_MAX_GRID_DIM)
+    # cap blocks per launch so BiShengIR CV workspace allocation stays bounded on long sequences.
+    max_nt = max_grid_axis_chunks(NT, bh_total, max_grid=ASCEND_LAUNCH_BLOCK_BUDGET)
     chunk_indices = kernel_kwargs.get('chunk_indices')
     cu_seqlens = kernel_kwargs.get('cu_seqlens')
     launch_opts = compile_kwargs or {}
+    kwargs = dict(kernel_kwargs)
     for nt_off in range(0, NT, max_nt):
         nt_len = min(max_nt, NT - nt_off)
         if cu_seqlens is not None and chunk_indices is not None:
-            kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-            kernel_kwargs['NT_OFFSET'] = 0
+            kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
+            kwargs['NT_OFFSET'] = 0
         else:
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        max_bh = max_grid_axis_chunks(bh_total, nt_len, max_grid=ASCEND_MAX_GRID_DIM)
+            kwargs['NT_OFFSET'] = nt_off
+        max_bh = max_grid_axis_chunks(bh_total, nt_len, max_grid=ASCEND_LAUNCH_BLOCK_BUDGET)
         for bh_off in range(0, bh_total, max_bh):
             bh_len = min(max_bh, bh_total - bh_off)
-            kernel_kwargs['BH_OFFSET'] = bh_off
-            kernel[(nt_len, bh_len)](**launch_opts, **kernel_kwargs)
+            kwargs['BH_OFFSET'] = bh_off
+            kernel[(nt_len, bh_len)](**launch_opts, **kwargs)
 
 
 def launch_wy_core_grid(

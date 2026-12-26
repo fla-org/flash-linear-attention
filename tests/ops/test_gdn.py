@@ -1707,3 +1707,119 @@ def test_bwd_wy_dqkg_sm75_smem_budget():
         "    assert compiled.metadata.shared <= 65536, (dt, compiled.metadata.shared)\n"
     )
     subprocess.run([sys.executable, '-c', script], check=True)
+
+
+def test_ascend_launch_wy_kernel_block_budget():
+    from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_bwd_wy, chunk_fwd_wy
+    from fla.ops.precond_gated_delta_rule.backends.triton_ascend import chunk_precond_wy_bwd
+    from fla.utils.ascend_ub_manager import ASCEND_LAUNCH_BLOCK_BUDGET
+
+    class _Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def __getitem__(self, grid):
+            def _launch(**kwargs):
+                self.calls.append((grid, dict(kwargs)))
+
+            return _launch
+
+    # dense long-grid split: NT=768, bh_total=96 -> 73,728 blocks, every launch <= 4096
+    rec = _Recorder()
+    orig_kwargs = {'cu_seqlens': None, 'chunk_indices': None, 'T': 49152}
+    chunk_fwd_wy.launch_wy_kernel(rec, NT=768, bh_total=96, kernel_kwargs=orig_kwargs)
+    assert orig_kwargs == {'cu_seqlens': None, 'chunk_indices': None, 'T': 49152}
+    covered = set()
+    for (nt_len, bh_len), kw in rec.calls:
+        assert nt_len * bh_len <= ASCEND_LAUNCH_BLOCK_BUDGET
+        for t in range(kw['NT_OFFSET'], kw['NT_OFFSET'] + nt_len):
+            for bh in range(kw['BH_OFFSET'], kw['BH_OFFSET'] + bh_len):
+                covered.add((t, bh))
+    assert len(rec.calls) > 1
+    assert len(covered) == 768 * 96
+
+    # varlen long-grid split: chunk_indices sliced cleanly with NT_OFFSET=0
+    rec = _Recorder()
+    chunk_indices = torch.stack([torch.zeros(768, dtype=torch.long), torch.arange(768, dtype=torch.long)], dim=-1)
+    cu_seqlens = torch.tensor([0, 49152], dtype=torch.long)
+    chunk_fwd_wy.launch_wy_kernel(
+        rec,
+        NT=768,
+        bh_total=96,
+        kernel_kwargs={'cu_seqlens': cu_seqlens, 'chunk_indices': chunk_indices, 'T': 49152},
+    )
+    seen_chunks = set()
+    for (nt_len, bh_len), kw in rec.calls:
+        assert nt_len * bh_len <= ASCEND_LAUNCH_BLOCK_BUDGET
+        assert kw['NT_OFFSET'] == 0
+        assert kw['chunk_indices'].shape == (nt_len, 2)
+        for idx in kw['chunk_indices'][:, 1].tolist():
+            for bh in range(kw['BH_OFFSET'], kw['BH_OFFSET'] + bh_len):
+                seen_chunks.add((idx, bh))
+    assert len(seen_chunks) == 768 * 96
+
+    # wide BH axis (> budget): splits BH axis so nt_len * bh_len <= budget
+    rec = _Recorder()
+    chunk_fwd_wy.launch_wy_kernel(rec, NT=2, bh_total=5000, kernel_kwargs={'cu_seqlens': None, 'chunk_indices': None})
+    covered_bh = set()
+    for (nt_len, bh_len), kw in rec.calls:
+        assert nt_len * bh_len <= ASCEND_LAUNCH_BLOCK_BUDGET
+        for t in range(kw['NT_OFFSET'], kw['NT_OFFSET'] + nt_len):
+            for bh in range(kw['BH_OFFSET'], kw['BH_OFFSET'] + bh_len):
+                covered_bh.add((t, bh))
+    assert len(covered_bh) == 2 * 5000
+
+    # small grid (<= budget): single launch with zero extra splits
+    rec = _Recorder()
+    chunk_fwd_wy.launch_wy_kernel(rec, NT=32, bh_total=64, kernel_kwargs={'cu_seqlens': None, 'chunk_indices': None})
+    assert len(rec.calls) == 1
+    assert rec.calls[0][0] == (32, 64)
+
+    # all kernels launched by launch_wy_kernel keep NT_OFFSET/BH_OFFSET runtime and unspecialized
+    for kernel in (
+        chunk_bwd_wy.chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu,
+        chunk_bwd_wy.chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu,
+        chunk_bwd_wy.chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu,
+        chunk_bwd_wy.chunk_gated_delta_rule_bwd_kernel_wy_finalize_a2_dg_npu,
+        chunk_precond_wy_bwd.prepare_precond_wy_repr_bwd_finalize_a2_dg_npu,
+    ):
+        arg_names = kernel.arg_names
+        const_names = {arg_names[i] if isinstance(i, int) else i for i in kernel.constexprs}
+        unspec_names = {arg_names[i] if isinstance(i, int) else i for i in kernel.do_not_specialize}
+        assert 'NT_OFFSET' not in const_names
+        assert 'BH_OFFSET' not in const_names
+        assert 'NT_OFFSET' in unspec_names
+        assert 'BH_OFFSET' in unspec_names
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend WY launch block-budget regression')
+@pytest.mark.parametrize(
+    ('cu_seqlens',),
+    [
+        pytest.param(None, id='dense'),
+        pytest.param([0, 1024, 2500, 4096], id='varlen'),
+    ],
+)
+def test_ascend_bwd_wy_chunked_grid_parity_npu(monkeypatch, cu_seqlens: list[int] | None):
+    from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_fwd_wy
+    from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM
+
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, BT = 1, 4096, 16, 96, 64, 32, 64
+    dtype = torch.bfloat16
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
+    v = torch.randn(B, T, HV, V, dtype=dtype, device=device) * 0.2
+    beta = torch.rand(B, T, HV, dtype=dtype, device=device).sigmoid()
+    g = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+    A = torch.tril(torch.randn(B, T, HV, BT, dtype=dtype, device=device) * 0.05)
+    dw = torch.randn(B, T, HV, K, dtype=dtype, device=device) * 0.2
+    du = torch.randn(B, T, HV, V, dtype=dtype, device=device) * 0.2
+
+    chunked = chunk_gated_delta_rule_bwd_wy(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens_t)
+    monkeypatch.setattr(chunk_fwd_wy, 'ASCEND_LAUNCH_BLOCK_BUDGET', ASCEND_MAX_GRID_DIM)
+    unchunked = chunk_gated_delta_rule_bwd_wy(k=k, v=v, beta=beta, A=A, dw=dw, du=du, g=g, cu_seqlens=cu_seqlens_t)
+
+    for name, ref, actual in zip(('dk', 'dv', 'db', 'dg'), unchunked, chunked, strict=False):
+        assert torch.isfinite(actual).all(), name
+        assert torch.equal(ref, actual), f'{name} max_abs={(ref - actual).abs().max().item()}'
