@@ -16,6 +16,7 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp, exp2, unflatten_program_id
 from fla.ops.utils.solve_tril import recursive_doubling_16x16
 from fla.utils import (
+    IS_AMD_RDNA4,
     IS_BF16X3_SUPPORTED,
     IS_NVIDIA_HOPPER,
     autotune_cache_kwargs,
@@ -49,7 +50,7 @@ def _prune_fwd_wy_configs(configs, named_args, **kwargs):
         for BK in BKV_LIST
         for BV in BKV_LIST
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3]
+        for num_stages in ([1] if IS_AMD_RDNA4 else [2, 3])
         if num_warps >= 4 or (BK == 64 and BV == 64)
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'STORE_QG', 'IS_VARLEN'],
