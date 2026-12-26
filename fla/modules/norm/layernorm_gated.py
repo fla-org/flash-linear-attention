@@ -67,17 +67,24 @@ def layer_norm_fwd_kernel_group(
         tl.store(mean + i_t, b_mean)
         b_xbar = tl.where(o_d < D, b_x - b_mean, 0.)
         b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
+        b_rstd = 1 / tl.sqrt(b_var + eps)
     else:
+        # scale large rows so the sum of squares cannot overflow FP32
         b_xbar = tl.where(o_d < D, b_x, 0.)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+        b_max = tl.max(tl.abs(b_xbar), axis=0)
+        scale = tl.where(b_max > 1e16, b_max, 1.0)
+        inv_scale = 1.0 / scale
+        b_x_scaled = b_xbar * inv_scale
+        b_var = tl.sum(b_x_scaled * b_x_scaled, axis=0) / D
+        b_rstd_scaled = 1 / tl.sqrt(b_var + (eps * inv_scale) * inv_scale)
+        b_rstd = b_rstd_scaled * inv_scale
     tl.store(rstd + i_t, b_rstd)
 
     m_d = o_d < D
     b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
-    b_xhat = (b_x - b_mean) * b_rstd if not IS_RMS_NORM else b_x * b_rstd
+    b_xhat = (b_x - b_mean) * b_rstd if not IS_RMS_NORM else b_x_scaled * b_rstd_scaled
     b_y = b_xhat * b_w + b_b if HAS_BIAS else b_xhat * b_w
     if HAS_GATE and NORM_BEFORE_GATE:
         b_g = tl.load(g + o_d, mask=m_d).to(tl.float32)
