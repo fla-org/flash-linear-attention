@@ -812,6 +812,48 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
     assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
 
 
+@pytest.mark.skipif(
+    not IS_NPU or is_ascend_950 or backends._DISPATCH_DISABLED,
+    reason='requires Ascend intra backward dispatch',
+)
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'decay', 'safe_gate'),
+    [
+        pytest.param(2, 128, 8, 128, 5., False, id='strong-decay'),
+        pytest.param(1, 129, 2, 48, 5., True, id='safe-tail'),
+        pytest.param(2, 128, 8, 128, 1., False, id='dense-eligible'),
+    ],
+)
+def test_chunk_bwd_intra_ascend_dg(B: int, T: int, H: int, K: int, decay: float, safe_gate: bool):
+    torch.manual_seed(42)
+    BT = 64
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1).bfloat16() for _ in range(2))
+    b = torch.rand_like(k)
+    row = torch.arange(T, device=device) % BT
+    g = (row + 1).float().mul(-decay / math.log(2))[None, :, None, None].expand_as(q).contiguous()
+    # for a diagonal score the two gate terms cancel exactly, even under strong decay.
+    diag = torch.randn(B, T, H, 1, device=device)
+    dAqk = diag * (row[:, None] == torch.arange(BT, device=device))[None, :, None]
+    dq, dk, db, dg = chunk_gdn2_bwd_intra(
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=torch.zeros_like(dAqk),
+        dq=torch.zeros_like(g),
+        dk=torch.zeros_like(g),
+        db=torch.zeros_like(g),
+        dg=torch.zeros_like(g),
+        chunk_size=BT,
+        safe_gate=safe_gate,
+    )
+    assert torch.equal(dg, torch.zeros_like(dg))
+    assert torch.equal(db, torch.zeros_like(db))
+    assert torch.equal(dq, (diag * k.float()).to(q.dtype))
+    assert torch.equal(dk, (diag * q.float()).to(k.dtype))
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'strict'),
     [
@@ -1040,6 +1082,9 @@ def test_chunk_causality(
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
+            # a small safe-gate batch and a V-first batch spanning multiple key and value tiles.
+            (2, 32, 128, 0.0, True, False, True, -5.0, True, False, [0, 15, 80, 145], torch.bfloat16),
+            (4, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
         ]
     ],
 )
@@ -1324,6 +1369,10 @@ def test_triton_ascend_backend(monkeypatch):
     from fla.ops.common.backends.triton_ascend import gate as common_ascend_gate  # noqa: F401
     from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
     from fla.ops.gdn2.backends import triton_ascend  # noqa: F401
+    from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_intra import (
+        chunk_gdn2_bwd_intra_npu,
+        chunk_gdn2_bwd_intra_verifier,
+    )
     from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_wy import (
         chunk_gdn2_bwd_wy_dqkg_npu,
         chunk_gdn2_bwd_wy_dqkg_verifier,
@@ -1351,6 +1400,7 @@ def test_triton_ascend_backend(monkeypatch):
         (chunk_gdn2_fwd_intra, chunk_gdn2_fwd_intra_npu, chunk_gdn2_fwd_intra_verifier),
         (chunk_gdn2_fwd_wy, chunk_gdn2_fwd_wy_npu, chunk_gdn2_fwd_wy_verifier),
         (chunk_gdn2_bwd_wy_dqkg, chunk_gdn2_bwd_wy_dqkg_npu, chunk_gdn2_bwd_wy_dqkg_verifier),
+        (chunk_gdn2_bwd_intra, chunk_gdn2_bwd_intra_npu, chunk_gdn2_bwd_intra_verifier),
         (fused_recurrent_gdn2_fwd, fused_recurrent_gdn2_fwd_npu, fused_recurrent_gdn2_fwd_verifier),
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
@@ -1368,6 +1418,9 @@ def test_triton_ascend_backend(monkeypatch):
     assert not chunk_gdn2_bwd_wy_dqkg_verifier(
         q=x, k=x, v=x, v_new=x, g=x, b=x, w_gate=x, A=A, h=x, do=x, dh=x, dv=x, chunk_size=32,
     )[0]
+    assert not chunk_gdn2_bwd_intra_verifier(
+        q=x, k=x, g=x, b=x, dAqk=A, dAkk=A, dq=x, dk=x, db=x, dg=x, chunk_size=32,
+    )[0]
     assert not fused_recurrent_gdn2_fwd_verifier(q=x, k=x, v=x, g=x, b=x, w=x)[0]
 
     if IS_NPU:
@@ -1379,6 +1432,7 @@ def test_triton_ascend_backend(monkeypatch):
             chunk_gdn2_fwd_intra,
             chunk_gdn2_fwd_wy,
             chunk_gdn2_bwd_wy_dqkg,
+            chunk_gdn2_bwd_intra,
         ):
             backend = backends._function_registries[inspect.unwrap(entry)]._backends['triton_ascend']
             op_name = entry.__name__
@@ -1421,3 +1475,47 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
         } <= set(calls)
+        assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'safe_gate', 'disable_recompute', 'state_v_first'),
+    [
+        pytest.param(2, 256, 4, 32, 32, 1.0, False, False, False, id='narrow-state'),
+        pytest.param(2, 128, 8, 128, 128, 1.0, False, True, False, id='dense-saved-wy'),
+        pytest.param(2, 128, 8, 192, 64, 1.0, False, False, False, id='three-key-slabs'),
+        pytest.param(2, 128, 8, 256, 256, 0.1, False, False, False, id='strong-decay-fallback'),
+        pytest.param(1, 129, 2, 256, 256, 1.0, True, False, True, id='masked-VK-safe-gate'),
+    ],
+)
+def test_chunk_ascend_training(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    gate_logit_normalizer: float,
+    safe_gate: bool,
+    disable_recompute: bool,
+    state_v_first: bool,
+    monkeypatch,
+):
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    _assert_chunk_matches_reference(
+        B, T, H, K, V,
+        scale=0.1,
+        gate_logit_normalizer=gate_logit_normalizer,
+        mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        safe_gate=safe_gate,
+        lower_bound=-5.0 if safe_gate else None,
+        disable_recompute=disable_recompute,
+        state_v_first=state_v_first,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.bfloat16,
+    )

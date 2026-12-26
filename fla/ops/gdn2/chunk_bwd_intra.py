@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
@@ -302,6 +303,7 @@ def chunk_gdn2_bwd_kernel_intra(
     tl.store(p_dg2, b_dg2.to(p_dg2.dtype.element_ty), mask=m_kc)
 
 
+@dispatch
 def chunk_gdn2_bwd_intra(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -321,8 +323,9 @@ def chunk_gdn2_bwd_intra(
 ):
     """Intra-chunk backward: q, k, g, b contributions from dAqk, dAkk.
 
-    Adds the intra-chunk piece of db (channel-wise, K-dim) to the running ``db``
-    accumulator passed in.
+    ``db`` holds the partial erase-gate gradient from WY backward. Consume the
+    returned gradient. The default path updates the FP32 accumulator in place,
+    while dense Ascend can round the completed sum into a new BF16 tensor.
     """
     B, T, H, K = k.shape
     BT = chunk_size
