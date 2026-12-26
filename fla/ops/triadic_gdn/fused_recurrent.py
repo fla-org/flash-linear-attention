@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils.op import exp
 from fla.utils import IS_NVIDIA_HOPPER, input_guard
 
@@ -110,6 +111,7 @@ def fused_recurrent_triadic_gdn_fwd_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+@dispatch
 def fused_recurrent_triadic_gdn_fwd(
     q: torch.Tensor,
     k: torch.Tensor,

@@ -15,3 +15,8 @@ __all__ = [
     "naive_chunk_triadic_gdn",
     "naive_recurrent_triadic_gdn",
 ]
+
+from fla.backends import TritonAscendBackend
+
+if TritonAscendBackend.is_available():
+    from fla.ops.triadic_gdn.backends import triton_ascend  # noqa: F401
