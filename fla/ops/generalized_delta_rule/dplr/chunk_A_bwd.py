@@ -279,6 +279,7 @@ def chunk_dplr_bwd_kernel_intra_tensorcore(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     GATHER_SUPPORTED: tl.constexpr,
+    ANCHOR_SHIFT: tl.constexpr,
 ):
     i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -298,11 +299,10 @@ def chunk_dplr_bwd_kernel_intra_tensorcore(
     offset_base_k = (bos * H + i_h) * K
     offset_base_attn = (bos * H + i_h) * BT
 
-    valid_len = min(T_len - i_t * BT, BT)
-    mid_idx = valid_len // 2
+    # same causal anchor as the forward: first row minus a fixed shift
     m_k = tl.arange(0, BK) + i_k * BK < K
-    p_offset = gi + offset_base_k + (i_t * BT + mid_idx) * H * K + tl.arange(0, BK) + i_k * BK
-    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32)
+    p_offset = gi + offset_base_k + (i_t * BT) * H * K + tl.arange(0, BK) + i_k * BK
+    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32) - ANCHOR_SHIFT
 
     # Q, K, A, B, Gates: [BT, BK]
     o_t = i_t * BT + tl.arange(0, BT)
@@ -351,8 +351,9 @@ def chunk_dplr_bwd_kernel_intra_tensorcore(
     mask_inclusive = offs_m[:, None] >= offs_n[None, :]
     mask_strict = offs_m[:, None] > offs_n[None, :]
 
-    b_dAqk = tl.where(mask_inclusive, b_dAqk, 0.0).to(b_dAqk.dtype)
-    b_dAqb = tl.where(mask_inclusive, b_dAqb, 0.0).to(b_dAqb.dtype)
+    # fp32 dots: anchored operands can exceed the fp16 range even when their products do not
+    b_dAqk = tl.where(mask_inclusive, b_dAqk, 0.0).to(tl.float32)
+    b_dAqb = tl.where(mask_inclusive, b_dAqb, 0.0).to(tl.float32)
     b_dAak = tl.where(mask_strict, b_dAak, 0.0).to(tl.float32)
     b_dAab = tl.where(mask_strict, b_dAab, 0.0).to(tl.float32)
 
@@ -495,6 +496,7 @@ def chunk_dplr_bwd_dqk_intra(
     chunk_size: int = 64,
     safe_gate: bool = False,
     chunk_indices: torch.LongTensor | None = None,
+    lower_bound: float | None = None,
 ):
     B, T, H, K = q.shape
     BT = chunk_size
@@ -513,8 +515,11 @@ def chunk_dplr_bwd_dqk_intra(
     dgk_offset = torch.empty_like(gi, dtype=torch.float)
 
     grid = (NK * NT, B * H)
+    extra_kwargs = {}
     if safe_gate:
+        from fla.ops.generalized_delta_rule.dplr.chunk import safe_gate_anchor_shift
         chunk_dplr_bwd_kernel_intra_func = chunk_dplr_bwd_kernel_intra_tensorcore
+        extra_kwargs['ANCHOR_SHIFT'] = safe_gate_anchor_shift(lower_bound, BT)
     else:
         chunk_dplr_bwd_kernel_intra_func = chunk_dplr_bwd_kernel_intra
     chunk_dplr_bwd_kernel_intra_func[grid](
@@ -548,6 +553,7 @@ def chunk_dplr_bwd_dqk_intra(
         BC=BT,
         BK=BK,
         GATHER_SUPPORTED=IS_GATHER_SUPPORTED,
+        **extra_kwargs,
     )
 
     dgk_output = torch.empty_like(dgk)

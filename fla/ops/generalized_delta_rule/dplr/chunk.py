@@ -45,6 +45,26 @@ def gate_bound_is_safe(lower_bound: float, chunk_size: int) -> bool:
     return lower_bound < 0 and abs(lower_bound) * (chunk_size // 2 + 1) * RCP_LN2 <= 124
 
 
+# gate bound assumed for `safe_gate=True` without `lower_bound`: the documented safe range
+SAFE_GATE_DEFAULT_BOUND = -5.0
+# anchor shift (log2) when the bound does not fit the chunk: half of `gate_bound_is_safe`'s exponent budget
+UNCERTIFIED_ANCHOR_SHIFT = 62.0
+
+
+def safe_gate_anchor_shift(lower_bound: float | None, chunk_size: int) -> float:
+    """Return the log2 shift from a chunk's first cumulative gate down to its tensor-core anchor.
+
+    The anchor depends on no later row, so future gates cannot change earlier outputs.
+    When the bound fits the chunk, the shift is half the largest gate span,
+    which keeps every exponent within the range `gate_bound_is_safe` certifies;
+    otherwise no shift is certified, and `UNCERTIFIED_ANCHOR_SHIFT` keeps weak gates in range.
+    """
+    bound = SAFE_GATE_DEFAULT_BOUND if lower_bound is None else lower_bound
+    if gate_bound_is_safe(bound, chunk_size):
+        return 0.5 * (chunk_size - 1) * -bound * RCP_LN2
+    return UNCERTIFIED_ANCHOR_SHIFT
+
+
 def chunk_dplr_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -61,6 +81,7 @@ def chunk_dplr_fwd(
     chunk_indices: torch.LongTensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    lower_bound: float | None = None,
 ):
     gi, ge = chunk_rwkv6_fwd_cumsum(
         gk,
@@ -80,6 +101,7 @@ def chunk_dplr_fwd(
         scale=scale,
         cu_seqlens=cu_seqlens,
         safe_gate=safe_gate,
+        lower_bound=lower_bound,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
@@ -215,6 +237,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             disable_recompute=disable_recompute,
             cp_context=cp_context,
+            lower_bound=lower_bound,
         )
 
         if disable_recompute:
@@ -248,6 +271,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.chunk_indices = chunk_indices
         ctx.safe_gate = safe_gate
+        ctx.lower_bound = lower_bound
         ctx.disable_recompute = disable_recompute
         ctx.cp_context = cp_context
         return o.to(q.dtype), final_state
@@ -314,6 +338,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
                 scale=scale,
                 cu_seqlens=cu_seqlens,
                 safe_gate=ctx.safe_gate,
+                lower_bound=ctx.lower_bound,
                 chunk_size=chunk_size,
                 chunk_indices=ctx.chunk_indices,
             )
@@ -453,6 +478,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             safe_gate=ctx.safe_gate,
             chunk_indices=ctx.chunk_indices,
+            lower_bound=ctx.lower_bound,
         )
         del gi, ge, dA_qk, dA_qb, dA_ak, dA_ab, dgk_last, dqg, dkg, dag, dbg
 
