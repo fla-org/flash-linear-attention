@@ -27,6 +27,11 @@ if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
 
 
+def _mark_no_weight_decay(param: nn.Parameter | None) -> None:
+    if param is not None and not hasattr(param, '_no_weight_decay'):
+        param._no_weight_decay = True
+
+
 class GatedDeltaNet(nn.Module):
     """
     Gated Delta Networks (GDN) layer implementation.
@@ -87,6 +92,8 @@ class GatedDeltaNet(nn.Module):
             Activation applied by the output gate when `use_gate=True`. Supported values: `swish`, `silu`, or `sigmoid`.
             `swish` and `silu` are equivalent aliases. Default: `swish`.
     """
+
+    _no_weight_decay_params = ('A_log', 'dt_bias')
 
     def __init__(
         self,
@@ -153,7 +160,6 @@ class GatedDeltaNet(nn.Module):
 
         A = torch.empty(self.num_v_heads, dtype=torch.float32).uniform_(0, 16)
         self.A_log = nn.Parameter(torch.log(A))
-        self.A_log._no_weight_decay = True
         dt_min = 0.001
         dt_max = 0.1
         dt_init_floor = 1e-4
@@ -162,8 +168,7 @@ class GatedDeltaNet(nn.Module):
         # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
         inv_dt = dt + torch.log(-torch.expm1(-dt))
         self.dt_bias = nn.Parameter(inv_dt)
-        # without this flag, name.endswith("bias") in param_grouping.py already excludes dt_bias from weight decay.
-        self.dt_bias._no_weight_decay = True
+        self.register_load_state_dict_post_hook(self._restore_no_weight_decay)
 
         if use_short_conv:
             self.conv_size = conv_size
@@ -196,6 +201,18 @@ class GatedDeltaNet(nn.Module):
         else:
             self.o_norm = RMSNorm(hidden_size=self.head_v_dim, eps=norm_eps, dtype=torch.float32)
         self.o_proj = nn.Linear(in_features=self.value_dim, out_features=hidden_size, bias=False)
+
+    def register_parameter(self, name: str, param: nn.Parameter | None) -> None:
+        # Both load_state_dict(assign=True) and Transformers from_pretrained can register fresh parameters.
+        super().register_parameter(name, param)
+        if name in self._no_weight_decay_params:
+            _mark_no_weight_decay(getattr(self, name))
+
+    @staticmethod
+    def _restore_no_weight_decay(module: GatedDeltaNet, _incompatible_keys) -> None:
+        # PyTorch's swap_tensors loading path bypasses register_parameter.
+        for name in module._no_weight_decay_params:
+            _mark_no_weight_decay(getattr(module, name))
 
     def _use_fused_qkv_conv(self, last_state: dict | None, use_cache: bool | None, cu_seqlens: torch.Tensor | None) -> bool:
         # fusion requires no cache or varlen state, plus matching convolution backends, activations, and kernel sizes.
