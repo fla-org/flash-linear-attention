@@ -523,4 +523,10 @@ def test_norm_extreme_scale(T: int, D: int, scale: float, is_rms_norm: bool):
         if ref_g.abs().max() == 0:
             assert torch.equal(tri_g, torch.zeros_like(tri_g))
         else:
-            assert_close(name, ref_g.to(device=device, dtype=torch.float32), tri_g, 1e-4, err_atol=0)
+            ref_cmp = ref_g.to(device=device, dtype=torch.float32)
+            tri_cmp = tri_g
+            if name == 'dx' and scale > 0:
+                # Scale O(1/scale) dx to O(1) so assert_close's 1e-8 denominator floor cannot mask zeros.
+                ref_cmp = ref_cmp * scale
+                tri_cmp = tri_cmp * scale
+            assert_close(name, ref_cmp, tri_cmp, 1e-4, err_atol=0)
