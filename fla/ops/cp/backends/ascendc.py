@@ -35,7 +35,9 @@ def _host_cu_seqlens(cu_seqlens: torch.LongTensor) -> list[int]:
 
 
 def _verify_cp_common(
-    tensor: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    val_tensor: torch.Tensor,
     g: torch.Tensor | None,
     gk: torch.Tensor | None,
     bg: torch.Tensor | None,
@@ -44,9 +46,14 @@ def _verify_cp_common(
     context: FLACPContext | None,
     chunk_size: int,
     use_graph: bool,
+    *,
+    allowed_model_dtypes: tuple[torch.dtype, ...],
 ) -> tuple[bool, str | None]:
-    if tensor.device.type != 'npu':
+    if k.device.type != 'npu':
         return False, 'AscendC CP pre-process requires NPU tensors'
+    arch = AscendCBackend.get_npu_arch(k.device)
+    if arch not in ('arch22', 'arch35'):
+        return False, f'AscendC CP pre-process requires Ascend 910B/910C/910_93/950, got {k.device}'
     if context is None or context.group is None:
         return False, 'AscendC CP pre-process requires an active CP context'
     if use_graph:
@@ -59,6 +66,34 @@ def _verify_cp_common(
         return False, 'AscendC CP pre-process does not support DPLR (bg/v)'
     if (g is None) == (gk is None):
         return False, 'AscendC CP pre-process requires exactly one of g or gk'
+    if k.ndim != 4 or w.ndim != 4 or val_tensor.ndim != 4:
+        return False, 'AscendC CP pre-process requires 4D BSND tensors'
+    if w.device != k.device or val_tensor.device != k.device:
+        return False, 'AscendC CP pre-process requires all inputs on k.device'
+
+    batch, seqlen, hk, k_dim = k.shape
+    hv, v_dim = val_tensor.shape[2], val_tensor.shape[3]
+    if batch != 1:
+        return False, f'AscendC CP pre-process requires packed B=1, got B={batch}'
+    if k_dim != 128 or v_dim != 128:
+        return False, f'AscendC CP pre-process requires K=V=128, got K={k_dim}, V={v_dim}'
+    if seqlen <= 0 or hk <= 0 or hv <= 0 or hv % hk != 0:
+        return False, f'AscendC CP pre-process requires T>0 and HV % HK == 0, got T={seqlen}, HK={hk}, HV={hv}'
+    if tuple(w.shape) != (1, seqlen, hv, 128) or tuple(val_tensor.shape[:2]) != (1, seqlen):
+        return False, 'AscendC CP pre-process input shapes must match [1, T, H/HV, 128]'
+    if k.dtype not in allowed_model_dtypes or w.dtype != k.dtype or val_tensor.dtype != k.dtype:
+        return False, f'AscendC CP pre-process requires matching {allowed_model_dtypes} tensors, got {k.dtype}'
+
+    if g is not None:
+        if g.device != k.device or tuple(g.shape) != (1, seqlen, hv):
+            return False, 'AscendC CP pre-process requires g shaped [1, T, HV] on k.device'
+        if g.dtype not in (torch.float32, k.dtype):
+            return False, f'AscendC CP pre-process requires FP32 or {k.dtype} g, got {g.dtype}'
+    else:
+        if gk.device != k.device or tuple(gk.shape) != (1, seqlen, hv, 128):
+            return False, 'AscendC CP pre-process requires gk shaped [1, T, HV, 128] on k.device'
+        if gk.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            return False, f'AscendC CP pre-process requires FP32/BF16/FP16 gk, got {gk.dtype}'
     return True, None
 
 
@@ -130,7 +165,25 @@ class AscendCCPBackend(AscendCBackend):
         context: FLACPContext | None = None,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
-        return _verify_cp_common(k, g, gk, bg, v, cu_seqlens, context, chunk_size, use_graph)
+        ok, reason = _verify_cp_common(
+            k=k,
+            w=w,
+            val_tensor=u,
+            g=g,
+            gk=gk,
+            bg=bg,
+            v=v,
+            cu_seqlens=cu_seqlens,
+            context=context,
+            chunk_size=chunk_size,
+            use_graph=use_graph,
+            allowed_model_dtypes=(torch.bfloat16,),
+        )
+        if not ok:
+            return False, reason
+        if gk is not None and gk.dtype not in (torch.float32, torch.bfloat16):
+            return False, f'AscendC CP forward pre-process requires FP32/BF16 gk, got {gk.dtype}'
+        return True, None
 
     def chunk_gated_delta_rule_fwd_h_pre_process(
         self,
@@ -213,7 +266,29 @@ class AscendCCPBackend(AscendCBackend):
         chunk_size: int = 64,
         use_graph: bool = False,
     ) -> tuple[bool, str | None]:
-        return _verify_cp_common(k, g, gk, bg, None, cu_seqlens, context, chunk_size, use_graph)
+        ok, reason = _verify_cp_common(
+            k=k,
+            w=w,
+            val_tensor=do,
+            g=g,
+            gk=gk,
+            bg=bg,
+            v=None,
+            cu_seqlens=cu_seqlens,
+            context=context,
+            chunk_size=chunk_size,
+            use_graph=use_graph,
+            allowed_model_dtypes=(torch.bfloat16, torch.float16),
+        )
+        if not ok:
+            return False, reason
+        if q.device != k.device or dv.device != k.device:
+            return False, 'AscendC CP backward pre-process requires q and dv on k.device'
+        if q.ndim != 4 or tuple(q.shape) != tuple(k.shape) or q.dtype != k.dtype:
+            return False, 'AscendC CP backward pre-process requires q matching k shape and dtype'
+        if dv.ndim != 4 or tuple(dv.shape) != tuple(do.shape) or dv.dtype != do.dtype:
+            return False, 'AscendC CP backward pre-process requires dv matching do shape and dtype'
+        return True, None
 
     def chunk_gated_delta_rule_bwd_dhu_pre_process(
         self,
