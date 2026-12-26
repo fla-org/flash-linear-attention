@@ -246,7 +246,7 @@ def addmm(
         a.stride(0), a.stride(1), a.stride(2),  # stride_ab, stride_am, stride_ak
         b.stride(0), b.stride(1),               # stride_bk, stride_bn (b.dim() == 2)
         c.stride(0), c.stride(1), c.stride(2),  # stride_cb, stride_cm, stride_cn
-        stride_xb, stride_xm, stride_xn,        # stride_xb, stride_xm, stride_xn
+        stride_xb, stride_xm, stride_xn,
         ACTIVATION=None,
         ALLOW_TF32=allow_tf32,
         HAS_INPUT=True,
