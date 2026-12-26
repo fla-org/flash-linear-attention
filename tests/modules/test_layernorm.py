@@ -15,6 +15,7 @@ from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from fla.modules import GroupNorm, GroupNormLinear, LayerNorm, LayerNormLinear, RMSNorm, RMSNormLinear
 from fla.modules.fused_bitlinear import activation_quant, layer_norm_linear_quant, weight_quant
 from fla.modules.norm.layernorm import GroupNormRef, layer_norm, rms_norm, rms_norm_ref
+from fla.modules.norm.layernorm_quant import layer_norm_quant_fwd
 from fla.utils import IS_NPU, assert_close, device
 
 
@@ -530,3 +531,71 @@ def test_norm_extreme_scale(T: int, D: int, scale: float, is_rms_norm: bool):
                 ref_cmp = ref_cmp * scale
                 tri_cmp = tri_cmp * scale
             assert_close(name, ref_cmp, tri_cmp, 1e-4, err_atol=0)
+
+
+@pytest.mark.parametrize(
+    ('T', 'D', 'scale', 'is_rms_norm'),
+    [
+        pytest.param(32, 256, 1e20, True, id='rms-2d-1e20'),
+        pytest.param(16, 300, 1e37, True, id='rms-nonpow2-1e37'),
+        pytest.param(16, 256, 1e20, False, id='ln-2d-1e20'),
+    ],
+)
+def test_layer_norm_quant_extreme_scale(T: int, D: int, scale: float, is_rms_norm: bool):
+    torch.manual_seed(42)
+    eps = 1e-5
+    x = torch.randn(T, D, device=device, dtype=torch.float32) * scale
+    w = torch.randn(D, device=device, dtype=torch.float32)
+    b = torch.randn(D, device=device, dtype=torch.float32) if not is_rms_norm else None
+
+    y_scaled, _, rstd_scaled, _ = layer_norm_quant_fwd(x, w, b, eps=eps, is_rms_norm=is_rms_norm)
+    y_ctrl, _, rstd_ctrl, _ = layer_norm_quant_fwd(x / scale, w, b, eps=eps, is_rms_norm=is_rms_norm)
+
+    ref_x = x.detach().cpu().double()
+    ref_w = w.detach().cpu().double()
+    ref_b = b.detach().cpu().double() if b is not None else None
+    ref_norm = F.rms_norm(ref_x, (D,), ref_w, eps) if is_rms_norm else F.layer_norm(ref_x, (D,), ref_w, ref_b, eps)
+    ref_q = activation_quant(ref_norm).to(device=device, dtype=torch.float32)
+
+    assert torch.isfinite(y_scaled).all()
+    assert y_scaled.count_nonzero() > 0
+    assert_close('y', ref_q, y_scaled, 1e-2, err_atol=0)
+    assert_close('rstd', rstd_ctrl, rstd_scaled * scale, 1e-4, err_atol=0)
+    assert_close('y_vs_ctrl', y_ctrl, y_scaled, 1e-2, err_atol=0)
+
+    # Verify the autograd wrapper (fwd + bwd) produces finite, discriminative gradients including scaled dx.
+    x_g = x.detach().clone().requires_grad_(True)
+    w_g = w.detach().clone().requires_grad_(True)
+    b_g = b.detach().clone().requires_grad_(True) if b is not None else None
+    lw = torch.randn(32, D, device=device, dtype=torch.float32).requires_grad_(True)
+    do = torch.randn(T, 32, device=device, dtype=torch.float32)
+    tri_out = layer_norm_linear_quant(
+        x=x_g, norm_weight=w_g, norm_bias=b_g, linear_weight=lw, linear_bias=None,
+        eps=eps, is_rms_norm=is_rms_norm,
+    )
+    tri_inputs = [t for t in (x_g, w_g, b_g, lw) if t is not None]
+    tri_grads = torch.autograd.grad(tri_out, tri_inputs, do)
+
+    ref_x_g = x.detach().cpu().double().requires_grad_(True)
+    ref_w_g = w.detach().cpu().double().requires_grad_(True)
+    ref_b_g = b.detach().cpu().double().requires_grad_(True) if b is not None else None
+    ref_lw = lw.detach().cpu().double().requires_grad_(True)
+    ref_n = F.rms_norm(ref_x_g, (D,), ref_w_g, eps) if is_rms_norm else F.layer_norm(ref_x_g, (D,), ref_w_g, ref_b_g, eps)
+    ref_aq = ref_n + (activation_quant(ref_n) - ref_n).detach()
+    ref_wq = ref_lw + (weight_quant(ref_lw) - ref_lw).detach()
+    ref_out = F.linear(ref_aq, ref_wq)
+    ref_inputs = [t for t in (ref_x_g, ref_w_g, ref_b_g, ref_lw) if t is not None]
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, do.cpu().double())
+
+    assert torch.isfinite(tri_out).all()
+    assert tri_out.count_nonzero() > 0
+    assert_close('out', ref_out.to(device=device, dtype=torch.float32), tri_out, 1e-2, err_atol=0)
+    names = ('dx', 'dw', 'dlw') if is_rms_norm else ('dx', 'dw', 'db', 'dlw')
+    for name, ref_t, tri_t in zip(names, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(tri_t).all()
+        ref_cmp = ref_t.to(device=device, dtype=torch.float32)
+        tri_cmp = tri_t
+        if name == 'dx':
+            ref_cmp = ref_cmp * scale
+            tri_cmp = tri_cmp * scale
+        assert_close(name, ref_cmp, tri_cmp, 1e-2, err_atol=0)
