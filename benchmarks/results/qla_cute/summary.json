@@ -1,0 +1,12 @@
+{
+  "passed": 171,
+  "geomean_speedup": 1.682930288262087,
+  "faster": 171,
+  "minimum_speedup": 1.179782852105362,
+  "maximum_speedup": 3.157935776564826,
+  "dense": 45,
+  "packed": 126,
+  "candidate_max_output_error": 0.004255441020962178,
+  "candidate_max_state_error": 0.003648667525782972,
+  "baseline_reference_passed": 171
+}
