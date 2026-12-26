@@ -33,8 +33,14 @@ def l2norm_fwd_kernel_row(x, y, rstd, eps, stride_x, D, BD: tl.constexpr):
     mask = o_d < D
 
     b_x = tl.load(x + o_d, mask=mask, other=0.0).to(tl.float32)
-    b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x) + eps)
-    b_y = b_x * b_rstd
+    b_max = tl.max(tl.abs(b_x))
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_x_scaled = b_x * inv_scale
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_rstd_scaled = 1 / tl.sqrt(tl.sum(b_x_scaled * b_x_scaled) + b_eps_scaled)
+    b_y = b_x_scaled * b_rstd_scaled
+    b_rstd = b_rstd_scaled * inv_scale
     tl.store(y + o_d, b_y, mask=mask)
     tl.store(rstd + i_t, b_rstd)
 
@@ -77,8 +83,14 @@ def l2norm_fwd_kernel(x, y, rstd, eps, stride_x, T, D: tl.constexpr, BD: tl.cons
     p_rstd = rstd + o_t
 
     b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
-    b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
-    b_y = b_x * b_rstd[:, None]
+    b_max = tl.max(tl.abs(b_x), 1)
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_x_scaled = b_x * inv_scale[:, None]
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_rstd_scaled = 1 / tl.sqrt(tl.sum(b_x_scaled * b_x_scaled, 1) + b_eps_scaled)
+    b_y = b_x_scaled * b_rstd_scaled[:, None]
+    b_rstd = b_rstd_scaled * inv_scale
 
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
     tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)

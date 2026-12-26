@@ -244,6 +244,7 @@ jobs:
             tests/ops/utils/test_index.py \
             tests/ops/utils/test_pack.py \
             tests/ops/utils/test_pooling.py \
+            tests/ops/test_hgrn.py \
             tests/ops/utils/test_rounding.py \
             tests/ops/test_gka.py \
             tests/ops/test_linear_attn.py \

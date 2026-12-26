@@ -370,15 +370,17 @@ def grpo_loss_with_old_logps(
     rewards_shaped = rewards.view(-1, B)  # B,num_generations
     advantages = (rewards_shaped - rewards_shaped.mean(dim=1, keepdim=True)) / (rewards_shaped.std(dim=1, keepdim=True) + 1e-8)
     advantages = advantages.view(-1)  # B*num_generations
+    completion_mask = (torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0) & pad_mask
+    padding = completion_mask == 0
+
+    # a masked log probability can be -inf, so exclude padding before forming either log ratio
+    logps = logps.masked_fill(padding, 0.0)
+    ref_logps = ref_logps.masked_fill(padding, 0.0)
+    old_logps = old_logps.masked_fill(padding, 0.0)
     per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
 
     importance_weights = torch.exp(logps - old_logps)
-
     importance_weights_clipped = torch.clamp(importance_weights, 1 - epsilon, 1 + epsilon)
-
-    completion_mask = torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0
-
-    completion_mask = completion_mask & pad_mask
 
     advantages = advantages.unsqueeze(1)
 

@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autotune_cache_kwargs, input_guard
 
@@ -295,6 +296,7 @@ class ChunkHGRNFunction(torch.autograd.Function):
 
 
 @torch.compiler.disable
+@dispatch
 def chunk_hgrn(
     x: torch.Tensor,
     g: torch.Tensor,

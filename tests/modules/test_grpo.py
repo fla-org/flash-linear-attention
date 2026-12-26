@@ -112,6 +112,37 @@ def test_grpo_loss_with_old_logps(dtype: torch.dtype, case: str):
     torch.testing.assert_close(logps.grad, reference_logps.grad, atol=atol, rtol=0)
 
 
+@pytest.mark.parametrize(("dtype", "mask_dtype"), [(torch.float32, torch.bool), (torch.bfloat16, torch.int32)])
+def test_grpo_loss_with_old_logps_padding(dtype: torch.dtype, mask_dtype: torch.dtype):
+    # a suppressed PAD token can have -inf log probability in each policy, or a gap large enough to overflow exp
+    logps = torch.tensor([[-1., -torch.inf, -100.], [-2., -1., 0.]], device=device, dtype=dtype, requires_grad=True)
+    ref_logps = torch.tensor([[-0.5, -torch.inf, 0.], [-1.5, -1., 0.]], device=device, dtype=dtype)
+    old_logps = torch.tensor([[-1.1, -torch.inf, 0.], [-2., -1., -100.]], device=device, dtype=dtype)
+    pad_mask = torch.tensor([[1, 0, 0], [1, 1, 0]], device=device, dtype=mask_dtype)
+    rewards = torch.tensor([0., 1.], device=device)
+
+    padding = pad_mask == 0
+    reference_logps = logps.detach().masked_fill(padding, 0.).requires_grad_()
+    expected = grpo_loss_with_old_logps_torch(
+        logps=reference_logps,
+        ref_logps=ref_logps.masked_fill(padding, 0.),
+        old_logps=old_logps.masked_fill(padding, 0.),
+        pad_mask=pad_mask,
+        logits_to_keep=3,
+        rewards=rewards,
+        beta=0.2,
+        epsilon=0.2,
+    )
+    actual = grpo_loss_with_old_logps(logps, ref_logps, old_logps, pad_mask, logits_to_keep=3, rewards=rewards)
+    expected.backward()
+    actual.backward()
+
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=0)
+    torch.testing.assert_close(logps.grad, reference_logps.grad, atol=atol, rtol=0)
+    assert torch.count_nonzero(logps.grad[padding]) == 0
+
+
 def test_grpo_loss_with_old_logps_gradient_direction():
     logps = torch.zeros(2, 1, device=device, dtype=torch.float32, requires_grad=True)
     rewards = torch.tensor([1.0, -1.0], device=device)

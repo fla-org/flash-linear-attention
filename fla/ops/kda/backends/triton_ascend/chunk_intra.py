@@ -953,7 +953,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         dma_rows(p_dAkk, i_ti, o_i[:, None], HV * BT, MASK_DMA) + col[None, :],
                         m_diag, MASK_DMA,
                     ).to(tl.float32)
-                    m_i = (o_i[:, None] >= o_i[None, :]) & m_row[:, None]
+                    m_i = (o_i[:, None] > o_i[None, :]) & m_row[:, None]
                     if MASK_DMA:
                         m_i = m_i & m_row[None, :]
                     b_dAqk_d = tl.where(m_i, b_dAqk_d, 0.)
@@ -972,7 +972,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         b_dAkk_j = mload(p_dAkk + o_dA_c + j, m_row, MASK_DMA)
                         b_kj = mload(p_k + i_ti * (H * K) + j * (H * K) + o_k, m_k, MASK_DMA).to(tl.float32)
                         b_gkj = mload(p_g + i_ti * (HV * K) + j * (HV * K) + o_k, m_k, MASK_DMA).to(tl.float32)
-                        m_i = o_i[:, None] >= j
+                        m_i = o_i[:, None] > j
                         b_gqk = exp2(b_g - b_gkj[None, :])
                         b_dq2 += tl.where(m_i, b_dAqk_j[:, None] * b_kj[None, :] * b_gqk, 0.)
                         b_dk2 += tl.where(m_i, b_dAkk_j[:, None] * b_kj[None, :] * b_gqk, 0.)
@@ -981,7 +981,10 @@ def chunk_kda_bwd_kernel_intra_npu(
                 # Dot N-padding past K can be NaN; don't let it poison the K reduction.
                 b_db = tl.sum(tl.where(m_k[None, :], b_dk2 * b_k.to(tl.float32), 0), 1)
                 b_dk2 = b_dk2 * b_b.to(tl.float32)[:, None]
+                # the diagonal has unit decay, so it contributes to dq and dk but has zero gate derivative
+                b_dAqk_ii = mload(p_dAqk + i_ti * (HV * BT) + o_i * (HV * BT) + o_row, m_row, MASK_DMA).to(tl.float32)
                 b_dg2 = b_q.to(tl.float32) * b_dq2
+                b_dq2 += b_dAqk_ii[:, None] * b_k.to(tl.float32)
                 b_dq2 += mload(dma_rows(p_dq, i_ti, o_i[:, None], HV * K, MASK_DMA) +
                                o_k[None, :], m_ik, MASK_DMA).to(tl.float32)
                 MASK_OUTPUT: tl.constexpr = MASK_DMA or K_OUT != K
@@ -1041,7 +1044,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         dma_rows(p_dAkk, i_ti, o_i[:, None], HV * BT, MASK_DMA) + col[None, :],
                         m_nat, MASK_DMA,
                     ).to(tl.float32)
-                    m_i = (o_i[:, None] >= o_i[None, :]) & m_row[:, None]
+                    m_i = (o_i[:, None] > o_i[None, :]) & m_row[:, None]
                     if MASK_DMA:
                         m_i = m_i & m_row[None, :]
                     b_dAqk_t = tl.trans(tl.where(m_i, b_dAqk_nat, 0.))
@@ -1062,7 +1065,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         b_kbj = mload(p_k + i_ti * (H * K) + j * (H * K) + o_k, m_k,
                                       MASK_DMA).to(tl.float32) * tl.load(p_beta + (i_ti + j) * HV)
                         b_gkj = mload(p_g + i_ti * (HV * K) + j * (HV * K) + o_k, m_k, MASK_DMA).to(tl.float32)
-                        m_i = o_i[:, None] <= j
+                        m_i = o_i[:, None] < j
                         b_gkq = exp2(b_gkj[None, :] - b_g)
                         b_dkt += tl.where(m_i, b_dAqk_j[:, None] * b_qj[None, :] * b_gkq, 0.)
                         b_dkt += tl.where(m_i, b_dAkk_j[:, None] * b_kbj[None, :] * b_gkq, 0.)
@@ -1070,6 +1073,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                 # ---- second-half outputs: dk2/dg2 (adds future/dkt contributions) ----
                 b_dg2 += (b_dk2 - b_dkt) * b_k.to(tl.float32) + mload(
                     dma_rows(p_dg, i_ti, o_i[:, None], HV * K, MASK_DMA) + o_k[None, :], m_ik, MASK_DMA)
+                b_dk2 += b_dAqk_ii[:, None] * b_q.to(tl.float32)
                 b_dk2 += mload(dma_rows(p_dk, i_ti, o_i[:, None], HV * K, MASK_DMA) +
                                o_k[None, :], m_ik, MASK_DMA).to(tl.float32)
                 b_dk2 += b_dkt
