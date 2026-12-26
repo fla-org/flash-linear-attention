@@ -1,0 +1,366 @@
+{
+  "arch": "sm_103a",
+  "complete": true,
+  "bindings": {
+    "[\"tiny\", false]": {
+      "shim": "cuda/bitmap_tiny.cpp",
+      "shim_sha256": "56116908a3cf6af72a547d79f985d914a70bc97bad21881d45bc4a0134bd19d6",
+      "entry": "run",
+      "module_ident": "attention_a61731dbc0",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {},
+      "cuda": "cuda/bitmap_tiny.cu",
+      "cuda_sha256": "db407965e1d8378909d86928b5079bbba6c964ff803e17b3393007f2d95fcbd8",
+      "compiler_options": []
+    },
+    "[\"tiny\", true]": {
+      "shim": "cuda/indexed_tiny.cpp",
+      "shim_sha256": "741b00c5e7c6b556752ca29571bf4437a7c11552e215931c7b7efe384804aace",
+      "entry": "run",
+      "module_ident": "attention_dc7c62c637",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {},
+      "cuda": "cuda/indexed_tiny.cu",
+      "cuda_sha256": "d4f26a10cf9d66344dd1ad6c42b9161712050828f89ff7c5da2456fc8039d4ca",
+      "compiler_options": []
+    },
+    "[\"r2\", false]": {
+      "shim": "cuda/bitmap_r2.cpp",
+      "shim_sha256": "542ffb16f65d19b00034d17cc3d32384ad9ee2b4b51ce538f9f2965cb72cf63b",
+      "entry": "run",
+      "module_ident": "attention_5791802746",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {},
+      "cuda": "cuda/bitmap_r2.cu",
+      "cuda_sha256": "7e204f67821cb65c4720ce5fa63f87f22e52527daaab3cf3761f12bae8819192",
+      "compiler_options": []
+    },
+    "[\"r2\", true]": {
+      "shim": "cuda/indexed_r2.cpp",
+      "shim_sha256": "2bce4eb2b74a1a51258cc3ec12841292273cc443653c4ed8e89631efabb1ffdb",
+      "entry": "run",
+      "module_ident": "attention_bc7c418d55",
+      "kernel_name": "kernel_attention",
+      "arg_plan": [
+        [
+          "buffer",
+          "q"
+        ],
+        [
+          "buffer",
+          "k"
+        ],
+        [
+          "buffer",
+          "v"
+        ],
+        [
+          "buffer",
+          "selection"
+        ],
+        [
+          "buffer",
+          "lo"
+        ],
+        [
+          "buffer",
+          "hi"
+        ],
+        [
+          "buffer",
+          "block_base"
+        ],
+        [
+          "buffer",
+          "token_base"
+        ],
+        [
+          "buffer",
+          "output"
+        ],
+        [
+          "buffer",
+          "output32"
+        ],
+        [
+          "buffer",
+          "lse"
+        ],
+        [
+          "parameter",
+          "rows"
+        ],
+        [
+          "parameter",
+          "heads"
+        ],
+        [
+          "parameter",
+          "kv_heads"
+        ],
+        [
+          "parameter",
+          "width"
+        ],
+        [
+          "parameter",
+          "scale"
+        ],
+        [
+          "grid",
+          "grid_x"
+        ],
+        [
+          "grid",
+          "grid_y"
+        ],
+        [
+          "grid",
+          "grid_z"
+        ]
+      ],
+      "use_pdl": false,
+      "specializations": {},
+      "cuda": "cuda/indexed_r2.cu",
+      "cuda_sha256": "94984eac08deae002563316f412cbbae7449b2f59d105f44b87b54fa35395aa5",
+      "compiler_options": []
+    }
+  }
+}
