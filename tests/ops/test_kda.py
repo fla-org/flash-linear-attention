@@ -1134,6 +1134,104 @@ def test_chunk_varlen(
 
 
 @pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HV', 'K', 'V', 'safe_gate', 'cu_seqlens', 'dtype'),
+    [
+        (2, 64, 2, 2, 8, 64, False, None, torch.bfloat16),
+        (2, 63, 2, 4, 7, 64, True, None, torch.float32),
+        (1, 64, 2, 2, 8, 64, False, [0, 17, 64], torch.bfloat16),
+        (1, 64, 2, 2, 8, 64, True, [0, 17, 64], torch.bfloat16),
+    ],
+    ids=[
+        'bf16-dense-K8-V64',
+        'fp32-dense-safe-K7-V64',
+        'bf16-varlen-K8-V64',
+        'bf16-varlen-safe-K8-V64',
+    ],
+)
+def test_chunk_small_head_dim(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    safe_gate: bool,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    cu_seqlens_cpu = cu_seqlens_t.cpu() if cu_seqlens_t is not None else None
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype).requires_grad_()
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype).requires_grad_()
+    v = torch.randn(B, T, HV, V, dtype=dtype, device=device).requires_grad_()
+    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
+    if safe_gate:
+        g = g.clamp(-5.0, 0.0)
+    g.requires_grad_()
+    beta = torch.randn(B, T, HV, dtype=dtype, device=device).sigmoid().requires_grad_()
+    h0 = torch.randn(N, HV, K, V, dtype=torch.float32, device=device).requires_grad_()
+    do = torch.randn_like(v)
+    dht = torch.randn(N, HV, K, V, dtype=torch.float32, device=device)
+
+    tri, tri_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.clone(),
+        output_final_state=True,
+        safe_gate=safe_gate,
+        cu_seqlens=cu_seqlens_t,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum()).backward()
+    tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad
+    q.grad = k.grad = v.grad = g.grad = beta.grad = h0.grad = None
+
+    if cu_seqlens is None:
+        ref, ref_ht = naive_recurrent_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+        )
+    else:
+        ref_parts, ref_ht_parts = [], []
+        for i, (s, e) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
+            ref_i, ref_ht_i = naive_recurrent_kda(
+                q=q[:, s:e],
+                k=k[:, s:e],
+                v=v[:, s:e],
+                g=g[:, s:e],
+                beta=beta[:, s:e],
+                initial_state=h0[i],
+                output_final_state=True,
+            )
+            ref_parts.append(ref_i)
+            ref_ht_parts.append(ref_ht_i)
+        ref = torch.cat(ref_parts, dim=1)
+        ref_ht = torch.cat(ref_ht_parts, dim=0)
+    ((ref * do).sum() + (ref_ht * dht).sum()).backward()
+    ref_dq, ref_dk, ref_dv, ref_dg, ref_db, ref_dh0 = q.grad, k.grad, v.grad, g.grad, beta.grad, h0.grad
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('dq', ref_dq, tri_dq, 0.007)
+    assert_close('dk', ref_dk, tri_dk, 0.008)
+    assert_close('dv', ref_dv, tri_dv, 0.007)
+    assert_close('dg', ref_dg, tri_dg, 0.015)
+    assert_close('db', ref_db, tri_db, 0.015)
+    assert_close('dh0', ref_dh0, tri_dh0, 0.007)
+
+
+@pytest.mark.parametrize(
     ('K', 'V', 'has_initial_state', 'state_v_first', 'cu_seqlens'),
     [
         pytest.param(128, 128, True, False, None, id='dense-D128'),
