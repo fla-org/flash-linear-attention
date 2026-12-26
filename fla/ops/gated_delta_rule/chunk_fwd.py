@@ -61,6 +61,7 @@ def chunk_gated_delta_rule_fwd(
         use_graph=use_graph,
     )
 
+    local_transition = None
     if cp_context is not None:
         initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
             k=k,
@@ -72,7 +73,10 @@ def chunk_gated_delta_rule_fwd(
             cu_seqlens=cu_seqlens,
             initial_state=initial_state,
             context=cp_context,
+            return_local_transition=cp_context.cache_local_transition,
         )
+        if cp_context.cache_local_transition:
+            initial_state, local_transition = initial_state
 
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -105,5 +109,8 @@ def chunk_gated_delta_rule_fwd(
         use_graph=use_graph,
     )
     if disable_recompute:
-        return g, o, A, final_state, initial_state, g_input, h, w, v_new
-    return g, o, A, final_state, initial_state, g_input, h if return_intermediate_states else None, None, None
+        return g, o, A, final_state, initial_state, g_input, h, w, v_new, local_transition
+    return (
+        g, o, A, final_state, initial_state, g_input,
+        h if return_intermediate_states else None, None, None, local_transition,
+    )
