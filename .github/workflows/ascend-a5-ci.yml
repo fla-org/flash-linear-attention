@@ -235,6 +235,9 @@ jobs:
             tests/ops/test_parallax.py \
             tests/ops/test_rwkv6.py \
             tests/ops/test_simple_gla.py \
+            tests/ops/test_gsa.py \
+            tests/ops/test_gla.py \
+            tests/ops/common/test_chunk_h.py \
             tests/ops/test_solve_tril.py \
             tests/ops/test_softplus_stability.py \
             tests/ops/test_ttt.py \
