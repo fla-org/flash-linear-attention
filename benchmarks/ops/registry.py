@@ -1228,3 +1228,21 @@ register_op(OpConfig(
     category='nsa',
     test_file='tests/ops/test_nsa.py',
 ))
+
+
+# --- decay-max scan: x=[B,T,D,H], per-channel decay params [D] ---
+
+def shape_BTxDH(B, T, H, D, **kw):
+    return (B, T, D, H)
+
+
+register_op(OpConfig(
+    name='chunk_decay_max_scan',
+    import_path='fla.ops.decay_max_scan',
+    inputs={
+        'x': TensorSpec(shape_BTxDH),
+        'decay_v': TensorSpec(shape_D, dtype='float32', transform=lambda t: t * 0.05),
+        'decay_b': TensorSpec(shape_D, dtype='float32', transform=lambda t: t * 0.05),
+    },
+    category='decay_max_scan',
+))
