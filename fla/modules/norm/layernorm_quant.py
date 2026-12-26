@@ -20,6 +20,7 @@ import triton.language as tl
 
 from fla.utils import (
     IS_AMD,
+    IS_METAX,
     autocast_custom_bwd,
     autocast_custom_fwd,
     autotune_cache_kwargs,
@@ -27,7 +28,7 @@ from fla.utils import (
     input_guard,
 )
 
-NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if IS_AMD else [1, 2, 4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [1, 2, 4, 8, 16] if (IS_AMD or IS_METAX) else [1, 2, 4, 8, 16, 32]
 
 
 def weight_quant(w: torch.Tensor) -> torch.Tensor:

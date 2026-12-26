@@ -15,14 +15,14 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, log
-from fla.utils import IS_AMD, input_guard
+from fla.utils import IS_AMD, IS_METAX, input_guard
 
 # the hard limit of TRITON_MAX_TENSOR_NUMEL is 1048576
 # https://github.com/triton-lang/triton/blob/ba42a5c68fd0505f8c42f4202d53be0f8d9a5fe0/python/triton/language/core.py#L19
 # however, setting limit as 65536 as in LayerNorm tutorial is faster because of less register spilling
 # the optimal maximum block size depends on your hardware, your kernel, and your dtype
 MAX_FUSED_SIZE = 65536 // 2
-STATIC_WARPS = 32 if not IS_AMD else 16
+STATIC_WARPS = 32 if not (IS_AMD or IS_METAX) else 16
 
 
 @triton.jit(do_not_specialize=['N'])

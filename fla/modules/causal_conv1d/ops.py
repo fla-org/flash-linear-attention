@@ -18,7 +18,7 @@ from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
+from fla.utils import IS_AMD, IS_METAX, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
 
 try:
     from causal_conv1d import causal_conv1d_fn as causal_conv1d_fn_cuda
@@ -27,8 +27,8 @@ except ImportError:
     causal_conv1d_fn_cuda = None
     causal_conv1d_update_cuda = None
 
-NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
-STATIC_WARPS = 32 if not IS_AMD else 16
+NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if (IS_AMD or IS_METAX) else [4, 8, 16, 32]
+STATIC_WARPS = 32 if not (IS_AMD or IS_METAX) else 16
 
 
 @triton.heuristics({

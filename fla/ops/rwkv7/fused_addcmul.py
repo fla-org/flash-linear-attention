@@ -13,11 +13,11 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.utils import IS_AMD, IS_ARM, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_ARM, IS_METAX, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
 logger = logging.getLogger(__name__)
 
-NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
+NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if (IS_AMD or IS_METAX) else [2, 4, 8, 16, 32]
 FLA_USE_COMPILE = os.getenv('FLA_USE_COMPILE', '1').lower() in ('1', 'true', 'yes')
 if FLA_USE_COMPILE and sys.version_info < ((3, 11) if IS_ARM else (3, 10)):
     logger.warning(f'torch.compile requires Python >= {"3.11" if IS_ARM else "3.10"}, using eager execution instead')

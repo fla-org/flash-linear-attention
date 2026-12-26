@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp, log
-from fla.utils import IS_NPU, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_METAX, IS_NPU, autotune_cache_kwargs, input_guard
 
 
 @triton.heuristics({
@@ -19,7 +19,7 @@ from fla.utils import IS_NPU, autotune_cache_kwargs, input_guard
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps)
-        for num_warps in [1, 2, 4, 8, 16, 32]
+        for num_warps in ([1, 2, 4, 8, 16] if (IS_AMD or IS_METAX) else [1, 2, 4, 8, 16, 32])
     ],
     key=['D'],
     **autotune_cache_kwargs,

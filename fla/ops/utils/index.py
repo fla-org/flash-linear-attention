@@ -10,13 +10,13 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.utils import autotune_cache_kwargs, tensor_cache
+from fla.utils import IS_AMD, IS_METAX, autotune_cache_kwargs, tensor_cache
 
 
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps)
-        for num_warps in [4, 8, 16, 32]
+        for num_warps in ([4, 8, 16] if (IS_AMD or IS_METAX) else [4, 8, 16, 32])
     ],
     key=['B'],
     **autotune_cache_kwargs,

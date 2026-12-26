@@ -191,3 +191,11 @@ def test_public_utils_are_reexported():
         'tensor_cache',
     ):
         assert hasattr(utils, name), name
+
+
+def test_map_triton_backend_to_torch_device_handles_maca(monkeypatch):
+    import fla.utils.hardware as hw
+
+    for backend, expected in (('maca', 'cuda'), ('hip', 'cuda'), ('cuda', 'cuda'), ('xpu', 'xpu')):
+        monkeypatch.setattr(hw, 'get_available_device', lambda b=backend: b)
+        assert hw.map_triton_backend_to_torch_device() == expected

@@ -16,10 +16,12 @@ from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_METAX, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
-BT_LIST_AUTOTUNE = [32, 64, 128]
-NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
+# MetaX MACA enforces a 4 KB/thread private-memory cap; BT=128 with num_warps=2
+# at D>=128 requests 5 KB/thread and fails at launch.
+BT_LIST_AUTOTUNE = [32, 64] if IS_METAX else [32, 64, 128]
+NUM_WARPS_AUTOTUNE = [4, 8, 16] if IS_METAX else ([2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32])
 
 
 def naive_kda_gate(

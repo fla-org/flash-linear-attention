@@ -22,7 +22,16 @@ from triton.language.extra import libdevice
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, log
-from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import (
+    IS_AMD,
+    IS_INTEL,
+    IS_METAX,
+    IS_NPU,
+    autocast_custom_bwd,
+    autocast_custom_fwd,
+    autotune_cache_kwargs,
+    input_guard,
+)
 
 
 def _activation_autotune_configs():
@@ -32,7 +41,7 @@ def _activation_autotune_configs():
         # block sizes and warp counts avoid register spilling on larger D.
         bs_list = [512, 1024]
         nw_list = [1, 2, 4, 8]
-    elif IS_AMD:
+    elif IS_AMD or IS_METAX:
         bs_list = [512, 1024, 2048, 4096, 8192]
         nw_list = [1, 2, 4, 8, 16]
     else:

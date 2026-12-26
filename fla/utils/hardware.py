@@ -74,19 +74,19 @@ def get_device_arch() -> str:
 
 
 def map_triton_backend_to_torch_device() -> str:
-    backend = get_available_device()        # 'cuda' | 'hip' | 'xpu' | 'cpu' | ...
-    return {'cuda': 'cuda', 'hip': 'cuda', 'xpu': 'xpu'}.get(backend, backend)
+    backend = get_available_device()        # 'cuda' | 'hip' | 'maca' | 'xpu' | 'cpu' | ...
+    return {'cuda': 'cuda', 'hip': 'cuda', 'maca': 'cuda', 'xpu': 'xpu'}.get(backend, backend)
 
 
-# For AMD GPUs, the triton backend is 'hip', while for Nvidia GPUs, the triton backend is 'cuda'.
-# However, the torch backend is 'cuda' for both Nvidia and AMD GPUs.
-# Therefore, we need to check the triton backend to determine the actual GPU vendor.
-device = get_available_device() if get_available_device() != 'hip' else 'cuda'
-device_torch_lib = getattr(torch, device)
+# For AMD ('hip') and MetaX ('maca') GPUs, the PyTorch device backend is 'cuda'
+# while Triton reports the vendor-specific backend name.
 device_platform = get_available_device()
-device_name = map_triton_backend_to_torch_device()
+device = map_triton_backend_to_torch_device()
+device_torch_lib = getattr(torch, device)
+device_name = device
 
 IS_AMD = (device_platform == 'hip')
+IS_METAX = (device_platform == 'maca')
 
 IS_ARM = platform.machine().lower() in ('aarch64', 'arm64')
 
@@ -112,8 +112,8 @@ IS_NVIDIA_BLACKWELL = (IS_NVIDIA and torch.cuda.get_device_capability()[0] in (1
 # (triton-lang/triton#12846). Asking for 255 lifts that cap, for the kernels that run into it.
 maxnreg_kwargs = {'maxnreg': 255} if IS_NVIDIA else {}
 
-# Nvidia Ampere or newer, haven't check AMD and intel yet.
-IS_TF32_SUPPORTED = (IS_NVIDIA and torch.cuda.get_device_capability(0)[0] >= 8)
+# Nvidia Ampere+ and MetaX MACA (arch >= 80) support TF32 MMA.
+IS_TF32_SUPPORTED = ((IS_NVIDIA or IS_METAX) and torch.cuda.get_device_capability(0)[0] >= 8)
 # pre-Ampere CUDA lacks BF16 MMA for Triton's bf16x3 lowering; Triton-Ascend only accepts ieee/hf32
 IS_BF16X3_SUPPORTED = TRITON_ABOVE_3_6_0 and (IS_TF32_SUPPORTED or IS_AMD or IS_INTEL)
 IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
