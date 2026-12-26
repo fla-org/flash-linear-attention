@@ -424,3 +424,59 @@ def test_chunk_varlen(
     assert_close('dv', *pairs['dv'], 0.005)
     assert_close('dg', *pairs['dg'], 0.005)
     assert_close('dh0', *pairs['dh0'], 0.005)
+
+
+@pytest.mark.parametrize(
+    ('op', 'T', 'update'),
+    [
+        pytest.param(fused_recurrent_gla, 8192, -0.97, id='fused_recurrent-T8192'),
+        pytest.param(chunk_gla, 4097, -0.9995, id='chunk-T4097'),
+    ],
+)
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_near_unit_decay_fp64(op, T: int, update: float, monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+    B, H, D = 2, 4, 64
+    q, k, v = (torch.randn(B, T, H, D) for _ in range(3))
+    g = torch.empty_like(q).uniform_(-1e-3, -1e-4)
+    h0 = torch.randn(B, H, D, D)
+    do, dht = torch.randn(T), torch.randn(D)
+
+    # exp(-2**-27) rounds to one in FP32, but its decay over a full chunk is representable
+    g[..., ::2] = -(2 ** -27)
+    # nearly cancel one carry and isolate its residual in the last output
+    h0[0, 0, 0, 0] = 1
+    k[0, :, 0, 0] = 0
+    k[0, -2, 0, 0] = update
+    v[0, -2, 0, 0] = 1
+    q[0, -1, 0] = 0
+    q[0, -1, 0, 0] = D ** 0.5
+
+    inputs = [t.to(device).requires_grad_() for t in (q, k, v, g, h0)]
+    tri, tri_ht = op(*inputs[:4], initial_state=inputs[4], output_final_state=True)
+    tri, tri_ht = tri[0, :, 0, 0], tri_ht[0, 0, :, 0]
+    dq, dk, dv, dg, dh0 = torch.autograd.grad((tri, tri_ht), inputs, (do.to(device), dht.to(device)))
+
+    # one value column evolves independently, so its FP64 recurrence needs only T x D states
+    column = (q[0, :, 0], k[0, :, 0], v[0, :, 0, :1], g[0, :, 0], h0[0, 0, :, 0])
+    q, k, v, g, h0 = (t.double().requires_grad_() for t in column)
+    decay = g.cumsum(0).exp()
+    h = decay * (h0 + (k * v / decay).cumsum(0))
+    ref = (q * h).sum(-1) * D ** -0.5
+    ref_dq, ref_dk, ref_dv, ref_dg, ref_dh0 = torch.autograd.grad((ref, h[-1]), (q, k, v, g, h0), (do.double(), dht.double()))
+
+    steps = [127, T // 2, T - 1]
+    for name, expected, actual in [
+        ('o', ref, tri),
+        ('dq', ref_dq[:, :2], dq[0, :, 0, :2]),
+        ('dk', ref_dk[:, :2], dk[0, :, 0, :2]),
+        ('dv', ref_dv[:, 0], dv[0, :, 0, 0]),
+        ('dg', ref_dg[:, :2], dg[0, :, 0, :2]),
+    ]:
+        actual = actual.detach().cpu().double()
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected, actual, 0.004)
+        torch.testing.assert_close(actual[steps], expected[steps], rtol=0.004, atol=1e-6, msg=lambda msg: f'{name}: {msg}')
+    assert_close('ht', h[-1], tri_ht.cpu(), 0.005)
+    assert_close('dh0', ref_dh0, dh0[0, 0, :, 0].cpu(), 0.005)
