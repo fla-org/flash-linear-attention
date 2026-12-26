@@ -215,6 +215,8 @@ jobs:
             tests/modules/test_parallel.py \
             tests/modules/test_rotary.py \
             tests/modules/test_token_shift.py \
+            tests/ops/test_abc.py \
+            tests/ops/test_attnres.py \
             tests/ops/test_backends.py \
             tests/ops/test_cache.py \
             tests/ops/test_comba.py \
@@ -231,8 +233,10 @@ jobs:
             tests/ops/test_gdn2.py \
             tests/ops/test_kda.py \
             tests/ops/test_parallax.py \
+            tests/ops/test_rwkv6.py \
             tests/ops/test_simple_gla.py \
             tests/ops/test_solve_tril.py \
+            tests/ops/test_softplus_stability.py \
             tests/ops/test_ttt.py \
             tests/ops/test_wall_attn.py \
             tests/ops/utils/test_csr.py \
@@ -241,6 +245,7 @@ jobs:
             tests/ops/utils/test_matmul.py \
             tests/ops/utils/test_pack.py \
             tests/ops/utils/test_pooling.py \
+            tests/ops/test_hgrn.py \
             tests/ops/utils/test_rounding.py \
             tests/ops/test_gka.py \
             tests/ops/test_linear_attn.py \

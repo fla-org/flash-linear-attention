@@ -1054,22 +1054,25 @@ def fused_recurrent_cyfa(
             store_q=False,
             store_rstd=True,
         )
-    cache_key = (id(readout), int(num_slots), str(q.device), q.dtype)
-    readout_version = _tensor_version(readout)
-    cache_entry = _READOUT_TABLE_CACHE.get(cache_key)
-    if cache_entry is None or cache_entry[0]() is not readout or cache_entry[1] != readout_version:
-        _READOUT_TABLE_CACHE.pop(cache_key, None)
-        del cache_entry
+    readout_version = -1 if readout.is_inference() else _tensor_version(readout)
+    if readout_version < 0:
         readout_table = build_readout_table(readout).to(q.dtype)
-
-        def remove_readout_table(readout_ref):
-            entry = _READOUT_TABLE_CACHE.get(cache_key)
-            if entry is not None and entry[0] is readout_ref:
-                del _READOUT_TABLE_CACHE[cache_key]
-
-        _READOUT_TABLE_CACHE[cache_key] = (weakref.ref(readout, remove_readout_table), readout_version, readout_table)
     else:
-        readout_table = cache_entry[2]
+        cache_key = (id(readout), int(num_slots), str(q.device), q.dtype)
+        cache_entry = _READOUT_TABLE_CACHE.get(cache_key)
+        if cache_entry is None or cache_entry[0]() is not readout or cache_entry[1] != readout_version:
+            _READOUT_TABLE_CACHE.pop(cache_key, None)
+            del cache_entry
+            readout_table = build_readout_table(readout).to(q.dtype)
+
+            def remove_readout_table(readout_ref):
+                entry = _READOUT_TABLE_CACHE.get(cache_key)
+                if entry is not None and entry[0] is readout_ref:
+                    del _READOUT_TABLE_CACHE[cache_key]
+
+            _READOUT_TABLE_CACHE[cache_key] = (weakref.ref(readout, remove_readout_table), readout_version, readout_table)
+        else:
+            readout_table = cache_entry[2]
     return FusedRecurrentCyFAFunction.apply(
         q,
         q_norm_weight,

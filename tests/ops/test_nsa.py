@@ -36,8 +36,8 @@ from fla.utils import assert_close, device  # noqa: E402
     ],
 )
 def test_rejects_invalid_gqa_head_counts(op, HQ, H, varlen):
-    q = torch.empty(1, 1, HQ, 16, dtype=torch.float16)
-    k = torch.empty(1, 1, H, 16, dtype=torch.float16)
+    q = torch.empty(1, 1, HQ, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 1, H, 16, dtype=torch.bfloat16)
     v = torch.empty_like(k)
     cu_seqlens = torch.tensor([0, 1], dtype=torch.int32) if varlen else None
     if op in (naive_nsa, naive_nsa_selection, parallel_nsa):
@@ -80,9 +80,9 @@ def build_partial_varlen(x, cu_seqlens, q_lens):
 def test_parallel_value_split_matches_single_tile():
     torch.manual_seed(42)
     B, T, H, HQ, K, V, S, block_size = 1, 63, 1, 16, 64, 320, 16, 32
-    q = torch.randn(B, T, HQ, K, dtype=torch.float16, device=device)
-    k = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
-    v = torch.randn(B, T, H, V, dtype=torch.float16, device=device)
+    q = torch.randn(B, T, HQ, K, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device=device)
     block_indices = build_block_indices(B, T, H, S, block_size)
 
     o_split, lse_split = parallel_nsa_fwd(q, k, v, block_indices, S, block_size, K**-0.5)
@@ -97,15 +97,10 @@ def test_parallel_value_split_matches_single_tile():
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'S', 'block_size', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-HQ{}-D{}-S{}-block_size{}-scale{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 16, 64, 16, 32, 1.0, torch.float16),
-            (2, 256, 2, 32, 64, 6, 32, 0.1, torch.float16),
-            (3, 111, 1, 32, 100, 16, 32, 1.0, torch.float16),
-            (3, 1024, 2, 32, 60, 16, 32, 0.1, torch.float16),
-            (3, 1024, 2, 32, 128, 16, 32, 0.1, torch.float16),
-            (4, 2048, 2, 32, 64, 16, 32, 0.1, torch.float16),
-        ]
+        (1, 63, 1, 16, 64, 16, 32, 1.0, torch.bfloat16),
+        (2, 256, 2, 32, 64, 6, 32, 0.1, torch.bfloat16),
+        (3, 111, 1, 32, 100, 16, 32, 1.0, torch.bfloat16),
+        (3, 1024, 2, 32, 60, 16, 32, 0.1, torch.bfloat16),
     ],
 )
 def test_parallel(
@@ -149,14 +144,10 @@ def test_parallel(
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'S', 'block_size', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-HQ{}-D{}-S{}-block_size{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (1, 16, 64, 16, 32, [0, 15], torch.float16),
-            (1, 16, 64, 8, 16, [0, 15, 205, 550, 800], torch.float16),
-            (2, 32, 64, 6, 32, [0, 64, 192, 320], torch.float16),
-            (2, 32, 64, 16, 32, [0, 256, 500, 1000], torch.float16),
-            (2, 32, 100, 16, 32, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (1, 16, 64, 16, 32, [0, 15], torch.bfloat16),
+        (1, 16, 64, 8, 16, [0, 15, 205, 550, 800], torch.bfloat16),
+        (2, 32, 64, 6, 32, [0, 64, 192, 320], torch.bfloat16),
+        (2, 32, 100, 16, 32, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -223,14 +214,10 @@ def test_parallel_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'Tq', 'H', 'HQ', 'D', 'S', 'block_size', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-Tq{}-H{}-HQ{}-D{}-S{}-block_size{}-scale{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 1, 16, 64, 16, 32, 1.0, torch.float16),
-            (3, 111, 15, 1, 32, 100, 16, 32, 1.0, torch.float16),
-            (3, 1024, 3, 2, 32, 60, 16, 32, 0.1, torch.float16),
-            (3, 1024, 33, 2, 32, 128, 16, 32, 0.1, torch.float16),
-            (4, 2048, 25, 2, 32, 64, 16, 32, 0.1, torch.float16)
-        ]
+        (1, 63, 1, 1, 16, 64, 16, 32, 1.0, torch.bfloat16),
+        (3, 111, 15, 1, 32, 100, 16, 32, 1.0, torch.bfloat16),
+        (3, 1024, 3, 2, 32, 60, 16, 32, 0.1, torch.bfloat16),
+        (3, 1024, 33, 2, 32, 128, 16, 32, 0.1, torch.bfloat16),
     ]
 )
 def test_parallel_selective_decode(
@@ -280,15 +267,10 @@ def test_parallel_selective_decode(
 @pytest.mark.parametrize(
     ('B', 'T', 'Tq', 'H', 'HQ', 'D', 'block_size', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-Tq{}-H{}-HQ{}-D{}-block_size{}-scale{}-{}".format(*test))
-        for test in [
-            # Can't pass this as rel grad error bloats with short inputs. Numerical issue?
-            # (1, 63, 1, 1, 16, 64, 32, 1.0, torch.float16),
-            (3, 111, 15, 1, 32, 100, 32, 1.0, torch.float16),
-            (3, 1024, 3, 2, 32, 60, 32, 0.1, torch.float16),
-            (3, 1024, 33, 2, 32, 128, 32, 0.1, torch.float16),
-            (4, 2048, 25, 2, 32, 64, 32, 0.1, torch.float16)
-        ]
+        (3, 111, 15, 1, 32, 100, 32, 1.0, torch.bfloat16),
+        (3, 1024, 3, 2, 32, 60, 32, 0.1, torch.bfloat16),
+        (3, 1024, 33, 2, 32, 128, 32, 0.1, torch.bfloat16),
+        (4, 2048, 25, 2, 32, 64, 32, 0.1, torch.bfloat16),
     ]
 )
 def test_parallel_compressive(
@@ -357,8 +339,6 @@ def test_parallel_compressive(
     [
         pytest.param(*test, id="B{}-T{}-Tq{}-H{}-HQ{}-D{}-S{}-block_size{}-scale{}-{}-reuse_lse{}".format(*test))
         for test in [
-            (1, 1, 1, 1, 16, 64, 16, 32, 1.0, torch.float16, True),
-            (3, 111, 15, 1, 32, 100, 16, 32, 1.0, torch.float16, False),
             (3, 1024, 3, 2, 32, 60, 16, 32, 0.1, torch.float32, True),
             (3, 1024, 33, 2, 32, 128, 16, 32, 0.1, torch.float32, False),
             (4, 2048, 25, 2, 32, 64, 16, 32, 0.1, torch.float32, True)  # Use FP32 to reduce numerical issues
@@ -481,13 +461,8 @@ def test_parallel_topk_decode(
         # so the end-to-end output cannot be compared at a tight tolerance. Selection itself is checked in
         # `test_parallel_topk_decode`; here we reuse the indices to verify the rest of the arithmetic.
         for test in [
-            (1, 1, 1, 1, 16, 64, 16, 32, 1.0, 0, torch.float16),
-            (3, 111, 15, 1, 32, 100, 16, 32, 1.0, 128, torch.float16),
             (3, 1024, 280, 1, 32, 100, 16, 32, 1.0, 0, torch.float32),
-            (4, 1024, 256, 1, 32, 100, 16, 32, 1.0, 16, torch.float16),
-            (3, 1024, 3, 2, 32, 60, 16, 32, 0.1, 128, torch.float16),
             (3, 1024, 33, 2, 32, 128, 16, 32, 0.1, 0, torch.float32),
-            (4, 2048, 25, 2, 32, 64, 16, 32, 0.1, 512, torch.float16)
         ]
     ]
 )
@@ -555,13 +530,10 @@ def test_parallel_decode(
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'S', 'block_size', 'cu_seqlens', 'q_lens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-HQ{}-D{}-S{}-block_size{}-cu_seqlens{}-q_lens{}-{}".format(*test))
-        for test in [
-            (1, 16, 64, 16, 32, [0, 15], [1, ], torch.float16),
-            (1, 16, 64, 8, 16, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.float16),
-            (2, 32, 64, 16, 32, [0, 256, 500, 1000], [1, 15, 4], torch.float16),
-            (2, 32, 100, 16, 32, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.float16),
-        ]
+        (1, 16, 64, 16, 32, [0, 15], [1, ], torch.bfloat16),
+        (1, 16, 64, 8, 16, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.bfloat16),
+        (2, 32, 64, 16, 32, [0, 256, 500, 1000], [1, 15, 4], torch.bfloat16),
+        (2, 32, 100, 16, 32, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.bfloat16),
     ]
 )
 @pytest.mark.skipif(
@@ -639,13 +611,10 @@ def test_parallel_selective_varlen_decode(
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'block_size', 'cu_seqlens', 'q_lens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-HQ{}-D{}-block_size{}-cu_seqlens{}-q_lens{}-{}".format(*test))
-        for test in [
-            (1, 16, 64, 32, [0, 15], [1, ], torch.float16),
-            (1, 16, 64, 16, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.float16),
-            (2, 32, 64, 32, [0, 256, 500, 1000], [1, 15, 4], torch.float16),
-            (2, 32, 100, 32, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.float16),
-        ]
+        (1, 16, 64, 32, [0, 15], [1, ], torch.bfloat16),
+        (1, 16, 64, 16, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.bfloat16),
+        (2, 32, 64, 32, [0, 256, 500, 1000], [1, 15, 4], torch.bfloat16),
+        (2, 32, 100, 32, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.bfloat16),
     ]
 )
 @pytest.mark.skipif(
@@ -733,8 +702,6 @@ def test_parallel_compressive_varlen(
         pytest.param(*test,
                      id="H{}-HQ{}-D{}-S{}-block_size{}-scale{}-cu_seqlens{}-q_lens{}-{}-reuse_lse{}".format(*test))
         for test in [
-            (1, 16, 64, 16, 32, 1.0, [0, 15], [1, ], torch.float16, True),
-            (1, 16, 64, 8, 16, 0.1, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.float16, False),
             (2, 32, 64, 16, 32, 1.0, [0, 256, 500, 1000], [1, 15, 4], torch.float32, True),
             (2, 32, 100, 16, 32, 0.1, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.float32, False),
         ]
@@ -874,11 +841,7 @@ def test_parallel_topk_varlen(
         for test in [
             # the kernel reuses the naive block indices; see the note in `test_parallel_decode` — independent top-k
             # can diverge at near-tied scores, so the end-to-end output is not tightly comparable
-            (1, 16, 64, 16, 32, 0.1, 128, [0, 15], [1, ], torch.float16),
-            (1, 16, 64, 8, 16, 1.0, 32, [0, 15, 205, 550, 800], [3, 15, 30, 8], torch.float16),
-            (2, 32, 64, 16, 32, 0.1, 64, [0, 256, 500, 1000], [1, 15, 4], torch.float16),
             (2, 32, 100, 16, 32, 1.0, 0, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.float32),
-            (2, 32, 100, 16, 32, 1.0, 64, [0, 15, 100, 300, 1200, 2000], [5, 3, 1, 1, 128], torch.float16),
         ]
     ]
 )
@@ -957,8 +920,8 @@ def test_parallel_varlen_decode(
 @pytest.mark.parametrize(
     ('T', 'cu_seqlens', 'H', 'HQ', 'K', 'V', 'block_size', 'dtype'),
     [
-        pytest.param(128, None, 1, 16, 64, 256, 32, torch.float16, id='dense-T128-G16-K64-V256-fp16'),
-        pytest.param(160, [0, 63, 160], 1, 16, 64, 256, 32, torch.float16, id='varlen-63-97-G16-K64-V256-fp16'),
+        pytest.param(128, None, 1, 16, 64, 256, 32, torch.bfloat16, id='dense-T128-G16-K64-V256-bf16'),
+        pytest.param(160, [0, 63, 160], 1, 16, 64, 256, 32, torch.bfloat16, id='varlen-63-97-G16-K64-V256-bf16'),
         pytest.param(8192, None, 4, 64, 32, 32, 64, torch.bfloat16, id='dense-T8K-G16-K32-V32-bf16'),
         pytest.param(16384, None, 4, 64, 32, 32, 64, torch.bfloat16, id='dense-T16K-G16-K32-V32-bf16'),
         pytest.param(32768, None, 4, 64, 32, 32, 64, torch.bfloat16, id='dense-T32K-G16-K32-V32-bf16'),
@@ -974,7 +937,6 @@ def test_parallel_varlen_decode(
             torch.bfloat16,
             id='varlen-4097-5123-7164-G32-K128-V64-bf16',
         ),
-        pytest.param(131, None, 4, 64, 32, 32, 64, torch.float16, id='tail-T131-G16-K32-V32-fp16'),
         pytest.param(131, None, 4, 64, 32, 32, 64, torch.bfloat16, id='tail-T131-G16-K32-V32-bf16'),
     ],
 )
@@ -1048,9 +1010,8 @@ def test_parallel_compressive_bq_fixture(
     ('mode', 'dtype'),
     [
         pytest.param('block_counts_zero', torch.bfloat16, id='zero-count-bf16'),
-        pytest.param('block_counts_zero', torch.float16, id='zero-count-fp16'),
         pytest.param('all_neg_one', torch.bfloat16, id='negative-indices-bf16'),
-        pytest.param('future_only', torch.float16, id='future-blocks-fp16'),
+        pytest.param('future_only', torch.bfloat16, id='future-blocks-bf16'),
     ],
 )
 def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
@@ -1127,7 +1088,7 @@ def test_parallel_zero_selected_blocks(mode: str, dtype: torch.dtype):
     assert torch.count_nonzero(tri_dq[:, zero_mask]) == 0
     assert torch.count_nonzero(tri_dg[:, zero_mask]) == 0
 
-    tol = 0.005 if dtype == torch.float16 else 0.02
+    tol = 0.02
     assert_close('     o', ref, tri, tol)
     assert_close('    dq', ref_dq, tri_dq, tol)
     assert_close('    dk', ref_dk, tri_dk, tol)

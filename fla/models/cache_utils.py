@@ -32,8 +32,12 @@ def update_attention_cache(
         else:
             if cached.shape[1] > window_size:
                 cached = cached[:, -window_size:].contiguous()
-            updated = cached.roll(-input_length, dims=1)
-            updated[:, -new.shape[1]:] = new
+            if cached.shape[0] == 1:
+                # with one sequence, dropping the prefix preserves contiguity for dense KV tensors
+                updated = torch.cat([cached[:, input_length:], new.to(cached)], dim=1)
+            else:
+                updated = cached.roll(-input_length, dims=1)
+                updated[:, -new.shape[1]:] = new
         updated_state.append(updated)
     return updated_state
 
@@ -213,6 +217,8 @@ class FLALayer(CacheLayerMixin):
     def reset(self):
         self.state = None
         self._seen_tokens = 0
+        self.window_size = None
+        self.is_sliding = False
         self.is_initialized = False
 
 

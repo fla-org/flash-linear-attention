@@ -21,6 +21,7 @@ from fla.ops.rwkv7.channel_mixing import (
     rwkv_channel_mixing_bwd,
     rwkv_mix_fwd,
     rwkv_relu_and_square_fwd,
+    rwkv_relu_and_square_torch,
 )
 from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7, naive_addcmul_rwkv7
 from fla.ops.rwkv7.fused_k_update import fused_k_rwkv7, k_update_ref
@@ -137,6 +138,22 @@ def test_channel_mixing_no_out_of_bounds_writes():
     grad_output = torch.randn(B, T, n_embd, device=device)
     rwkv_channel_mixing_bwd(grad_output, x, x_prev, x_k, key_weight, value_weight, k1, k1_K, k, inplace=True)
     assert (big[B * n_embd:] == sentinel).all(), 'rwkv_mix_bwd_kenel stored past the end of dx_prev'
+
+
+def test_channel_mixing_relu_square_nan():
+    x = torch.tensor([float('nan'), -1.0, 0.0, 2.0], device=device)
+    grad = torch.ones_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    o_ref = rwkv_relu_and_square_torch(x_ref)
+    o_ref.backward(grad)
+
+    o = rwkv_relu_and_square_fwd(x, inplace=False)
+    dx = grad.clone()
+    relu_square_bwd_kernel[(1,)](dx, x, x.numel(), BLOCK_SIZE=128)
+
+    torch.testing.assert_close(o, o_ref.detach(), equal_nan=True)
+    torch.testing.assert_close(dx, x_ref.grad, equal_nan=True)
 
 
 @pytest.mark.parametrize('B', [2])
@@ -414,12 +431,12 @@ def test_channel_mixing_default_preserves_inputs_and_repeated_backward():
     """Default channel_mixing_rwkv7 must not mutate x/x_prev in-place or corrupt repeated backward."""
     torch.manual_seed(42)
     B, T, D = 2, 16, 64
-    x = torch.randn(B, T, D, device=device, dtype=torch.float16, requires_grad=True)
-    x_prev = torch.randn(B, D, device=device, dtype=torch.float16, requires_grad=True)
+    x = torch.randn(B, T, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x_prev = torch.randn(B, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     x_orig, xp_orig = x.detach().clone(), x_prev.detach().clone()
-    x_k = torch.randn(1, 1, D, device=device, dtype=torch.float16, requires_grad=True)
-    K = torch.randn(D, D * 2, device=device, dtype=torch.float16, requires_grad=True)
-    V = torch.randn(D * 2, D, device=device, dtype=torch.float16, requires_grad=True)
+    x_k = torch.randn(1, 1, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    K = torch.randn(D, D * 2, device=device, dtype=torch.bfloat16, requires_grad=True)
+    V = torch.randn(D * 2, D, device=device, dtype=torch.bfloat16, requires_grad=True)
 
     o, _ = channel_mixing_rwkv7(x, x_prev, x_k, K, V)
     do = torch.randn_like(o)

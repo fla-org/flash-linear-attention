@@ -145,6 +145,8 @@ def test_parallel_aggressive_gates_long_seq():
         for test in [
             (1, 24, 2, 4, 16, 12),
             (1, 64, 2, 2, 64, 128),
+            # multi-chunk fp32 BK=BV=64 dense backward: Ascend must prune UB-overflowing BT=128 tiles
+            (1, 256, 1, 1, 64, 64),
         ]
     ],
 )
@@ -176,6 +178,7 @@ def test_backward_matches_eager_reference(B: int, T: int, H: int, HQ: int, K: in
     o.backward(go)
     ref.backward(go)
 
+    assert_close(" o", ref, o, RTOL_FWD)
     assert_close("dq", q2.grad, q.grad, RTOL_GRAD)
     assert_close("dk", k2.grad, k.grad, RTOL_GRAD)
     assert_close("dv", v2.grad, v.grad, RTOL_GRAD)

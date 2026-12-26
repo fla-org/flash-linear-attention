@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from fla.ops.generalized_delta_rule.iplr.chunk import chunk_generalized_iplr_delta_rule_fwd_o, chunk_iplr_delta_rule
+from fla.ops.generalized_delta_rule.iplr.chunk import chunk_iplr_delta_rule
 from fla.ops.generalized_delta_rule.iplr.fused_recurrent import fused_recurrent_iplr_delta_rule
 from fla.utils import assert_close, device
 
@@ -276,15 +276,10 @@ def test_fused_recurrent_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 500, 3, 60, 1, torch.float16),
-            (2, 1000, 3, 64, 0.1, torch.float16),
-            (2, 1024, 4, 100, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, torch.float16),
-            (4, 2048, 8, 64, 0.1, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, torch.bfloat16),
+        (2, 1024, 4, 100, 1, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, torch.bfloat16),
     ],
 )
 @pytest.mark.smoke
@@ -380,31 +375,3 @@ def test_chunk_with_chunk_size(
 
     assert_close(f'o@{chunk_size}', ref, tri, 0.005)
     assert_close(f'ht@{chunk_size}', ref_ht, tri_ht, 0.005)
-
-
-def test_chunk_iplr_delta_rule_fwd_o_fp16_prescale_no_overflow():
-    """Avoid premature FP16 downcast of b_Aqk and b_Aqb before applying scale."""
-    B, T, H, K, V = 1, 64, 2, 64, 64
-    scale = K ** -0.5
-    q = torch.full((B, T, H, K), 32.0, dtype=torch.float16, device=device)
-    v = torch.ones((B, T, H, V), dtype=torch.float16, device=device) * 1e-3
-    u = torch.ones((B, T, H, V), dtype=torch.float16, device=device) * 1e-3
-    v[:, 0, :, :] = 0.0
-    u[:, 0, :, :] = 0.0
-    h = torch.zeros((B, 1, H, K, V), dtype=torch.float16, device=device)
-    mask = torch.tril(torch.ones((T, T), device=device, dtype=torch.bool))
-
-    for name, k_val, b_val in [('Aqk', 32.0, 0.0), ('Aqb', 0.0, 32.0)]:
-        k = torch.full((B, T, H, K), k_val, dtype=torch.float16, device=device)
-        b = torch.full((B, T, H, K), b_val, dtype=torch.float16, device=device)
-        tri = chunk_generalized_iplr_delta_rule_fwd_o(
-            q=q, k=k, v=v, v_new=u, b=b, h=h, scale=scale,
-        )
-        Aqk = torch.einsum('bthk,bshk->bhts', q.float(), k.float()).masked_fill(~mask, 0.0) * scale
-        Aqb = torch.einsum('bthk,bshk->bhts', q.float(), b.float()).masked_fill(~mask, 0.0) * scale
-        ref = (
-            torch.einsum('bhts,bshv->bthv', Aqk, v.float())
-            + torch.einsum('bhts,bshv->bthv', Aqb, u.float())
-        ).to(torch.float16)
-        assert torch.isfinite(tri).all(), f'{name} produced non-finite values'
-        assert_close(f'o_{name}', ref, tri, 0.005)

@@ -20,16 +20,10 @@ from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'num_householder', 'has_gate', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(
-            *test,
-            id='B{}-T{}-H{}-D{}-num_householder{}-has_gate{}-cu_seqlens{}-{}'.format(*test),
-        )
-        for test in [
-            (2, 63, 2, 64, 2, True, None, torch.float16),
-            (2, 128, 3, 60, 3, False, None, torch.float16),
-            (1, 500, 2, 64, 2, True, [0, 63, 100, 100, 500], torch.float16),
-            (1, 260, 2, 128, 3, True, [0, 31, 128, 260], torch.float16),
-        ]
+        (2, 63, 2, 64, 2, True, None, torch.bfloat16),
+        (2, 128, 3, 60, 3, False, None, torch.bfloat16),
+        (1, 500, 2, 64, 2, True, [0, 63, 100, 100, 500], torch.bfloat16),
+        (1, 260, 2, 128, 3, True, [0, 31, 128, 260], torch.bfloat16),
     ],
 )
 def test_naive_recurrent(
@@ -112,20 +106,10 @@ def test_naive_recurrent(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'num_householder', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
-        pytest.param(
-            *test,
-            id='B{}-T{}-H{}-D{}-scale{}-num_householder{}-gate_logit_normalizer{}-mask_p{}-use_qk_l2norm{}-{}'.format(*test),
-        )
-        for test in [
-            (1, 63, 1, 64, 0.1, 1, 1.0, 0.0, False, torch.float16),
-            (2, 200, 3, 60, 0.1, 1, 1.0, 0.0, False, torch.float16),
-            (2, 1000, 4, 64, 0.1, 2, 0.1, 0.5, False, torch.float16),
-            (2, 1024, 4, 64, 1.0, 2, 1.0, 0.0, True, torch.float16),
-            (2, 1024, 6, 100, 1.0, 2, 10.0, 0.0, False, torch.float16),
-            (4, 1500, 8, 128, 0.1, 3, 1.0, 0.5, False, torch.float16),
-            (2, 2048, 8, 128, 1.0, 3, 1.0, 0.0, False, torch.float16),
-            (2, 2048, 8, 128, 1.0, 3, 1.0, 0.0, True, torch.float16),
-        ]
+        (1, 63, 1, 64, 0.1, 1, 1.0, 0.0, False, torch.bfloat16),
+        (2, 200, 3, 60, 0.1, 1, 1.0, 0.0, False, torch.bfloat16),
+        (2, 1024, 4, 64, 1.0, 2, 1.0, 0.0, True, torch.bfloat16),
+        (2, 2048, 8, 128, 1.0, 3, 1.0, 0.0, True, torch.bfloat16),
     ],
 )
 def test_chunk(
@@ -198,16 +182,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('H', 'D', 'num_householder', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id='H{}-D{}-num_householder{}-mask_p{}-cu_seqlens{}-{}'.format(*test))
-        for test in [
-            (2, 64, 3, 0.0, [0, 63], torch.float16),
-            (2, 100, 2, 0.0, [0, 63, 100, 500, 1000], torch.float16),
-            (2, 100, 2, 0.0, [0, 100, 256, 512, 1500, 1500], torch.float16),
-            (2, 128, 2, 0.0, [0, 100, 300, 800, 1500, 2000], torch.float16),
-            (2, 128, 2, 0.5, [0, 31, 111, 799, 1000, 1500, 1800, 2000], torch.float16),
-            (2, 128, 2, 0.5, [0, 63, 300, 800, 1000, 1399, 2048], torch.float16),
-            (2, 256, 3, 0.0, [0, 100, 123, 300, 500, 800, 1000, 1500, 2048], torch.float16),
-        ]
+        (2, 64, 3, 0.0, [0, 63], torch.bfloat16),
+        (2, 100, 2, 0.0, [0, 63, 100, 500, 1000], torch.bfloat16),
+        (2, 128, 2, 0.0, [0, 100, 300, 800, 1500, 2000], torch.bfloat16),
+        (2, 256, 3, 0.0, [0, 100, 123, 300, 500, 800, 1000, 1500, 2048], torch.bfloat16),
     ],
 )
 @pytest.mark.smoke

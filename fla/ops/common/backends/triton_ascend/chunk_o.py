@@ -2100,8 +2100,11 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
-    compile_kwargs = ascend_compile_kwargs(
-        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
+    fp32_gamma = g_gamma is not None and q.dtype == torch.float32
+    compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=fp32_gamma)
+    if not fp32_gamma:
+        # cap CV workspace slots without disabling multibuffering (triton-ascend#3972)
+        compile_kwargs.pop('multibuffer', None)
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
