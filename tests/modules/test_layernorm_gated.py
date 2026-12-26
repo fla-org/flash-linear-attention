@@ -189,6 +189,38 @@ def test_gated_norm_sigmoid_saturated(D: int, is_rms_norm: bool):
         assert_close(name, ref_grad.to(device), tri_grad, 1e-4, err_atol=0)
 
 
+@pytest.mark.parametrize(
+    ('norm_before_gate', 'x_scale', 'z_scale'),
+    [
+        pytest.param(False, 1e10, 1e10, id='gate-before-norm-1e10'),
+        pytest.param(True, 1e20, 1.0, id='norm-before-gate-1e20'),
+    ],
+)
+def test_layernorm_fn_rms_extreme_scale(norm_before_gate: bool, x_scale: float, z_scale: float):
+    torch.manual_seed(42)
+    eps = 1e-6
+    x = (torch.randn(32, 256, device=device) * x_scale).requires_grad_(True)
+    z = ((torch.rand(32, 256, device=device) + 0.5) * z_scale).requires_grad_(True)
+    w = torch.ones(256, device=device, requires_grad=True)
+    do = torch.randn(32, 256, device=device)
+
+    x64, z64, w64 = (t.detach().double().requires_grad_(True) for t in (x, z, w))
+    h64 = x64 if norm_before_gate else x64 * F.silu(z64)
+    ref = h64 * torch.rsqrt(h64.square().mean(-1, keepdim=True) + eps) * w64
+    if norm_before_gate:
+        ref = ref * F.silu(z64)
+    ref_grads = torch.autograd.grad(ref, (x64, z64, w64), do.double())
+
+    tri = layernorm_fn(x, w, None, z=z, eps=eps, norm_before_gate=norm_before_gate, is_rms_norm=True)
+    tri_grads = torch.autograd.grad(tri, (x, z, w), do)
+
+    assert tri.count_nonzero().item() == tri.numel()
+    for name, r, t in zip(('y', 'dx', 'dz', 'dw'), (ref, *ref_grads), (tri, *tri_grads)):
+        assert torch.isfinite(t).all(), name
+        rel = ((t.double() - r).norm() / r.norm()).item()
+        assert rel < 1e-5, f'{name} rel_l2={rel:.3e}'
+
+
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
 @pytest.mark.parametrize(
     ('D', 'activation', 'is_rms_norm', 'dtype'),
