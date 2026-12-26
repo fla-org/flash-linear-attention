@@ -1193,3 +1193,93 @@ def test_chunk_A_state(
     assert_close("dh0", h0.grad, tri_dh0, 0.008)
     assert_close("dh0_atk", A0.grad, tri_dA0, 0.02)
     assert_close("d_log_atk_scale", log_atk_scale.grad, tri_dlog_atk_scale, 0.02)
+
+
+@pytest.mark.parametrize(
+    ("varlen", "transpose_state_layout", "num_accepted"),
+    [
+        pytest.param(False, False, [2, 3], id="fixed_kv_nat"),
+        pytest.param(False, True, None, id="fixed_vk_no_nat"),
+        pytest.param(True, False, None, id="varlen_kv_no_nat"),
+        pytest.param(True, True, [2, 3], id="varlen_vk_nat"),
+    ],
+)
+def test_fused_recurrent_precond_kda_strided_state_indices(
+    varlen,
+    transpose_state_layout,
+    num_accepted,
+):
+    """Non-contiguous 2D ssm_state_indices must honor stride_indices_tok for reads and inplace writes."""
+    torch.manual_seed(42)
+    H, HV, K, V = 2, 2, 16, 16
+    if varlen:
+        cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32, device=device)
+        B, T = 1, 7
+    else:
+        cu_seqlens = None
+        B, T = 2, 4
+
+    # Interleave decoy slots in odd columns so stride_indices_tok == 2.
+    full_indices = torch.tensor(
+        [
+            [1, 9, 3, 10, 5, 11, 7, 12],
+            [2, 13, 4, 14, 6, 15, 8, 16],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    strided_indices = full_indices[:, ::2]
+    assert strided_indices.stride(1) == 2
+    contig_indices = strided_indices.contiguous()
+
+    pool_shape = (18, HV, V, K) if transpose_state_layout else (18, HV, K, V)
+    pool_base = torch.randn(pool_shape, dtype=torch.float32, device=device)
+    a_pool_base = torch.randn((18, HV, K), dtype=torch.float32, device=device).abs() + 0.1
+
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    v = torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
+    g = F.logsigmoid(torch.randn(B, T, HV, K, dtype=torch.float32, device=device))
+    g_atk = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+    beta_atk = torch.sigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+    beta = torch.sigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+    nat = (
+        torch.tensor(num_accepted, dtype=torch.int32, device=device)
+        if num_accepted is not None
+        else None
+    )
+
+    def _run(indices):
+        pool = pool_base.clone()
+        a_pool = a_pool_base.clone()
+        out, ht, at = fused_recurrent_precond_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            initial_state=pool,
+            initial_A_state=a_pool,
+            output_final_state=False,
+            inplace_final_state=True,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=indices,
+            num_accepted_tokens=nat,
+            transpose_state_layout=transpose_state_layout,
+        )
+        assert ht is pool
+        assert at is a_pool
+        return out, pool, a_pool
+
+    ref_out, ref_pool, ref_a_pool = _run(contig_indices)
+    got_out, got_pool, got_a_pool = _run(strided_indices)
+
+    active = [1, 3, 5, 7, 2, 4, 6, 8]
+    untouched = [i for i in range(18) if i not in active]
+    torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_pool[active], ref_pool[active], rtol=0, atol=0)
+    torch.testing.assert_close(got_a_pool[active], ref_a_pool[active], rtol=0, atol=0)
+    assert torch.equal(got_pool[untouched], pool_base[untouched])
+    assert torch.equal(got_a_pool[untouched], a_pool_base[untouched])
