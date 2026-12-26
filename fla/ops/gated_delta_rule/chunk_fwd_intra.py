@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
-from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
+from fla.ops.gated_delta_rule.chunk_fwd_wy import _wy_value_dot, chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices, solve_tril
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2, unflatten_program_id
@@ -345,7 +345,7 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve(
             p_v01 = v + o_c01[:, None] * (HV * V) + o_v[None, :]
             p_u01 = u + o_c01[:, None] * (HV * V) + o_v[None, :]
             b_v01 = tl.load(p_v01, mask=m_cv01, other=0.0)
-            b_u01 = tl.dot(b_A01, (b_v01 * b_b01[:, None]).to(b_v01.dtype), allow_tf32=False)
+            b_u01 = _wy_value_dot(b_A01, b_v01, b_b01)
             tl.store(p_u01, b_u01.to(p_u01.dtype.element_ty), mask=m_cv01)
         return
 
@@ -449,10 +449,9 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve(
         p_u23 = u + o_c23[:, None] * (HV * V) + o_v[None, :]
         b_v01 = tl.load(p_v01, mask=m_cv01, other=0.0)
         b_v23 = tl.load(p_v23, mask=m_cv23, other=0.0)
-        b_vb01 = (b_v01 * b_b01[:, None]).to(b_v01.dtype)
-        b_vb23 = (b_v23 * b_b23[:, None]).to(b_v23.dtype)
-        b_u01 = tl.dot(b_A01, b_vb01, allow_tf32=False)
-        b_u23 = tl.dot(b_A23, b_vb23, tl.dot(b_A20, b_vb01, allow_tf32=False), allow_tf32=False)
+        b_u01 = _wy_value_dot(b_A01, b_v01, b_b01)
+        b_u23 = _wy_value_dot(b_A20, b_v01, b_b01)
+        b_u23 = _wy_value_dot(b_A23, b_v23, b_b23, b_u23)
         tl.store(p_u01, b_u01.to(p_u01.dtype.element_ty), mask=m_cv01)
         tl.store(p_u23, b_u23.to(p_u23.dtype.element_ty), mask=m_cv23)
 
