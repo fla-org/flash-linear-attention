@@ -371,9 +371,9 @@ def chunk_mesa_net(
         beta (torch.Tensor):
             betas of shape `[B, T, H]`. Recommended input dtype: `torch.float32`.
         lamb (torch.Tensor):
-            lambdas of shape `[B, T, H]`. Recommended input dtype: `torch.float32`.
+            lambdas of shape `[H, K]`. Recommended input dtype: `torch.float32`.
         h_kk_init (Optional[torch.Tensor]):
-            Initial state of shape `[N, H, K, V]` for `N` input sequences.
+            Initial state of shape `[N, H, K, K]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
             Default: `None`.
         h_kv_init (Optional[torch.Tensor]):
@@ -393,8 +393,10 @@ def chunk_mesa_net(
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]`.
-        (final_states_kk, final_states_kv) (Tuple[torch.Tensor, torch.Tensor]):
-            Final states of shape `[N, H, K, K]` and `[N, H, K, V]` if `output_final_state=True` else `(None, None)`.
+        final_state_kk (torch.Tensor):
+            Final state of shape `[N, H, K, K]` if `output_final_state=True` else `None`.
+        final_state_kv (torch.Tensor):
+            Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
             Recall that MesaNet has two states, `h_kk` and `h_kv`!
 
     Examples::
@@ -411,21 +413,21 @@ def chunk_mesa_net(
         >>> beta = torch.rand(B, T, H, dtype=torch.float32, device='cuda').sigmoid()
         # lower bound is 0.25 for numerical stability
         >>> lamb = F.softplus(torch.rand(H, K, dtype=torch.float32, device='cuda')) + 0.25
-        >>> init_state_kk = torch.randn(B, H, K, V, dtype=torch.float32, device='cuda')
+        >>> init_state_kk = torch.randn(B, H, K, K, dtype=torch.float32, device='cuda')
         >>> init_state_kv = torch.randn(B, H, K, V, dtype=torch.float32, device='cuda')
-        >>> o, (final_state_kk, final_state_kv) = chunk_mesa_net(
-            q, k, v, beta, lamb,
+        >>> o, final_state_kk, final_state_kv = chunk_mesa_net(
+            q, k, v, g, beta, lamb,
             h_kk_init=init_state_kk,
             h_kv_init=init_state_kv,
             max_CG_iteration=30,
             output_final_state=True
         )
         # for variable-length inputs, the batch size `B` is expected to be 1 and `cu_seqlens` is required
-        >>> q, k, v, beta = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, beta))
+        >>> q, k, v, g, beta = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, g, beta))
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
-        >>> o_var, (final_state_kk_var, final_state_kv_var) = chunk_mesa_net(
-            q, k, v, beta, lamb,
+        >>> o_var, final_state_kk_var, final_state_kv_var = chunk_mesa_net(
+            q, k, v, g, beta, lamb,
             h_kk_init=init_state_kk,
             h_kv_init=init_state_kv,
             max_CG_iteration=30,
