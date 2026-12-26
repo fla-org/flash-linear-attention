@@ -160,6 +160,10 @@ def test_intracard_cache_invalidation_on_inplace_mutation(monkeypatch, op, creat
         _ = op(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, **extra_kwargs)
         assert call_count == 1, "unchanged cu_seqlens should reuse the cached split plan"
 
+        cu_buf.copy_(req1_bounds)
+        _ = op(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, **extra_kwargs)
+        assert call_count == 1, "value-preserving copy_ should reuse the cached split plan"
+
         cu_buf.copy_(req2_bounds)
         o_mut, ht_mut = op(
             q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_buf, output_final_state=True, **extra_kwargs,

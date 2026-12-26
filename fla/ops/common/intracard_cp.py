@@ -50,7 +50,6 @@ class _CacheEntry(NamedTuple):
     """Cached partition metadata and device tensors for one sequence-boundary snapshot."""
     # a weak reference prevents stale cache hits when Python reuses an object id
     cu_seqlens_ref: weakref.ReferenceType[torch.Tensor]
-    cu_seqlens_version: int | None
     cu_seqlens_values: tuple[int, ...]
     cu_seqlens_subseq_values: list[int]
     split_info: SplitSeqInfo
@@ -68,7 +67,7 @@ class _CacheEntry(NamedTuple):
     cu_seqlens_split_flat: torch.Tensor
 
 
-# cache indices and device tensors by cu_seqlens identity, version, and boundaries
+# cache indices and device tensors by cu_seqlens identity and boundaries
 _intracard_cache: OrderedDict[tuple, _CacheEntry] = OrderedDict()
 _INTRACARD_CACHE_MAXSIZE = 32
 
@@ -452,8 +451,7 @@ def intracard_fwd_h(
     cache_key = None
 
     if not early_return:
-        # validate version (when tracked) and host boundaries alongside tensor identity
-        cu_seqlens_version = None if cu_seqlens.is_inference() else cu_seqlens._version
+        # validate host boundaries alongside tensor identity
         cu_seqlens_values = tuple(int(x) for x in cu_seqlens_cpu.tolist())
         cache_key = (
             id(cu_seqlens),
@@ -467,7 +465,6 @@ def intracard_fwd_h(
             # an id can be reused after collection, or boundaries can change in place
             if (
                 cached.cu_seqlens_ref() is cu_seqlens
-                and cached.cu_seqlens_version == cu_seqlens_version
                 and cached.cu_seqlens_values == cu_seqlens_values
             ):
                 _intracard_cache.move_to_end(cache_key)
@@ -537,7 +534,6 @@ def intracard_fwd_h(
 
         _intracard_cache[cache_key] = _CacheEntry(
             cu_seqlens_ref=weakref.ref(cu_seqlens),
-            cu_seqlens_version=cu_seqlens_version,
             cu_seqlens_values=cu_seqlens_values,
             cu_seqlens_subseq_values=cu_seqlens_subseq_values,
             split_info=split_info,
