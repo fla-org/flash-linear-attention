@@ -269,3 +269,83 @@ def test_deltaformer_attn_varlen(
     assert_close('dk', ref_dk, tri_dk, 0.008)
     assert_close('dv', ref_dv, tri_dv, 0.008)
     assert_close('dbeta', ref_dbeta, tri_dbeta, 0.008)
+
+
+class _SyncCountingTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, counts: dict[str, int]):
+        obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        obj._counts = counts
+        return obj
+
+    def item(self):
+        self._counts["item"] += 1
+        return super().item()
+
+    def tolist(self):
+        self._counts["tolist"] += 1
+        return super().tolist()
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        counts = next((a._counts for a in args if isinstance(a, cls) and hasattr(a, "_counts")), None)
+        res = super().__torch_function__(func, types, args, kwargs or {})
+        if isinstance(res, torch.Tensor) and counts is not None and res.ndim <= 1:
+            if not isinstance(res, cls):
+                return cls(res, counts)
+            if not hasattr(res, "_counts"):
+                res._counts = counts
+        return res
+
+
+@pytest.mark.parametrize(
+    ("H", "D", "C", "cu_seqlens_vals"),
+    [
+        (2, 64, 64, [0, 63]),
+        (2, 64, 64, [0, 0, 17, 17, 81, 81]),
+        (2, 64, 48, [0, 15, 100, 200]),
+    ],
+    ids=["single", "empty-sequences", "multi-chunk"],
+)
+@pytest.mark.skipif(
+    IS_INTEL_ALCHEMIST,
+    reason="Skipping test on Intel Alchemist due to known issues with SRAM.",
+)
+def test_parallel_deltaformer_u_varlen_single_host_sync(
+    H: int,
+    D: int,
+    C: int,
+    cu_seqlens_vals: list[int],
+):
+    """Verify varlen u parity (incl. empty sequences) and at most one host sync per forward/backward."""
+    torch.manual_seed(42)
+    T = cu_seqlens_vals[-1]
+    N = len(cu_seqlens_vals) - 1
+    cu_raw = torch.tensor(cu_seqlens_vals, dtype=torch.int32, device=device)
+    q, k, v, beta = _make_qkv_beta(1, T, H, D, torch.float16, "contiguous")
+    du = torch.randn((1, T, H, D), dtype=torch.float16, device=device)
+
+    refs = []
+    for i in range(N):
+        s, e = cu_seqlens_vals[i], cu_seqlens_vals[i + 1]
+        if e > s:
+            refs.append(naive_deltaformer_u(q[:, s:e], k[:, s:e], v[:, s:e], beta[:, s:e]))
+    ref = torch.cat(refs, dim=1)
+    ref.backward(du)
+    ref_grads = (q.grad.clone(), k.grad.clone(), v.grad.clone(), beta.grad.clone())
+    q.grad = k.grad = v.grad = beta.grad = None
+
+    counts = {"item": 0, "tolist": 0}
+    cu_tracked = _SyncCountingTensor(cu_raw, counts)
+    tri = ParallelDeltaformerFunction.apply(q, k, v, beta, C, cu_tracked)
+    fwd_syncs = counts["item"] + counts["tolist"]
+    assert fwd_syncs <= 1, f"expected <=1 host sync in varlen forward, got {counts}"
+
+    counts["item"] = counts["tolist"] = 0
+    tri.backward(du)
+    bwd_syncs = counts["item"] + counts["tolist"]
+    assert bwd_syncs <= 1, f"expected <=1 host sync in varlen backward, got {counts}"
+
+    assert_close("u", ref, tri, 0.006)
+    for name, expected, actual in zip(("dq", "dk", "dv", "dbeta"), ref_grads, (q.grad, k.grad, v.grad, beta.grad), strict=True):
+        assert_close(name, expected, actual, 0.008)

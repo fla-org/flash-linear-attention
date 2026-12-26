@@ -496,11 +496,13 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
 
             C = ctx.C
             N = len(cu) - 1
+            # hoist cu_seqlens to host once to avoid per-sequence device-to-host syncs
+            cu_list = cu.tolist() if N > 0 else []
             chunk_bases = []
             total = 0
             lengths = []
             for b in range(N):
-                L = int(cu[b + 1].item() - cu[b].item())
+                L = cu_list[b + 1] - cu_list[b]
                 lengths.append(L)
                 chunk_bases.append(total)
                 if L > 0:
@@ -511,7 +513,7 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
                 if L == 0:
                     continue
                 base = chunk_bases[b]
-                seq_start = int(cu[b].item())
+                seq_start = cu_list[b]
 
                 seq_end = seq_start + L
                 q_seq = qo[0, seq_start:seq_end, :, :]
@@ -673,8 +675,10 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
             beta_full = betao
 
         u_full = torch.empty_like(vo)
+        # hoist cu_seqlens to host once to avoid per-sequence device-to-host syncs
+        cu_seqlens_list = cu_seqlens.tolist() if N > 0 else []
         if need_aux:
-            total_chunks = sum((max(0, int(cu_seqlens[b + 1].item() - cu_seqlens[b].item())) + C - 1) // C
+            total_chunks = sum((max(0, cu_seqlens_list[b + 1] - cu_seqlens_list[b]) + C - 1) // C
                                for b in range(N))
             ws = torch.empty(total_chunks, C, H, C, device=device, dtype=dtype_k)
             lses = torch.empty(B, T_max, H, device=device, dtype=torch.float)
@@ -685,8 +689,8 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
             chunk_base = 0
 
         for b in range(N):
-            seq_start = int(cu_seqlens[b].item())
-            seq_end = int(cu_seqlens[b + 1].item())
+            seq_start = cu_seqlens_list[b]
+            seq_end = cu_seqlens_list[b + 1]
             L = max(0, seq_end - seq_start)
             if L == 0:
                 continue
