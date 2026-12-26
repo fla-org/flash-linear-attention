@@ -22,7 +22,7 @@ __all__ = [
 ]
 
 
-from fla.ops.kda.backends import flash_kda  # noqa: F401
+from fla.ops.kda.backends import flash_kda, flash_kda_train  # noqa: F401
 
 if TileLangBackend.is_available():
     from fla.ops.kda.backends import tilelang  # noqa: F401
