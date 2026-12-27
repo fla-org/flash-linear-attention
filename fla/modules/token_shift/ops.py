@@ -193,7 +193,11 @@ def token_shift_fwd(
     cache_out = None
     if output_cache:
         if cu_seqlens is None:
-            cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype)
+            if T == 0:
+                # a batch without tokens launches no chunk, so the cache passes through unchanged
+                cache_out = cache.to(x.dtype, copy=True) if cache is not None else x.new_zeros(N, D)
+            else:
+                cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype)
         elif cache is not None:
             # an empty sequence launches no chunk, so its cache passes through unchanged
             cache_out = cache.to(x.dtype, copy=True)
@@ -237,7 +241,11 @@ def token_shift_bwd(
     dcache = None
     if output_dcache:
         if cu_seqlens is None:
-            dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype)
+            if T == 0:
+                # a batch without tokens launches no chunk, so the cache gradient passes through unchanged
+                dcache = dcache_out.to(dy.dtype, copy=True) if dcache_out is not None else dy.new_zeros(N, D)
+            else:
+                dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype)
         elif dcache_out is not None:
             # an empty sequence passes its cache straight to cache_out
             dcache = dcache_out.to(dy.dtype, copy=True)
