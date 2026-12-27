@@ -235,7 +235,7 @@ def fused_recurrent_gated_oja_rule(
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
-    if 'use_qk_l2norm_in_kernel' in kwargs and (not use_q_l2norm and not use_k_l2norm):
+    if kwargs.get('use_qk_l2norm_in_kernel', False) and not (use_q_l2norm or use_k_l2norm):
         use_q_l2norm = True
         use_k_l2norm = True
 

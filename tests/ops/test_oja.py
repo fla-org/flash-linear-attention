@@ -634,3 +634,37 @@ def test_chunk_bwd_dvwg_h_large_state(dtype: torch.dtype):
     torch.testing.assert_close(dgv_last.cpu(), dgv_last64.float(), rtol=1e-3, atol=0.5)
     assert_close('dv', dv64.reshape(B, T, H, V), dv.cpu(), 0.005)
     assert_close('dw', dw64.reshape(B, T, H, V), dw.cpu(), 0.005)
+
+
+@pytest.mark.parametrize('op', [chunk_gated_oja_rule, fused_recurrent_gated_oja_rule])
+@pytest.mark.parametrize('normalize', [False, True])
+def test_normalization_alias(op, normalize: bool):
+    torch.manual_seed(42)
+    B, T, H, D = 1, 16, 2, 32
+    q = torch.randn(B, T, H, D, dtype=torch.float32, device=device) * 2.0
+    k = torch.randn(B, T, H, D, dtype=torch.float32, device=device) * 2.0
+    v = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1)
+    gv = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+
+    o_explicit, ht_explicit = op(
+        q=q,
+        k=k,
+        v=v,
+        gv=gv,
+        beta=beta,
+        use_q_l2norm=normalize,
+        use_k_l2norm=normalize,
+        output_final_state=True,
+    )
+    o_alias, ht_alias = op(
+        q=q,
+        k=k,
+        v=v,
+        gv=gv,
+        beta=beta,
+        use_qk_l2norm_in_kernel=normalize,
+        output_final_state=True,
+    )
+    torch.testing.assert_close(o_alias, o_explicit, rtol=0, atol=0)
+    torch.testing.assert_close(ht_alias, ht_explicit, rtol=0, atol=0)
