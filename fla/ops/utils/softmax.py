@@ -62,10 +62,15 @@ def softmax_bwd_kernel(
     o_d = tl.arange(0, B)
     m_d = o_d < D
 
-    b_p = tl.load(p + i_n * D + o_d, mask=m_d, other=0.)
-    b_dp = tl.load(dp + i_n * D + o_d, mask=m_d, other=0.)
+    acc_dtype: tl.constexpr = (
+        tl.float64
+        if p.dtype.element_ty == tl.float64 or dp.dtype.element_ty == tl.float64
+        else tl.float32
+    )
+    b_p = tl.load(p + i_n * D + o_d, mask=m_d, other=0.).to(acc_dtype)
+    b_dp = tl.load(dp + i_n * D + o_d, mask=m_d, other=0.).to(acc_dtype)
     b_pp = tl.sum(b_p * b_dp, 0)
-    b_ds = b_p * b_dp - b_p * b_pp
+    b_ds = b_p * (b_dp - b_pp)
     tl.store(ds + i_n * D + o_d, b_ds.to(ds.dtype.element_ty), mask=m_d)
 
 

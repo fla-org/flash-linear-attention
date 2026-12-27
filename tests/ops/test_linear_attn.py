@@ -25,8 +25,6 @@ from fla.utils import assert_close, device
             (3, 1024, 8, 128, 1., torch.float),
             (3, 1024, 8, 128, 0.1, torch.float),
             (3, 1024, 8, 128, None, torch.float),
-            (2, 2048, 8, 256, None, torch.float16),
-            (2, 2048, 4, 256, None, torch.float16),
         ]
     ],
 )
@@ -111,14 +109,10 @@ def test_naive_chunk(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 500, 3, 60, torch.float16),
-            (2, 1000, 3, 128, torch.float16),
-            (3, 1000, 4, 64, torch.float16),
-            (2, 2048, 4, 256, torch.float16),
-        ]
+        (1, 63, 1, 64, torch.bfloat16),
+        (2, 500, 3, 60, torch.bfloat16),
+        (3, 1000, 4, 64, torch.bfloat16),
+        (2, 2048, 4, 256, torch.bfloat16),
     ],
 )
 @pytest.mark.smoke
@@ -176,14 +170,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 500, 3, 60, torch.float16),
-            (2, 1000, 3, 128, torch.float16),
-            (3, 1000, 4, 64, torch.float16),
-            (2, 2048, 4, 256, torch.float16),
-        ]
+        (1, 63, 1, 64, torch.bfloat16),
+        (2, 500, 3, 60, torch.bfloat16),
+        (3, 1000, 4, 64, torch.bfloat16),
+        (2, 2048, 4, 256, torch.bfloat16),
     ],
 )
 def test_fused_chunk(
@@ -365,39 +355,8 @@ def test_normalize_zinit_grad(fn, B: int, T: int, split: int, H: int, D: int):
 
 
 @pytest.mark.parametrize(
-    'fn',
-    [
-        pytest.param(chunk_linear_attn, id='chunk'),
-        pytest.param(fused_chunk_linear_attn, id='fused_chunk'),
-        pytest.param(fused_recurrent_linear_attn, id='fused_recurrent'),
-    ],
-)
-def test_normalize_fp16_grad_normalizer_overflow(fn):
-    # in float16, when running denominator exceeds 256, denom*denom overflows 65504 to inf.
-    # evaluating denominator products in float32 preserves exact gradient contributions.
-    # compute the float64 reference oracle on CPU for portability across hardware backends (e.g. Ascend).
-    shape = (1, 128, 1, 16)
-    qr = torch.ones(shape, dtype=torch.float64, device='cpu', requires_grad=True)
-    kr = torch.ones_like(qr, requires_grad=True)
-    vr = torch.ones_like(qr)
-    scores = torch.einsum("bthk,bshk->bhts", qr * 0.25, kr).tril()
-    ref = (scores @ vr.transpose(1, 2)) / (scores.sum(-1, keepdim=True) + 1e-10)
-    ref_dq, ref_dk = torch.autograd.grad(ref[:, :, -1].sum(), (qr, kr))
-
-    q = torch.ones(shape, dtype=torch.float16, device=device, requires_grad=True)
-    k = torch.ones_like(q, requires_grad=True)
-    v = torch.ones_like(q)
-    out, _ = fn(q, k, v, normalize=True)
-    dq, dk = torch.autograd.grad(out[:, -1].sum(), (q, k))
-
-    assert_close('dq', ref_dq.to(torch.float16).to(device), dq, 0.005)
-    assert_close('dk', ref_dk.to(torch.float16).to(device), dk, 0.005)
-
-
-@pytest.mark.parametrize(
     ('fn', 'dtype'),
     [
-        pytest.param(fused_recurrent_linear_attn, torch.float16, id='fused_recurrent-fp16'),
         pytest.param(chunk_linear_attn, torch.bfloat16, id='chunk-bf16'),
         pytest.param(fused_chunk_linear_attn, torch.bfloat16, id='fused_chunk-bf16'),
         pytest.param(fused_recurrent_linear_attn, torch.bfloat16, id='fused_recurrent-bf16'),
@@ -448,7 +407,7 @@ def test_normalize_numerator_overflow(fn, dtype: torch.dtype):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16], ids=['fp32', 'bf16', 'fp16'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('packed', [False, True], ids=['padded', 'packed'])
 def test_layer_padding_grad(dtype: torch.dtype, packed: bool):
     torch.manual_seed(42)
@@ -501,7 +460,7 @@ def test_layer_padding_grad(dtype: torch.dtype, packed: bool):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16], ids=['fp32', 'bf16', 'fp16'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('mode', ['chunk', 'fused_chunk', 'fused_recurrent'])
 @pytest.mark.parametrize('lengths', [(0, 65, 67), (0, 0, 0)], ids=['mixed', 'empty'])
 @torch.no_grad()

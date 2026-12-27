@@ -57,7 +57,7 @@ _DV_FULL_BV_CANDIDATES = (128, 64, 32, 16)
 _UB_BYTES = 196608
 
 
-def _get_bk(K: int, BC: int) -> int:
+def _get_bk(K: int, BC: int, max_block: int = _MAX_BK) -> int:
     return compute_row_tile_block_size(
         row_dim=BC,
         fixed_dim=K,
@@ -66,7 +66,7 @@ def _get_bk(K: int, BC: int) -> int:
         safety_margin=_SAFETY_MARGIN,
         fallback=_FALLBACK_BK,
         min_block=16,
-        max_block=min(_MAX_BK, triton.next_power_of_2(K)),
+        max_block=min(max_block, triton.next_power_of_2(K)),
     )
 
 
@@ -149,6 +149,11 @@ def _get_dqkwg_full_tiles(
     for BK in _FULL_BT_BK_CANDIDATES:
         if k_cap < BK:
             continue
+        if not is_ascend_950 and BT >= 64:
+            # avoid single-trip K/V loop collapse on 192 KiB cores, which reverts sub-block
+            # binding and overflows UB when BK >= 32 (K <= BK) or BK >= 64 with V <= 64.
+            if (BK >= 32 and K <= BK) or (BK >= 64 and V <= 64):
+                continue
         for BV in _FULL_BT_BV_CANDIDATES:
             if v_cap < BV:
                 continue
@@ -452,8 +457,17 @@ def chunk_fwd_o_npu(
         BV //= 2
     NV = triton.cdiv(V, BV)
     num_core = get_npu_properties()["num_aicore"]
-    # Autotuning BK=128 on masked varlen tiles overflows UB (~280 KiB). Pick tiles like bwd.
-    BK = _get_bk(K=K, BC=BT)
+    # wider aligned tiles reduce repeated K-loop loads; masked launches retain the smaller UB footprint.
+    wide_key_tiles = (
+        is_ascend_950
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and cu_seqlens is None
+        and BT == 64
+        and T % BT == 0
+        and K % 128 == 0
+        and V % 128 == 0
+    )
+    BK = _get_bk(K=K, BC=BT, max_block=128 if wide_key_tiles else _MAX_BK)
     if g is not None:
         g = g.transpose(1, 2).contiguous()
     for pass_indices, time_tail in passes:
@@ -2091,8 +2105,11 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
-    compile_kwargs = ascend_compile_kwargs(
-        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
+    fp32_gamma = g_gamma is not None and q.dtype == torch.float32
+    compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=fp32_gamma)
+    if not fp32_gamma:
+        # cap CV workspace slots without disabling multibuffering (triton-ascend#3972)
+        compile_kwargs.pop('multibuffer', None)
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,

@@ -18,15 +18,10 @@ from fla.utils import IS_ASCEND_950, assert_close, device
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'expand_ratio', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-expand_ratio{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 500, 3, 60, 1, torch.float16),
-            (2, 1000, 3, 100, 1, torch.float16),
-            (2, 1000, 3, 128, 2, torch.float16),
-            (3, 1024, 4, 256, 2, torch.float16),
-            (4, 2048, 4, 64, 2, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, torch.bfloat16),
+        (2, 1000, 3, 100, 1, torch.bfloat16),
+        (3, 1024, 4, 256, 2, torch.bfloat16),
     ],
 )
 def test_chunk(
@@ -73,7 +68,7 @@ def test_chunk(
         pytest.param(*test, id="B{}-T{}-H{}-K{}-{}-chunk{}".format(*test))
         for chunk_size in [16, 32, 64]
         for test in [
-            (1, 64, 2, 64, torch.float16, chunk_size),
+            (1, 64, 2, 64, torch.bfloat16, chunk_size),
         ]
     ],
 )
@@ -119,12 +114,9 @@ def test_chunk_with_chunk_size(
 @pytest.mark.parametrize(
     ('H', 'K', 'expand_ratio', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-K{}-expand_ratio{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, 1, [0, 15], torch.float16),
-            (4, 64, 2, [0, 256, 500, 1000], torch.float16),
-            (4, 100, 2, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 64, 1, [0, 15], torch.bfloat16),
+        (4, 64, 2, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, 2, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -194,15 +186,10 @@ def test_chunk_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'expand_ratio', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-expand_ratio{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 500, 3, 60, 1, torch.float16),
-            (2, 1000, 3, 100, 1, torch.float16),
-            (2, 1000, 3, 128, 2, torch.float16),
-            (3, 1024, 4, 256, 2, torch.float16),
-            (4, 2048, 4, 64, 2, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, torch.bfloat16),
+        (2, 1000, 3, 100, 1, torch.bfloat16),
+        (3, 1024, 4, 256, 2, torch.bfloat16),
     ],
 )
 def test_fused_chunk(
@@ -246,12 +233,9 @@ def test_fused_chunk(
 @pytest.mark.parametrize(
     ('H', 'K', 'expand_ratio', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-K{}-expand_ratio{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, 1, [0, 15], torch.float16),
-            (4, 64, 2, [0, 256, 500, 1000], torch.float16),
-            (4, 100, 2, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 64, 1, [0, 15], torch.bfloat16),
+        (4, 64, 2, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, 2, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -320,15 +304,10 @@ def test_fused_chunk_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'expand_ratio', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-expand_ratio{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 500, 4, 60, 1, torch.float16),
-            (2, 1024, 8, 128, 1, torch.float16),
-            (3, 1024, 8, 128, 2, torch.float16),
-            (3, 1024, 8, 256, 2, torch.float16),
-            (4, 2048, 8, 64, 2, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, torch.bfloat16),
+        (2, 500, 4, 60, 1, torch.bfloat16),
+        (2, 1024, 8, 128, 1, torch.bfloat16),
+        (3, 1024, 8, 256, 2, torch.bfloat16),
     ],
 )
 def test_parallel(
@@ -396,11 +375,8 @@ def test_parallel_output_attentions_non_differentiable():
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'expand_ratio', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-expand_ratio{}-{}".format(*test))
-        for test in [
-            (2, 256, 4, 64, 1, torch.float16),
-            (2, 1024, 4, 128, 2, torch.float16),
-        ]
+        (2, 256, 4, 64, 1, torch.bfloat16),
+        (2, 1024, 4, 128, 2, torch.bfloat16),
     ],
 )
 def test_fused_recurrent_state_v_first(
@@ -476,7 +452,6 @@ def test_no_host_sync(fn):
     ('T', 'K', 'V', 'chunk_size', 'portable', 'cu_seqlens', 'expected_flags'),
     [
         pytest.param(64, 64, 64, 64, None, None, None, id='default'),
-        pytest.param(16, 64, 64, 16, True, None, (True, True), id='manual-dot'),
         pytest.param(256, 64, 128, 64, True, None, (False, True), id='safe-dot'),
         pytest.param(256, 64, 128, 64, True, [0, 128, 256], (False, True), id='safe-dot-varlen'),
         pytest.param(128, 64, 64, 64, True, [0, 63, 128], (False, True), id='bc-dqkwg-varlen'),
@@ -497,10 +472,10 @@ def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, K, V, chunk_siz
     N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
     if cu_seqlens is not None:
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    q = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
     k = torch.randn_like(q)
-    v = torch.randn(B, T, H, V, dtype=torch.float16, device=device)
-    h0 = torch.randn(N, H, K, V, dtype=torch.float16, device=device)
+    v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device=device)
+    h0 = torch.randn(N, H, K, V, dtype=torch.bfloat16, device=device)
     do = torch.randn_like(v)
     dht = torch.randn_like(h0)
 

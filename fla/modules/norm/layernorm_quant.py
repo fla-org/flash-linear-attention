@@ -91,11 +91,16 @@ def layer_norm_quant_fwd_kernel(
         p_mean = mean + i_t
         tl.store(p_mean, b_mean.to(p_mean.dtype.element_ty))
         b_xbar = tl.where(m_d, b_x - b_mean, 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
     else:
         b_xbar = tl.where(m_d, b_x, 0.0)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+    b_max = tl.max(tl.abs(b_xbar), axis=0)
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_xbar_scaled = b_xbar * inv_scale
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_var_scaled = tl.sum(b_xbar_scaled * b_xbar_scaled, axis=0) / D
+    b_rstd_scaled = 1 / tl.sqrt(b_var_scaled + b_eps_scaled)
+    b_rstd = b_rstd_scaled * inv_scale
 
     p_rstd = rstd + i_t
     tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty))
@@ -104,7 +109,7 @@ def layer_norm_quant_fwd_kernel(
         b_w = tl.load(w + o_d, mask=m_d, other=0.0).to(tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + o_d, mask=m_d, other=0.0).to(tl.float32)
-    b_x_hat = (b_x - b_mean) * b_rstd if not IS_RMS_NORM else b_x * b_rstd
+    b_x_hat = b_xbar_scaled * b_rstd_scaled
     b_x_hat = tl.where(m_d, b_x_hat, 0.0)
     b_y = b_x_hat * b_w if HAS_WEIGHT else b_x_hat
     if HAS_BIAS:
