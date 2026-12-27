@@ -1249,6 +1249,11 @@ def test_chunk_varlen_graph(
 ):
     """Capture a static-shape varlen graph once and verify replay matches eager across varying cu_seqlens."""
     monkeypatch.setenv('FLA_TILELANG', '0')
+    # keep eager and graph chunk_kda on the same backend while preserving static graph-index dispatch.
+    if IS_NPU and os.environ.get('FLA_ASCENDC', '0') != '0':
+        monkeypatch.setenv('FLA_GRAPH_ASCENDC', '1')
+        monkeypatch.setenv('FLA_ASCENDC', '0')
+    monkeypatch.setenv('FLA_KDA_ASCENDC', '0')
     if IS_NPU and not use_gate_in_kernel and not safe_gate and not return_intermediate_states:
         from fla.ops.gla.backends import triton_ascend as gla_triton_ascend
         from fla.ops.kda.backends.triton_ascend import chunk_bwd, chunk_fwd_wy, chunk_intra

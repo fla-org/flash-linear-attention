@@ -288,6 +288,36 @@ def test_ascendc_kda_and_cp_verifier_contracts(monkeypatch):
     assert _chunk_kda_fwd_verifier(q256, q256, q256, q256, b2, 0.1, None, False)[0] is True
     assert _chunk_kda_bwd_verifier(q256, q256, q256, b2, aqk2, aqk2, 0.1, None, q256, None, g=q256)[0] is True
     assert _chunk_kda_fwd_verifier(q256, q256, q256, q256, b2, 0.1, None, False, state_v_first=True)[0] is False
+    # reject H/HV > 128 (MAX_KDA_HEAD_NUM) and non-1D dt_bias
+    q_h256 = fake_tensor((1, 64, 256, 64))
+    b_h256 = fake_tensor((1, 64, 256))
+    assert _chunk_kda_fwd_verifier(q_h256, q_h256, q_h256, q_h256, b_h256, 0.1, None, False)[0] is False
+    q_h128 = fake_tensor((1, 64, 128, 64))
+    assert _chunk_kda_fwd_verifier(q_h128, q_h128, q_h256, q_h256, b_h256, 0.1, None, False)[0] is False
+    assert _chunk_kda_fwd_verifier(
+        q64,
+        q64,
+        v64,
+        g64,
+        beta,
+        0.1,
+        None,
+        False,
+        dt_bias=fake_tensor((256,), dtype=torch.float32),
+        use_gate_in_kernel=True,
+    )[0] is True
+    assert _chunk_kda_fwd_verifier(
+        q64,
+        q64,
+        v64,
+        g64,
+        beta,
+        0.1,
+        None,
+        False,
+        dt_bias=fake_tensor((4, 64), dtype=torch.float32),
+        use_gate_in_kernel=True,
+    )[0] is False
 
     # A5 (arch35) is currently out of scope and must reject cleanly so callers fall back to triton_ascend
     monkeypatch.setattr(backends.AscendCBackend, 'get_npu_arch', staticmethod(lambda dev: 'arch35'))
@@ -431,11 +461,13 @@ def test_ascendc_live_npu_dispatch_and_fallback(monkeypatch):
     import torch
     import torch.nn.functional as F
 
-    from fla.ops.kda import chunk_kda
+    from fla.ops.kda import chunk_kda, naive_recurrent_kda
     from fla.ops.kda.chunk_fwd import chunk_kda_fwd
     from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
     from fla.ops.utils.index import prepare_chunk_indices_static
+    from fla.utils import assert_close
 
+    torch.manual_seed(42)
     device = 'npu'
     calls = []
     for entry in (chunk_kda_fwd, fused_recurrent_kda_fwd, prepare_chunk_indices_static):
@@ -450,28 +482,30 @@ def test_ascendc_live_npu_dispatch_and_fallback(monkeypatch):
     monkeypatch.setenv('FLA_KDA_ASCENDC', '1')
     monkeypatch.setenv('FLA_GRAPH_ASCENDC', '1')
 
-    # supported K=V=64 chunk_kda routes to AscendC
+    # supported K=V=64 chunk_kda routes to AscendC and matches naive reference
     q = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
     k = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
     v = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
     g = F.logsigmoid(torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device))
     beta = torch.rand(1, 64, 2, dtype=torch.bfloat16, device=device)
+    ref_o, _ = naive_recurrent_kda(q=q, k=k, v=v, g=g, beta=beta)
     o, _ = chunk_kda(q=q, k=k, v=v, g=g, beta=beta)
-    assert torch.isfinite(o).all()
+    assert_close('chunk_kda_ascendc', ref_o, o, 0.005)
     assert 'chunk_kda_fwd' in calls
 
     # unsupported K=V=192 rejects AscendC and falls back cleanly to Triton-Ascend
     calls.clear()
     q192 = F.normalize(torch.randn(1, 64, 2, 192, dtype=torch.bfloat16, device=device), dim=-1)
     g192 = F.logsigmoid(torch.randn(1, 64, 2, 192, dtype=torch.float32, device=device))
+    ref_o192, _ = naive_recurrent_kda(q=q192, k=q192, v=q192, g=g192, beta=beta)
     o192, _ = chunk_kda(q=q192, k=q192, v=q192, g=g192, beta=beta)
-    assert torch.isfinite(o192).all()
+    assert_close('chunk_kda_fallback', ref_o192, o192, 0.005)
     assert calls == []
 
-    # 3D beta recurrent hits AscendC; 4D headwise beta falls back cleanly to Triton-Ascend
+    # 3D beta recurrent hits AscendC and matches naive reference; 4D headwise beta falls back cleanly
     calls.clear()
     o_rec, _ = fused_recurrent_kda_fwd(q=q, k=k, v=v, g=g, beta=beta, inplace_final_state=False)
-    assert torch.isfinite(o_rec).all()
+    assert_close('recurrent_kda_ascendc', ref_o, o_rec, 0.005)
     assert calls == ['fused_recurrent_kda_fwd']
 
     calls.clear()

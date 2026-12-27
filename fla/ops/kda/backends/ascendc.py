@@ -123,8 +123,8 @@ def _verify_chunk_kda_common(
         return False, 'AscendC KDA input shapes must match BSND contract'
     if min(batch, seqlen, hk, hv, k_dim, v_dim) <= 0:
         return False, 'AscendC KDA requires positive batch, sequence, head, and feature dimensions'
-    if hv < hk or hv % hk != 0:
-        return False, f'AscendC KDA requires HV divisible by HK, got HK={hk}, HV={hv}'
+    if hv < hk or hv % hk != 0 or hk > 128 or hv > 128:
+        return False, f'AscendC KDA requires HV % HK == 0 and HK/HV <= 128, got HK={hk}, HV={hv}'
     if cu_seqlens is not None and batch != 1:
         return False, f'AscendC KDA varlen requires B=1, got B={batch}'
     if not math.isfinite(float(scale)):
@@ -135,8 +135,8 @@ def _verify_chunk_kda_common(
         return False, 'A_log and dt_bias require use_gate_in_kernel=True'
     if A_log is not None and (A_log.ndim != 1 or A_log.shape[0] != hv):
         return False, f'AscendC KDA expects 1D A_log of length {hv}'
-    if dt_bias is not None and dt_bias.numel() != hv * k_dim:
-        return False, f'AscendC KDA expects dt_bias with {hv * k_dim} elements'
+    if dt_bias is not None and tuple(dt_bias.shape) != (hv * k_dim,):
+        return False, f'AscendC KDA expects 1D dt_bias of shape [{hv * k_dim}]'
     if not _is_valid_state_tensor(initial_state, hv, k_dim, v_dim, state_v_first):
         return False, 'AscendC KDA requires FP32 4D initial_state matching [N, HV, K/V, V/K]'
     if q.dtype != k.dtype or q.dtype != v.dtype:
