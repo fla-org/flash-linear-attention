@@ -57,18 +57,30 @@ def _qk_rmsnorm_fwd_kernel(
 
     b_q = tl.load(q + offsets, mask=mask, other=0.0).to(tl.float32)
     b_q = tl.where(mask, b_q, 0.0)
-    b_q_rstd = tl.rsqrt(tl.sum(b_q * b_q, axis=1) / D + q_eps)
+    b_q_max = tl.max(tl.abs(b_q), axis=1)
+    b_q_scale = tl.where(b_q_max > 1e16, b_q_max, 1.0)
+    b_q_inv = 1.0 / b_q_scale
+    b_q_scaled = b_q * b_q_inv[:, None]
+    b_q_eps_scaled = (q_eps * b_q_inv) * b_q_inv
+    b_q_rstd_scaled = tl.rsqrt(tl.sum(b_q_scaled * b_q_scaled, axis=1) / D + b_q_eps_scaled)
+    b_q_rstd = b_q_rstd_scaled * b_q_inv
     b_q_weight = tl.load(q_weight + o_d, mask=m_d, other=0.0).to(tl.float32)
     if STORE_Q:
-        tl.store(q_out + offsets, b_q * b_q_rstd[:, None] * b_q_weight[None, :], mask=mask)
+        tl.store(q_out + offsets, b_q_scaled * b_q_rstd_scaled[:, None] * b_q_weight[None, :], mask=mask)
     if STORE_RSTD:
         tl.store(q_rstd + o_n, b_q_rstd, mask=m_n)
 
     b_k = tl.load(k + offsets, mask=mask, other=0.0).to(tl.float32)
     b_k = tl.where(mask, b_k, 0.0)
-    b_k_rstd = tl.rsqrt(tl.sum(b_k * b_k, axis=1) / D + k_eps)
+    b_k_max = tl.max(tl.abs(b_k), axis=1)
+    b_k_scale = tl.where(b_k_max > 1e16, b_k_max, 1.0)
+    b_k_inv = 1.0 / b_k_scale
+    b_k_scaled = b_k * b_k_inv[:, None]
+    b_k_eps_scaled = (k_eps * b_k_inv) * b_k_inv
+    b_k_rstd_scaled = tl.rsqrt(tl.sum(b_k_scaled * b_k_scaled, axis=1) / D + b_k_eps_scaled)
+    b_k_rstd = b_k_rstd_scaled * b_k_inv
     b_k_weight = tl.load(k_weight + o_d, mask=m_d, other=0.0).to(tl.float32)
-    tl.store(k_out + offsets, b_k * b_k_rstd[:, None] * b_k_weight[None, :], mask=mask)
+    tl.store(k_out + offsets, b_k_scaled * b_k_rstd_scaled[:, None] * b_k_weight[None, :], mask=mask)
     if STORE_RSTD:
         tl.store(k_rstd + o_n, b_k_rstd, mask=m_n)
 

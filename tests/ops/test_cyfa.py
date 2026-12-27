@@ -413,3 +413,84 @@ def test_fused_recurrent_fwd_buffers(
         bad_state = (state[0].to(torch.bfloat16), state[1], state[2])
         with pytest.raises(ValueError, match="contiguous float32"):
             _fused_recurrent_cyfa_fwd(initial_state=bad_state, inplace_final_state=True, out=out, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ('D', 'scale', 'store_q', 'store_rstd', 'dtype'),
+    [
+        pytest.param(64, 1e20, True, True, torch.float32, id='fp32-d64-1e20'),
+        pytest.param(48, 1e20, True, True, torch.float32, id='fp32-d48-1e20'),
+        pytest.param(64, 1e20, False, True, torch.float32, id='fp32-d64-1e20-no-store-q'),
+        pytest.param(64, 1e20, True, False, torch.float32, id='fp32-d64-1e20-no-store-rstd'),
+        pytest.param(64, 1e37, True, True, torch.float32, id='fp32-d64-1e37'),
+        pytest.param(64, 1e-10, True, True, torch.float32, id='fp32-d64-1e-10'),
+        pytest.param(64, 0.0, True, True, torch.float32, id='fp32-d64-zero'),
+        pytest.param(64, 1e20, True, True, torch.bfloat16, id='bf16-d64-1e20'),
+    ],
+)
+def test_qk_rmsnorm_fwd_extreme_scale(D: int, scale: float, store_q: bool, store_rstd: bool, dtype: torch.dtype):
+    torch.manual_seed(42)
+    B, T, H = 2, 16, 2
+    eps = 1e-6
+    q = torch.randn(B, T, H, D, device=device, dtype=dtype) * scale
+    k = torch.randn(B, T, H, D, device=device, dtype=dtype) * scale
+    qw = 1 + 0.1 * torch.randn(D, device=device, dtype=torch.float32)
+    kw = 1 + 0.1 * torch.randn(D, device=device, dtype=torch.float32)
+
+    qo, ko, qr, kr = qk_rmsnorm_fwd(q, k, qw, kw, eps, eps, store_q=store_q, store_rstd=store_rstd)
+
+    q64, k64 = q.double(), k.double()
+    ref_qr = torch.rsqrt((q64 * q64).mean(dim=-1) + eps)
+    ref_kr = torch.rsqrt((k64 * k64).mean(dim=-1) + eps)
+    ref_qo = (q64 * ref_qr.unsqueeze(-1) * qw.double()).to(dtype)
+    ref_ko = (k64 * ref_kr.unsqueeze(-1) * kw.double()).to(dtype)
+
+    tol = 1e-5 if dtype == torch.float32 else 0.02
+    assert torch.isfinite(ko).all()
+    if scale > 0.0:
+        assert ko.abs().max() > 0
+    assert_close('k_out', ref_ko, ko, tol)
+
+    if store_q:
+        assert torch.isfinite(qo).all()
+        if scale > 0.0:
+            assert qo.abs().max() > 0
+        assert_close('q_out', ref_qo, qo, tol)
+    else:
+        assert qo.data_ptr() == q.data_ptr()
+
+    if store_rstd:
+        ref_qr_f32 = ref_qr.reshape(-1).to(torch.float32)
+        ref_kr_f32 = ref_kr.reshape(-1).to(torch.float32)
+        assert torch.isfinite(qr).all() and torch.isfinite(kr).all()
+        if scale > 0.0:
+            assert qr.abs().max() > 0 and kr.abs().max() > 0
+        assert_close('q_rstd', ref_qr_f32, qr, 1e-5)
+        assert_close('k_rstd', ref_kr_f32, kr, 1e-5)
+        if scale > 0.0:
+            torch.testing.assert_close(qr, ref_qr_f32, rtol=1e-5, atol=0.0)
+            torch.testing.assert_close(kr, ref_kr_f32, rtol=1e-5, atol=0.0)
+        if not store_q:
+            recon_q = (q.double() * qr.reshape(B, T, H, 1).double() * qw.double()).to(dtype)
+            assert_close('recon_q_out', ref_qo, recon_q, tol)
+    else:
+        assert qr is None and kr is None
+
+
+def test_chunk_cyfa_qk_rmsnorm_extreme_scale_fp32():
+    torch.manual_seed(42)
+    base = make_inputs(1, 64, 2, 64, 64, 128, torch.float32)
+    base_nd = {name: x.detach() if isinstance(x, torch.Tensor) else x for name, x in base.items()}
+    scaled_nd = dict(base_nd)
+    scaled_nd['q'] = base_nd['q'] * 1e20
+    scaled_nd['k'] = base_nd['k'] * 1e20
+
+    ref_o, ref_state = chunk_cyfa(**base_nd)
+    tri_o, tri_state = chunk_cyfa(**scaled_nd)
+    assert torch.isfinite(tri_o).all()
+    assert_close('o', ref_o, tri_o, 0.001)
+    for name, expected, result in zip(('hkt', 'hvt', 'lambda'), ref_state, tri_state, strict=True):
+        assert torch.isfinite(result).all(), name
+        if name == 'hkt':
+            assert result.abs().max() > 0
+        assert_close(name, expected, result, 0.001)
