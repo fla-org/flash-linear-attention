@@ -14,9 +14,10 @@ import torch.nn.functional as F
 from fla.ops.kda.gate import fused_kda_gate, naive_kda_gate
 from fla.ops.precond_kda import chunk_precond_kda, fused_recurrent_precond_kda
 from fla.ops.precond_kda.chunk_bwd import chunk_precond_kda_bwd_wy_dqkg
+from fla.ops.precond_kda.chunk_intra import chunk_precond_kda_bwd_intra
 from fla.ops.precond_kda.fused_recurrent import fused_recurrent_precond_kda_fwd
 from fla.ops.precond_kda.naive import naive_recurrent_precond_kda
-from fla.utils import assert_close, device, testing
+from fla.utils import IS_NPU, assert_close, device, testing
 
 
 @pytest.mark.parametrize(
@@ -604,6 +605,73 @@ def test_chunk_bwd_wy_dqkg_gate_reduction(
     tri_dg = dg[:, BT - 1::BT]
     assert torch.isfinite(dg).all()
     assert_close('dg', ref_dg, tri_dg, 1e-4)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Triton-Ascend Precond KDA backend is only dispatched on NPU')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'safe_gate', 'chunk_size'),
+    [
+        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}-chunk_size{}'.format(*test))
+        for test in [
+            (1, 64, 1, 64, False, 64),
+            (2, 40, 2, 48, False, 32),
+            (1, 64, 1, 64, True, 64),
+            (2, 40, 2, 48, True, 32),
+        ]
+    ],
+)
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool, chunk_size: int):
+    torch.manual_seed(42)
+    BT = chunk_size
+    q, k, k_precond = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1) for _ in range(3))
+    beta = torch.rand(B, T, H, device=device)
+    row = torch.arange(T, device=device) % BT
+    col = torch.arange(BT, device=device)
+    g = (row + 1).float().mul(-5.0 / math.log(2))[None, :, None, None].expand(B, T, H, K).contiguous()
+    dAqk = torch.randn(B, T, H, BT, device=device) * (col <= row[:, None])[None, :, None]
+    dAkk = torch.randn(B, T, H, BT, device=device) * (col < row[:, None])[None, :, None]
+
+    def run(dAqk):
+        return chunk_precond_kda_bwd_intra(
+            q=q,
+            k=k,
+            k_precond=k_precond,
+            g=g,
+            beta=beta,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq=torch.zeros_like(q),
+            dk=torch.zeros_like(k),
+            dk_precond=torch.zeros_like(k_precond),
+            db=torch.zeros_like(beta),
+            dg=torch.zeros_like(g),
+            chunk_size=BT,
+            safe_gate=safe_gate,
+        )
+
+    if safe_gate:
+        diagonal = (col == row[:, None])[None, :, None]
+        full_dg = run(dAqk)[4]
+        strict_dg = run(dAqk.masked_fill(diagonal, 0))[4]
+        assert torch.equal(full_dg, strict_dg)
+        dAqk = dAqk * diagonal
+        dAkk.zero_()
+    tri_dq, tri_dk, tri_dk_precond, tri_db, tri_dg = run(dAqk)
+
+    q64, k64, k_precond64, beta64 = (x.cpu().double().requires_grad_(True) for x in (q, k, k_precond, beta))
+    g64 = (g.cpu().double() * math.log(2)).requires_grad_(True)
+    loss = 0
+    for start in range(0, T, BT):
+        end = min(start + BT, T)
+        decay = (g64[:, start:end, None] - g64[:, None, start:end]).exp()
+        A_qk = torch.einsum('bihk,bjhk,bijhk->bihj', q64[:, start:end], k_precond64[:, start:end], decay)
+        A_kk = torch.einsum('bihk,bjhk,bijhk->bihj', k64[:, start:end], k_precond64[:, start:end], decay)
+        loss = loss + (A_qk * dAqk[:, start:end, :, :end - start].cpu().double()).sum()
+        loss = loss + (A_kk * beta64[:, start:end, :, None] * dAkk[:, start:end, :, :end - start].cpu().double()).sum()
+    refs = torch.autograd.grad(loss, (q64, k64, k_precond64, beta64, g64))
+    for name, ref, tri in zip(('dq', 'dk', 'dk_precond', 'db'), refs, (tri_dq, tri_dk, tri_dk_precond, tri_db)):
+        assert_close(name, ref, tri.cpu().double(), 1e-5)
+    assert testing.get_err_ratio(refs[4], tri_dg.cpu().double()) < 1e-6
 
 
 @pytest.mark.parametrize(
