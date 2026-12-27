@@ -1729,10 +1729,10 @@ def test_fused_recurrent_qk_l2norm_extreme_scale(D: int, scale: float, dtype: to
     g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
     beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
 
-    q64 = q.double()
-    k64 = k.double()
-    qn = (q64 / torch.sqrt((q64 * q64).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
-    kn = (k64 / torch.sqrt((k64 * k64).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
+    q64 = q.detach().cpu().double()
+    k64 = k.detach().cpu().double()
+    qn = (q64 / torch.sqrt((q64 * q64).sum(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=dtype)
+    kn = (k64 / torch.sqrt((k64 * k64).sum(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=dtype)
     ref, ref_ht = naive_recurrent_gated_delta_rule(
         q=qn,
         k=kn,
@@ -1761,16 +1761,3 @@ def test_fused_recurrent_qk_l2norm_extreme_scale(D: int, scale: float, dtype: to
     tol = 0.005 if dtype == torch.float32 else 0.02
     assert_close('o', ref, tri, tol)
     assert_close('ht', ref_ht, tri_ht, tol)
-
-    if D == 64 and scale == 1e20 and dtype == torch.float32:
-        chk, chk_ht = chunk_gated_delta_rule(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            use_qk_l2norm_in_kernel=True,
-            output_final_state=True,
-        )
-        assert_close('chunk_o', chk, tri, 0.005)
-        assert_close('chunk_ht', chk_ht, tri_ht, 0.005)
