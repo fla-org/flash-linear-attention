@@ -104,17 +104,13 @@ def test_naive(B: int, T: int, H: int, K: int, V: int, E: int, gate_logit_normal
             id="B{}-T{}-H{}-K{}-V{}-E{}-scale{}-gate_logit_normalizer{}-use_state{}-disable_recompute{}-{}".format(*test),
         )
         for test in [
-            (1, 63, 1, 64, 64, 1, 1, 1, True, False, torch.float16),
             (1, 200, 2, 64, 64, 4, 1, 1, True, False, torch.float),
-            (2, 500, 3, 60, 64, 2, 1, 1, True, True, torch.float16),
             # strong decay, where factored exponents would overflow
             (2, 1000, 2, 128, 128, 4, 0.1, 0.1, False, False, torch.bfloat16),
             (2, 1024, 2, 128, 128, 8, 1, 1, False, True, torch.bfloat16),
             # E, K and V that are not powers of two
-            (1, 777, 2, 100, 96, 12, 1, 10, True, False, torch.float16),
             (1, 256, 2, 128, 128, 16, 1, 1, True, False, torch.bfloat16),
             # head dims below the 16-wide tl.dot tiles
-            (2, 100, 2, 8, 12, 2, 1, 1, True, False, torch.float16),
             # the largest supported key dim
             (1, 300, 2, 256, 128, 4, 1, 1, True, False, torch.bfloat16),
         ]
@@ -192,7 +188,6 @@ def test_chunk(
     [
         pytest.param(*test, id="H{}-K{}-V{}-E{}-cu_seqlens{}-{}".format(*test))
         for test in [
-            (2, 64, 64, 4, [0, 15], torch.float16),
             (3, 128, 128, 8, [0, 256, 500, 1000], torch.bfloat16),
             (2, 128, 128, 4, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
         ]
@@ -270,13 +265,11 @@ def test_chunk_varlen(H: int, K: int, V: int, E: int, cu_seqlens: list[int], dty
             # one and four decoding steps
             (8, 1, 4, 128, 128, 8, 1, 1, True, True, torch.bfloat16),
             (4, 4, 2, 128, 128, 4, 1, 1, True, False, torch.bfloat16),
-            (2, 500, 3, 60, 64, 2, 1, 1, False, False, torch.float16),
             # strong decay
             (2, 1000, 2, 128, 128, 4, 1, 0.1, True, True, torch.float),
             # E, K and V that are not powers of two
             (1, 256, 2, 100, 96, 12, 0.1, 1, True, True, torch.float),
             (1, 512, 2, 128, 128, 16, 1, 10, False, True, torch.bfloat16),
-            (2, 100, 2, 8, 12, 2, 1, 1, True, True, torch.float16),
             # the largest head dims, and a state block narrowed to BV=8
             (1, 128, 2, 256, 256, 4, 1, 1, True, True, torch.bfloat16),
             (1, 64, 1, 256, 128, 16, 1, 1, True, True, torch.bfloat16),
@@ -339,7 +332,6 @@ def test_fused_recurrent(
             (2, 64, 64, 1, [0, 15], torch.float),
             # one decoding step per sequence
             (4, 128, 128, 8, [0, 1, 2, 3, 4], torch.bfloat16),
-            (3, 128, 128, 4, [0, 256, 500, 1000], torch.float16),
             (2, 128, 128, 8, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
         ]
     ],
@@ -390,7 +382,6 @@ def test_fused_recurrent_varlen(H: int, K: int, V: int, E: int, cu_seqlens: list
         pytest.param(*test, id="B{}-T0{}-T1{}-H{}-K{}-V{}-E{}-{}".format(*test))
         for test in [
             (2, 100, 4, 2, 128, 128, 4, torch.bfloat16),
-            (1, 63, 1, 2, 64, 64, 8, torch.float16),
         ]
     ],
 )

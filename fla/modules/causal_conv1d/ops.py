@@ -1301,7 +1301,7 @@ class ShortConvolution(nn.Conv1d):
         if cache is None:
             cache = x.new_zeros(N, D, W)
         if self.backend == 'triton':
-            y, cache = causal_conv1d_update(
+            y, updated_cache = causal_conv1d_update(
                 x=x,
                 cache=cache,
                 residual=residual,
@@ -1309,6 +1309,9 @@ class ShortConvolution(nn.Conv1d):
                 bias=self.bias,
                 activation=self.activation,
             )
+            # The input guard materializes non-contiguous cache views for the update kernel.
+            if updated_cache is not cache:
+                cache.copy_(updated_cache)
             return y, (cache if output_final_state else None)
 
         shape = x.shape

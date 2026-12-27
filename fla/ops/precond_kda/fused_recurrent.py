@@ -171,7 +171,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
                     tl.int64
                 )
-                * stride_init_state_token
+                * (HV * K)
             )
             p_a0 = p_a0 + i_hv * K + o_k
         else:
@@ -237,7 +237,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
             b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v, eviction_policy='evict_first')
 
-        if IS_CONTINUOUS_BATCHING:
+        if IS_CONTINUOUS_BATCHING and STORE_FINAL_STATE:
             if INPLACE_FINAL_STATE:
                 p_ht = (
                     ht
@@ -254,6 +254,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 p_ht = p_ht + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
+        if IS_CONTINUOUS_BATCHING and STORE_FINAL_ATK:
             # Store ATK state per timestep during continuous batching (only from first v-block and k-block)
             if i_v == 0 and i_k == 0:
                 if INPLACE_FINAL_STATE:
@@ -262,10 +263,10 @@ def fused_recurrent_precond_kda_fwd_kernel(
                         + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
                             tl.int64
                         )
-                        * stride_final_state_token
+                        * (HV * K)
                     )
                 else:
-                    p_at_cb = at + (bos + i_t) * stride_final_state_token
+                    p_at_cb = at + (bos + i_t) * (HV * K)
                 p_at_cb = p_at_cb + i_hv * K + o_k
                 tl.store(p_at_cb, b_a.to(p_at_cb.dtype.element_ty), mask=mask_k)
 
@@ -345,11 +346,12 @@ def fused_recurrent_precond_kda_fwd(
         final_state = initial_state
         final_A_state = initial_A_state
     elif output_final_state:
+        num_states = B * T if ssm_state_indices is not None else N
         if transpose_state_layout:
-            final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
+            final_state = q.new_empty(num_states, HV, V, K, dtype=torch.float32)
         else:
-            final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
-        final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+            final_state = q.new_empty(num_states, HV, K, V, dtype=torch.float32)
+        final_A_state = q.new_empty(num_states, HV, K, dtype=torch.float32)
     else:
         final_state = None
         final_A_state = None

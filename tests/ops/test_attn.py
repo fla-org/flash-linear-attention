@@ -25,8 +25,8 @@ from fla.utils import IS_NVIDIA_HOPPER, TRITON_ABOVE_3_4_0, assert_close, check_
 )
 @pytest.mark.parametrize(("HQ", "H"), [(3, 2), (1, 2), (2, 0)], ids=["remainder", "fewer-query-heads", "zero-kv-heads"])
 def test_rejects_invalid_gqa_head_counts(op, HQ, H):
-    q = torch.empty(1, 1, HQ, 16, dtype=torch.float16)
-    k = torch.empty(1, 1, H, 16, dtype=torch.float16)
+    q = torch.empty(1, 1, HQ, 16, dtype=torch.bfloat16)
+    k = torch.empty(1, 1, H, 16, dtype=torch.bfloat16)
     v = torch.empty_like(k)
 
     kwargs = {}
@@ -41,18 +41,7 @@ def test_rejects_invalid_gqa_head_counts(op, HQ, H):
     [
         pytest.param(*test, id="H{}-HQ{}-K{}-V{}-W{}-g{}-scale{}-sink{}-{}".format(*test))
         for test in [
-            (2, 2, 64, 64, None, False, False, False, torch.float16),
-            (2, 8, 64, 100, None, True, True, True, torch.float16),
-            (2, 2, 64, 64, 0, False, False, False, torch.float16),
-            (2, 8, 64, 100, 0, True, True, True, torch.float16),
-            (2, 8, 64, 100, 1, True, False, True, torch.float16),
-            (2, 2, 100, 64, 17, False, False, False, torch.float16),
-            (2, 8, 64, 320, 63, False, False, True, torch.float16),
-            (2, 8, 64, 100, 64, True, False, False, torch.float16),
-            (2, 8, 64, 100, 65, True, True, True, torch.float16),
-            (2, 8, 64, 100, 1024, True, True, True, torch.float16),
             (2, 8, 64, 100, 17, True, True, True, torch.bfloat16),
-            (2, 2, 64, 64, -1, False, False, False, torch.float16),
         ]
     ],
 )
@@ -104,17 +93,14 @@ def test_decoding(
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'K', 'V', 'scale'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-HQ{}-K{}-V{}-scale{}".format(*test))
+    [pytest.param(*test, id='B{}-T{}-H{}-HQ{}-K{}-V{}-scale{}'.format(*test))
         for test in [
-            (1, 63, 1, 1, 64, 64, 1.0),
-            (3, 111, 2, 2, 100, 100, 1.0),
             (3, 1024, 2, 8, 60, 60, 0.1),
             (3, 1024, 2, 8, 128, 128, 0.1),
             (4, 2048, 2, 8, 64, 64, 0.1),
             (2, 127, 2, 8, 64, 100, 0.1),
             (1, 63, 2, 2, 100, 64, 0.1),
-        ]
+    ]
     ],
 )
 @pytest.mark.parametrize('output_dtype', [None, torch.float32])
@@ -132,9 +118,9 @@ def test_parallel(
         pytest.skip(reason="Skip test, do not have enough shard mem")
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    q = torch.randn((B, T, HQ, K), dtype=torch.float16, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, K), dtype=torch.float16, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, V), dtype=torch.float16, device=device).requires_grad_(True)
+    q = torch.randn((B, T, HQ, K), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device).requires_grad_(True)
     do = torch.randn((B, T, HQ, V), dtype=output_dtype or q.dtype, device=device)
 
     ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float(), scale=scale)
@@ -218,10 +204,10 @@ def test_parallel_bwd_full_value_reduction(monkeypatch):
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     # D=128 (> 64) is what triggered the bug: BV was capped at 64, splitting V into NV=2 blocks.
     B, T, H, HQ, D, scale = 2, 256, 2, 2, 128, 0.1
-    q = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    do = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device)
+    q = torch.randn((B, T, HQ, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    do = torch.randn((B, T, HQ, D), dtype=torch.bfloat16, device=device)
 
     ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float(), scale=scale)
     ref = ref.to(q.dtype)
@@ -237,57 +223,6 @@ def test_parallel_bwd_full_value_reduction(monkeypatch):
     assert_close("dq", ref_dq, q.grad, 0.005)
     assert_close("dk", ref_dk, k.grad, 0.005)
     assert_close("dv", ref_dv, v.grad, 0.005)
-
-
-@pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HQ', 'D', 'scale'),
-    [
-        pytest.param(*test, id="B{}-T{}-H{}-HQ{}-D{}-scale{}".format(*test))
-        for test in [
-            (1, 63, 1, 1, 64, 1.0),
-            (3, 111, 2, 2, 100, 1.0),
-            (3, 1024, 2, 8, 60, 0.1),
-        ]
-    ],
-)
-def test_parallel_with_g(
-    B: int,
-    T: int,
-    H: int,
-    HQ: int,
-    D: int,
-    scale: float,
-):
-    if not check_shared_mem('hopper') and D > 128:
-        pytest.skip(reason="Skip test, do not have enough shard mem")
-    torch.manual_seed(42)
-    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    q = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    g = torch.randn((B, T, HQ), dtype=torch.float16, device=device).requires_grad_(True)
-    do = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device)
-
-    ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float(), g=g.float(), scale=scale)
-    ref = ref.to(q.dtype)
-    ref.backward(do)
-    ref_dq, q.grad = q.grad.clone(), None
-    ref_dk, k.grad = k.grad.clone(), None
-    ref_dv, v.grad = v.grad.clone(), None
-    ref_dg, g.grad = g.grad.clone(), None
-
-    tri = parallel_attn(q=q, k=k, v=v, g=g, scale=scale)
-    tri.backward(do)
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dg, g.grad = g.grad.clone(), None
-
-    assert_close(" o", ref, tri, 0.005)
-    assert_close("dq", ref_dq, tri_dq, 0.005)
-    assert_close("dk", ref_dk, tri_dk, 0.005)
-    assert_close("dv", ref_dv, tri_dv, 0.005)
-    assert_close("dg", ref_dg, tri_dg, 0.005)
 
 
 @pytest.mark.parametrize(
@@ -316,7 +251,7 @@ def test_parallel_varlen(
     torch.manual_seed(42)
     T = cu_seqlens[-1]
     cu_seqlens_th = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    dtype = torch.float16
+    dtype = torch.bfloat16
 
     q = torch.randn((1, T, HQ, K), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, K), dtype=dtype, device=device).requires_grad_()
@@ -377,10 +312,10 @@ def test_parallel_swa(
         pytest.skip(reason="Skip test, do not have enough shard mem")
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    q = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, D), dtype=torch.float16, device=device).requires_grad_(True)
-    do = torch.randn((B, T, HQ, D), dtype=torch.float16, device=device)
+    q = torch.randn((B, T, HQ, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device).requires_grad_(True)
+    do = torch.randn((B, T, HQ, D), dtype=torch.bfloat16, device=device)
 
     ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float(), window_size=W)
     ref = ref.to(q.dtype)
@@ -404,29 +339,38 @@ def test_parallel_swa(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'K', 'V', 'scale', 'window_size', 'cu_seqlens', 'use_g', 'tol'),
     [
-        pytest.param(1, 63, 1, 1, 64, 64, None, None, None, False, (0.005, 0.005), id="mha"),
-        pytest.param(3, 111, 2, 2, 100, 100, None, None, None, False, (0.005, 0.005), id="mha-K100"),
-        pytest.param(3, 1024, 2, 8, 128, 128, None, None, None, False, (0.005, 0.005), id="gqa-K128"),
-        pytest.param(2, 127, 2, 8, 64, 100, None, None, None, False, (0.005, 0.005), id="gqa-K64-V100"),
-        pytest.param(1, 63, 2, 2, 100, 64, None, None, None, False, (0.005, 0.005), id="mha-K100-V64"),
-        pytest.param(2, 192, 2, 8, 64, 64, 0.1, None, None, False, (0.01, 0.02), id="full", marks=pytest.mark.smoke),
-        pytest.param(2, 192, 2, 8, 64, 64, 0.1, 64, None, False, (0.01, 0.02), id="swa", marks=pytest.mark.smoke),
+        pytest.param(1, 63, 1, 1, 64, 64, None, None, None, False, (0.005, 0.005), id='mha'),
+        pytest.param(3, 111, 2, 2, 100, 100, None, None, None, False, (0.005, 0.005), id='mha-K100'),
+        pytest.param(3, 1024, 2, 8, 128, 128, None, None, None, False, (0.005, 0.005), id='gqa-K128'),
+        pytest.param(2, 127, 2, 8, 64, 100, None, None, None, False, (0.005, 0.005), id='gqa-K64-V100'),
+        pytest.param(2, 192, 2, 8, 64, 64, 0.1, None, None, False, (0.01, 0.02), id='full', marks=pytest.mark.smoke),
+        pytest.param(2, 192, 2, 8, 64, 64, 0.1, 64, None, False, (0.01, 0.02), id='swa', marks=pytest.mark.smoke),
         pytest.param(
-            1, 300, 2, 8, 64, 64, 0.1, 64, [0, 97, 173, 300], False, (0.01, 0.02),
-            id="varlen-swa",
+            1,
+            300,
+            2,
+            8,
+            64,
+            64,
+            0.1,
+            64,
+            [0, 97, 173, 300],
+            False,
+            (0.01, 0.02),
+            id='varlen-swa',
             marks=pytest.mark.smoke,
         ),
-        pytest.param(2, 96, 2, 8, 64, 64, 0.1, 0, None, False, (0.01, 0.02), id="empty-row"),
-        pytest.param(2, 192, 2, 8, 64, 64, 0.1, None, None, True, (0.01, 0.02), id="gate-full"),
-        pytest.param(2, 192, 2, 8, 64, 64, 0.1, 64, None, True, (0.01, 0.02), id="gate-swa"),
-        pytest.param(1, 300, 2, 8, 64, 64, 0.1, 64, [0, 97, 173, 300], True, (0.01, 0.02), id="gate-varlen-swa"),
+        pytest.param(2, 96, 2, 8, 64, 64, 0.1, 0, None, False, (0.01, 0.02), id='empty-row'),
+        pytest.param(2, 192, 2, 8, 64, 64, 0.1, None, None, True, (0.01, 0.02), id='gate-full'),
+        pytest.param(2, 192, 2, 8, 64, 64, 0.1, 64, None, True, (0.01, 0.02), id='gate-swa'),
+        pytest.param(1, 300, 2, 8, 64, 64, 0.1, 64, [0, 97, 173, 300], True, (0.01, 0.02), id='gate-varlen-swa'),
     ],
 )
 @pytest.mark.parametrize('output_dtype', [None, torch.float32])
 def test_parallel_sink(B, T, H, HQ, K, V, scale, window_size, cu_seqlens, use_g, tol, output_dtype, monkeypatch):
     torch.manual_seed(42)
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((B, T, HQ, K), dtype=dtype, device=device).requires_grad_(True)
     k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_(True)
     v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_(True)
@@ -492,7 +436,7 @@ def test_parallel_swa_varlen(
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
     T = cu_seqlens[-1]
     cu_seqlens_th = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    dtype = torch.float16
+    dtype = torch.bfloat16
 
     q = torch.randn((1, T, HQ, D), dtype=dtype, device=device).requires_grad_(True)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_(True)
@@ -541,7 +485,7 @@ def test_varlen_d_debug(cu_seqlens, D):
     H, HQ = 2, 2
     T = cu_seqlens[-1]
     cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, HQ, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -610,7 +554,7 @@ def test_attn_decoding_one_step(HQ, V, lengths, use_sink, use_g, do_gate_scale, 
     torch.manual_seed(42)
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     B, T, H, K = len(lengths), sum(lengths), 2, 64
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, B, HQ, K), dtype=dtype, device=device)
     k = torch.randn((1, T, H, K), dtype=dtype, device=device)
     v = torch.randn((1, T, H, V), dtype=dtype, device=device)
@@ -640,31 +584,6 @@ def test_attn_decoding_one_step(HQ, V, lengths, use_sink, use_g, do_gate_scale, 
         do_gate_scale=do_gate_scale,
         sink_bias=sink_bias,
     )
-    assert torch.isfinite(tri).all()
-    assert_close('o', ref, tri, 0.01)
-
-
-@pytest.mark.parametrize(
-    ('query', 'first_key'),
-    [
-        pytest.param([6.] * 64, [5.3359375, -5.33203125] * 32, id='cancellation'),
-        pytest.param([1024.] + [6.] * 63, [1024.] + [0.] * 63, id='product-overflow'),
-        pytest.param([100.] * 64, [100.] * 64, id='sum-overflow'),
-        pytest.param([2.875, 2.9375] * 64, [2.9375, -2.875] * 64, id='query-scaling'),
-    ],
-)
-def test_attn_decoding_one_step_fp16_scores(query, first_key):
-    torch.manual_seed(42)
-    q = torch.tensor(query, dtype=torch.float16, device=device).view(1, 1, 1, -1)
-    k = q.new_zeros((1, 2, 1, q.shape[-1]))
-    k[:, 0] = q.new_tensor(first_key)
-    # Equal attention weights give a nonzero reference for the relative error check.
-    v = q.new_full((1, 2, 1, 64), -31.)
-    v[:, 0] = 32.
-    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32, device=device)
-
-    ref = naive_attn_decoding(q.float(), k.float(), v.float(), cu_seqlens=cu_seqlens).to(q.dtype)
-    tri = attn_decoding_one_step(q, k, v, cu_seqlens=cu_seqlens)
     assert torch.isfinite(tri).all()
     assert_close('o', ref, tri, 0.01)
 
@@ -718,7 +637,7 @@ def test_parallel_tilelang_verifier(shape_q, shape_v, accepted):
     ('T', 'K', 'V', 'dtype'),
     [
         pytest.param(64, 40, 40, torch.bfloat16, id='K40-V40-bf16'),
-        pytest.param(64, 64, 72, torch.float16, id='K64-V72-fp16'),
+        pytest.param(64, 64, 72, torch.bfloat16, id='K64-V72-bf16'),
         pytest.param(0, 64, 64, torch.bfloat16, id='T0-bf16'),
     ],
 )

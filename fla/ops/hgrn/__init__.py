@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from fla.backends import TritonAscendBackend
+
 from .chunk import chunk_hgrn
 from .fused_recurrent import fused_recurrent_hgrn
 
@@ -12,3 +14,7 @@ __all__ = [
     'chunk_hgrn',
     'fused_recurrent_hgrn',
 ]
+
+
+if TritonAscendBackend.is_available():
+    from fla.ops.hgrn.backends import triton_ascend  # noqa: F401

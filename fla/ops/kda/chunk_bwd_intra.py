@@ -153,8 +153,8 @@ def chunk_kda_bwd_kernel_intra(
     p_qj = q + i_ti * H * K + o_k
     p_bj = beta + i_ti * HV
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        m_i = (o_i >= j) & m_dA
-        m_it = (o_i <= j) & m_dA
+        m_i = (o_i > j) & m_dA
+        m_it = (o_i < j) & m_dA
         # [BC]
         b_dAqk = tl.load(dAqk + o_dA + j, mask=m_i, other=0.0)
         b_dAkk = tl.load(dAkk + o_dA + j, mask=m_i, other=0.0)
@@ -184,7 +184,9 @@ def chunk_kda_bwd_kernel_intra(
     p_dq2 = dq2 + o_c[:, None] * (HV*K) + o_k[None, :]
     p_db = db + o_c * HV
 
+    b_dAqk_ii = tl.load(dAqk + o_dA + o_i, mask=m_c & (i_i * BC + o_i < BT), other=0.0).to(tl.float32)
     b_dg = b_q * b_dq
+    b_dq += b_dAqk_ii[:, None] * b_k
     b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
     tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_c)
@@ -208,7 +210,7 @@ def chunk_kda_bwd_kernel_intra(
             # [BC]
             b_b = tl.load(p_b, mask=m_j, other=0.0)
             # [BC, BK]
-            b_q = tl.load(p_q, mask=m_jk, other=0.0)
+            b_qj = tl.load(p_q, mask=m_jk, other=0.0)
             b_kb = tl.load(p_k, mask=m_jk, other=0.0) * b_b[:, None]
             b_gk = tl.load(p_gk, mask=m_jk, other=0.0).to(tl.float32)
             # [BC, BC]
@@ -217,7 +219,7 @@ def chunk_kda_bwd_kernel_intra(
 
             # [BC, BK]
             b_gkn = exp2(b_gk - b_gn)
-            b_qg = b_q * tl.where(m_j[:, None], b_gkn, 0)
+            b_qg = b_qj * tl.where(m_j[:, None], b_gkn, 0)
             b_kbg = b_kb * tl.where(m_j[:, None], b_gkn, 0)
             # [BC, BK]
             # (SY 09/17) important to not use bf16 here to have a good precision.
@@ -229,6 +231,7 @@ def chunk_kda_bwd_kernel_intra(
     p_dg = dg + o_c[:, None] * (HV*K) + o_k[None, :]
 
     b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
+    b_dk += b_dAqk_ii[:, None] * b_q
     b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
     b_dk += b_dkt
 
@@ -387,7 +390,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     b_dAqk = tl.load(dAqk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
     b_dAkk = tl.load(dAkk + o_c[:, None] * (HV * BT) + o_Ai[None, :], mask=m_dAf, other=0.0).to(tl.float32)
 
-    m_i = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
+    m_i = (o_i[:, None] > o_i[None, :]) & m_c[:, None] & m_c[None, :]
     b_dAqk = tl.where(m_i, b_dAqk, 0.0)
     b_dAkk = tl.where(m_i, b_dAkk, 0.0)
     b_g_diag = tl.where(m_c[:, None], b_g - b_gn, 0.0)
@@ -403,7 +406,9 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     p_dq2 = dq2 + o_c[:, None] * (HV * K) + o_k[None, :]
     p_db = db + o_c * HV
 
+    b_dAqk_ii = tl.load(dAqk + o_c * (HV * BT) + o_Ai, mask=m_c & m_Ai, other=0.0).to(tl.float32)
     b_dg = b_q * b_dq
+    b_dq += b_dAqk_ii[:, None] * b_k
     b_dq += tl.load(p_dq, mask=m_ck, other=0.0)
     tl.store(p_dq2, b_dq.to(p_dq2.dtype.element_ty), mask=m_ck)
 
@@ -425,6 +430,7 @@ def chunk_kda_bwd_kernel_intra_safe_gate(
     p_dg = dg + o_c[:, None] * (HV * K) + o_k[None, :]
 
     b_dg += (b_dk - b_dkt) * b_k + tl.load(p_dg, mask=m_ck, other=0.0)
+    b_dk += b_dAqk_ii[:, None] * b_q
     b_dk += tl.load(p_dk, mask=m_ck, other=0.0)
     b_dk += b_dkt
 
