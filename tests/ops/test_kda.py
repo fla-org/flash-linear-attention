@@ -731,6 +731,11 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_ga
              True, True, True, False, False, False, False, 64, torch.bfloat16),
             (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
              True, False, False, False, False, False, True, 32, torch.bfloat16),
+            # fp32 backward with a head dim narrower than 32, at both chunk sizes
+            (2, 130, 2, 2, 16, 64, 0.25, 1.0, 0.0, True, True, False, False,
+             False, False, False, False, False, False, False, 64, torch.float32),
+            (2, 130, 2, 2, 64, 16, 0.125, 1.0, 0.0, True, True, False, False,
+             False, False, False, False, False, False, True, 32, torch.float32),
         ]
     ],
 )
