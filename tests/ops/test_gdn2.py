@@ -696,6 +696,7 @@ def _assert_chunk_matches_reference(
     if dt_bias is not None:
         tri_dbias, dt_bias.grad = dt_bias.grad, None
 
+    assert tri_dg.dtype == g.dtype
     assert torch.isfinite(tri).all()
     assert_close('o', ref, tri, 0.005)
     if output_final_state:
@@ -1389,11 +1390,16 @@ def test_triton_ascend_backend(monkeypatch):
         fused_recurrent_gdn2_fwd_npu,
         fused_recurrent_gdn2_fwd_verifier,
     )
+    from fla.ops.gdn2.chunk import chunk_gdn2_supports_v_first
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_gate, chunk_gdn2_bwd_state
     from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 
-    for op in (chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd):
+    for op in (
+        chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd,
+        chunk_gdn2_supports_v_first, chunk_gdn2_bwd_gate, chunk_gdn2_bwd_state,
+    ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
     for op, npu_fn, verifier in (
@@ -1428,6 +1434,8 @@ def test_triton_ascend_backend(monkeypatch):
         for entry in (
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
+            chunk_gdn2_bwd_gate,
+            chunk_gdn2_bwd_state,
             fused_recurrent_gdn2_fwd,
             chunk_gdn2_fwd_intra,
             chunk_gdn2_fwd_wy,
@@ -1474,8 +1482,31 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_fwd_wy',
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
+            'chunk_gdn2_bwd_gate',
+            'chunk_gdn2_bwd_state',
         } <= set(calls)
         assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
+def test_chunk_ascend_external_gate_gradient(monkeypatch):
+    # autograd casts returned gradients to the input dtype, hiding premature rounding of FP32 gates.
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_gate
+    from fla.utils import get_device_arch
+
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    torch.manual_seed(42)
+    k = torch.empty(1, 128, 2, 64, device=device, dtype=torch.bfloat16)
+    dg = torch.randn_like(k, dtype=torch.float32)
+    chunks = dg.view(1, 2, 64, 2, 64)
+    ref = chunks.flip(2).cumsum(2).flip(2).view_as(dg)
+    for dtype in (torch.bfloat16, torch.float32):
+        grad, _, _ = chunk_gdn2_bwd_gate(
+            k=k, gate_dtype=dtype, dg=dg, chunk_size=64, use_gate=False, cu_seqlens=None,
+        )
+        expected = dtype if get_device_arch().lower().startswith('ascend910_93') else torch.float32
+        assert grad.dtype == expected
+        assert_close('dg', ref.to(expected), grad, 0.02)
 
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')

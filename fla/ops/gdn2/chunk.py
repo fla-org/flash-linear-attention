@@ -30,15 +30,26 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from fla import backends
+from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd
+from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd, chunk_gdn2_bwd_gate
 from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
+
+
+@dispatch
+def chunk_gdn2_supports_v_first(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_size: int,
+) -> bool:
+    """Whether the forward and backward state kernels can both use the requested V-first layout."""
+    return True
 
 
 class ChunkGDN2Function(torch.autograd.Function):
@@ -82,18 +93,6 @@ class ChunkGDN2Function(torch.autograd.Function):
             if cu_seqlens is not None else None
         )
 
-        # on 950 a masked V-first update with four key slabs needs 223 KiB, exceeding the 216 KiB UB.
-        # keep the saved states and recomputation in K-first layout and transpose only at the boundary.
-        transpose_state = (
-            state_v_first and is_ascend_950 and k.device.type == 'npu' and not backends._DISPATCH_DISABLED
-            and k.shape[-1] == 256 and v.shape[-1] % 64 == 0
-            and (cu_seqlens is not None or k.shape[1] % chunk_size != 0)
-        )
-        if transpose_state:
-            state_v_first = False
-            if initial_state is not None:
-                initial_state = initial_state.transpose(-1, -2).contiguous()
-
         g_input = g if use_gate_in_kernel else None
 
         (o, final_state, g_cumsum, Aqk, Akk,
@@ -122,11 +121,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             cp_context=cp_context,
         )
 
-        if transpose_state and final_state is not None:
-            final_state = final_state.transpose(-1, -2).contiguous()
         if return_intermediate_states:
-            if transpose_state:
-                h = h.transpose(-1, -2).contiguous()
             # on Ascend's FP32 WY path, state allocation gives h the dtype of kg.
             return o.type_as(q), final_state, h.type_as(k)
 
@@ -143,7 +138,6 @@ class ChunkGDN2Function(torch.autograd.Function):
         ctx.use_gate_in_kernel = use_gate_in_kernel
         ctx.disable_recompute = disable_recompute
         ctx.state_v_first = state_v_first
-        ctx.transpose_state = transpose_state
         ctx.cp_context = cp_context
         ctx.g_dtype = g.dtype
         return o.type_as(q), final_state
@@ -156,9 +150,7 @@ class ChunkGDN2Function(torch.autograd.Function):
          Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h,
          initial_state, cu_seqlens, chunk_indices) = ctx.saved_tensors
 
-        if ctx.transpose_state and dht is not None:
-            dht = dht.transpose(-1, -2).contiguous()
-        dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad = chunk_gdn2_bwd(
+        dq, dk, dv, db, dw, dg, dh0 = chunk_gdn2_bwd(
             q=q,
             k=k,
             v=v,
@@ -189,11 +181,22 @@ class ChunkGDN2Function(torch.autograd.Function):
             h=h,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
-            dg_dtype=ctx.g_dtype,
         )
 
-        if ctx.transpose_state and dh0 is not None:
-            dh0 = dh0.transpose(-1, -2).contiguous()
+        dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_gate(
+            k=k,
+            gate_dtype=ctx.g_dtype,
+            dg=dg,
+            g=g_input,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=ctx.chunk_size,
+            lower_bound=ctx.lower_bound,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_gate=ctx.use_gate_in_kernel,
+        )
+
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
@@ -399,7 +402,12 @@ def chunk_gdn2(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    return ChunkGDN2Function.apply(
+    # autograd reverses layout conversions for dht and dh0 when they surround the custom function.
+    transpose_state = state_v_first and not chunk_gdn2_supports_v_first(k, v, cu_seqlens, chunk_size)
+    if transpose_state and initial_state is not None:
+        initial_state = initial_state.transpose(-1, -2).contiguous()
+
+    outputs = ChunkGDN2Function.apply(
         q,
         k,
         v,
@@ -420,6 +428,10 @@ def chunk_gdn2(
         chunk_size,
         disable_recompute,
         return_intermediate_states,
-        state_v_first,
+        state_v_first and not transpose_state,
         cp_context,
     )
+    if transpose_state:
+        o, *states = outputs
+        return (o, *(x.transpose(-1, -2).contiguous() if x is not None else None for x in states))
+    return outputs
