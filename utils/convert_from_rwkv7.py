@@ -48,6 +48,8 @@ def convert(
     if precision in ['fp16', 'float16']:
         precision = 'float16'
         dtype = torch.float16
+    if precision == 'float32':
+        dtype = torch.float32
     if precision in ['fp64', 'double', 'float64']:
         precision = 'float64'
         dtype = torch.float64
