@@ -262,6 +262,25 @@ def test_normalize_split_resume(fn, B: int, T: int, split: int, H: int, D: int):
 
 
 @pytest.mark.parametrize(
+    ('fn', 'kwargs'),
+    [
+        pytest.param(chunk_linear_attn, {}, id="chunk"),
+        pytest.param(fused_chunk_linear_attn, {}, id="fused_chunk"),
+        pytest.param(fused_recurrent_linear_attn, {}, id="recurrent"),
+        pytest.param(fused_recurrent_linear_attn, {'reverse': True}, id="reverse"),
+    ],
+)
+def test_normalize_compact_state(fn, kwargs):
+    """A single-sequence prefill should keep only one row of the running key sum."""
+    torch.manual_seed(42)
+    q, k, v = torch.rand(3, 1, 129, 2, 64, device=device).unbind()
+    _, (_, z) = fn(q=q, k=k, v=v, normalize=True, output_final_state=True, **kwargs)
+    torch.testing.assert_close(z, k.sum(1, keepdim=True))
+    assert z.is_contiguous()
+    assert z.untyped_storage().nbytes() == z.nbytes
+
+
+@pytest.mark.parametrize(
     ('fn', 'B', 'T', 'H', 'D'),
     [
         pytest.param(fn, 2, 256, 4, 64, id=f"{name}-normgrad")
