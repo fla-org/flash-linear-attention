@@ -242,6 +242,7 @@ jobs:
             tests/ops/utils/test_csr.py \
             tests/ops/utils/test_cumsum.py \
             tests/ops/utils/test_index.py \
+            tests/ops/utils/test_matmul.py \
             tests/ops/utils/test_pack.py \
             tests/ops/utils/test_pooling.py \
             tests/ops/test_hgrn.py \
