@@ -156,8 +156,7 @@ def test_causal_lm_logits(config_class, selection, return_dict, full_precision_m
     with torch.no_grad():
         complete = model(input_ids=input_ids).logits
         selected = model(input_ids=input_ids, logits_to_keep=selection, return_dict=return_dict)
-        if config_class is not MomConfig:
-            with_labels = model(input_ids=input_ids, labels=input_ids, logits_to_keep=selection)
+        with_labels = model(input_ids=input_ids, labels=input_ids, logits_to_keep=selection)
     logits = selected.logits if return_dict else selected[0]
     if isinstance(selection, torch.Tensor):
         expected = complete[:, selection]
@@ -166,9 +165,8 @@ def test_causal_lm_logits(config_class, selection, return_dict, full_precision_m
     else:
         expected = complete
     torch.testing.assert_close(logits, expected)
-    if config_class is not MomConfig:
-        torch.testing.assert_close(with_labels.logits, complete)
-    else:
+    torch.testing.assert_close(with_labels.logits, complete)
+    if config_class is MomConfig:
         with torch.no_grad():
             legacy = model(input_ids=input_ids, num_logits_to_keep=selection).logits
         torch.testing.assert_close(legacy, expected)

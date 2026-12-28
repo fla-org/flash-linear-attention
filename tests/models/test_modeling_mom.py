@@ -103,3 +103,43 @@ def test_generation(
 ):
     pytest.skip("Known bugs in mom")
     check_generation(L, B, T, H, D, MomConfig, dtype)
+
+
+@pytest.mark.parametrize(
+    'layers',
+    [pytest.param([0], id='hybrid'), pytest.param([0, 1], id='attention-only'), pytest.param([], id='routed-only')],
+)
+def test_router_outputs(layers, make_model, monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setattr('fla.layers.attn.flash_attn_func', object())
+    model = make_model(
+        MomConfig,
+        num_hidden_layers=2,
+        head_dim=32,
+        attn={'layers': layers, 'num_heads': 2} if layers else None,
+    ).to(device_name)
+
+    def attention(hidden_states, **kwargs):
+        return hidden_states.tanh(), None, None
+
+    def routed(hidden_states, **kwargs):
+        return (*attention(hidden_states), hidden_states[..., :4].reshape(-1, 4))
+
+    for i, layer in enumerate(model.model.layers):
+        monkeypatch.setattr(layer.attn, 'forward', attention if i in layers else routed)
+        monkeypatch.setattr(layer.mlp, 'forward', torch.sigmoid)
+
+    ids = torch.randint(0, 64, (2, 7), device=device_name)
+    kwargs = dict(input_ids=ids, labels=ids, output_hidden_states=True, use_cache=False)
+    result = model(**kwargs, return_dict=True)
+    loss, logits, states = model(**kwargs, return_dict=False)
+    assert len(result.router_logits) == 2 - len(layers)
+    assert (result.aux_loss is None) == (len(layers) == 2)
+    expected = F.cross_entropy(logits[:, :-1].reshape(-1, 64), ids[:, 1:].flatten())
+    if result.aux_loss is not None:
+        expected = expected + model.aux_loss_scale * result.aux_loss
+    assert_close('loss', expected, loss, 1e-6)
+    assert_close('logits', result.logits, logits, 1e-6)
+    assert_close('last state', result.hidden_states[-1], states[-1], 1e-6)
+    loss.backward()
+    assert torch.isfinite(model.model.embeddings.weight.grad).all()
