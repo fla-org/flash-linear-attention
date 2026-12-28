@@ -150,3 +150,45 @@ def test_block_csr_varlen_filters_by_sequence_local_bounds(seqlens):
     qi, qo = out
     if len(seqlens) == 3:
         assert 64 not in qi[qo[5]:qo[6]].tolist()
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'S', 'block_size', 'seqlens', 'counts_kind'),
+    [
+        pytest.param(1, 32, 1, 2, 16, None, 'int', id='dense-int-counts'),
+        pytest.param(2, 48, 2, 3, 16, None, 'tensor', id='dense-strided-tensor-counts'),
+        pytest.param(1, 64, 2, 2, 16, [32, 16, 16], 'tensor', id='varlen-strided-all'),
+    ],
+)
+def test_block_csr_non_contiguous(B, T, H, S, block_size, seqlens, counts_kind):
+    if seqlens is None:
+        cu_seqlens = None
+        chunk_indices = None
+        num_blocks = (T + block_size - 1) // block_size
+        base_bi = gen_block_indices(B, T, H, S, num_blocks, block_size).to(torch.int32)
+    else:
+        cu_vals = [0, *torch.tensor(seqlens).cumsum(0).tolist()]
+        cu_buf = torch.full((len(cu_vals) * 2,), 999, dtype=torch.int32, device=device)
+        cu_buf[::2] = torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        cu_seqlens = cu_buf[::2]
+        assert not cu_seqlens.is_contiguous()
+        chunk_indices = prepare_chunk_indices(cu_seqlens.contiguous(), block_size)
+        num_blocks = (max(seqlens) + block_size - 1) // block_size
+        base_bi = gen_block_indices(B, T, H, S, num_blocks, block_size).to(torch.int32)
+
+    bi_buf = torch.zeros((B, T, H, S * 2), dtype=torch.int32, device=device)
+    bi_buf[..., :S] = base_bi
+    block_indices = bi_buf[..., :S]
+    assert not block_indices.is_contiguous()
+
+    if counts_kind == 'int':
+        block_counts = S
+    else:
+        counts_buf = torch.zeros((B, T, H * 2), dtype=torch.int32, device=device)
+        counts_buf[..., ::2] = make_block_counts(B, T, H, S, 'tensor').to(torch.int32)
+        block_counts = counts_buf[..., ::2]
+        assert not block_counts.is_contiguous()
+
+    out = prepare_block_csr(block_indices, block_counts, cu_seqlens, chunk_indices, num_blocks, block_size)
+    ref = ref_block_csr(block_indices, block_counts, cu_seqlens, num_blocks, block_size)
+    assert_csr_match(out, ref)
