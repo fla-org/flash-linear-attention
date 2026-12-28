@@ -443,6 +443,22 @@ class MomAttention(nn.Module):
                 nn.init.zeros_(module.bias)
         module._is_hf_initialized = True
 
+    def _to_cache_state(self, state, batch_size):
+        # Cache operations select parents on axis 0. The shared state already
+        # has a batch axis, and packed training convolutions have just one row.
+        routed, *shared = state
+        if routed is not None and self.num_memories > 1 and routed.shape[0] == self.num_memories * batch_size:
+            routed = routed.unflatten(0, (self.num_memories, batch_size)).transpose(0, 1)
+        return [routed, *shared]
+
+    @staticmethod
+    def _from_cache_state(state, *, kernel_ndim):
+        # Older caches already have the kernel layout [memories * batch, ...].
+        routed, *shared = state
+        if routed is not None and routed.ndim == kernel_ndim + 1:
+            routed = routed.transpose(0, 1).flatten(0, 1)
+        return [routed, *shared]
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -474,6 +490,13 @@ class MomAttention(nn.Module):
             assert mode == 'chunk', "Only chunk mode is supported in training."
 
         last_state = get_layer_cache(self, past_key_values)
+        if last_state is not None:
+            last_state = last_state.copy()
+            last_state['recurrent_state'] = self._from_cache_state(last_state['recurrent_state'], kernel_ndim=4)
+            if self.use_short_conv:
+                last_state['conv_state'] = tuple(
+                    self._from_cache_state(state, kernel_ndim=3) for state in last_state['conv_state']
+                )
         # _, q_len = hidden_states.shape[0], hidden_states.shape[1]
 
         # 🔍 topk gating
@@ -663,6 +686,13 @@ class MomAttention(nn.Module):
             shared_o = self.shared_o(shared_hidden_states, attention_mask, recurrent_state,
                                      use_cache, conv_state_q, conv_state_k, conv_state_v)
             o += shared_o
+
+        if past_key_values is not None:
+            recurrent_state = self._to_cache_state(recurrent_state, batch_size)
+            if self.use_short_conv:
+                conv_state_q, conv_state_k, conv_state_v = (
+                    self._to_cache_state(state, batch_size) for state in (conv_state_q, conv_state_k, conv_state_v)
+                )
 
         update_layer_cache(
             self,

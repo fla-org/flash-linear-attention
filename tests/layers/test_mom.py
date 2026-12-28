@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from fla.layers.mom import MomAttention
+from fla.models.cache_utils import Cache, LegacyFLACache
 from fla.utils import assert_close, device
 
 
@@ -41,6 +42,43 @@ def test_train_no_grad(T: int, shared_mem: bool):
         actual = layer(hidden_states.detach())[0]
     assert torch.isfinite(actual).all()
     assert_close('o', reference.detach(), actual, 0.006)
+
+
+@pytest.mark.parametrize(
+    ('cache_cls', 'operation', 'parents', 'shared_mem'),
+    [
+        pytest.param(Cache, 'reorder_cache', [1, 0, 1], True, id='repeated-parent'),
+        pytest.param(LegacyFLACache, 'batch_select_indices', [1], False, id='select-one'),
+    ],
+)
+@torch.no_grad()
+def test_cached_parent_selection(cache_cls, operation, parents, shared_mem):
+    torch.manual_seed(42)
+    layer = MomAttention(
+        hidden_size=64,
+        head_dim=32,
+        num_heads=2,
+        expand_v=1,
+        num_memories=4,
+        topk=2,
+        shared_mem=shared_mem,
+        layer_idx=0,
+    ).to(device=device, dtype=torch.float32).eval()
+    prefix = torch.randn(2, 16, 64, device=device)
+    indices = torch.tensor(parents, device=device)
+    actual, expected = cache_cls(), cache_cls()
+    layer(prefix, past_key_values=actual, use_cache=True)
+    getattr(actual, operation)(indices)
+    layer(prefix[indices], past_key_values=expected, use_cache=True)
+
+    # Check all memory slots before reading the selected parents in decode.
+    for name in ('recurrent_state', 'conv_state'):
+        torch.testing.assert_close(actual[0][name], expected[0][name], rtol=1e-4, atol=1e-5)
+    for _ in range(2):
+        token = torch.randn(len(parents), 1, 64, device=device)
+        ref = layer(token, past_key_values=expected, use_cache=True)[0]
+        out = layer(token, past_key_values=actual, use_cache=True)[0]
+        assert_close('o', ref, out, 1e-3, err_atol=1e-5)
 
 
 @pytest.mark.parametrize(
