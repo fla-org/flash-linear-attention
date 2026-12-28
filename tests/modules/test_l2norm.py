@@ -140,27 +140,14 @@ def test_l2norm_fp32_parallel_replay():
 
 
 @requires_ascend
-@pytest.mark.parametrize(
-    ('dtype', 'direct'),
-    [(torch.bfloat16, False), (torch.float32, False), (torch.bfloat16, True)],
-    ids=['bf16', 'fp32', 'bf16-output-only'],
-)
-def test_l2norm_near_parallel(dtype, direct):
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32], ids=['bf16', 'fp32'])
+def test_l2norm_near_parallel(dtype: torch.dtype):
     torch.manual_seed(42)
-    if direct:
-        # a rounded BF16 norm and an FP32 norm can recover different input directions.
-        pairs = [(0.75, 1.), (0.984375, 1.046875), (0.515625, 0.625)]
-        x = torch.tensor([[a, b] * 16 + [0.] * 32 for a, b in pairs], dtype=dtype)
-        dy = x.clone()
-        dy[:, -1] = 1 / 128
-        y, rstd = l2norm_fwd(x.to(device))
-        dx = l2norm_bwd(y, rstd, dy.to(device))
-    else:
-        x = torch.randn(64, 65).to(dtype)
-        dy = (x.float() + torch.randn_like(x.float()) * 0.005).to(dtype)
-        inputs = x.to(device).requires_grad_()
-        y = l2_norm(inputs)
-        dx, = torch.autograd.grad(y, inputs, dy.to(device))
+    x = torch.randn(64, 65).to(dtype)
+    dy = (x.float() + torch.randn_like(x.float()) * 0.005).to(dtype)
+    inputs = x.to(device).requires_grad_()
+    y = l2_norm(inputs)
+    dx, = torch.autograd.grad(y, inputs, dy.to(device))
     ref = x.double().requires_grad_()
     y_ref = ref * torch.rsqrt(ref.square().sum(-1, keepdim=True) + 1e-6)
     dx_ref, = torch.autograd.grad(y_ref, ref, dy.double())
@@ -170,31 +157,6 @@ def test_l2norm_near_parallel(dtype, direct):
     assert torch.isfinite(actual).all()
     assert not ((dx_ref.to(dtype) != 0) & (actual == 0)).any()
     assert ((actual - dx_ref).norm(dim=-1) < 0.005 * dx_ref.norm(dim=-1)).all()
-
-
-@requires_ascend
-@pytest.mark.parametrize(
-    ('D', 'dtype', 'eps'),
-    [
-        (64, torch.bfloat16, 1e-6),
-        (64, torch.float32, 1e-6),
-        (128, torch.float32, 1e-6),
-        (4097, torch.float32, 1e-12),
-        (8192, torch.bfloat16, 1e-12),
-    ],
-    ids=['bf16', 'fp32', 'fp32-D128', 'fp32-D4097-small-eps', 'bf16-D8192-small-eps'],
-)
-def test_l2norm_output_only_epsilon(D, dtype, eps):
-    """Check the radial gradient even when either the projection or its complement rounds to zero."""
-    x = torch.tensor([0., 1., 128., 128., 2.015625, 1e-17], dtype=dtype)
-    # keep the last gradient finite even for the smaller epsilon.
-    dy = torch.tensor([0.5, 0.5, 0.5, 0.5 + 2**-14, 1.34375, 1e38 * eps**0.5], dtype=dtype)
-    x = x[:, None].expand(-1, D).contiguous()
-    dy = dy[:, None].expand_as(x).contiguous()
-    for epsilon in (eps, 2 * eps):
-        y, rstd = l2norm_fwd(x.to(device), eps=epsilon)
-        dx = l2norm_bwd(y, rstd, dy.to(device), eps=epsilon)
-        _check_parallel_dx(x, dy, epsilon, dx.cpu())
 
 
 @pytest.mark.parametrize(

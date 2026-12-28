@@ -21,11 +21,14 @@ from fla.utils.ascend_ub_manager import (
     iter_axis_launch_chunks,
 )
 
-# keep the single-row budget separate from the number of rows in a tile.
+# peak live fp32 tiles relative to [BT, BD].
+# forward keeps ~b_x/b_y and direct backward keeps b_y/b_dy/b_dx plus reduction temps.
+# calibrated multipliers avoid UB overflow under Ascend multi-buffering;
+# backward overflows at BT=128, BD=128, while BT=64 is safe.
 _FWD_MEM_MULT = 2.0
 _BWD_MEM_MULT = 4.0
-# budget extra live projection and residual tiles on Ascend 950 without shrinking the single-row width.
-_ASCEND_950_BWD_MEM_MULT = 11.0
+# limit the extra live projection and residual tiles on Ascend 950 without shrinking the single-row width.
+_ASCEND_950_INPUT_BWD_MEM_MULT = 11.0
 _UB_SAFETY_MARGIN = 0.85
 # legacy byte cap when UB capacity cannot be detected (65536 // fp32).
 _FALLBACK_MAX_BD = 65536 // 4
@@ -33,7 +36,7 @@ _FALLBACK_MAX_BD = 65536 // 4
 _MAX_BT = 128
 
 
-def _get_l2norm_tiles(D: int, is_forward: bool) -> tuple[int, int]:
+def _get_l2norm_tiles(D: int, is_forward: bool, from_input: bool = False) -> tuple[int, int]:
     """Return (BD, BT) under UB constraints. BT may be 1 for large D."""
     memory_multiplier = _FWD_MEM_MULT if is_forward else _BWD_MEM_MULT
     BD = compute_ub_block_size(
@@ -48,8 +51,8 @@ def _get_l2norm_tiles(D: int, is_forward: bool) -> tuple[int, int]:
             f"L2Norm feature dim {D} exceeds UB-safe block size {BD}. "
             "Column-tiled kernels are not yet implemented for this size."
         )
-    if is_ascend_950 and not is_forward:
-        memory_multiplier = _ASCEND_950_BWD_MEM_MULT
+    if from_input and is_ascend_950:
+        memory_multiplier = _ASCEND_950_INPUT_BWD_MEM_MULT
     # large synthetic row dim so BT is limited by UB, not by a host-side T guess.
     BT = compute_row_tile_block_size(
         row_dim=1 << 20,
@@ -83,6 +86,34 @@ def l2norm_fwd_kernel(x, y, rstd, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.cons
     tl.store(rstd + rows, b_rstd.to(rstd.dtype.element_ty), mask=rows < T)
 
 
+@triton.jit(do_not_specialize=['T'])
+def l2norm_bwd_kernel(y, rstd, dy, dx, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, LOWP: tl.constexpr):
+    i_t = tl.program_id(0) + T_OFFSET
+    rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
+    cols = tl.arange(0, BD)
+    mask = (rows[:, None] < T) & (cols[None, :] < D)
+
+    b_y = tl.load(y + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
+    b_dy = tl.load(dy + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    if LOWP:
+        # Each bf16 op rounds. Folding them into one fp32 expression misses the
+        # reference VJP by another ~0.2%.
+        b_n = (1 / b_rstd).to(y.dtype.element_ty)
+        b_dy = b_dy.to(y.dtype.element_ty)
+        b_q = (b_y * b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
+        b_dot = tl.sum(b_dy.to(tl.float32) * b_q.to(tl.float32), 1).to(y.dtype.element_ty)
+        b_n3 = b_n * b_n * b_n
+        b_div = (b_dy.to(tl.float32) / b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
+        b_term = (
+            b_q.to(tl.float32) * b_dot.to(tl.float32)[:, None] / b_n3.to(tl.float32)[:, None]
+        ).to(y.dtype.element_ty)
+        b_dx = (b_div.to(tl.float32) - b_term.to(tl.float32)).to(y.dtype.element_ty).to(tl.float32)
+    else:
+        b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+    tl.store(dx + rows[:, None] * D + cols[None, :], b_dx.to(dx.dtype.element_ty), mask=mask)
+
+
 @triton.jit
 def _round_high(value, DROP_BITS: tl.constexpr):
     bits = value.to(tl.int32, bitcast=True)
@@ -90,61 +121,40 @@ def _round_high(value, DROP_BITS: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['T'])
-def l2norm_bwd_kernel(
-    val, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, FROM_INPUT: tl.constexpr,
-    UNROLL: tl.constexpr,
+def l2norm_bwd_kernel_from_input(
+    x, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, UNROLL: tl.constexpr,
 ):
-    i_t = tl.program_id(0) + T_OFFSET
-    rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
-    cols = tl.arange(0, BD)
-    mask = (rows[:, None] < T) & (cols[None, :] < D)
+    i_t = tl.program_id(0).to(tl.int64) + T_OFFSET
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, BD)
+    m_x = (o_t[:, None] < T) & (o_d[None, :] < D)
+    o_x = o_t[:, None] * D + o_d[None, :]
 
-    b_v = tl.load(val + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
-    b_dy = tl.load(dy + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    b_v = tl.load(x + o_x, mask=m_x, other=0.0).to(tl.float32)
+    b_rstd = tl.load(rstd + o_t, mask=o_t < T, other=0.0).to(tl.float32)
+    b_dy = tl.load(dy + o_x, mask=m_x, other=0.0).to(tl.float32)
 
     # reserve ten exponent bits for a projection over at most 16384 columns.
     b_rescale = tl.where(tl.max(tl.abs(b_dy), 1) > 2.0**118, 1024., 1.)
     b_dy /= b_rescale[:, None]
     b_radial = eps * (b_rstd * b_rstd)
-    if FROM_INPUT:
-        # a zero inverse norm from an overflowing forward sum must zero the row before the dot product.
-        b_scale = _round_high(b_rstd, 23)
-        b_v *= b_scale[:, None]
-        b_ratio = b_rstd / tl.where(b_scale > 0., b_scale, 1.)
-        b_weight = b_ratio * b_ratio
-    else:
-        # avoid amplifying subtraction noise when 1 - eps * rstd² loses half the FP32 significand.
-        b_small = (1. - b_radial) < 2.0**-12
-        if val.dtype.element_ty == tl.bfloat16:
-            # reconstruct with a BF16 or FP32 norm, checking each candidate against the saved inverse norm.
-            b_y = b_v
-            b_inv = 1. / tl.where(b_rstd > 0., b_rstd, 1.)
-            for i in tl.static_range(2):
-                b_n = b_inv.to(tl.bfloat16).to(tl.float32) if i == 0 else b_inv
-                b_x = (b_y * b_n[:, None]).to(tl.bfloat16).to(tl.float32)
-                b_check = 1. / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
-                b_valid = (b_check == b_rstd) & ~b_small
-                b_v = tl.where(b_valid[:, None], b_x * _round_high(b_rstd, 23)[:, None], b_v)
-        # restore the squared length along the saved direction. A zero row has no projection.
-        b_norm_sq = tl.sum(b_v * b_v, 1)
-        b_weight = tl.where(b_small, 1., (1. - b_radial) / tl.where(b_norm_sq > 0., b_norm_sq, 1.))
-        b_radial = tl.where(b_small, 1. - b_norm_sq, b_radial)
+    # power-of-two scaling preserves the input significand and zeros rows whose forward sum overflowed.
+    b_scale = _round_high(b_rstd, 23)
+    b_v *= b_scale[:, None]
+    b_ratio = b_rstd / tl.where(b_scale > 0., b_scale, 1.)
+    b_weight = b_ratio * b_ratio
 
     # reserve enough bits in each product for the input significand including the implicit leading bit.
-    SPLIT: tl.constexpr = FROM_INPUT and val.dtype.element_ty == tl.float32
-    DROP_BITS: tl.constexpr = min(12, val.dtype.element_ty.fp_mantissa_width + 1)
+    SPLIT: tl.constexpr = x.dtype.element_ty == tl.float32
+    DROP_BITS: tl.constexpr = min(12, x.dtype.element_ty.fp_mantissa_width + 1)
     if SPLIT:
         b_hi = _round_high(b_v, 12)
         b_lo = b_v - b_hi
     b_residual = b_dy
     b_coeff = tl.full((BT,), 0., tl.float32)
     STEPS: tl.constexpr = 4 if SPLIT else 3
-    # limit the live set of the projection on wide rows.
     for _ in tl.range(STEPS, loop_unroll_factor=STEPS if UNROLL else 1):
-        b_offset = tl.sum(b_residual * b_v, 1) * b_weight
-        if FROM_INPUT or val.dtype.element_ty != tl.float32:
-            b_offset = _round_high(b_offset, DROP_BITS)
+        b_offset = _round_high(tl.sum(b_residual * b_v, 1) * b_weight, DROP_BITS)
         if SPLIT:
             b_residual = (b_residual - b_hi * b_offset[:, None]) - b_lo * b_offset[:, None]
         else:
@@ -155,7 +165,7 @@ def l2norm_bwd_kernel(
     b_correction = tl.sum(b_residual * b_v, 1) * b_weight
     b_tangent = b_residual - b_v * b_correction[:, None]
     b_dx = (b_tangent + b_v * (b_radial * b_coeff)[:, None]) * (b_rstd * b_rescale)[:, None]
-    tl.store(dx + rows[:, None] * D + cols[None, :], b_dx.to(dx.dtype.element_ty), mask=mask)
+    tl.store(dx + o_x, b_dx.to(dx.dtype.element_ty), mask=m_x)
 
 
 def _launch_l2norm_fwd_kernel(
@@ -171,7 +181,8 @@ def _launch_l2norm_fwd_kernel(
     NT = triton.cdiv(T, BT)
     # the forward follows the fp32-accumulating reference (F.normalize(x.float())):
     # torch_npu's bf16-input F.normalize rounds the norm to bf16 and differs by
-    # 1 bf16 ulp, so the LOWP norm-rounding branch must stay off here.
+    # 1 bf16 ulp, so the LOWP norm-rounding branch must stay off here. The
+    # backward keeps its own dtype-driven LOWP VJP mimic below.
     lowp = False
     for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
         l2norm_fwd_kernel[(nt_len,)](
@@ -180,33 +191,20 @@ def _launch_l2norm_fwd_kernel(
 
 
 def _launch_l2norm_bwd_kernel(
-    val: torch.Tensor,
+    y: torch.Tensor,
     rstd: torch.Tensor,
     dy: torch.Tensor,
     dx: torch.Tensor,
-    eps: float,
-    from_input: bool,
     T: int,
     D: int,
     BD: int,
     BT: int,
 ):
     NT = triton.cdiv(T, BT)
-    unroll = not (is_ascend_950 and BD > 4096)
+    lowp = y.dtype != torch.float32
     for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
         l2norm_bwd_kernel[(nt_len,)](
-            val=val,
-            rstd=rstd,
-            dy=dy,
-            dx=dx,
-            eps=eps,
-            T=T,
-            T_OFFSET=nt_off,
-            D=D,
-            BD=BD,
-            BT=BT,
-            FROM_INPUT=from_input,
-            UNROLL=unroll,
+            y=y, rstd=rstd, dy=dy, dx=dx, T=T, T_OFFSET=nt_off, D=D, BD=BD, BT=BT, LOWP=lowp,
         )
 
 
@@ -229,21 +227,20 @@ def l2norm_fwd_npu(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype
 
 @register(l2norm_bwd, backend=TritonAscendBackend)
 def l2norm_bwd_npu(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float = 1e-6):
-    return _l2norm_bwd(y, rstd, dy, eps, from_input=False)
-
-
-def _l2norm_bwd(source: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float, from_input: bool):
-    assert dy.shape == source.shape
-    val = source.reshape(-1, source.shape[-1]).contiguous()
+    # epsilon is already included in the saved inverse norms.
+    del eps
+    y_shape_og = y.shape
+    assert dy.shape == y.shape
+    y = y.reshape(-1, y.shape[-1]).contiguous()
     dy = dy.reshape(-1, dy.shape[-1]).contiguous()
     rstd = rstd.reshape(-1).contiguous()
-    dx = torch.empty_like(val)
-    T, D = val.shape
+    dx = torch.empty_like(y)
+    T, D = y.shape[0], y.shape[-1]
     assert rstd.numel() == T
 
     BD, BT = _get_l2norm_tiles(D=D, is_forward=False)
-    _launch_l2norm_bwd_kernel(val=val, rstd=rstd, dy=dy, dx=dx, eps=eps, from_input=from_input, T=T, D=D, BD=BD, BT=BT)
-    return dx.view(source.shape)
+    _launch_l2norm_bwd_kernel(y=y, rstd=rstd, dy=dy, dx=dx, T=T, D=D, BD=BD, BT=BT)
+    return dx.view(y_shape_og)
 
 
 class _L2NormFunction(torch.autograd.Function):
@@ -261,8 +258,28 @@ class _L2NormFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, dy):
-        x, rstd = ctx.saved_tensors
-        return _l2norm_bwd(x, rstd, dy, ctx.eps, from_input=True), None, None
+        x, rstd = (t.contiguous() for t in ctx.saved_tensors)
+        T, D = rstd.numel(), x.shape[-1]
+        BD, BT = _get_l2norm_tiles(D=D, is_forward=False, from_input=True)
+        NT = triton.cdiv(T, BT)
+        dx = torch.empty_like(x)
+        # unrolling wide rows breaks fusion on Ascend 950 (https://github.com/fla-org/flash-linear-attention/pull/2138).
+        unroll = not (is_ascend_950 and BD > 4096 and triton.__version__ == '3.6.0')
+        for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
+            l2norm_bwd_kernel_from_input[(nt_len,)](
+                x=x,
+                rstd=rstd,
+                dy=dy,
+                dx=dx,
+                eps=ctx.eps,
+                T=T,
+                T_OFFSET=nt_off,
+                D=D,
+                BD=BD,
+                BT=BT,
+                UNROLL=unroll,
+            )
+        return dx, None, None
 
 
 @register(l2norm, backend=TritonAscendBackend)
