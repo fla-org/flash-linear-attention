@@ -10,11 +10,52 @@ import torch
 import torch.nn.functional as F
 
 from fla.models import MomConfig
-from fla.models.mom.modeling_mom import MomBlock
+from fla.models.mom.modeling_mom import MomBlock, load_balancing_loss_func
 from fla.modules import RMSNorm
 from fla.utils import assert_close, device_name
 
 from .utils import check_forward, check_generation
+
+
+@pytest.mark.parametrize(
+    ('length', 'experts', 'top_k', 'dtype', 'masked'),
+    [
+        pytest.param(31, 4, 1, torch.float32, False, id='dense-top1'),
+        pytest.param(257, 8, 4, torch.float32, True, id='padded-top4'),
+        pytest.param(513, 4, 2, torch.bfloat16, True, id='padded-bf16'),
+    ],
+)
+def test_load_balancing_loss(length, experts, top_k, dtype, masked):
+    torch.manual_seed(42)
+    layers, batch = 3, 2
+    logits = tuple(
+        torch.randn(batch * length, experts, dtype=dtype, device=device_name, requires_grad=True)
+        for _ in range(layers)
+    )
+    mask = None
+    if masked:
+        mask = torch.ones(batch, length, dtype=torch.long, device=device_name)
+        mask[0, :9] = 0
+        mask[1, 17::5] = 0
+
+    actual = load_balancing_loss_func(logits, experts, top_k, mask)
+    probabilities = torch.cat(logits).softmax(dim=-1)
+    indices = probabilities.topk(top_k, dim=-1).indices
+    votes = F.one_hot(indices, experts).float()
+    if masked:
+        valid = mask.reshape(-1, 1).repeat(layers, 1)
+        votes = votes * valid.unsqueeze(-1)
+        probabilities = probabilities * valid
+        divisor = valid.expand_as(probabilities).sum(dim=0)
+        reference = (votes.sum(dim=0) / divisor) * (probabilities.sum(dim=0) / divisor)
+    else:
+        reference = votes.mean(dim=0) * probabilities.mean(dim=0)
+    expected = reference.sum() * experts
+    assert_close('loss', expected, actual, 1e-6)
+    expected_grads = torch.autograd.grad(expected, logits)
+    actual_grads = torch.autograd.grad(actual, logits)
+    for ref, grad in zip(expected_grads, actual_grads, strict=True):
+        assert_close('router gradient', ref, grad, 1e-6)
 
 
 @pytest.mark.parametrize('fuse_norm', [False, True], ids=['unfused', 'fused'])

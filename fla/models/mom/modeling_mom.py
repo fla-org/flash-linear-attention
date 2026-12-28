@@ -68,51 +68,32 @@ def load_balancing_loss_func(
     if gate_logits is None or not isinstance(gate_logits, tuple):
         return 0
 
-    if isinstance(gate_logits, tuple):
-        compute_device = gate_logits[0].device
-        concatenated_gate_logits = torch.cat([layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0)
+    compute_device = gate_logits[0].device
+    routing_weights = torch.nn.functional.softmax(
+        torch.cat([layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0),
+        dim=-1,
+    )
+    selected_experts = torch.topk(routing_weights, top_k, dim=-1).indices
 
-    routing_weights = torch.nn.functional.softmax(concatenated_gate_logits, dim=-1)
-
-    _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
-
-    expert_mask = torch.nn.functional.one_hot(selected_experts, num_experts)
-
+    # Each token contributes one vote per rank. Scatter the vote directly in
+    # the reduction dtype to avoid the int64 one-hot tensor and its cast.
+    vote_dtype = torch.float32 if attention_mask is None else torch.promote_types(torch.float32, attention_mask.dtype)
+    votes = routing_weights.new_zeros((*selected_experts.shape, num_experts), dtype=vote_dtype)
     if attention_mask is None:
-        # Compute the percentage of tokens routed to each experts
-        tokens_per_expert = torch.mean(expert_mask.float(), dim=0)
-
-        # Compute the average probability of routing to these experts
-        router_prob_per_expert = torch.mean(routing_weights, dim=0)
+        votes.scatter_(-1, selected_experts.unsqueeze(-1), 1.)
+        tokens_per_expert = votes.mean(dim=0)
+        router_prob_per_expert = routing_weights.mean(dim=0)
     else:
-        batch_size, sequence_length = attention_mask.shape
-        num_hidden_layers = concatenated_gate_logits.shape[0] // (batch_size * sequence_length)
-
-        # Compute the mask that masks all padding tokens as 0 with the same shape of expert_mask
-        expert_attention_mask = (
-            attention_mask[None, :, :, None, None]
-            .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
-            .reshape(-1, top_k, num_experts)
-            .to(compute_device)
-        )
-
-        # Compute the percentage of tokens routed to each experts
-        tokens_per_expert = torch.sum(expert_mask.float() * expert_attention_mask, dim=0) / torch.sum(
-            expert_attention_mask, dim=0,
-        )
-
-        # Compute the mask that masks all padding tokens as 0 with the same shape of tokens_per_expert
-        router_per_expert_attention_mask = (
-            attention_mask[None, :, :, None]
-            .expand((num_hidden_layers, batch_size, sequence_length, num_experts))
-            .reshape(-1, num_experts)
-            .to(compute_device)
-        )
-
-        # Compute the average probability of routing to these experts
-        router_prob_per_expert = torch.sum(routing_weights * router_per_expert_attention_mask, dim=0) / torch.sum(
-            router_per_expert_attention_mask, dim=0,
-        )
+        # Only the token dimension needs repeating across layers.
+        num_layers = routing_weights.shape[0] // attention_mask.numel()
+        mask = attention_mask.to(compute_device).reshape(-1, 1).repeat(num_layers, 1)
+        # Keep the per-expert divisor shape, including BF16 tensor division.
+        count = mask.sum(dim=0).expand(num_experts).contiguous()
+        source = mask.to(vote_dtype).expand(-1, top_k).unsqueeze(-1)
+        votes.scatter_(-1, selected_experts.unsqueeze(-1), source)
+        tokens_per_expert = votes.sum(dim=0) / count
+        del votes
+        router_prob_per_expert = (routing_weights * mask).sum(dim=0) / count
 
     overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
     return overall_loss * num_experts
