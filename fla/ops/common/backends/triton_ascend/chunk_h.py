@@ -22,7 +22,8 @@ from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
+from fla.ops.utils.triton_ascend.addressing import clamp_token_rows
+from fla.utils import IS_ASCEND_950, ascend_compile_kwargs, input_guard, is_ascend_950
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 # fixed tiles prevent autotuning from selecting configurations that overflow UB.
@@ -52,6 +53,13 @@ def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool) -> tuple[int,
     return _BK, _BV
 
 
+def _split_state_tail(T: int, BT: int) -> bool:
+    # On Ascend 950, fused transpose loads can overwrite masked padding with invalid tail data.
+    # Split only partial chunks so aligned sequences keep the original single loop.
+    # For packed inputs, T is the local segment length.
+    return IS_ASCEND_950 and T % BT != 0
+
+
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
     'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
@@ -75,6 +83,7 @@ def chunk_h_fwd_kernel(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    SPLIT_TAIL: tl.constexpr,
     USE_G: tl.constexpr,
     USE_G_GAMMA: tl.constexpr,
     USE_GK: tl.constexpr,
@@ -113,72 +122,89 @@ def chunk_h_fwd_kernel(
             p_h0 = h0 + h0_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_h = tl.load(p_h0, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for i_t in range(NT):
-        i_s = i_t // NTS
-        o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
-        m_t = o_t < T
-        kv_base = (bos * H + i_h) * K
-        p_k = k + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
-        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-
-        o_h = ((boh + i_s) * H + i_h) * K * V
-        if STATE_V_FIRST:
-            p_h = h + o_h + o_v[:, None].to(tl.int64) * K + o_k[None, :]
-            m_h = (o_v[:, None] < V) & (o_k[None, :] < K)
+    n_full = T // BT
+    for phase in tl.static_range(2 if SPLIT_TAIL else 1):
+        if not SPLIT_TAIL:
+            chunk_start, chunk_end = 0, NT
+        elif phase == 0:
+            chunk_start, chunk_end = 0, n_full
         else:
-            p_h = h + o_h + o_k[:, None].to(tl.int64) * V + o_v[None, :]
-            m_h = (o_k[:, None] < K) & (o_v[None, :] < V)
+            chunk_start, chunk_end = n_full, NT
+        for i_t in range(chunk_start, chunk_end):
+            i_s = i_t // NTS
+            o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
+            m_t = o_t < T
+            o_t_safe = o_t
+            if SPLIT_TAIL:
+                if phase == 0:
+                    m_t = tl.full([BT], True, tl.int1)
+                else:
+                    o_t_safe = clamp_token_rows(o_t, T)
+            kv_base = (bos * H + i_h) * K
+            p_k = k + kv_base + o_k[:, None] + o_t_safe[None, :] * (H * K)
+            p_v = v + (bos * H + i_h) * V + o_t_safe[:, None] * (H * V) + o_v[None, :]
 
-        if i_t % NTS == 0:
-            tl.store(p_h, (tl.trans(b_h) if STATE_V_FIRST else b_h).to(p_h.dtype.element_ty), mask=m_h)
+            o_h = ((boh + i_s) * H + i_h) * K * V
+            if STATE_V_FIRST:
+                p_h = h + o_h + o_v[:, None].to(tl.int64) * K + o_k[None, :]
+                m_h = (o_v[:, None] < V) & (o_k[None, :] < K)
+            else:
+                p_h = h + o_h + o_k[:, None].to(tl.int64) * V + o_v[None, :]
+                m_h = (o_k[:, None] < K) & (o_v[None, :] < V)
 
-        b_k = tl.load(p_k, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
-        b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
-        last_idx = min((i_t + 1) * BT, T) - 1
+            if i_t % NTS == 0:
+                tl.store(p_h, (tl.trans(b_h) if STATE_V_FIRST else b_h).to(p_h.dtype.element_ty), mask=m_h)
 
-        if USE_G:
-            b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
-            p_g = g + bos * H + o_t * H + i_h
-            b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
-            b_h *= exp2(b_g_last)
-            b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+            b_k = tl.load(p_k, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
+            b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
+            last_idx = min((i_t + 1) * BT, T) - 1
 
-        if USE_G_GAMMA:
-            b_g_last = b_gamma * min(BT, T - i_t * BT)
-            b_h *= exp2(b_g_last)
-            # past the end of a partial chunk b_g_last - b_g is positive and exp2 can overflow, 0 * inf = nan
-            b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+            if USE_G:
+                b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
+                p_g = g + bos * H + o_t_safe * H + i_h
+                b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
+                b_h *= exp2(b_g_last)
+                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
-        if USE_GK:
-            p_gk = gk + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
-            p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
-            b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
-            b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
-            b_h *= exp2(b_gk_last)[:, None]
-            b_k = b_k * exp2(b_gk_last[:, None] - b_gk)
+            if USE_G_GAMMA:
+                b_g_last = b_gamma * min(BT, T - i_t * BT)
+                b_h *= exp2(b_g_last)
+                # past the end of a partial chunk b_g_last - b_g is positive and exp2 can overflow, 0 * inf = nan
+                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
 
-        if USE_GV:
-            p_gv = gv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-            p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
-            b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
-            b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
-            b_h *= exp2(b_gv_last)[None, :]
-            b_v = b_v * exp2(b_gv_last[None, :] - b_gv)
+            if USE_GK:
+                p_gk = gk + kv_base + o_k[:, None] + o_t_safe[None, :] * (H * K)
+                p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
+                b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
+                b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
+                b_h *= exp2(b_gk_last)[:, None]
+                b_k = b_k * exp2(b_gk_last[:, None] - b_gk)
 
-        if MANUAL_DOT:
-            for i in tl.range(0, BT):
-                t = i_t * BT + i
-                m_i = t < T
-                p_k_i = k + kv_base + o_k + tl.cast(t, tl.int64) * (H * K)
-                p_v_i = v + (bos * H + i_h) * V + tl.cast(t, tl.int64) * (H * V) + o_v
-                b_k_i = tl.load(p_k_i, mask=(o_k < K) & m_i, other=0.0)
-                b_v_i = tl.load(p_v_i, mask=m_i & (o_v < V), other=0.0)
-                b_decay_i = tl.where(m_i, exp2(b_g_last - b_gamma * (i + 1)), 0.0)
-                b_h += b_k_i.to(tl.float32)[:, None] * (b_v_i * b_decay_i).to(tl.float32)[None, :]
-        elif USE_SAFE_DOT:
-            b_h = tl.dot(b_k, b_v, b_h, allow_tf32=False)
-        else:
-            b_h = tl.dot(b_k, b_v, b_h)
+            if USE_GV:
+                p_gv = gv + (bos * H + i_h) * V + o_t_safe[:, None] * (H * V) + o_v[None, :]
+                p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
+                b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
+                b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
+                b_h *= exp2(b_gv_last)[None, :]
+                b_v = b_v * exp2(b_gv_last[None, :] - b_gv)
+
+            if MANUAL_DOT:
+                for i in tl.range(0, BT):
+                    t = i_t * BT + i
+                    m_i = t < T
+                    t_safe = t
+                    if SPLIT_TAIL and phase == 1:
+                        t_safe = clamp_token_rows(t, T)
+                    p_k_i = k + kv_base + o_k + tl.cast(t_safe, tl.int64) * (H * K)
+                    p_v_i = v + (bos * H + i_h) * V + tl.cast(t_safe, tl.int64) * (H * V) + o_v
+                    b_k_i = tl.load(p_k_i, mask=(o_k < K) & m_i, other=0.0)
+                    b_v_i = tl.load(p_v_i, mask=m_i & (o_v < V), other=0.0)
+                    b_decay_i = tl.where(m_i, exp2(b_g_last - b_gamma * (i + 1)), 0.0)
+                    b_h += b_k_i.to(tl.float32)[:, None] * (b_v_i * b_decay_i).to(tl.float32)[None, :]
+            elif USE_SAFE_DOT:
+                b_h = tl.dot(b_k, b_v, b_h, allow_tf32=False)
+            else:
+                b_h = tl.dot(b_k, b_v, b_h)
 
     if STORE_FINAL_STATE:
         ht_base = (i_nh * K * V)
@@ -215,6 +241,7 @@ def chunk_h_bwd_kernel(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    SPLIT_TAIL: tl.constexpr,
     NG: tl.constexpr,
     USE_G: tl.constexpr,
     USE_G_GAMMA: tl.constexpr,
@@ -254,72 +281,90 @@ def chunk_h_bwd_kernel(
             p_dht = dht + dht_base + o_k[:, None].to(tl.int64) * V + o_v[None, :]
             b_dh += tl.load(p_dht, mask=(o_k[:, None] < K) & (o_v[None, :] < V), other=0.0).to(tl.float32)
 
-    for i_t in range(NT - 1, -1, -1):
-        i_s = i_t // (BS // BT)
-        o_dh = ((boh + i_s) * H + i_h) * K * V
-        if STATE_V_FIRST:
-            p_dh = dh + o_dh + o_v[:, None].to(tl.int64) * K + o_k[None, :]
-            m_dh = (o_v[:, None] < V) & (o_k[None, :] < K)
+    n_full = T // BT
+    # Reverse recurrence visits the partial tail before the full chunks.
+    for phase in tl.static_range(2 if SPLIT_TAIL else 1):
+        if not SPLIT_TAIL:
+            chunk_start, chunk_end = NT - 1, -1
+        elif phase == 0:
+            chunk_start, chunk_end = NT - 1, n_full - 1
         else:
-            p_dh = dh + o_dh + o_k[:, None].to(tl.int64) * V + o_v[None, :]
-            m_dh = (o_k[:, None] < K) & (o_v[None, :] < V)
+            chunk_start, chunk_end = n_full - 1, -1
+        for i_t in range(chunk_start, chunk_end, -1):
+            i_s = i_t // (BS // BT)
+            o_dh = ((boh + i_s) * H + i_h) * K * V
+            if STATE_V_FIRST:
+                p_dh = dh + o_dh + o_v[:, None].to(tl.int64) * K + o_k[None, :]
+                m_dh = (o_v[:, None] < V) & (o_k[None, :] < K)
+            else:
+                p_dh = dh + o_dh + o_k[:, None].to(tl.int64) * V + o_v[None, :]
+                m_dh = (o_k[:, None] < K) & (o_v[None, :] < V)
 
-        if i_t % (BS // BT) == 0:
-            tl.store(p_dh, (tl.trans(b_dh) if STATE_V_FIRST else b_dh).to(p_dh.dtype.element_ty), mask=m_dh)
+            if i_t % (BS // BT) == 0:
+                tl.store(p_dh, (tl.trans(b_dh) if STATE_V_FIRST else b_dh).to(p_dh.dtype.element_ty), mask=m_dh)
 
-        last_idx = min(i_t * BT + BT, T) - 1
-        o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
-        m_t = o_t < T
-        qv_base = bos * HQ + i_hq
-        p_q = q + qv_base * K + o_k[:, None] + o_t[None, :] * (HQ * K)
-        p_do = do + qv_base * V + o_t[:, None] * (HQ * V) + o_v[None, :]
-        b_q = tl.load(p_q, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32) * scale
-        b_do = tl.load(p_do, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
+            last_idx = min(i_t * BT + BT, T) - 1
+            o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
+            m_t = o_t < T
+            o_t_safe = o_t
+            if SPLIT_TAIL:
+                if phase == 1:
+                    m_t = tl.full([BT], True, tl.int1)
+                else:
+                    o_t_safe = clamp_token_rows(o_t, T)
+            qv_base = bos * HQ + i_hq
+            p_q = q + qv_base * K + o_k[:, None] + o_t_safe[None, :] * (HQ * K)
+            p_do = do + qv_base * V + o_t_safe[:, None] * (HQ * V) + o_v[None, :]
+            b_q = tl.load(p_q, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32) * scale
+            b_do = tl.load(p_do, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
 
-        if USE_G:
-            p_g = g + bos * H + o_t * H + i_h
-            b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
-            b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
-            b_q = b_q * exp2(b_g)[None, :]
-            b_dh *= exp2(b_g_last)
+            if USE_G:
+                p_g = g + bos * H + o_t_safe * H + i_h
+                b_g_last = tl.load(g + bos * H + last_idx.to(tl.int64) * H + i_h).to(tl.float32)
+                b_g = tl.load(p_g, mask=m_t, other=0.).to(tl.float32)
+                b_q = b_q * exp2(b_g)[None, :]
+                b_dh *= exp2(b_g_last)
 
-        if USE_G_GAMMA:
-            b_g_last = b_gamma * min(BT, T - i_t * BT)
-            b_q = b_q * exp2(b_g)[None, :]
-            b_dh *= exp2(b_g_last)
+            if USE_G_GAMMA:
+                b_g_last = b_gamma * min(BT, T - i_t * BT)
+                b_q = b_q * exp2(b_g)[None, :]
+                b_dh *= exp2(b_g_last)
 
-        if USE_GK:
-            kv_base = (bos * H + i_h) * K
-            p_gk = gk + kv_base + o_k[:, None] + o_t[None, :] * (H * K)
-            p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
-            b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
-            b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
-            b_q = b_q * exp2(b_gk)
-            b_dh *= exp2(b_gk_last)[:, None]
+            if USE_GK:
+                kv_base = (bos * H + i_h) * K
+                p_gk = gk + kv_base + o_k[:, None] + o_t_safe[None, :] * (H * K)
+                p_gk_last = gk + (bos + last_idx.to(tl.int64)) * (H * K) + i_h * K + i_k * BK + tl.arange(0, BK)
+                b_gk = tl.load(p_gk, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0).to(tl.float32)
+                b_gk_last = tl.load(p_gk_last, mask=(i_k * BK + tl.arange(0, BK) < K), other=0.).to(tl.float32)
+                b_q = b_q * exp2(b_gk)
+                b_dh *= exp2(b_gk_last)[:, None]
 
-        if USE_GV:
-            p_gv = gv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-            p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
-            b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
-            b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
-            b_do = b_do * exp2(b_gv)
-            b_dh *= exp2(b_gv_last)[None, :]
+            if USE_GV:
+                p_gv = gv + (bos * H + i_h) * V + o_t_safe[:, None] * (H * V) + o_v[None, :]
+                p_gv_last = gv + (bos + last_idx.to(tl.int64)) * (H * V) + i_h * V + i_v * BV + tl.arange(0, BV)
+                b_gv = tl.load(p_gv, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0).to(tl.float32)
+                b_gv_last = tl.load(p_gv_last, mask=(i_v * BV + tl.arange(0, BV) < V), other=0.).to(tl.float32)
+                b_do = b_do * exp2(b_gv)
+                b_dh *= exp2(b_gv_last)[None, :]
 
-        if MANUAL_DOT:
-            for i in tl.range(0, BT):
-                t = i_t * BT + i
-                m_i = t < T
-                p_q_i = q + qv_base * K + o_k + tl.cast(t, tl.int64) * (HQ * K)
-                p_do_i = do + qv_base * V + tl.cast(t, tl.int64) * (HQ * V) + o_v
-                b_q_i = tl.load(p_q_i, mask=(o_k < K) & m_i, other=0.0)
-                b_do_i = tl.load(p_do_i, mask=m_i & (o_v < V), other=0.0)
-                b_decay_i = tl.where(m_i, exp2(b_gamma * (i + 1)), 0.0)
-                b_q_i = b_q_i.to(tl.float32) * scale * b_decay_i
-                b_dh += b_q_i[:, None] * b_do_i.to(tl.float32)[None, :]
-        elif USE_SAFE_DOT:
-            b_dh = tl.dot(b_q, b_do, b_dh, allow_tf32=False)
-        else:
-            b_dh = tl.dot(b_q, b_do, b_dh)
+            if MANUAL_DOT:
+                for i in tl.range(0, BT):
+                    t = i_t * BT + i
+                    m_i = t < T
+                    t_safe = t
+                    if SPLIT_TAIL and phase == 0:
+                        t_safe = clamp_token_rows(t, T)
+                    p_q_i = q + qv_base * K + o_k + tl.cast(t_safe, tl.int64) * (HQ * K)
+                    p_do_i = do + qv_base * V + tl.cast(t_safe, tl.int64) * (HQ * V) + o_v
+                    b_q_i = tl.load(p_q_i, mask=(o_k < K) & m_i, other=0.0)
+                    b_do_i = tl.load(p_do_i, mask=m_i & (o_v < V), other=0.0)
+                    b_decay_i = tl.where(m_i, exp2(b_gamma * (i + 1)), 0.0)
+                    b_q_i = b_q_i.to(tl.float32) * scale * b_decay_i
+                    b_dh += b_q_i[:, None] * b_do_i.to(tl.float32)[None, :]
+            elif USE_SAFE_DOT:
+                b_dh = tl.dot(b_q, b_do, b_dh, allow_tf32=False)
+            else:
+                b_dh = tl.dot(b_q, b_do, b_dh)
 
     if STORE_INITIAL_STATE_GRADIENT:
         dh0_base = (i_nh * K * V)
@@ -468,6 +513,7 @@ def chunk_fwd_h_npu(
             BS=BS,
             BK=BK,
             BV=BV,
+            SPLIT_TAIL=_split_state_tail(T, BT),
             USE_G=g is not None,
             USE_G_GAMMA=g_gamma is not None,
             USE_GK=gk is not None,
@@ -605,6 +651,7 @@ def chunk_bwd_dh_npu(
             BS=BS,
             BK=BK,
             BV=BV,
+            SPLIT_TAIL=_split_state_tail(T, BT),
             NG=NG,
             USE_G=g is not None,
             USE_G_GAMMA=g_gamma is not None,

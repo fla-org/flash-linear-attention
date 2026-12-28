@@ -370,6 +370,7 @@ def test_chunk_state_v_first(
         pytest.param(*test, id="H{}-K{}-V{}-cu_seqlens{}-{}-state_v_first{}".format(*test))
         for test in [
             (4, 32, 64, [0, 1024, 2048, 3072, 4096], torch.bfloat16, True),
+            (4, 32, 64, [0, 1, 63, 128, 257], torch.bfloat16, True),
         ]
     ],
 )
@@ -424,3 +425,26 @@ def test_chunk_varlen(
     assert_close('dv', *pairs['dv'], 0.005)
     assert_close('dg', *pairs['dg'], 0.005)
     assert_close('dh0', *pairs['dh0'], 0.005)
+
+
+def test_chunk_masked_tail():
+    # Poison one row outside the logical sequence but inside the allocation.
+    # Masked rows must not affect the state or its gradients.
+    q, k, v, do = [torch.ones(1, 64, 1, 64, dtype=torch.bfloat16, device=device) for _ in range(4)]
+    q[:, -1] = k[:, -1] = float('nan')
+    v[:, -1] = do[:, -1] = 0
+    q, k, v, do = (x[:, :63] for x in (q, k, v, do))
+    g = torch.zeros_like(q)
+    h0 = torch.zeros(1, 1, 64, 64, dtype=torch.float32, device=device)
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, h0))
+    grads = (do, torch.zeros_like(h0))
+
+    ref = naive_recurrent_gla(q, k, v, g, initial_state=h0, output_final_state=True)
+    ref_grads = torch.autograd.grad(ref, inputs, grads)
+    out = chunk_gla(q, k, v, g, initial_state=h0, output_final_state=True)
+    out_grads = torch.autograd.grad(out, inputs, grads)
+
+    assert_close('o', ref[0], out[0], 0.004)
+    assert_close('ht', ref[1], out[1], 0.005)
+    for name, expected, actual in zip(('dq', 'dk', 'dv', 'dg', 'dh0'), ref_grads, out_grads):
+        assert_close(name, expected, actual, 0.005)
