@@ -33,8 +33,14 @@ def l2norm_fwd_kernel_row(x, y, rstd, eps, D, BD: tl.constexpr):
     mask = o_d < D
 
     b_x = tl.load(x + o_d, mask=mask, other=0.0).to(tl.float32)
-    b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x) + eps)
-    b_y = b_x * b_rstd
+    b_max = tl.max(tl.abs(b_x))
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_x_scaled = b_x * inv_scale
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_rstd_scaled = 1 / tl.sqrt(tl.sum(b_x_scaled * b_x_scaled) + b_eps_scaled)
+    b_y = b_x_scaled * b_rstd_scaled
+    b_rstd = b_rstd_scaled * inv_scale
     tl.store(y + o_d, b_y, mask=mask)
     tl.store(rstd + i_t, b_rstd)
 
@@ -77,8 +83,14 @@ def l2norm_fwd_kernel(x, y, rstd, eps, T, D: tl.constexpr, BD: tl.constexpr, BT:
     p_rstd = rstd + o_t
 
     b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
-    b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
-    b_y = b_x * b_rstd[:, None]
+    b_max = tl.max(tl.abs(b_x), 1)
+    scale = tl.where(b_max > 1e16, b_max, 1.0)
+    inv_scale = 1.0 / scale
+    b_x_scaled = b_x * inv_scale[:, None]
+    b_eps_scaled = (eps * inv_scale) * inv_scale
+    b_rstd_scaled = 1 / tl.sqrt(tl.sum(b_x_scaled * b_x_scaled, 1) + b_eps_scaled)
+    b_y = b_x_scaled * b_rstd_scaled[:, None]
+    b_rstd = b_rstd_scaled * inv_scale
 
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
     tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), mask=m_t)
@@ -111,7 +123,7 @@ def l2norm_bwd_kernel(y, rstd, dy, dx, eps, T, D: tl.constexpr, BD: tl.constexpr
 @dispatch
 def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None):
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
+    x = x.reshape(-1, x.shape[-1]).contiguous()
 
     if output_dtype is None:
         y = torch.empty_like(x)
@@ -139,9 +151,10 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
 @dispatch
 def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float = 1e-6):
     y_shape_og = y.shape
-    y = y.view(-1, dy.shape[-1])
-    dy = dy.view(-1, dy.shape[-1])
     assert dy.shape == y.shape
+    y = y.reshape(-1, y.shape[-1]).contiguous()
+    rstd = rstd.reshape(-1).contiguous()
+    dy = dy.reshape(-1, dy.shape[-1]).contiguous()
 
     dx = torch.empty_like(y)
     T, D = y.shape[0], y.shape[-1]

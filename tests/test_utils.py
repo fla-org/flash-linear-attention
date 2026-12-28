@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from fla import utils
+from fla.ops.utils import unpad_input
 from fla.utils.env import CU_LIMIT_STACK_SIZE, cuda_driver, cuda_stack_limit
 
 
@@ -49,6 +50,19 @@ def test_tensor_cache_uses_identity_until_disabled(monkeypatch):
     monkeypatch.setattr(utils, 'FLA_DISABLE_TENSOR_CACHE', True)
     assert cached_add_one(x) is not y
     assert calls['count'] == 3
+
+
+def test_tensor_cache_unpadding_backward_after_inference():
+    mask = torch.tensor([[0, 1, 1], [1, 1, 1]], dtype=torch.bool)
+    q = torch.randn(2, 3, 4, requires_grad=True)
+    k = torch.randn_like(q, requires_grad=True)
+    with torch.inference_mode():
+        unpad_input(q, (k,), mask, q_len=3)
+
+    packed_q, (packed_k,), *_ = unpad_input(q, (k,), mask, q_len=3)
+    (packed_q * packed_k).sum().backward()
+    torch.testing.assert_close(q.grad, k.detach() * mask.unsqueeze(-1))
+    torch.testing.assert_close(k.grad, q.detach() * mask.unsqueeze(-1))
 
 
 def test_input_guard_makes_tensors_contiguous_except_skipped():

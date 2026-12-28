@@ -120,6 +120,15 @@ def _upad_input(
     )
 
 
+def _activated_memories(reverse_indices: torch.Tensor, num_activated: int) -> torch.LongTensor:
+    # the unique index of the cumulative lengths steps up by one after each memory slot that received tokens,
+    # so the k-th such slot is where it first reaches k; found on the device, without reading the lengths back
+    return torch.searchsorted(
+        reverse_indices[1:],
+        torch.arange(1, num_activated + 1, device=reverse_indices.device, dtype=reverse_indices.dtype),
+    )
+
+
 def transform(
     x: torch.Tensor,
     routing_mask: torch.Tensor,
@@ -835,13 +844,9 @@ class MomAttention(nn.Module):
         total_len = len(cu_seqlen_all)
         if len(cu_seqlens) != total_len:
             # select memories that are activated
-            memories = torch.zeros_like(recurrent_state[:self.topk*batch_size])
-            mem_id = 0
-            for i in range(total_len-1):
-                if cu_seqlen_all[i] != cu_seqlen_all[i+1]:
-                    memories[mem_id] = recurrent_state[i]
-                    mem_id += 1
-            assert mem_id == self.topk * batch_size, f"The number of memories {mem_id} is not correct."
+            num_activated = len(cu_seqlens) - 1
+            assert num_activated == self.topk * batch_size, f"The number of memories {num_activated} is not correct."
+            memories = recurrent_state[_activated_memories(reverse_indices, num_activated)]
         else:
             memories = recurrent_state
 
@@ -856,9 +861,7 @@ class MomAttention(nn.Module):
             recurrent_state = torch.zeros_like(recurrent_state_new[reverse_indices[1:]-1])
         total_len = len(cu_seqlen_all)
         if len(cu_seqlens) != total_len:
-            for i in range(total_len-1):
-                if cu_seqlen_all[i] != cu_seqlen_all[i+1]:
-                    recurrent_state[i] = recurrent_state_new[reverse_indices[i+1]-1]
+            recurrent_state[_activated_memories(reverse_indices, len(cu_seqlens) - 1)] = recurrent_state_new
         else:
             recurrent_state = recurrent_state_new
         return recurrent_state

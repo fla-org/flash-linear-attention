@@ -138,6 +138,8 @@ class MemoryAttention(nn.Module):
             attn_state = (k.flatten(-2, -1), v.flatten(-2, -1))
             last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
             cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 attn_state=attn_state,
                 layer_idx=self.layer_idx,
@@ -192,7 +194,4 @@ class MemoryAttention(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o)
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

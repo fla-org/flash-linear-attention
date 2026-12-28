@@ -104,6 +104,7 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             state_v_first=state_v_first,
         )
+        del u_wy
 
     dAqk, dv = chunk_kda_bwd_dAv(
         q=q,
@@ -151,6 +152,7 @@ def chunk_gdn2_bwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del w_wy, qg, kg
 
     dq, dk, dv, db, dw, dg, dAkk = chunk_gdn2_bwd_wy_dqkg(
         q=q,
@@ -171,6 +173,7 @@ def chunk_gdn2_bwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
+    del v_new, h, dh
 
     dq, dk, db, dg = chunk_gdn2_bwd_intra(
         q=q,
@@ -188,6 +191,7 @@ def chunk_gdn2_bwd(
         chunk_size=chunk_size,
         safe_gate=safe_gate,
     )
+    del dAqk, dAkk, g
 
     dg, dA, dbias = chunk_gate_cumsum_bwd(
         dg=dg,

@@ -154,6 +154,7 @@ def chunk_fwd_kernel_h_parallel(
         for num_stages in [2, 3]
     ],
     key=['BT', 'USE_G', 'USE_GK', 'USE_GV'],
+    restore_value=['h'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -353,6 +354,7 @@ def chunk_bwd_kernel_dh_parallel(
         for num_stages in [2, 3]
     ],
     key=['BT', 'USE_G', 'USE_GK', 'USE_GV'],
+    restore_value=['dh'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])

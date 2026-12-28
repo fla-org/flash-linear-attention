@@ -125,23 +125,22 @@ class ParallelMoBAFunction(torch.autograd.Function):
         ctx.softmax_scale = softmax_scale = q.shape[-1] ** (-0.5)
 
         # self attn
-        self_attn_out_sh, self_attn_lse_hs, _, _ = (
-            _flash_attn_varlen_forward(
-                q=q,
-                k=k,
-                v=v,
-                cu_seqlens_q=self_attn_cu_seqlens,
-                cu_seqlens_k=self_attn_cu_seqlens,
-                max_seqlen_q=max_seqlen,
-                max_seqlen_k=max_seqlen,
-                softmax_scale=softmax_scale,
-                causal=True,
-                dropout_p=0.0,
-            )
+        # flash-attn builds may append extra values after (out, softmax_lse)
+        self_attn_out_sh, self_attn_lse_hs, *_ = _flash_attn_varlen_forward(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=self_attn_cu_seqlens,
+            cu_seqlens_k=self_attn_cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            softmax_scale=softmax_scale,
+            causal=True,
+            dropout_p=0.0,
         )
 
         # moba attn
-        moba_attn_out, moba_attn_lse_hs, _, _ = _flash_attn_varlen_forward(
+        moba_attn_out, moba_attn_lse_hs, *_ = _flash_attn_varlen_forward(
             q=moba_q,
             k=moba_kv[:, 0],
             v=moba_kv[:, 1],

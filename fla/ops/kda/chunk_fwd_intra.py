@@ -624,6 +624,7 @@ def chunk_kda_fwd_intra(
         GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.0) * RCP_LN2,
         USE_GRAPH=use_graph,
     )
+    del Akkd
     if BT > 2 * BC:
         chunk_kda_fwd_kernel_inter_solve[(B * HV * NT,)](
             q=q,

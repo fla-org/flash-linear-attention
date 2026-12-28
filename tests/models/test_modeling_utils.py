@@ -5,6 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import warnings
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -317,3 +318,42 @@ def test_linear_attention_lm_kwargs(return_dict, make_model):
     logits = outputs.logits if return_dict else outputs[0]
     expected = model.lm_head(model.model.norm(model.model.embeddings(input_ids)))
     torch.testing.assert_close(logits, expected)
+
+
+@pytest.mark.parametrize(
+    ('config_output_attentions', 'call_output_attentions', 'expect_warning'),
+    [
+        pytest.param(True, None, True, id='config-true-call-default'),
+        pytest.param(False, True, True, id='config-false-call-true'),
+        pytest.param(True, False, False, id='config-true-call-false'),
+        pytest.param(False, None, False, id='config-false-call-default'),
+    ],
+)
+def test_decoder_output_attentions_override(
+    config_output_attentions,
+    call_output_attentions,
+    expect_warning,
+    make_model,
+):
+    model = make_model(TransformerConfig, output_attentions=config_output_attentions).model.eval()
+    layer = nn.Module()
+    layer.forward = Mock(side_effect=lambda hidden_states, **kwargs: (
+        hidden_states, None, kwargs['past_key_values'], kwargs['attnres_states'],
+    ))
+    model.layers = nn.ModuleList([layer])
+    input_ids = torch.randint(0, 64, (1, 4))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        outputs = model(
+            input_ids=input_ids,
+            use_cache=False,
+            output_attentions=call_output_attentions,
+            return_dict=True,
+        )
+
+    matched = [w for w in caught if 'does not `output_attentions` now, setting it to `False`.' in str(w.message)]
+    assert len(matched) == (1 if expect_warning else 0)
+    layer.forward.assert_called_once()
+    assert layer.forward.call_args.kwargs['output_attentions'] is False
+    assert outputs.attentions is None

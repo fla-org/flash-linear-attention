@@ -53,6 +53,7 @@ def chunk_oja2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del u
 
     dAqk = chunk_oja_bwd_dA(
         v=v,
@@ -76,6 +77,7 @@ def chunk_oja2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del dAqk
 
     dh, dh0, dk_new = chunk_oja_bwd_dhu(
         q=q,
@@ -92,6 +94,7 @@ def chunk_oja2_bwd(
         states_in_fp32=False,
         chunk_size=chunk_size,
     )
+    del vg, w
 
     dv, dw, dgv_last = chunk_oja_bwd_dvwg_h(
         k=k_new,
@@ -105,6 +108,7 @@ def chunk_oja2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del k_new, h, dh
 
     dv, dgv1 = chunk_oja_bwd_dv_o(
         v=v,
@@ -117,6 +121,7 @@ def chunk_oja2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del Aqk
 
     dk, dv1, db, dc, dgv2, dAvv = prepare_wy_repr_bwd_oja2(
         k=k,
@@ -130,6 +135,7 @@ def chunk_oja2_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del dw, dk_new
 
     dv2, dgv3, db2 = chunk_oja2_kkt_bwd_gk(
         k=v,
@@ -140,11 +146,14 @@ def chunk_oja2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del dAvv
 
     dv = dv.add_(dv1).add_(dv2)
     db = db.add_(db2)
+    dgv1.add_(dgv2).add_(dgv3)
+    del dv1, dv2, db2, dgv2, dgv3
     dgv = dgv_last.add_(chunk_local_cumsum(
-        g=dgv1.add_(dgv2).add_(dgv3),
+        g=dgv1,
         chunk_size=chunk_size,
         reverse=True,
         cu_seqlens=cu_seqlens,

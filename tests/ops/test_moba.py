@@ -8,6 +8,7 @@
 import pytest
 import torch
 
+from fla.ops.moba import parallel as moba_parallel
 from fla.ops.moba import parallel_moba
 from fla.utils import assert_close, device
 
@@ -79,7 +80,7 @@ def _naive_moba(q, k, v, cu_seqlens, chunk_size, topk):
 )
 def test_parallel_moba_matches_full_attn(T, H, D, chunk_size, topk):
     torch.manual_seed(42)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -99,7 +100,7 @@ def test_parallel_moba_matches_full_attn(T, H, D, chunk_size, topk):
 def test_parallel_moba_topk1_short_circuits():
     torch.manual_seed(42)
     T, H, D, chunk_size = 1024, 4, 64, 128
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -127,7 +128,7 @@ def test_parallel_moba_topk1_short_circuits():
 def test_parallel_moba_varlen_matches_full_attn(cu_seqlens, H, D, chunk_size, topk):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -144,7 +145,7 @@ def test_parallel_moba_varlen_matches_full_attn(cu_seqlens, H, D, chunk_size, to
 def test_parallel_moba_backward():
     torch.manual_seed(42)
     T, H, D, chunk_size, topk = 512, 4, 64, 128, 100
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -183,7 +184,7 @@ def test_parallel_moba_backward():
 def test_parallel_moba_selects_top_scoring_chunks(cu_seqlens, H, D, chunk_size, topk):
     torch.manual_seed(42)
     T = cu_seqlens[-1]
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)
@@ -196,11 +197,49 @@ def test_parallel_moba_selects_top_scoring_chunks(cu_seqlens, H, D, chunk_size, 
     assert_close(" o", o_ref, o_moba, 0.005)
 
 
+# Newer flash-attn builds append extra fields after (out, softmax_lse) in
+# `_flash_attn_varlen_forward`; both forward call sites must ignore them.
+@pytest.mark.skipif(flash_attn_varlen_func is None, reason="flash-attn is required")
+def test_parallel_moba_extended_varlen_forward_returns(monkeypatch):
+    torch.manual_seed(42)
+    cu_seqlens = [0, 200, 512]
+    H, D, chunk_size, topk = 4, 64, 64, 3
+    T = cu_seqlens[-1]
+    dtype = torch.bfloat16
+    q = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
+    do = torch.randn((1, T, H, D), dtype=dtype, device=device)
+    cu_seqlens_th = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    max_seqlen = max(b - a for a, b in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=True))
+
+    real_forward = moba_parallel._flash_attn_varlen_forward
+
+    def forward_with_extra_return(*args, **kwargs):
+        return (*real_forward(*args, **kwargs), None)
+
+    monkeypatch.setattr(moba_parallel, '_flash_attn_varlen_forward', forward_with_extra_return)
+
+    o_ref = _naive_moba(q, k, v, cu_seqlens, chunk_size, topk)
+    o_ref.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    o_moba = parallel_moba(q, k, v, cu_seqlens_th, max_seqlen, chunk_size, topk)
+    o_moba.backward(do)
+
+    assert_close(" o", o_ref, o_moba, 0.005)
+    assert_close("dq", ref_dq, q.grad, 0.005)
+    assert_close("dk", ref_dk, k.grad, 0.005)
+    assert_close("dv", ref_dv, v.grad, 0.005)
+
+
 # Enforce the fla varlen convention: `cu_seqlens` requires B=1.
 @pytest.mark.skipif(flash_attn_varlen_func is None, reason="flash-attn is required")
 def test_parallel_moba_rejects_batch_gt_one_with_cu_seqlens():
     T, H, D = 256, 4, 64
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((2, T, H, D), dtype=dtype, device=device)
     k = torch.randn((2, T, H, D), dtype=dtype, device=device)
     v = torch.randn((2, T, H, D), dtype=dtype, device=device)
@@ -217,7 +256,7 @@ def test_parallel_moba_rejects_batch_gt_one_with_cu_seqlens():
 def test_parallel_moba_is_sparse_when_topk_small():
     torch.manual_seed(42)
     T, H, D, chunk_size, topk = 1024, 4, 64, 128, 2
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, H, D), dtype=dtype, device=device)
     k = torch.randn((1, T, H, D), dtype=dtype, device=device)
     v = torch.randn((1, T, H, D), dtype=dtype, device=device)

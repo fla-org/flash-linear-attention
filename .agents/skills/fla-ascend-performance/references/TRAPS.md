@@ -1,6 +1,6 @@
 # Ascend compiler and memory traps
 
-Read the relevant section before changing DMA, launch indexing, or reused matrix operands. [Kernel cases](cases.md) show these constraints in existing implementations.
+Read the relevant section before changing DMA, launch indexing, or address arithmetic. [Kernel cases](cases.md) show these constraints in existing implementations.
 
 ## DMA paths and optional pointers
 
@@ -37,14 +37,6 @@ Do **not** cast every subscript to int64. A few scalar promotions per program ar
 The existing Ascend grid helpers enforce a grid-product limit of 65535. Use their host splitting or flatten independent tiles into a 1D loop over available cores. `get_multiprocessor_count()` selects Vector cores on NPU; `use_aicore=True` selects Cube cores.
 
 After slicing variable-length chunk metadata, apply the corresponding global offset only once. In a task loop, derive local pointers from the original base on each iteration; accumulating pointer updates across tasks can miscompile on Ascend.
-
-## Reused `tl.dot` operands
-
-Triton-Ascend can reuse the left operand's UB storage during `tl.dot`. A later read of that tile can therefore be wrong even without a compiler error. Audit all later uses, including another left operand, a right operand, arithmetic, and stores.
-
-Reload the pristine tile from global memory when reuse is separated by stages. For tight reuse, create the needed `tile + 0.0` copies before the first dot that consumes the original as a left operand. Copying afterwards preserves the corrupted value. Account for the extra live copies in the UB budget and validate against the numerical reference.
-
-[The case index](cases.md#tldot-lhs-clobber--repo-wide-case-catalog) identifies the affected kernel patterns. A fresh load on each loop iteration or a tile used as a left operand only once needs no extra copy for this issue.
 
 ## Numerical and tail behavior
 

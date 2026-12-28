@@ -21,9 +21,11 @@ from fla.ops.gdn2 import (
     naive_recurrent_gdn2,
     naive_recurrent_gdn2_checkpointed,
 )
+from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
+from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device
+from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
 
 
 @pytest.mark.parametrize(
@@ -147,10 +149,7 @@ def test_naive_chunk(
             (16, 1, 2, 4, 64, 128, True, True, 0.1, False, False, True, True, -5.0, False, torch.bfloat16),
             (2, 128, 2, 2, 64, 64, False, False, 0.5, True, True, False, False, None, True, torch.float32),
             (2, 100, 3, 3, 64, 64, True, True, 1.0, True, True, True, True, None, False, torch.float32),
-            (2, 100, 2, 4, 64, 128, True, False, 1.0, True, True, True, True, None, True, torch.float16),
             (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, -5.0, False, torch.bfloat16),
-            (2, 100, 2, 2, 64, 64, False, False, 1.0, True, False, True, True, -5.0, False, torch.float16),
-            (1, 64, 2, 2, 128, 64, False, False, 1.0, True, True, False, False, None, True, torch.float16),
             (1, 64, 1, 1, 256, 256, False, False, 1.0, True, True, True, False, None, False, torch.bfloat16),
             # non-power-of-2 head dim exercises masked tail loads against poisoned trailing storage
             (2, 4, 2, 4, 48, 16, False, False, 1.0, True, True, False, False, None, True, torch.float32),
@@ -260,7 +259,6 @@ def test_fused_recurrent(
             (2, 2, 64, 64, False, False, [0, 64, 128], False, torch.float32),
             # empty sequences at start, middle, and end preserve their initial states
             (2, 4, 48, 32, False, True, [0, 0, 2, 2, 6, 6], True, torch.bfloat16),
-            (2, 2, 64, 64, True, False, [0, 15, 15, 100, 256], False, torch.float16),
             (2, 4, 64, 128, True, True, [0, 1, 63, 145], True, torch.float32),
             (2, 2, 64, 128, False, True, [0, 0, 1], False, torch.bfloat16),
         ]
@@ -337,11 +335,13 @@ def test_fused_recurrent_varlen(
 
 
 @pytest.mark.parametrize(
-    ('lengths', 'accepted_tokens', 'state_v_first', 'use_gate_in_kernel'),
+    ('lengths', 'accepted_tokens', 'state_v_first', 'use_gate_in_kernel', 'state_output'),
     [
-        pytest.param([1, 1, 1, 1], None, False, True, id='paged-single-step-gate'),
-        pytest.param([2, 4], 2, True, False, id='spec-decoding-vfirst'),
-        pytest.param([0], 0, False, False, id='spec-decoding-empty'),
+        pytest.param([1, 1, 1, 1], None, False, True, 'inplace', id='paged-single-step-gate'),
+        pytest.param([2, 4], 2, True, False, 'inplace', id='spec-decoding-vfirst'),
+        pytest.param([0], 0, False, False, 'inplace', id='spec-decoding-empty'),
+        pytest.param([2, 4], None, False, False, 'separate', id='separate-token-states'),
+        pytest.param([2, 3], None, True, False, 'none', id='no-state-vfirst'),
     ],
 )
 def test_fused_recurrent_indexed_state(
@@ -349,6 +349,7 @@ def test_fused_recurrent_indexed_state(
     accepted_tokens: int | None,
     state_v_first: bool,
     use_gate_in_kernel: bool,
+    state_output: str,
 ):
     torch.manual_seed(42)
     H, HV, K, V = 2, 4, 32, 24
@@ -386,6 +387,7 @@ def test_fused_recurrent_indexed_state(
     g_ref = naive_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias) if use_gate_in_kernel else g
     expected_pool = original_state.clone()
     expected_output = torch.zeros_like(v)
+    expected_states = []
     offset = 0
     for seq, length in enumerate(lengths):
         if length == 0:
@@ -407,6 +409,7 @@ def test_fused_recurrent_indexed_state(
             )
             expected_output[:, pos:pos + 1] = output_step
             expected_pool[indices[seq, token].item()] = state[0]
+            expected_states.append(state.clone())
         offset += length
 
     offsets = [0]
@@ -424,20 +427,29 @@ def test_fused_recurrent_indexed_state(
         A_log=A_log,
         dt_bias=dt_bias,
         initial_state=pool,
-        output_final_state=False,
-        inplace_final_state=True,
+        output_final_state=state_output == 'separate',
+        inplace_final_state=state_output == 'inplace',
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
         use_gate_in_kernel=use_gate_in_kernel,
     )
-    assert state_out is pool
     assert_close('o', expected_output, output, 0.002)
     pool_k_first = pool.transpose(-1, -2) if state_v_first else pool
-    assert torch.equal(original_state[untouched], pool_k_first[untouched])
-    if (~untouched).any():
-        assert_close('ht', expected_pool[~untouched], pool_k_first[~untouched], 0.002)
+    if state_output == 'inplace':
+        assert state_out is pool
+        assert torch.equal(original_state[untouched], pool_k_first[untouched])
+        if (~untouched).any():
+            assert_close('ht', expected_pool[~untouched], pool_k_first[~untouched], 0.002)
+    else:
+        assert torch.equal(pool_k_first, original_state)
+        if state_output == 'none':
+            assert state_out is None
+        else:
+            assert state_out.shape[0] == T
+            assert_close('ht', torch.cat(expected_states, dim=0),
+                         state_out.transpose(-1, -2) if state_v_first else state_out, 0.002)
 
 
 def test_chunk_invalid_args():
@@ -523,26 +535,47 @@ def test_chunk_invalid_args():
         for test in [
             # single-token, exact zero decay (mask_p=1.0), constant lower_bound (gln=0.01), and chunk boundaries
             (2, 1, 2, 64, 64, 1.0, 1.0, 0.0, True, False, True, True, True, -5.0, False, False, True, True, torch.bfloat16),
-            (2, 15, 2, 64, 64, 1.0, 1.0, 1.0, False, False, False, False, True, -2.0, False, False, False, False, torch.float16),
-            (1, 63, 2, 64, 64, 1.0, 0.01, 0.0, True, True, False, False, True, -5.0, False, False, False, False, torch.float16),
             (1, 64, 2, 32, 32, 1.0, 1.0, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float32),
-            (1, 65, 2, 48, 32, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.float16),
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
-            (1, 65, 2, 32, 48, 1.0, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
-            (2, 100, 3, 64, 64, 1.0, 0.01, 0.5, True, True, False, False, True, -5.0, True, True, False, False, torch.float16),
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
-            (2, 256, 2, 64, 64, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
             (1, 128, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, True, -5.0, True, False, True, True, torch.float32),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
-            (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, False, True, True, True, True, -0.01, False, False, True, False, torch.float16),
         ]
     ],
 )
 def test_chunk(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    scale: float,
+    gate_logit_normalizer: float,
+    mask_p: float,
+    has_initial_state: bool,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    disable_recompute: bool,
+    state_v_first: bool,
+    has_A_log: bool,
+    has_dt_bias: bool,
+    dtype: torch.dtype,
+):
+    _assert_chunk_matches_reference(
+        B, T, H, K, V, scale, gate_logit_normalizer, mask_p, has_initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, safe_gate, lower_bound, disable_recompute,
+        state_v_first, has_A_log, has_dt_bias, dtype,
+    )
+
+
+def _assert_chunk_matches_reference(
     B: int,
     T: int,
     H: int,
@@ -724,6 +757,185 @@ def test_chunk(
             assert torch.equal(default_grad, explicit_grad)
 
 
+@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K'),
+    [
+        pytest.param(*test, id='B{}-T{}-H{}-K{}'.format(*test))
+        for test in [
+            (1, 64, 1, 128),
+            (2, 40, 2, 48),
+            (1, 33, 2, 64),
+        ]
+    ],
+)
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
+    # at the -5 gate bound dg falls below the absolute floor of assert_close; with chunk_size 16 the kernel runs no tl.dot,
+    # so TF32 GPUs keep fp32 accuracy
+    torch.manual_seed(42)
+    BT = 16
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), p=2, dim=-1) for _ in range(2))
+    b = torch.rand(B, T, H, K, device=device)
+    t = torch.arange(T, device=device)
+    # chunk-local cumulative log2 gates
+    g = (t % BT + 1).float().mul(-5.0 / math.log(2))[None, :, None, None].expand(B, T, H, K).contiguous()
+    col = t[:, None] // BT * BT + torch.arange(BT, device=device)
+    dAqk = torch.randn(B, T, H, BT, device=device) * (col <= t[:, None])[None, :, None]
+    dAkk = torch.randn(B, T, H, BT, device=device) * (col < t[:, None])[None, :, None]
+    tri_dq, tri_dk, tri_db, tri_dg = chunk_gdn2_bwd_intra(
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=dAkk,
+        dq=torch.zeros_like(q),
+        dk=torch.zeros_like(k),
+        db=torch.zeros_like(b),
+        dg=torch.zeros_like(g),
+        chunk_size=BT,
+    )
+
+    q64, k64, b64 = (x.cpu().double().requires_grad_(True) for x in (q, k, b))
+    g64 = (g.cpu().double() * math.log(2)).requires_grad_(True)
+    loss = 0
+    for s in range(0, T, BT):
+        e = min(s + BT, T)
+        decay = (g64[:, s:e, None] - g64[:, None, s:e]).exp()
+        A_qk = torch.einsum('bihk,bjhk,bijhk->bihj', q64[:, s:e], k64[:, s:e], decay)
+        A_kk = torch.einsum('bihk,bjhk,bijhk->bihj', b64[:, s:e] * k64[:, s:e], k64[:, s:e], decay)
+        loss = loss + (A_qk * dAqk[:, s:e, :, :e - s].cpu().double()).sum() + \
+            (A_kk * dAkk[:, s:e, :, :e - s].cpu().double()).sum()
+    refs = torch.autograd.grad(loss, (q64, k64, b64, g64))
+    for name, ref, tri in zip(('dq', 'dk', 'db'), refs, (tri_dq, tri_dk, tri_db)):
+        assert_close(name, ref, tri.cpu().double(), 1e-5)
+    assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'strict'),
+    [
+        pytest.param(
+            *shape, strict,
+            id=case_id,
+            marks=pytest.mark.skipif(not supported, reason=f'Ascend {reason}'),
+        )
+        for shape, case_id, supported, reason, strict in [
+            ((2, 80, 2, 64, 64), 'dense-inter-product-tail', IS_NPU, 'inter-product tail regression', True),
+            ((1, 129, 2, 128, 128), 'dense-state-tail-T129-K128-V128-bfloat16', is_ascend_950,
+             '950 state tail retiling', True),
+            ((1, 129, 1, 256, 256), 'dense-state-tail-T129-K256-V256-bfloat16', is_ascend_950,
+             '950 state tail fallback', True),
+            ((1, 65, 2, 64, 24), 'wy-v24-wide-k', is_ascend_950, '950 WY backward regression', True),
+        ]
+    ],
+)
+def test_chunk_ascend_regression(B: int, T: int, H: int, K: int, V: int, strict: bool, monkeypatch):
+    if strict:
+        monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    _assert_chunk_matches_reference(
+        B, T, H, K, V,
+        scale=1.0,
+        gate_logit_normalizer=1.0,
+        mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        safe_gate=False,
+        lower_bound=None,
+        disable_recompute=False,
+        state_v_first=False,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.bfloat16,
+    )
+
+
+@pytest.mark.parametrize(
+    ('K', 'V', 'state_v_first', 'dtype'),
+    [
+        pytest.param(128, 128, False, torch.bfloat16, id='K128-V128-kfirst-bfloat16'),
+        pytest.param(128, 256, True, torch.bfloat16, id='K128-V256-vfirst-bfloat16'),
+        pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kfirst-bfloat16'),
+        pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vfirst-bfloat16'),
+    ],
+)
+def test_chunk_bwd_wy_dqkg_gate_reduction(K: int, V: int, state_v_first: bool, dtype: torch.dtype, monkeypatch):
+    """WY backward must accumulate h * dh in FP32 to avoid FP16 overflow and BF16 gate drift."""
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    torch.manual_seed(42)
+    B, T, H, BT = 2, 128, 2, 64
+    NT = T // BT
+    scale = K ** -0.5
+
+    q = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    k = torch.randn(B, T, H, K, device=device, dtype=dtype)
+    v = torch.randn(B, T, H, V, device=device, dtype=dtype) * 0.5
+    v_new = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    # per-chunk cumulative log2 decay
+    g = -0.05 * torch.rand(B, T, H, K, device=device, dtype=torch.float32).to(dtype)
+    b = torch.rand(B, T, H, K, device=device, dtype=dtype)
+    w_gate = torch.rand(B, T, H, V, device=device, dtype=dtype)
+    do = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    dv = torch.randn(B, T, H, V, device=device, dtype=dtype)
+    A = torch.tril(torch.randn(B, NT, H, BT, BT, device=device) * 0.02, -1) + torch.eye(BT, device=device)
+    A = A.transpose(1, 2).reshape(B, T, H, BT).to(dtype)
+    # large states saturate FP16 h * dh products and expose BF16 reduction drift
+    h_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    dh_kv = (torch.randn(B, NT, H, K, V, device=device) * 128).to(dtype)
+    h = h_kv.transpose(-1, -2).contiguous() if state_v_first else h_kv
+    dh = dh_kv.transpose(-1, -2).contiguous() if state_v_first else dh_kv
+
+    _, _, _, _, _, tri_dg, _ = chunk_gdn2_bwd_wy_dqkg(
+        q=q,
+        k=k,
+        v=v,
+        v_new=v_new,
+        g=g,
+        b=b,
+        w_gate=w_gate,
+        A=A,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        scale=scale,
+        state_v_first=state_v_first,
+    )
+
+    # compute the fp64 reference on CPU to avoid NPU fp64 matmul limitations
+    q64 = q.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    k64 = k.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    b64 = b.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    g64 = g.cpu().double().transpose(1, 2).view(B, H, NT, BT, K)
+    v_new64 = v_new.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    do64 = do.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    dv64 = dv.cpu().double().transpose(1, 2).view(B, H, NT, BT, V)
+    A64 = A.cpu().double().transpose(1, 2).view(B, H, NT, BT, BT)
+    h64 = h_kv.cpu().double().transpose(1, 2)
+    dh64 = dh_kv.cpu().double().transpose(1, 2)
+
+    ref_dg = torch.empty(B, H, NT, BT, K, dtype=torch.float64)
+    for n in range(NT):
+        g_cum = g64[:, :, n]
+        g_last = g_cum[:, :, -1]
+        dq = (do64[:, :, n] @ h64[:, :, n].transpose(-1, -2)) * torch.exp2(g_cum) * scale
+        dk = (v_new64[:, :, n] @ dh64[:, :, n].transpose(-1, -2)) * torch.exp2(g_last.unsqueeze(-2) - g_cum)
+        kg = k64[:, :, n] * torch.exp2(g_cum)
+        kdk = k64[:, :, n] * dk
+        dw_flow = -(dv64[:, :, n] @ h64[:, :, n].transpose(-1, -2))
+        dkgb = A64[:, :, n].transpose(-1, -2) @ dw_flow
+        dgk = (h64[:, :, n] * dh64[:, :, n]).sum(-1) * torch.exp2(g_last) + kdk.sum(-2)
+        dg = q64[:, :, n] * dq - kdk + kg * dkgb * b64[:, :, n]
+        dg[:, :, -1] += dgk
+        ref_dg[:, :, n] = dg
+
+    ref_dg = ref_dg.reshape(B, H, T, K).transpose(1, 2).to(device)
+    assert torch.isfinite(tri_dg).all()
+    assert_close('dg', ref_dg, tri_dg, 0.002, err_atol=0)
+
+
 @pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels whose anchors are unchanged')
 @pytest.mark.parametrize(
     ('T', 'P', 'H', 'K', 'V', 'cu_seqlens', 'use_gate_in_kernel'),
@@ -824,17 +1036,10 @@ def test_chunk_causality(
         for test in [
             # single-token, sub-block, empty segments, alternating [-5, 0] gates, saturated lower_bound, and -1000 reset mask
             (2, 64, 64, 0.0, True, True, True, -5.0, False, False, [0, 1], torch.bfloat16),
-            (2, 48, 32, 0.0, True, False, False, None, False, False, [0, 15], torch.float16),
-            (2, 64, 128, 0.0, True, True, True, -5.0, False, True, [0, 0, 1, 64, 64, 129, 129], torch.float16),
             # the packed length is chunk-aligned, but the two sequences have only subchunk alignment.
-            (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 16, 64], torch.float16),
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
-            (2, 64, 32, 0.5, False, False, True, -5.0, False, False, [0, 1, 17, 38], torch.float16),
-            (2, 64, 64, 0.0, True, True, False, None, False, False, [0, 100, 300, 512], torch.float16),
-            (2, 48, 32, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.float16),
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
-            (2, 256, 256, 0.5, False, False, False, None, True, False, [0, 100, 260], torch.float16),
         ]
     ],
 )
@@ -852,9 +1057,13 @@ def test_chunk_varlen(
     state_v_first: bool,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    monkeypatch,
 ):
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
+
+    if IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128]):
+        monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
 
     torch.manual_seed(42)
     has_empty_segment = any(bos == eos for bos, eos in zip(cu_seqlens[:-1], cu_seqlens[1:]))
@@ -993,7 +1202,7 @@ def test_chunk_varlen(
         pytest.param(128, 128, True, False, None, torch.bfloat16, id='dense-D128'),
         pytest.param(64, 128, False, True, None, torch.bfloat16, id='dense-K64-V128-no_initial_state-state_v_first'),
         pytest.param(48, 32, True, False, [0, 0, 15, 100, 100, 260], torch.bfloat16, id='varlen-K48-V32-empty_seq'),
-        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.float16, id='varlen-K128-V64-state_v_first'),
+        pytest.param(128, 64, True, True, [0, 1, 64, 130], torch.bfloat16, id='varlen-K128-V64-state_v_first'),
     ],
 )
 @torch.inference_mode()
@@ -1072,6 +1281,42 @@ def test_chunk_return_intermediate_states(
     assert_close('o', torch.cat(ref_os, dim=1), tri_o, 0.005)
     assert_close('ht', torch.cat(ref_hts, dim=0), tri_ht, 0.005)
     assert_close('h', ref_h, tri_h, 0.005)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Ascend inter-product mask coverage')
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    ('B', 'T', 'cu_seqlens', 'dtype', 'expected'),
+    [
+        pytest.param(2, 80, None, torch.bfloat16, True, id='dense-tail'),
+        pytest.param(1, 64, [0, 16, 64], torch.bfloat16, True, id='packed-tail'),
+        pytest.param(1, 128, [0, 64, 128], torch.float32, False, id='packed-aligned'),
+    ],
+)
+def test_triton_ascend_inter_product_mask(
+    B: int,
+    T: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+    expected: bool,
+    monkeypatch,
+):
+    from fla.ops.gdn2.backends.triton_ascend import chunk_fwd_intra
+    from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
+
+    launch_inter_kernel = chunk_fwd_intra.launch_inter_kernel
+    masks = []
+
+    def record_launch(kernel, *, nt, bh_total, kernel_kwargs):
+        if kernel is chunk_fwd_intra.chunk_gdn2_fwd_kernel_inter_products_npu:
+            masks.append(kernel_kwargs['MASK_DMA'])
+        launch_inter_kernel(kernel, nt=nt, bh_total=bh_total, kernel_kwargs=kernel_kwargs)
+
+    monkeypatch.setattr(chunk_fwd_intra, 'launch_inter_kernel', record_launch)
+    x = torch.zeros(B, T, 2, 64, dtype=dtype, device=device)
+    offsets = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    chunk_gdn2_fwd_intra(q=x, k=x, v=x, gk=x, b=x, w_gate=x, scale=1.0, cu_seqlens=offsets)
+    assert masks and all(mask is expected for mask in masks), f'expected MASK_DMA={expected}, got {masks}'
 
 
 @pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')

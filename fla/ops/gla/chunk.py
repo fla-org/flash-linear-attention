@@ -1051,7 +1051,7 @@ def chunk_gla_bwd_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BV = min(64, triton.next_power_of_2(V))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
     grid = (NT, B * H)
@@ -1124,7 +1124,7 @@ def chunk_gla_bwd_dqk_intra(
     B, T, H, K = q.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
+    BK = min(64, max(16, triton.next_power_of_2(K)))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)

@@ -832,6 +832,20 @@ def parallel_attn(
     """
     if output_dtype not in (None, q.dtype, torch.float32):
         raise ValueError("output_dtype must be None, q.dtype, or torch.float32")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D tensors [B, T, H, D], got shapes q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}."
+        )
+    if q.shape[:2] != k.shape[:2] or q.shape[-1] != k.shape[-1] or k.shape[:3] != v.shape[:3]:
+        raise ValueError(
+            f"Incompatible tensor shapes: q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}."
+        )
+    if q.shape[-1] == 0 or v.shape[-1] == 0:
+        raise ValueError(f"Head dimensions K ({q.shape[-1]}) and V ({v.shape[-1]}) must be positive.")
+    if window_size is not None and (window_size < 0 or (window_size == 0 and sink_bias is None)):
+        raise ValueError(
+            f"window_size must be positive when sink_bias is None (and non-negative otherwise), got {window_size}."
+        )
     if scale is None:
         scale = k.shape[-1] ** -0.5
     HQ, H = q.shape[2], k.shape[2]

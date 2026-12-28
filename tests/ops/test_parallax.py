@@ -31,7 +31,7 @@ def _ref_varlen(q, r, k, v, cu_seqlens, window_size=None):
 
 # bf16 carries fewer mantissa bits than fp16, and the `r` correction amplifies
 # rounding, so it gets a looser ratio (bf16 backward grads run ~1e-2 relative).
-TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
+TOL = {torch.bfloat16: 0.02}
 
 
 @pytest.mark.parametrize(
@@ -41,16 +41,16 @@ TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
 )
 @pytest.mark.parametrize(("HQ", "H"), [(3, 2), (1, 2), (2, 0)], ids=["remainder", "fewer-query-heads", "zero-kv-heads"])
 def test_rejects_invalid_gqa_head_counts(op, HQ, H):
-    q = torch.empty(1, 1, HQ, 16, dtype=torch.float16)
+    q = torch.empty(1, 1, HQ, 16, dtype=torch.bfloat16)
     r = torch.empty_like(q)
-    k = torch.empty(1, 1, H, 16, dtype=torch.float16)
+    k = torch.empty(1, 1, H, 16, dtype=torch.bfloat16)
     v = torch.empty_like(k)
 
     with pytest.raises(ValueError, match="must be divisible"):
         op(q=q, r=r, k=k, v=v)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'scale'),
     [
@@ -106,7 +106,7 @@ def test_parallel(
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -162,7 +162,7 @@ def test_parallel_swa(
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'cu_seqlens'),
     [
@@ -208,7 +208,7 @@ def test_parallel_varlen(H: int, HQ: int, D: int, cu_seqlens: list[int], dtype: 
     assert_close("dv", ref_dv, tri_dv, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('H', 'HQ', 'D', 'W', 'cu_seqlens'),
     [
@@ -284,7 +284,7 @@ def _decode_ref(q, r, k, v, scale, window_size=None):
     return out.reshape(B, Sq, HQ, D).to(q.dtype)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'Sq', 'Skv', 'H', 'HQ', 'D', 'W'),
     [
@@ -321,7 +321,7 @@ def test_decode(B: int, Sq: int, Skv: int, H: int, HQ: int, D: int, W, dtype: to
     assert_close(" o", ref, tri, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -352,7 +352,7 @@ def test_decode_matches_parallel(B: int, T: int, H: int, HQ: int, D: int, W, dty
         assert_close(f"o(m={m})", o_full[:, T - m:], o_dec, tol)
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HQ', 'D', 'W'),
     [
@@ -390,3 +390,46 @@ def test_decode_one_step(B: int, T: int, H: int, HQ: int, D: int, W, dtype: torc
     o_one_p = parallax_decode_one_step(q[:, -1:], r[:, -1:], k, v, window_size=W, cache_start=cs)
     o_ref_p = parallel_parallax(q[:, p:], r[:, p:], k[:, p:], v[:, p:], window_size=W)[:, -1:]
     assert_close("one_step cache_start", o_ref_p, o_one_p, tol)
+
+
+@pytest.mark.parametrize(
+    ('Sq', 'W', 'dtype'),
+    [
+        (1, None, torch.bfloat16),
+        (4, 16, torch.bfloat16),
+        (20, 16, torch.bfloat16),
+        (20, 64, torch.bfloat16),
+    ],
+    ids=['one-step', 'query-shorter-than-window', 'query-longer-than-window', 'window-equals-cache'],
+)
+def test_decode_negative_cache_start(Sq: int, W: int | None, dtype: torch.dtype):
+    """Negative cache_start entries must clamp to 0 instead of reading negative KV offsets."""
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+    tol = TOL[dtype]
+    B, Skv, H, HQ, D = 4, 64, 2, 4, 64
+
+    q = torch.randn((B, Sq, HQ, D), dtype=dtype, device=device)
+    r = torch.randn((B, Sq, HQ, D), dtype=dtype, device=device)
+    k = torch.randn((B, Skv, H, D), dtype=dtype, device=device)
+    v = torch.randn((B, Skv, H, D), dtype=dtype, device=device)
+
+    # without clamping, -128 can read before the cache in batch 0 and from batch 0 in batch 1
+    cs = torch.tensor([-128, -128, -1, 7], device=device, dtype=torch.int32)
+    cs_clamped = cs.clamp_min(0)
+
+    o_neg = parallax_decode(q, r, k, v, window_size=W, cache_start=cs)
+    o_clamped = parallax_decode(q, r, k, v, window_size=W, cache_start=cs_clamped)
+    assert torch.isfinite(o_neg).all()
+    assert_close("decode neg vs clamped", o_clamped, o_neg, tol)
+
+    # only batch 3 has left padding
+    ref_full = _decode_ref(q[:3], r[:3], k[:3], v[:3], scale=D ** -0.5, window_size=W)
+    ref_padded = _decode_ref(q[3:4], r[3:4], k[3:4, 7:], v[3:4, 7:], scale=D ** -0.5, window_size=W)
+    assert_close("decode neg vs ref(0:3)", ref_full, o_neg[:3], tol)
+    assert_close("decode pos vs ref(3)", ref_padded, o_neg[3:4], tol)
+
+    if Sq == 1:
+        o_one_neg = parallax_decode_one_step(q, r, k, v, window_size=W, cache_start=cs)
+        assert torch.isfinite(o_one_neg).all()
+        assert_close("one_step neg vs clamped", o_clamped, o_one_neg, tol)

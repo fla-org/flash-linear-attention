@@ -304,7 +304,10 @@ def layer_norm_gated_bwd_kernel(
             tl.store(dg + row_off, (b_dy * b_y * b_dsilu).to(dg.dtype.element_ty), mask=mask)
         else:
             b_gate = b_sigmoid_g
-            tl.store(dg + row_off, (b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)).to(dg.dtype.element_ty), mask=mask)
+            # avoid cancellation in 1 - sigmoid(g) when the gate saturates
+            b_r = tl.exp(-tl.abs(b_g))
+            b_inv = 1.0 / (1.0 + b_r)
+            tl.store(dg + row_off, (b_dy * b_y * b_r * (b_inv * b_inv)).to(dg.dtype.element_ty), mask=mask)
         # dg needs pre-gate b_y; the recomputed output must include the gate to match the caller's linear input.
         if RECOMPUTE_OUTPUT:
             tl.store(y + row_off, (b_y * b_gate).to(y.dtype.element_ty), mask=mask)

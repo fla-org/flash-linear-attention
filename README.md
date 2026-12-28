@@ -570,7 +570,7 @@ If you find this repository helpful, please cite our work:
 ```bib
 @software{yang2024fla,
   title  = {FLA: A Triton-Based Library for Hardware-Efficient Implementations of Linear Attention Mechanism},
-  author = {Yang, Songlin and Zhang, Yu},
+  author = {Yang, Songlin and Zhang, Yu and Li, Zhiyuan},
   url    = {https://github.com/fla-org/flash-linear-attention},
   month  = jan,
   year   = {2024}

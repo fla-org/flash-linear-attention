@@ -20,6 +20,7 @@ from fla.modules import (
     FusedRMSNormSwishGateLinear,
 )
 from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.fused_norm_gate import layer_norm_gated, rms_norm_gated
 from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
@@ -148,6 +149,80 @@ def test_rmsnorm_gated(
     assert_close('dx', ref_dx.to(dtype), tri_dx, tol)
     assert_close('dg', ref_dg.to(g_dtype), tri_dg, 5e-4 if dtype != g_dtype else 1e-3)
     assert_close('dw', ref_dw.to(dtype), tri_dw, tol)
+
+
+@pytest.mark.parametrize(
+    ('D', 'is_rms_norm'),
+    [
+        pytest.param(128, False, id='layer-D128'),
+        pytest.param(1024, True, id='rms-D1024'),
+    ],
+)
+def test_gated_norm_sigmoid_saturated(D: int, is_rms_norm: bool):
+    torch.manual_seed(42)
+    B, H, T = 2, 2, 63
+    x = torch.randn(B, H, T, D, device=device, dtype=torch.float32, requires_grad=True)
+    g = (torch.randn(B, H, T, D, device=device, dtype=torch.float32) + 18.0).requires_grad_()
+    do = torch.randn(B, H, T, D, device=device, dtype=torch.float32)
+
+    tri = (FusedRMSNormGated(D, activation="sigmoid") if is_rms_norm else FusedLayerNormGated(
+        D, bias=True, activation="sigmoid")).to(device=device, dtype=torch.float32)
+    nn.init.normal_(tri.weight)
+    if tri.bias is not None:
+        nn.init.normal_(tri.bias)
+    tri_inputs = [t for t in (x, g, tri.weight, tri.bias) if t is not None]
+    tri_grads = torch.autograd.grad(tri(x, g), tri_inputs, do)
+
+    # NPU fp64 sigmoid evaluates in fp32 internally, so compute the reference on CPU.
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref_g = g.detach().cpu().double().requires_grad_()
+    ref_w = tri.weight.detach().cpu().double().requires_grad_()
+    ref_b = tri.bias.detach().cpu().double().requires_grad_() if tri.bias is not None else None
+    if is_rms_norm:
+        ref_norm = F.rms_norm(ref_x, (D,), ref_w, tri.eps)
+    else:
+        ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, tri.eps)
+    ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
+    ref_grads = torch.autograd.grad(ref_norm * torch.sigmoid(ref_g), ref_inputs, do.cpu().double())
+
+    assert (tri_grads[1] != 0).all()
+    for name, ref_grad, tri_grad in zip(('dx', 'dg', 'dw', 'db'), ref_grads, tri_grads):
+        assert_close(name, ref_grad.to(device), tri_grad, 1e-4, err_atol=0)
+
+
+@pytest.mark.parametrize(
+    ('norm_before_gate', 'x_scale', 'z_scale'),
+    [
+        pytest.param(False, 1e10, 1e10, id='gate-before-norm-1e10'),
+        pytest.param(True, 1e20, 1.0, id='norm-before-gate-1e20'),
+    ],
+)
+def test_layernorm_fn_rms_extreme_scale(norm_before_gate: bool, x_scale: float, z_scale: float):
+    torch.manual_seed(42)
+    eps = 1e-6
+    x = (torch.randn(32, 256, device=device) * x_scale).requires_grad_(True)
+    z = ((torch.rand(32, 256, device=device) + 0.5) * z_scale).requires_grad_(True)
+    w = torch.ones(256, device=device, requires_grad=True)
+    do = torch.randn(32, 256, device=device)
+
+    # Compute the fp64 reference and errors on CPU: NPU fp64 math can run in fp32 internally,
+    # and dx is ~1e-20 here, so its squares would leave the fp32 range.
+    x64, z64, w64 = (t.detach().cpu().double().requires_grad_(True) for t in (x, z, w))
+    h64 = x64 if norm_before_gate else x64 * F.silu(z64)
+    ref = h64 * torch.rsqrt(h64.square().mean(-1, keepdim=True) + eps) * w64
+    if norm_before_gate:
+        ref = ref * F.silu(z64)
+    ref_grads = torch.autograd.grad(ref, (x64, z64, w64), do.cpu().double())
+
+    tri = layernorm_fn(x, w, None, z=z, eps=eps, norm_before_gate=norm_before_gate, is_rms_norm=True)
+    tri_grads = torch.autograd.grad(tri, (x, z, w), do)
+
+    assert tri.count_nonzero().item() == tri.numel()
+    for name, r, t in zip(('y', 'dx', 'dz', 'dw'), (ref, *ref_grads), (tri, *tri_grads)):
+        t = t.detach().cpu().double()
+        assert torch.isfinite(t).all(), name
+        rel = ((t - r).norm() / r.norm()).item()
+        assert rel < 1e-5, f'{name} rel_l2={rel:.3e}'
 
 
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
@@ -427,3 +502,57 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
     names = [name for name, t in zip(('dx', 'dw', 'db', 'dz'), (x, weight, bias, z)) if t is not None]
     for name, expected, actual in zip(names, ref_grads, tri_grads):
         assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate gated norm kernels')
+@pytest.mark.parametrize(
+    ('T', 'D', 'scale', 'activation', 'is_rms_norm'),
+    [
+        pytest.param(32, 256, 1e20, 'swish', True, id='rms-2d-swish-1e20'),
+        pytest.param(16, 1024, 1e20, 'swish', True, id='rms-row-swish-1e20'),
+        pytest.param(16, 300, 1e37, 'sigmoid', True, id='rms-nonpow2-sigmoid-1e37'),
+        pytest.param(16, 256, 1e20, 'swish', False, id='ln-2d-swish-1e20'),
+    ],
+)
+def test_gated_norm_extreme_scale(T: int, D: int, scale: float, activation: str, is_rms_norm: bool):
+    torch.manual_seed(42)
+    eps = 1e-5
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * scale).requires_grad_(True)
+    g = torch.randn(T, D, device=device, dtype=torch.float32).requires_grad_(True)
+    w = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True)
+    b = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True) if not is_rms_norm else None
+    dy = torch.randn(T, D, device=device, dtype=torch.float32)
+
+    inputs = [t for t in (x, g, w, b) if t is not None]
+    if is_rms_norm:
+        y = rms_norm_gated(x, g, w, None, activation=activation, eps=eps)
+    else:
+        y = layer_norm_gated(x, g, w, b, activation=activation, eps=eps)
+    tri_grads = torch.autograd.grad(y, inputs, dy)
+
+    ref_x = x.detach().cpu().double().requires_grad_(True)
+    ref_g = g.detach().cpu().double().requires_grad_(True)
+    ref_w = w.detach().cpu().double().requires_grad_(True)
+    ref_b = b.detach().cpu().double().requires_grad_(True) if b is not None else None
+    ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
+    if is_rms_norm:
+        ref_norm = F.rms_norm(ref_x, (D,), ref_w, eps)
+    else:
+        ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, eps)
+    act_fn = F.silu if activation == 'swish' else torch.sigmoid
+    ref_y = ref_norm * act_fn(ref_g)
+    ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu().double())
+
+    assert torch.isfinite(y).all()
+    assert y.count_nonzero() > 0
+    assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
+    names = ('dx', 'dg', 'dw') if is_rms_norm else ('dx', 'dg', 'dw', 'db')
+    for name, ref_g_t, tri_g_t in zip(names, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(tri_g_t).all()
+        ref_cmp = ref_g_t.to(device=device, dtype=torch.float32)
+        tri_cmp = tri_g_t
+        if name == 'dx':
+            # Scale O(1/scale) dx to O(1) so assert_close's 1e-8 denominator floor cannot mask zeros.
+            ref_cmp = ref_cmp * scale
+            tri_cmp = tri_cmp * scale
+        assert_close(name, ref_cmp, tri_cmp, 1e-4, err_atol=0)

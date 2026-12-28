@@ -105,6 +105,8 @@ def chunk_gated_delta_product_fwd_kernel_o(
     else:
         b_m = ((o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)).to(tl.float32)
 
+    b_o = b_o * scale
+    b_m = b_m * scale
     for i_dp in range(num_householder):
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         for i_k in range(tl.cdiv(K, BK)):
@@ -123,7 +125,6 @@ def chunk_gated_delta_product_fwd_kernel_o(
         p_v = v + i_dp * H * V + o_t[:, None] * (H * V * num_householder) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_o = tl.dot(b_A.to(b_v.dtype), b_v, b_o)
-    b_o = b_o * scale
     p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 

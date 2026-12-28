@@ -198,14 +198,17 @@ def fused_recurrent_slstm_bwd_kernel(
         b_i = exp(b_ri - b_m)
         b_f = exp(logsigmoid(b_rf) + b_m_prev - b_m)
         b_r = b_c / b_n
+        # avoid cancellation in 1 - sigmoid(x) when the gate saturates
+        r_o = tl.exp(-tl.abs(b_ro))
+        r_f = tl.exp(-tl.abs(b_rf))
         # h_t = o c_t / n_t
-        b_dro = b_dh * b_r * b_o * (1 - b_o)
+        b_dro = b_dh * b_r * r_o / ((1.0 + r_o) * (1.0 + r_o))
         b_dc += b_dh * b_o / b_n
         b_dn -= b_dh * b_o * b_r / b_n
         # c_t = f c_{t-1} + i z, n_t = f n_{t-1} + i
         b_dri = (b_dc * b_z + b_dn) * b_i
         b_drz = b_dc * b_i * (1 - b_z * b_z)
-        b_drf = (b_dc * b_c_prev + b_dn * b_n_prev) * b_f * (1 - tl.sigmoid(b_rf))
+        b_drf = (b_dc * b_c_prev + b_dn * b_n_prev) * b_f * (tl.where(b_rf > 0., r_f, 1.0) / (1.0 + r_f))
         tl.store(dgs + o_g, b_dri, mask=m_d)
         tl.store(dgs + o_g + H * D, b_drf, mask=m_d)
         tl.store(dgs + o_g + 2 * H * D, b_drz, mask=m_d)

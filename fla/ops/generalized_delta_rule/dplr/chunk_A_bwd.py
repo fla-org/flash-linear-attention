@@ -208,7 +208,7 @@ def chunk_dplr_bwd_kernel_intra(
     p_dag = dag + o_c[:, None] * stride_qk + o_k[None, :]
     p_dbg = dbg + o_c[:, None] * stride_qk + o_k[None, :]
     p_gn = gi + (min(i_t * BT + BT, T) - 1)*stride_qk + o_k
-    p_gn = tl.max_contiguous(tl.multiple_of(p_gn, BK), BK)
+    p_gn = tl.max_contiguous(p_gn, BK)
     b_gn = tl.load(p_gn, mask=m_k, other=0)
     b_da += tl.load(p_dag, mask=m_kc, other=0.0) * exp2(b_ge)
     b_dq += tl.load(p_dqg, mask=m_kc, other=0.0) * exp2(b_gi) * scale
@@ -498,7 +498,7 @@ def chunk_dplr_bwd_dqk_intra(
 ):
     B, T, H, K = q.shape
     BT = chunk_size
-    BK = min(64, triton.next_power_of_2(K)) if check_shared_mem() else min(32, triton.next_power_of_2(K))
+    BK = min(max(triton.next_power_of_2(K), 16), 64) if check_shared_mem() else min(max(triton.next_power_of_2(K), 16), 32)
 
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
