@@ -158,13 +158,19 @@ def test_grpo_loss_with_old_logps_fully_masked():
         assert torch.count_nonzero(tensor.grad) == 0
 
 
-def test_grpo_loss_with_old_logps_gradient_direction():
-    logps = torch.zeros(2, 1, device=device, dtype=torch.float32, requires_grad=True)
+@pytest.mark.parametrize(
+    ('logp', 'ref_logp'),
+    [(0., 0.), (-100., -1.), (-1., -torch.inf)],
+    ids=['equal', 'overflowing-kl', 'zero-reference-probability'],
+)
+def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: float):
+    logps = torch.full((2, 1), logp, device=device, dtype=torch.float32, requires_grad=True)
+    ref_logps = torch.full_like(logps, ref_logp, requires_grad=True)
     rewards = torch.tensor([1.0, -1.0], device=device)
     loss = grpo_loss_with_old_logps(
         logps=logps,
-        ref_logps=torch.zeros_like(logps),
-        old_logps=torch.zeros_like(logps),
+        ref_logps=ref_logps,
+        old_logps=torch.full_like(logps, logp),
         pad_mask=torch.ones_like(logps, dtype=torch.bool),
         logits_to_keep=1,
         rewards=rewards,
@@ -173,6 +179,9 @@ def test_grpo_loss_with_old_logps_gradient_direction():
     )
     loss.backward()
 
+    # Unit importance weights and opposite advantages cancel, irrespective of the disabled KL.
+    assert loss.item() == 0
+    assert torch.count_nonzero(ref_logps.grad) == 0
     assert logps.grad[0, 0] < 0
     assert logps.grad[1, 0] > 0
 
