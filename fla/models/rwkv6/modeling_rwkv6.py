@@ -17,14 +17,13 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import logging
 
-from fla.layers.rwkv6 import LerpLinear, RWKV6Attention
+from fla.layers.rwkv6 import LerpLinear, RWKV6Attention, _rwkv6_token_shift
 from fla.models.cache_utils import Cache
 from fla.models.generation_utils import FLAUnsupportedCacheGenerationMixin
 from fla.models.modeling_utils import FLAForCausalLM, FLAPreTrainedModel, get_attention
 from fla.models.rwkv6.configuration_rwkv6 import RWKV6Config
 from fla.modules import LayerNorm
 from fla.modules.activations import ACT2FN
-from fla.modules.token_shift import token_shift
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -71,27 +70,23 @@ class RWKV6FeedForward(nn.Module):
         cu_seqlens: torch.LongTensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        if x.shape[1] == 0:
+            # Attention also skips an empty step, so the layer cache may not exist yet.
+            return x, state
         if attention_mask is not None:
             x = x.mul(attention_mask[:, -x.shape[-2]:, None])
-        if x.shape[1] == 1 and state is not None and state[self.layer_idx]['ffn_state'] is not None:
-            shifted = state[self.layer_idx]['ffn_state'].unsqueeze(1)
-            delta = shifted - x
-        elif state is not None and state[self.layer_idx]['ffn_state'] is not None:
-            shifted = self.time_shift(x)
-            if state is not None and state[self.layer_idx]['ffn_state'] is not None:
-                shifted[:, 0] = state[self.layer_idx]['ffn_state']
-            delta = shifted - x
-        else:
-            delta = token_shift(x, cu_seqlens)
+        delta, ffn_state = _rwkv6_token_shift(
+            x, cu_seqlens,
+            cache=state[self.layer_idx]['ffn_state'] if state is not None else None,
+            output_cache=state is not None,
+            time_shift=self.time_shift,
+        )
         key = self.act_fn(self.key(x, delta))
         value = self.value(key)
         receptance = self.receptance(x, delta)
 
         if state is not None:
             # no need to update the offset twice
-            ffn_state = x[:, -1]
-            if x.shape[1] > 1:
-                ffn_state = ffn_state.clone()
             state.update(ffn_state=ffn_state, layer_idx=self.layer_idx, offset=0)
         return receptance.sigmoid() * value, state
 
