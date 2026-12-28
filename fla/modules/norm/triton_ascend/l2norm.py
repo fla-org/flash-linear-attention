@@ -24,8 +24,8 @@ from fla.utils.ascend_ub_manager import (
 # keep the single-row budget separate from the number of rows in a tile.
 _FWD_MEM_MULT = 2.0
 _BWD_MEM_MULT = 4.0
-# budget extra live tiles for the split FP32 projection on Ascend 950 without shrinking the single-row width.
-_ASCEND_950_FP32_BWD_MEM_MULT = 11.0
+# budget extra live projection and residual tiles on Ascend 950 without shrinking the single-row width.
+_ASCEND_950_BWD_MEM_MULT = 11.0
 _UB_SAFETY_MARGIN = 0.85
 # legacy byte cap when UB capacity cannot be detected (65536 // fp32).
 _FALLBACK_MAX_BD = 65536 // 4
@@ -33,7 +33,7 @@ _FALLBACK_MAX_BD = 65536 // 4
 _MAX_BT = 128
 
 
-def _get_l2norm_tiles(D: int, is_forward: bool, *, fp32_from_input: bool = False) -> tuple[int, int]:
+def _get_l2norm_tiles(D: int, is_forward: bool) -> tuple[int, int]:
     """Return (BD, BT) under UB constraints. BT may be 1 for large D."""
     memory_multiplier = _FWD_MEM_MULT if is_forward else _BWD_MEM_MULT
     BD = compute_ub_block_size(
@@ -48,8 +48,8 @@ def _get_l2norm_tiles(D: int, is_forward: bool, *, fp32_from_input: bool = False
             f"L2Norm feature dim {D} exceeds UB-safe block size {BD}. "
             "Column-tiled kernels are not yet implemented for this size."
         )
-    if is_ascend_950 and fp32_from_input:
-        memory_multiplier = _ASCEND_950_FP32_BWD_MEM_MULT
+    if is_ascend_950 and not is_forward:
+        memory_multiplier = _ASCEND_950_BWD_MEM_MULT
     # large synthetic row dim so BT is limited by UB, not by a host-side T guess.
     BT = compute_row_tile_block_size(
         row_dim=1 << 20,
@@ -92,6 +92,7 @@ def _round_high(value, DROP_BITS: tl.constexpr):
 @triton.jit(do_not_specialize=['T'])
 def l2norm_bwd_kernel(
     val, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, FROM_INPUT: tl.constexpr,
+    UNROLL: tl.constexpr,
 ):
     i_t = tl.program_id(0) + T_OFFSET
     rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
@@ -102,20 +103,35 @@ def l2norm_bwd_kernel(
     b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
     b_dy = tl.load(dy + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
 
+    # reserve ten exponent bits for a projection over at most 16384 columns.
+    b_rescale = tl.where(tl.max(tl.abs(b_dy), 1) > 2.0**118, 1024., 1.)
+    b_dy /= b_rescale[:, None]
     b_radial = eps * (b_rstd * b_rstd)
     if FROM_INPUT:
-        # a power of two scales the dot product without rounding the original direction.
-        b_scale = tl.where(b_rstd > 0., _round_high(b_rstd, 23), 1.)
+        # a zero inverse norm from an overflowing forward sum must zero the row before the dot product.
+        b_scale = _round_high(b_rstd, 23)
         b_v *= b_scale[:, None]
-        b_ratio = b_rstd / b_scale
+        b_ratio = b_rstd / tl.where(b_scale > 0., b_scale, 1.)
         b_weight = b_ratio * b_ratio
     else:
-        # restore the squared length 1 - eps * rstd² along the saved direction. A zero row has no projection.
+        # avoid amplifying subtraction noise when 1 - eps * rstd² loses half the FP32 significand.
+        b_small = (1. - b_radial) < 2.0**-12
+        if val.dtype.element_ty == tl.bfloat16:
+            # reconstruct with a BF16 or FP32 norm, checking each candidate against the saved inverse norm.
+            b_y = b_v
+            b_inv = 1. / tl.where(b_rstd > 0., b_rstd, 1.)
+            for i in tl.static_range(2):
+                b_n = b_inv.to(tl.bfloat16).to(tl.float32) if i == 0 else b_inv
+                b_x = (b_y * b_n[:, None]).to(tl.bfloat16).to(tl.float32)
+                b_check = 1. / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
+                b_valid = (b_check == b_rstd) & ~b_small
+                b_v = tl.where(b_valid[:, None], b_x * _round_high(b_rstd, 23)[:, None], b_v)
+        # restore the squared length along the saved direction. A zero row has no projection.
         b_norm_sq = tl.sum(b_v * b_v, 1)
-        b_weight = tl.maximum(0., 1. - b_radial) / tl.where(b_norm_sq > 0., b_norm_sq, 1.)
+        b_weight = tl.where(b_small, 1., (1. - b_radial) / tl.where(b_norm_sq > 0., b_norm_sq, 1.))
+        b_radial = tl.where(b_small, 1. - b_norm_sq, b_radial)
 
-    # Split FP32 inputs into 12-bit parts. Reserve enough bits in each FP32 product for
-    # the input significand (including its implicit leading bit) when rounding the coefficient.
+    # reserve enough bits in each product for the input significand including the implicit leading bit.
     SPLIT: tl.constexpr = FROM_INPUT and val.dtype.element_ty == tl.float32
     DROP_BITS: tl.constexpr = min(12, val.dtype.element_ty.fp_mantissa_width + 1)
     if SPLIT:
@@ -123,19 +139,22 @@ def l2norm_bwd_kernel(
         b_lo = b_v - b_hi
     b_residual = b_dy
     b_coeff = tl.full((BT,), 0., tl.float32)
-    # Refining the coefficient cannot recover direction information already lost in rounded y.
-    STEPS: tl.constexpr = 4 if SPLIT else (3 if FROM_INPUT else 1)
-    for _ in tl.static_range(STEPS):
-        b_offset = _round_high(tl.sum(b_residual * b_v, 1) * b_weight, DROP_BITS)
+    STEPS: tl.constexpr = 4 if SPLIT else 3
+    # limit the live set of the projection on wide rows.
+    for _ in tl.range(STEPS, loop_unroll_factor=STEPS if UNROLL else 1):
+        b_offset = tl.sum(b_residual * b_v, 1) * b_weight
+        if FROM_INPUT or val.dtype.element_ty != tl.float32:
+            b_offset = _round_high(b_offset, DROP_BITS)
         if SPLIT:
             b_residual = (b_residual - b_hi * b_offset[:, None]) - b_lo * b_offset[:, None]
         else:
             b_residual -= b_v * b_offset[:, None]
         b_coeff += b_offset
 
-    # For r = dy - c*v, keep the epsilon term explicit even when 1 - eps * rstd² rounds to one.
-    b_correction = tl.sum(b_residual * b_v, 1) * b_weight - b_radial * b_coeff
-    b_dx = (b_residual - b_v * b_correction[:, None]) * b_rstd[:, None]
+    # add the radial term after the projection so it survives cancellation in the residual.
+    b_correction = tl.sum(b_residual * b_v, 1) * b_weight
+    b_tangent = b_residual - b_v * b_correction[:, None]
+    b_dx = (b_tangent + b_v * (b_radial * b_coeff)[:, None]) * (b_rstd * b_rescale)[:, None]
     tl.store(dx + rows[:, None] * D + cols[None, :], b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -173,9 +192,21 @@ def _launch_l2norm_bwd_kernel(
     BT: int,
 ):
     NT = triton.cdiv(T, BT)
+    unroll = not (is_ascend_950 and BD > 4096)
     for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
         l2norm_bwd_kernel[(nt_len,)](
-            val=val, rstd=rstd, dy=dy, dx=dx, eps=eps, T=T, T_OFFSET=nt_off, D=D, BD=BD, BT=BT, FROM_INPUT=from_input,
+            val=val,
+            rstd=rstd,
+            dy=dy,
+            dx=dx,
+            eps=eps,
+            T=T,
+            T_OFFSET=nt_off,
+            D=D,
+            BD=BD,
+            BT=BT,
+            FROM_INPUT=from_input,
+            UNROLL=unroll,
         )
 
 
@@ -210,7 +241,7 @@ def _l2norm_bwd(source: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps:
     T, D = val.shape
     assert rstd.numel() == T
 
-    BD, BT = _get_l2norm_tiles(D=D, is_forward=False, fp32_from_input=from_input and source.dtype == torch.float32)
+    BD, BT = _get_l2norm_tiles(D=D, is_forward=False)
     _launch_l2norm_bwd_kernel(val=val, rstd=rstd, dy=dy, dx=dx, eps=eps, from_input=from_input, T=T, D=D, BD=BD, BT=BT)
     return dx.view(source.shape)
 
