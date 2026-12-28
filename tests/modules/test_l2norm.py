@@ -85,6 +85,30 @@ def test_l2norm_fp32_overflow():
 
 
 @requires_ascend
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32], ids=['bf16', 'fp32'])
+def test_l2norm_grad_norm_overflow(dtype: torch.dtype):
+    """The squared gradient norm overflows even though the squared projection is finite."""
+    x = torch.full((1, 64), 0.125, dtype=dtype)
+    dy = torch.full_like(x, 2.**61)
+    inputs = x.to(device).requires_grad_()
+    dx, = torch.autograd.grad(l2_norm(inputs), inputs, dy.to(device))
+    _check_parallel_dx(x, dy, 1e-6, dx.cpu())
+
+
+@requires_ascend
+def test_l2norm_sparse_perturbation():
+    """A large tangent component can hide the loss of all radial components in the row error."""
+    x = torch.ones(1, 65, dtype=torch.bfloat16)
+    x[:, 0] = 0.
+    dy = torch.ones_like(x)
+    inputs = x.to(device).requires_grad_()
+    dx, = torch.autograd.grad(l2_norm(inputs), inputs, dy.to(device))
+    actual = dx.cpu()
+    assert actual[0, 0] == 0.125
+    _check_parallel_dx(x[:, 1:], dy[:, 1:], 1e-6, actual[:, 1:])
+
+
+@requires_ascend
 @pytest.mark.parametrize(
     ('D', 'dtype', 'output_dtype'),
     [
@@ -137,6 +161,20 @@ def test_l2norm_fp32_parallel_replay():
             dy.copy_(upstream)
         graph.replay()
         _check_parallel_dx(direction, upstream, eps, dx.cpu())
+
+    # Replay with one parallel row so both mixed and ordinary tiles use the same capture.
+    upstream = torch.randn_like(base)
+    upstream[0] = base[0] * 32.
+    with torch.no_grad():
+        x.copy_(base)
+        dy.copy_(upstream)
+    graph.replay()
+    actual = dx.cpu()
+    _check_parallel_dx(base[:1], upstream[:1], eps, actual[:1])
+    ref = base[1:].double().requires_grad_()
+    out = ref * torch.rsqrt(ref.square().sum(-1, keepdim=True) + eps)
+    expected, = torch.autograd.grad(out, ref, upstream[1:].double())
+    assert ((actual[1:].double() - expected).norm(dim=-1) < 0.005 * expected.norm(dim=-1)).all()
 
 
 @requires_ascend

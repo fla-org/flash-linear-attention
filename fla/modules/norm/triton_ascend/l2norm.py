@@ -27,8 +27,8 @@ from fla.utils.ascend_ub_manager import (
 # backward overflows at BT=128, BD=128, while BT=64 is safe.
 _FWD_MEM_MULT = 2.0
 _BWD_MEM_MULT = 4.0
-# limit the extra live projection and residual tiles on Ascend 950 without shrinking the single-row width.
-_ASCEND_950_INPUT_BWD_MEM_MULT = 11.0
+# The branch keeps extra tiles live. Limit rows without shrinking the supported feature width.
+_INPUT_BWD_MEM_MULT = 11.0 if is_ascend_950 else 8.0
 _UB_SAFETY_MARGIN = 0.85
 # legacy byte cap when UB capacity cannot be detected (65536 // fp32).
 _FALLBACK_MAX_BD = 65536 // 4
@@ -51,8 +51,8 @@ def _get_l2norm_tiles(D: int, is_forward: bool, from_input: bool = False) -> tup
             f"L2Norm feature dim {D} exceeds UB-safe block size {BD}. "
             "Column-tiled kernels are not yet implemented for this size."
         )
-    if from_input and is_ascend_950:
-        memory_multiplier = _ASCEND_950_INPUT_BWD_MEM_MULT
+    if from_input:
+        memory_multiplier = _INPUT_BWD_MEM_MULT
     # large synthetic row dim so BT is limited by UB, not by a host-side T guess.
     BT = compute_row_tile_block_size(
         row_dim=1 << 20,
@@ -120,23 +120,11 @@ def _round_high(value, DROP_BITS: tl.constexpr):
     return ((bits + (1 << (DROP_BITS - 1))) & (-1 << DROP_BITS)).to(tl.float32, bitcast=True)
 
 
-@triton.jit(do_not_specialize=['T'])
-def l2norm_bwd_kernel_from_input(
-    x, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, UNROLL: tl.constexpr,
-):
-    i_t = tl.program_id(0).to(tl.int64) + T_OFFSET
-    o_t = i_t * BT + tl.arange(0, BT)
-    o_d = tl.arange(0, BD)
-    m_x = (o_t[:, None] < T) & (o_d[None, :] < D)
-    o_x = o_t[:, None] * D + o_d[None, :]
-
-    b_v = tl.load(x + o_x, mask=m_x, other=0.0).to(tl.float32)
-    b_rstd = tl.load(rstd + o_t, mask=o_t < T, other=0.0).to(tl.float32)
-    b_dy = tl.load(dy + o_x, mask=m_x, other=0.0).to(tl.float32)
-
-    # reserve ten exponent bits for a projection over at most 16384 columns.
-    b_rescale = tl.where(tl.max(tl.abs(b_dy), 1) > 2.0**118, 1024., 1.)
-    b_dy /= b_rescale[:, None]
+@triton.jit
+def _refine_projection(b_v, b_dy, b_rstd, b_finite, eps, BT: tl.constexpr, UNROLL: tl.constexpr, DTYPE: tl.constexpr):
+    # Reserve exponent headroom for the dot product when the gradient sum of squares overflowed.
+    b_rescale = tl.where(b_finite, 1., 1024.)
+    b_dy *= tl.where(b_finite, 1., 2.**-10)[:, None]
     b_radial = eps * (b_rstd * b_rstd)
     # power-of-two scaling preserves the input significand and zeros rows whose forward sum overflowed.
     b_scale = _round_high(b_rstd, 23)
@@ -145,8 +133,8 @@ def l2norm_bwd_kernel_from_input(
     b_weight = b_ratio * b_ratio
 
     # reserve enough bits in each product for the input significand including the implicit leading bit.
-    SPLIT: tl.constexpr = x.dtype.element_ty == tl.float32
-    DROP_BITS: tl.constexpr = min(12, x.dtype.element_ty.fp_mantissa_width + 1)
+    SPLIT: tl.constexpr = tl.float32 == DTYPE
+    DROP_BITS: tl.constexpr = min(12, DTYPE.fp_mantissa_width + 1)
     if SPLIT:
         b_hi = _round_high(b_v, 12)
         b_lo = b_v - b_hi
@@ -165,6 +153,48 @@ def l2norm_bwd_kernel_from_input(
     b_correction = tl.sum(b_residual * b_v, 1) * b_weight
     b_tangent = b_residual - b_v * b_correction[:, None]
     b_dx = (b_tangent + b_v * (b_radial * b_coeff)[:, None]) * (b_rstd * b_rescale)[:, None]
+    return b_dx
+
+
+@triton.jit
+def _load_bwd_inputs(x, rstd, dy, o_x, o_t, m_x, T):
+    b_v = tl.load(x + o_x, mask=m_x, other=0.0).to(tl.float32)
+    b_rstd = tl.load(rstd + o_t, mask=o_t < T, other=0.0).to(tl.float32)
+    b_dy = tl.load(dy + o_x, mask=m_x, other=0.0).to(tl.float32)
+    return b_v, b_rstd, b_dy
+
+
+@triton.jit(do_not_specialize=['T'])
+def l2norm_bwd_kernel_from_input(
+    x, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, UNROLL: tl.constexpr,
+):
+    i_t = tl.program_id(0).to(tl.int64) + T_OFFSET
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, BD)
+    m_x = (o_t[:, None] < T) & (o_d[None, :] < D)
+    o_x = o_t[:, None] * D + o_d[None, :]
+
+    b_v, b_rstd, b_dy = _load_bwd_inputs(x, rstd, dy, o_x, o_t, m_x, T)
+    b_y = b_v * b_rstd[:, None]
+    b_dot = tl.sum(b_dy * b_y, 1)
+    b_sq = tl.sum(b_dy * b_dy, 1)
+    # For r = dy - dot * y, <dy, r> = ||dy||^2 - dot^2. Use one projection only
+    # when at least half the gradient norm is guaranteed to survive in exact arithmetic.
+    b_finite = b_sq < float('inf')
+    b_safe = ((b_dot * b_dot < 0.5 * b_sq) | (b_dot == 0.)) & b_finite
+    # Wide rows use one row per program. Keeping inputs live across the branch overflows UB.
+    if tl.max(tl.where(b_safe, 0., 1.), 0) > 0.:
+        if BD > 4096:
+            b_v, b_rstd, b_dy = _load_bwd_inputs(x, rstd, dy, o_x, o_t, m_x, T)
+        b_dx = _refine_projection(b_v, b_dy, b_rstd, b_finite, eps, BT, UNROLL, x.dtype.element_ty)
+        if BD <= 4096:
+            # Keep ordinary rows independent of neighboring rows that need refinement.
+            b_dx = tl.where(b_safe[:, None], (b_dy - b_y * b_dot[:, None]) * b_rstd[:, None], b_dx)
+    else:
+        if BD > 4096:
+            b_v, b_rstd, b_dy = _load_bwd_inputs(x, rstd, dy, o_x, o_t, m_x, T)
+            b_y = b_v * b_rstd[:, None]
+        b_dx = (b_dy - b_y * b_dot[:, None]) * b_rstd[:, None]
     tl.store(dx + o_x, b_dx.to(dx.dtype.element_ty), mask=m_x)
 
 
