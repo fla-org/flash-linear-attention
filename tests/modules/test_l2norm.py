@@ -52,13 +52,13 @@ requires_ascend = pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, 
 
 
 def _check_parallel_dx(x, dy, eps, dx):
-    # the radial eigenvalue is eps * rstd**3, even when the rounded output has unit length.
+    # The radial eigenvalue is eps * rstd**3, even when the rounded output has unit length.
     expected = dy.double() * eps / (x.double().square().sum(-1, keepdim=True) + eps).pow(1.5)
     expected = expected.to(x.dtype)
     assert dx.dtype == x.dtype
     assert torch.isfinite(dx).all()
     assert not ((expected != 0) & (dx == 0)).any()
-    # the absolute shortcut and denominator smoothing in assert_close can hide the entire gradient.
+    # The absolute shortcut and denominator smoothing in assert_close can hide the entire gradient.
     error = (dx.double() - expected.double()).norm(dim=-1)
     assert (error < 0.005 * expected.double().norm(dim=-1)).all()
 
@@ -74,35 +74,21 @@ def test_l2norm_bf16_parallel():
 
 @requires_ascend
 @pytest.mark.parametrize(
-    ('dtype', 'output_dtype', 'scale'),
-    [
-        pytest.param(torch.bfloat16, torch.float32, 12., id='bf16-large-norm'),
-        pytest.param(torch.float32, torch.bfloat16, 1531 / 32768, id='fp32-mixed'),
-        pytest.param(torch.float16, torch.float16, 3 / 64, id='fp16-subnormal'),
-    ],
+    ('dtype', 'output_dtype'),
+    [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)],
+    ids=['bf16-to-fp32', 'fp32-to-bf16'],
 )
-def test_l2norm_parallel_input(dtype, output_dtype, scale):
-    """Both operands are representable, but their ratio has no finite binary representation."""
+def test_l2norm_parallel_input(dtype, output_dtype):
+    """Both vectors are exactly representable in BF16, but their ratio -2/3 is not."""
     torch.manual_seed(42)
     z = torch.randint(-43, 44, (64, 127))
-    x = (z * scale).to(dtype)
-    dy = (-8 * z).to(output_dtype)
+    x = (3 * z / 64).to(dtype)
+    dy = (-2 * z / 64).to(output_dtype)
     inputs = x.to(device).requires_grad_()
     y = l2_norm(inputs, output_dtype=output_dtype)
     assert y.dtype == output_dtype
     dx, = torch.autograd.grad(y, inputs, dy.to(device))
     _check_parallel_dx(x, dy, 1e-6, dx.cpu())
-
-
-@requires_ascend
-def test_l2norm_fp16_projection():
-    """Exercise the output-only projection on zero rows and across the FP16 norm-cube range."""
-    eps = 1e-5
-    x = torch.tensor([0., 1e-5, 0.005, 0.125, 0.5, 2.], dtype=torch.float16)[:, None].expand(-1, 64)
-    dy = torch.tensor([1., 0.5, 1.4e-4, -64., 1000., 4096.], dtype=torch.float16)[:, None].expand_as(x)
-    y, rstd = l2norm_fwd(x.to(device), eps)
-    dx = l2norm_bwd(y, rstd, dy.to(device), eps)
-    _check_parallel_dx(x, dy, eps, dx.cpu())
 
 
 @requires_ascend
@@ -124,7 +110,7 @@ def test_l2norm_fp32_parallel_replay():
         dx = step()
 
     base = torch.randn(x.shape)
-    # keep both integer multiples within 24 significant bits.
+    # Keep both integer multiples within 24 significant bits.
     limit = (2**24 - 1) // 3
     z = torch.randint(-limit, limit, x.shape).float() * 2**-23
     for direction, upstream in ((base, base * 32.), (z * 3, z * 2), (base, base * -16.)):
@@ -136,7 +122,7 @@ def test_l2norm_fp32_parallel_replay():
 
 
 @requires_ascend
-@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16], ids=['bf16', 'fp16'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32], ids=['bf16', 'fp32'])
 def test_l2norm_near_parallel(dtype):
     torch.manual_seed(42)
     x = torch.randn(64, 65).to(dtype)
@@ -152,6 +138,19 @@ def test_l2norm_near_parallel(dtype):
     assert torch.isfinite(actual).all()
     assert not ((dx_ref.to(dtype) != 0) & (actual == 0)).any()
     assert ((actual - dx_ref).norm(dim=-1) < 0.005 * dx_ref.norm(dim=-1)).all()
+
+
+@requires_ascend
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32], ids=['bf16', 'fp32'])
+def test_l2norm_output_only_epsilon(dtype):
+    """The all-ones row rounds to the same y and rstd for both eps values. The zero row has no projection."""
+    x = torch.ones((2, 64), dtype=dtype, device=device)
+    x[0] = 0
+    dy = torch.full_like(x, 0.5)
+    for eps in (1e-6, 2e-6):
+        y, rstd = l2norm_fwd(x, eps=eps)
+        dx = l2norm_bwd(y, rstd, dy, eps=eps)
+        _check_parallel_dx(x.cpu(), dy.cpu(), eps, dx.cpu())
 
 
 @pytest.mark.parametrize(

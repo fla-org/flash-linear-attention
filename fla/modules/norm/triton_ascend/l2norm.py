@@ -24,8 +24,7 @@ from fla.utils.ascend_ub_manager import (
 # keep the single-row budget separate from the number of rows in a tile.
 _FWD_MEM_MULT = 2.0
 _BWD_MEM_MULT = 4.0
-# On Ascend 950, the split FP32 projection needs 322.5 KiB for a 64 x 128
-# tile under multibuffering, just over ten FP32 tiles. A single wide row still fits.
+# budget extra live tiles for the split FP32 projection on Ascend 950 without shrinking the single-row width.
 _ASCEND_950_FP32_BWD_MEM_MULT = 11.0
 _UB_SAFETY_MARGIN = 0.85
 # legacy byte cap when UB capacity cannot be detected (65536 // fp32).
@@ -90,77 +89,53 @@ def _round_high(value, DROP_BITS: tl.constexpr):
     return ((bits + (1 << (DROP_BITS - 1))) & (-1 << DROP_BITS)).to(tl.float32, bitcast=True)
 
 
-@triton.jit
-def _l2norm_bwd_from_input(b_x, b_dy, b_rstd, eps, DTYPE: tl.constexpr):
-    # split products to fit the 24 significant bits of FP32.
-    DROP_BITS: tl.constexpr = 11 if tl.float16 == DTYPE else (8 if tl.bfloat16 == DTYPE else 12)
-    if tl.float32 == DTYPE:
-        b_x_hi = _round_high(b_x, 12)
-        b_x_lo = b_x - b_x_hi
-
-    b_inv_sq = b_rstd * b_rstd
-    b_residual = b_dy
-    b_coeff = tl.full((b_rstd.shape[0],), 0., tl.float32)
-    # a first subtraction can leave a parallel component larger than the epsilon gradient.
-    for step in tl.static_range(2):
-        b_offset = tl.sum(b_residual * b_x, 1) * b_inv_sq
-        if step == 0 and tl.float32 == DTYPE:
-            # refine the initial coefficient before subtracting a nearly parallel product.
-            b_error = b_residual - b_x * b_offset[:, None]
-            b_offset += tl.sum(b_error * b_x, 1) * b_inv_sq
-        b_hi = _round_high(b_offset, DROP_BITS)
-        b_lo = b_offset - b_hi
-        if tl.float32 == DTYPE:
-            b_residual = b_residual - b_x_hi * b_hi[:, None]
-            b_residual -= b_x_lo * b_hi[:, None]
-            b_residual -= b_x_hi * b_lo[:, None]
-            b_residual -= b_x_lo * b_lo[:, None]
-        else:
-            b_residual = (b_residual - b_x * b_hi[:, None]) - b_x * b_lo[:, None]
-        b_coeff += b_offset
-
-    # for r = dy - c*x, dx = s * (r - x*s²*(dot(x, r) - eps*c)), with s = rstd.
-    b_correction = (tl.sum(b_residual * b_x, 1) - eps * b_coeff) * b_inv_sq
-    return (b_residual - b_x * b_correction[:, None]) * b_rstd[:, None]
-
-
 @triton.jit(do_not_specialize=['T'])
 def l2norm_bwd_kernel(
-    y, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, FROM_INPUT: tl.constexpr,
+    val, rstd, dy, dx, eps, T, T_OFFSET, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr, FROM_INPUT: tl.constexpr,
 ):
     i_t = tl.program_id(0) + T_OFFSET
     rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
     cols = tl.arange(0, BD)
     mask = (rows[:, None] < T) & (cols[None, :] < D)
 
-    b_y = tl.load(y + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    b_v = tl.load(val + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
     b_dy = tl.load(dy + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+
+    b_radial = eps * (b_rstd * b_rstd)
     if FROM_INPUT:
-        b_dx = _l2norm_bwd_from_input(b_y, b_dy, b_rstd, eps, y.dtype.element_ty)
-    elif y.dtype.element_ty == tl.float16:
-        # restore the squared length 1 - eps * rstd² lost when rounding y. Zero rows have no projection.
-        b_inv_sq = b_rstd * b_rstd
-        b_norm_sq = tl.sum(b_y * b_y, 1)
-        b_weight = tl.maximum(0., 1. - eps * b_inv_sq) / tl.where(b_norm_sq > 0., b_norm_sq, 1.)
-        b_coeff = _round_high(tl.sum(b_dy * b_y, 1) * b_weight, 11)
-        b_residual = b_dy - b_y * b_coeff[:, None]
-        b_correction = tl.sum(b_residual * b_y, 1) * b_weight - eps * b_coeff * b_inv_sq
-        b_dx = (b_residual - b_y * b_correction[:, None]) * b_rstd[:, None]
-    elif y.dtype.element_ty == tl.bfloat16:
-        # folding the BF16 rounding steps into one FP32 expression misses the reference VJP by another ~0.2%.
-        b_n = (1 / b_rstd).to(y.dtype.element_ty)
-        b_dy = b_dy.to(y.dtype.element_ty)
-        b_q = (b_y * b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
-        b_dot = tl.sum(b_dy.to(tl.float32) * b_q.to(tl.float32), 1).to(y.dtype.element_ty)
-        b_n3 = b_n * b_n * b_n
-        b_div = (b_dy.to(tl.float32) / b_n.to(tl.float32)[:, None]).to(y.dtype.element_ty)
-        b_term = (
-            b_q.to(tl.float32) * b_dot.to(tl.float32)[:, None] / b_n3.to(tl.float32)[:, None]
-        ).to(y.dtype.element_ty)
-        b_dx = (b_div.to(tl.float32) - b_term.to(tl.float32)).to(y.dtype.element_ty).to(tl.float32)
+        # a power of two scales the dot product without rounding the original direction.
+        b_scale = tl.where(b_rstd > 0., _round_high(b_rstd, 23), 1.)
+        b_v *= b_scale[:, None]
+        b_ratio = b_rstd / b_scale
+        b_weight = b_ratio * b_ratio
     else:
-        b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+        # restore the squared length 1 - eps * rstd² along the saved direction. A zero row has no projection.
+        b_norm_sq = tl.sum(b_v * b_v, 1)
+        b_weight = tl.maximum(0., 1. - b_radial) / tl.where(b_norm_sq > 0., b_norm_sq, 1.)
+
+    # Split FP32 inputs into 12-bit parts. Reserve enough bits in each FP32 product for
+    # the input significand (including its implicit leading bit) when rounding the coefficient.
+    SPLIT: tl.constexpr = FROM_INPUT and val.dtype.element_ty == tl.float32
+    DROP_BITS: tl.constexpr = min(12, val.dtype.element_ty.fp_mantissa_width + 1)
+    if SPLIT:
+        b_hi = _round_high(b_v, 12)
+        b_lo = b_v - b_hi
+    b_residual = b_dy
+    b_coeff = tl.full((BT,), 0., tl.float32)
+    # Refining the coefficient cannot recover direction information already lost in rounded y.
+    STEPS: tl.constexpr = 4 if SPLIT else (3 if FROM_INPUT else 1)
+    for _ in tl.static_range(STEPS):
+        b_offset = _round_high(tl.sum(b_residual * b_v, 1) * b_weight, DROP_BITS)
+        if SPLIT:
+            b_residual = (b_residual - b_hi * b_offset[:, None]) - b_lo * b_offset[:, None]
+        else:
+            b_residual -= b_v * b_offset[:, None]
+        b_coeff += b_offset
+
+    # For r = dy - c*v, keep the epsilon term explicit even when 1 - eps * rstd² rounds to one.
+    b_correction = tl.sum(b_residual * b_v, 1) * b_weight - b_radial * b_coeff
+    b_dx = (b_residual - b_v * b_correction[:, None]) * b_rstd[:, None]
     tl.store(dx + rows[:, None] * D + cols[None, :], b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
@@ -182,6 +157,25 @@ def _launch_l2norm_fwd_kernel(
     for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
         l2norm_fwd_kernel[(nt_len,)](
             x=x, y=y, rstd=rstd, eps=eps, T=T, T_OFFSET=nt_off, D=D, BD=BD, BT=BT, LOWP=lowp,
+        )
+
+
+def _launch_l2norm_bwd_kernel(
+    val: torch.Tensor,
+    rstd: torch.Tensor,
+    dy: torch.Tensor,
+    dx: torch.Tensor,
+    eps: float,
+    from_input: bool,
+    T: int,
+    D: int,
+    BD: int,
+    BT: int,
+):
+    NT = triton.cdiv(T, BT)
+    for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
+        l2norm_bwd_kernel[(nt_len,)](
+            val=val, rstd=rstd, dy=dy, dx=dx, eps=eps, T=T, T_OFFSET=nt_off, D=D, BD=BD, BT=BT, FROM_INPUT=from_input,
         )
 
 
@@ -209,29 +203,15 @@ def l2norm_bwd_npu(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: f
 
 def _l2norm_bwd(source: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float, from_input: bool):
     assert dy.shape == source.shape
-    y = source.reshape(-1, source.shape[-1]).contiguous()
+    val = source.reshape(-1, source.shape[-1]).contiguous()
     dy = dy.reshape(-1, dy.shape[-1]).contiguous()
     rstd = rstd.reshape(-1).contiguous()
-    dx = torch.empty_like(y)
-    T, D = y.shape
+    dx = torch.empty_like(val)
+    T, D = val.shape
     assert rstd.numel() == T
 
     BD, BT = _get_l2norm_tiles(D=D, is_forward=False, fp32_from_input=from_input and source.dtype == torch.float32)
-    NT = triton.cdiv(T, BT)
-    for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
-        l2norm_bwd_kernel[(nt_len,)](
-            y=y,
-            rstd=rstd,
-            dy=dy,
-            dx=dx,
-            eps=eps,
-            T=T,
-            T_OFFSET=nt_off,
-            D=D,
-            BD=BD,
-            BT=BT,
-            FROM_INPUT=from_input,
-        )
+    _launch_l2norm_bwd_kernel(val=val, rstd=rstd, dy=dy, dx=dx, eps=eps, from_input=from_input, T=T, D=D, BD=BD, BT=BT)
     return dx.view(source.shape)
 
 
