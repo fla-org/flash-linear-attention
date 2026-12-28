@@ -172,6 +172,7 @@ def test_short_attention_mask_raises_value_error(q_len: int):
 
 @torch.no_grad()
 def test_parallax_rejects_packed_continuation_before_cache_update():
+    torch.manual_seed(42)
     layer = Parallax(hidden_size=128, num_heads=2, layer_idx=0).to(device=device, dtype=torch.bfloat16).eval()
     x = torch.randn(1, 16, 128, device=device, dtype=torch.bfloat16)
     cu_seqlens = torch.tensor([0, 7, 16], device=device, dtype=torch.int32)
