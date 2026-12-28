@@ -236,10 +236,7 @@ def addmm(
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
     assert x.dim() <= a_dim, f"x dim ({x.dim()}) cannot exceed a dim ({a_dim})"
-    x_expanded = x.expand(B, M, N)
-    stride_xb = x_expanded.stride(0) if B > 1 else 0
-    stride_xm = x_expanded.stride(1) if M > 1 else 0
-    stride_xn = x_expanded.stride(2) if N > 1 else 0
+    stride_xb, stride_xm, stride_xn = x.expand(B, M, N).stride()
     c = a.new_empty(B, M, N)
 
     def grid(meta): return (B, triton.cdiv(M, meta['BM']), triton.cdiv(N, meta['BN']))

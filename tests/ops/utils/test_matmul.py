@@ -71,7 +71,7 @@ def test_matmul_activation(shape, n, dtype, activation):
         pytest.param((2, 63, 65), 33, torch.bfloat16, (63, 33), id='batched-matrix-bias'),
         pytest.param((2, 63, 32), 33, torch.float32, (2, 63, 33), id='batched-3d-bias'),
         pytest.param((2, 63, 32), 33, torch.bfloat16, (2, 1, 33), id='batched-3d-broadcast-row'),
-        pytest.param((2, 63, 32), 33, torch.float16, (1, 63, 33), id='batched-3d-broadcast-batch'),
+        pytest.param((2, 63, 32), 33, torch.bfloat16, (1, 63, 33), id='batched-3d-broadcast-batch'),
         pytest.param((2, 63, 32), 33, torch.float32, (2, 63, 1), id='batched-3d-broadcast-col'),
         pytest.param((2, 257, 129), 1024, torch.bfloat16, (257, 1024), id='multi-col-tile-bias'),
     ],
