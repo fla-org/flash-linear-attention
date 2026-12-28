@@ -25,7 +25,13 @@ from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
-from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard, is_ascend_950
+from fla.utils import (
+    ascend_compile_kwargs,
+    ascend_disable_dynamiccv,
+    get_multiprocessor_count,
+    input_guard,
+    is_ascend_950,
+)
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -38,6 +44,37 @@ FALLBACK_TILE = 8
 FWD_WY_MEM_MULT = 3.5
 MAX_TILE_FWD = 128
 PREFERRED_TILE = 64
+
+
+@triton.jit(do_not_specialize=['T'])
+def prepare_gate_beta_fwd_kernel(
+    g,
+    beta,
+    g_out,
+    beta_out,
+    T,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    BH: tl.constexpr,
+):
+    nt = tl.cdiv(T, BT)
+    nh: tl.constexpr = tl.cdiv(H, BH)
+    i_core = tl.cast(tl.program_id(0), tl.int64)
+    for i_task in tl.range(i_core, B * nt * nh, tl.num_programs(0)):
+        i_b = i_task // (nt * nh)
+        i_t = (i_task // nh) % nt
+        i_h = i_task % nh
+        o_t = i_t * BT + tl.arange(0, BT)
+        o_h = i_h * BH + tl.arange(0, BH)
+        o_in = (i_b * T + o_t[:, None]) * H + o_h[None, :]
+        m_in = (o_t[:, None] < T) & (o_h[None, :] < H)
+        b_g = tl.load(g + o_in, m_in, other=0)
+        b_beta = tl.load(beta + o_in, m_in, other=0)
+        o_out = (i_b * H + o_h[:, None]) * T + o_t[None, :]
+        m_out = (o_h[:, None] < H) & (o_t[None, :] < T)
+        tl.store(g_out + o_out, tl.trans(b_g), m_out)
+        tl.store(beta_out + o_out, tl.trans(b_beta), m_out)
 
 
 def prepare_gate_input(g: torch.Tensor | None, HV: int) -> tuple[torch.Tensor | None, bool]:
@@ -261,6 +298,7 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
         p_A = add_token_rows(
             A + (bos * HV + i_h) * BT, row_base, o_t[:, None], HV * BT, not MASK_DMA,
         ) + o_i[None, :]
+        b_A = mload(p_A, m_p_A, MASK_DMA)
         if USE_G:
             if G_T_CONTIG:
                 g_ptr = get_gate_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
@@ -276,8 +314,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             p_u = add_token_rows(u_ptr, row_base, o_t[:, None], HV * V, not MASK_DMA) + o_v[None, :]
             b_v = mload(p_v, m_p_v, MASK_DMA)
             b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-            # Ascend tl.dot may clobber the left operand; reload A each V tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
             mstore(p_u, b_u.to(p_u.dtype.element_ty), m_p_v, MASK_DMA)
         for i_k in range(tl.cdiv(K, BK)):
@@ -290,8 +326,6 @@ def chunk_gated_delta_rule_fwd_kernel_wy_npu(
             b_kb = b_k * b_b[:, None]
             if USE_G:
                 b_kb = b_kb * b_g[:, None]
-            # Ascend tl.dot may clobber the left operand; reload A each K tile.
-            b_A = mload(p_A, m_p_A, MASK_DMA)
             b_w = tl.dot(b_A, b_kb.to(b_k.dtype), allow_tf32=False)
             mstore(p_w, b_w.to(p_w.dtype.element_ty), m_p_k, MASK_DMA)
 
@@ -356,9 +390,43 @@ def chunk_gated_delta_rule_fwd_wy_npu(
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, HV, K)
-    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None:
+    # On 950, strided gates can overflow UB with BF16 inputs when both tiles are 128 wide.
+    wide_bf16 = g is not None and k.dtype == torch.bfloat16 and BK == BV == MAX_TILE_FWD
+    if is_ascend_950 and B == 1 and T <= 2048 and cu_seqlens is None and not wide_bf16:
         # Short sequences do not amortize separate gate and beta transposes.
         beta_t_contig, g_t_contig = False, False
+    elif (
+        is_ascend_950
+        and k.dtype == torch.bfloat16
+        and BT == 64
+        and K == V == 128
+        and cu_seqlens is None
+        and T % BT == 0
+        and HV > 1
+        and 262144 <= B * T * HV <= 1048576
+        and g is not None
+        and g.dtype in (torch.float32, torch.bfloat16)
+        and beta.dtype in (torch.float32, torch.bfloat16)
+    ):
+        # vendor transposes remain faster outside this mid-sized layout regime.
+        g_out = g.new_empty(B, HV, T)
+        beta_out = beta.new_empty(B, HV, T)
+        gate_bt, gate_bh = 64, 16
+        num_core = min(get_multiprocessor_count(g.device.index), B * triton.cdiv(T, gate_bt) * triton.cdiv(HV, gate_bh))
+        prepare_gate_beta_fwd_kernel[(num_core,)](
+            g=g,
+            beta=beta,
+            g_out=g_out,
+            beta_out=beta_out,
+            T=T,
+            B=B,
+            H=HV,
+            BT=gate_bt,
+            BH=gate_bh,
+            **ascend_compile_kwargs(),
+        )
+        g, beta = g_out, beta_out
+        beta_t_contig, g_t_contig = True, True
     else:
         beta, beta_t_contig = prepare_beta_input(beta, HV)
         g, g_t_contig = prepare_gate_input(g, HV)

@@ -154,7 +154,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg(
             b_dh = tl.load(p_dh, mask=m_hv, other=0.0)
             b_dv = tl.load(p_dv, mask=m_vv, other=0.0)
 
-            b_dgk += tl.sum(b_h * b_dh, axis=0)
+            b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
             b_dw_flow = tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dw_flow)

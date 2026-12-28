@@ -114,6 +114,9 @@ def chunk_gdn2_fwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    u_wy = None
+    if not disable_recompute:
+        w_wy, qg, kg = None, None, None
 
     if cp_context is not None:
         # In Context Parallel (CP) mode, global initial states are not supported at the entry point.

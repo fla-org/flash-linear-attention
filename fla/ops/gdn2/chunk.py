@@ -81,14 +81,14 @@ class ChunkGDN2Function(torch.autograd.Function):
             if cu_seqlens is not None else None
         )
 
-        g_input = g
+        g_input = g if use_gate_in_kernel else None
 
         (o, final_state, g_cumsum, Aqk, Akk,
          w_wy, u_wy, qg, kg, v_new, h, initial_state) = chunk_gdn2_fwd(
             q=q,
             k=k,
             v=v,
-            g=g_input,
+            g=g,
             b=b,
             w_gate=w,
             scale=scale,
@@ -127,6 +127,7 @@ class ChunkGDN2Function(torch.autograd.Function):
         ctx.disable_recompute = disable_recompute
         ctx.state_v_first = state_v_first
         ctx.cp_context = cp_context
+        ctx.g_dtype = g.dtype
         return o.type_as(q), final_state
 
     @staticmethod
@@ -178,7 +179,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             dq.to(q.dtype),          # q
             dk.to(k.dtype),          # k
             dv.to(v.dtype),          # v
-            dg.to(g_input.dtype),    # g
+            dg.to(ctx.g_dtype),      # g
             db.to(b.dtype),          # b
             dw.to(w.dtype),          # w
             dA_log,                  # A_log

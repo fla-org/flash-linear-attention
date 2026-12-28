@@ -382,6 +382,12 @@ def parallel_attn_fwd_verifier(
         # (see #1590, tile-ai/tilelang#3669); fall back to Triton until
         # the upstream limitation is fixed
         return False, f"TileLang backend does not support dtype {q.dtype}; fall back to Triton"
+    if q.shape[1] == 0:
+        return False, "TileLang backend requires non-zero sequence length; fall back to Triton"
+    if q.shape[-1] % 16 == 8 or v.shape[-1] % 16 == 8:
+        # Odd multiples of 8 are 16-byte aligned in fp16/bf16 so TileLang lowers
+        # T.copy via TMA, which rejects padded shared tiles (BK = cdiv(K, 16) * 16 != K).
+        return False, f"TileLang backend does not support K={q.shape[-1]}, V={v.shape[-1]} with dim % 16 == 8; fall back to Triton"
     return True, None
 
 
@@ -482,6 +488,10 @@ def parallel_attn_bwd_verifier(
         # (see #1590, tile-ai/tilelang#3669); fall back to Triton until
         # the upstream limitation is fixed
         return False, f"TileLang backend does not support dtype {q.dtype}; fall back to Triton"
+    if q.shape[1] == 0:
+        return False, "TileLang backend requires non-zero sequence length; fall back to Triton"
+    if q.shape[-1] % 16 == 8 or v.shape[-1] % 16 == 8:
+        return False, f"TileLang backend does not support K={q.shape[-1]}, V={v.shape[-1]} with dim % 16 == 8; fall back to Triton"
     return True, None
 
 

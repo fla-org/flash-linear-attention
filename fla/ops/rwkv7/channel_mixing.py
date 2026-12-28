@@ -91,7 +91,7 @@ def rwkv_channel_mixing_pow_and_relu(
     x0 = xindex
     xmask = xindex < n_elements
     x = tl.load(in_ptr + (x0), mask=xmask, other=0.0)
-    x = tl.maximum(x, 0.0).to(tl.float32)
+    x = tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL).to(tl.float32)
     x = tl.cast(x * x, dtype=out_ptr.dtype.element_ty, fp_downcast_rounding='rtne')
     tl.store(out_ptr + (x0), x, mask=xmask)
 
@@ -189,7 +189,7 @@ def relu_square_bwd_kernel(
     x = tl.load(forward_input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     grad = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
-    x = tl.maximum(x, 0.0)
+    x = tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL)
 
     grad_input = grad * 2 * x
 

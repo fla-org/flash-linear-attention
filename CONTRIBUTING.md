@@ -338,8 +338,8 @@ from fla.utils import assert_close, device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 1000, 4, 128, torch.float16),
+            (1, 63, 1, 64, torch.bfloat16),
+            (2, 1000, 4, 128, torch.bfloat16),
         ]
     ],
 )
@@ -444,6 +444,7 @@ Open pull requests against `main`. Search existing issues and PRs before startin
 - **Use Draft PRs**: open a draft for design feedback or incomplete work. Mark it ready when the implementation, applicable tests, and performance evidence are available. Describe missing validation honestly; do not tick a checklist item for work you intend to do later.
 - **Read `AGENTS.md` and `.agents/skills/fla-pr-readiness` first**: they cover the PR checklist, test-plan requirements, and benchmark evidence standards expected of every pull request.
 - **No busywork PRs**: don't open standalone PRs for typos or isolated style tweaks; fold them into a related substantive change instead.
+- **No FP16-only numerical fixes**: compute in BF16, or in FP32 when more precision is needed; callers that want FP16 storage cast at their own boundary. `torch.float16` support is planned for deprecation and removal ([#2216](https://github.com/fla-org/flash-linear-attention/issues/2216)), so PRs whose main content is patching FP16 overflow, underflow, or NaN are declined without merge. PRs that do not solve a real problem, including FP16-only fixes, receive a public warning on the PR and skip hardware CI; repeat submissions after a warning are blacklisted and closed without review or CI.
 
 ### PR Scope and Size
 
@@ -553,8 +554,8 @@ The PR checks include:
 - **PR metadata** — Title prefix, the first four completed checklist items, a justification for checked minor PRs, and the acknowledgement and justification for PRs above 500 changed lines. Editing the PR body re-runs this check; missing evidence may leave a draft red.
 - **Linting** — Ruff + autopep8 via pre-commit
 - **License header check** — Ensures copyright headers are present
-- **Accelerator tests** — H100 and Ascend A2 provide agent-selected, exact-revision test workflows for focused validation. Legacy smoke, full, and benchmark pipelines remain available through manual dispatch; they do not run automatically for every PR or main push. Check the actual jobs and tested commit before claiming coverage.
-- **Benchmarks** — Agent-selected or manually dispatched benchmark jobs compare performance and may publish results as a PR comment. They do not replace measurements for workloads or backends outside their coverage.
+- **Accelerator tests** — Ascend A2 and A5 provide agent-selected, exact-revision test workflows for focused validation, alongside manually dispatched Ascend A2/A5 CI pipelines. They do not run automatically for every PR or main push. Check the actual jobs and tested commit before claiming coverage.
+- **Benchmarks** — Performance-sensitive kernel changes require same-hardware before/after measurements in the PR description. They do not replace measurements for workloads or backends outside their coverage.
 
 See [.github/workflows](.github/workflows) for current triggers and supported runners. For documentation-only changes, `[skip test]` in the commit message skips tests in workflows using the shared CI setup; it does not skip every accelerator workflow or benchmark. Do not use it to avoid validation of code changes.
 

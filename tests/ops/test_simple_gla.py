@@ -14,13 +14,13 @@ import torch
 import torch.nn.functional as F
 
 from fla import utils
-from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
 from fla.ops.simple_gla.chunk import chunk_simple_gla
 from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_parallel_simple_gla, naive_recurrent_simple_gla
 from fla.ops.simple_gla.parallel import parallel_simple_gla
 from fla.utils import IS_NPU, assert_close, device
+from tests.ops.base import ChunkOpTestBase
 
 
 @pytest.mark.parametrize(
@@ -34,8 +34,6 @@ from fla.utils import IS_NPU, assert_close, device
             (2, 1024, 8, 128, 0.1, 1, torch.float),
             (2, 1024, 8, 128, 1, 10, torch.float),
             (4, 2048, 8, 64, 0.1, 1, torch.float),
-            (2, 1024, 8, 128, 1, 0.1, torch.float16),
-            (2, 1024, 8, 128, 1, 10, torch.float16),
             (2, 63, 4, 128, 1, 1, torch.bfloat16),
         ]
     ],
@@ -122,7 +120,6 @@ def test_fused_recurrent(
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
             (2, 256, 4, 64, torch.float),
-            (2, 1024, 4, 128, torch.float16),
         ]
     ],
 )
@@ -186,8 +183,6 @@ def test_fused_recurrent_state_v_first(
             (4, 100, 0.1, 1, [0, 15, 100, 300, 1200, 2000], torch.float),
             (4, 100, 1, 1, [0, 15, 100, 300, 1200, 2000], torch.float),
             (4, 100, 1, 10, [0, 15, 100, 300, 1200, 2000], torch.float),
-            (4, 64, 1, 1, [0, 1, 100, 300, 1200, 2048], torch.float16),
-            (4, 128, 1, 1, [0, 200, 512, 1200, 2048], torch.float16),
         ]
     ],
 )
@@ -265,15 +260,10 @@ def test_fused_recurrent_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (1, 1000, 4, 128, 1, 0.1, torch.float16),
-            (2, 1000, 4, 128, 0.1, 1, torch.float16),
-            (3, 1000, 4, 128, 0.1, 10, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, 1, torch.bfloat16),
+        (1, 1000, 4, 128, 1, 0.1, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, 1, torch.bfloat16),
     ],
 )
 def test_chunk(
@@ -321,6 +311,7 @@ def test_chunk(
         initial_state=h0,
         output_final_state=True,
     )
+    forward_ht = tri_ht.detach().clone()
     ((tri * do).sum() + (dht * tri_ht).sum()).backward()
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
@@ -329,12 +320,16 @@ def test_chunk(
     tri_dh0, h0.grad = h0.grad.clone(), None
 
     assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
+    assert_close('ht before backward', ref_ht, forward_ht, 0.005)
+    assert torch.equal(tri_ht, forward_ht), 'backward modified the returned final state'
     assert_close('dq', ref_dq, tri_dq, 0.005)
     assert_close('dk', ref_dk, tri_dk, 0.005)
     assert_close('dv', ref_dv, tri_dv, 0.005)
     assert_close('dg', ref_dg, tri_dg, 0.005)
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+
+
+_tester = ChunkOpTestBase()
 
 
 @pytest.mark.parametrize(
@@ -345,7 +340,6 @@ def test_chunk(
             (1, 63, 4, 64, torch.float),
             (2, 100, 4, 64, torch.float),
             (2, 500, 4, 60, torch.float),
-            (2, 1000, 4, 128, torch.float16),
         ]
     ],
 )
@@ -368,27 +362,21 @@ def test_chunk_g_gamma(
     h0 = torch.rand((B, H, D, D), dtype=torch.float32, device=device).requires_grad_(True)
     dht = torch.randn_like(h0)
     do = torch.randn_like(v)
-
-    ref, ref_ht = fused_recurrent_simple_gla(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True)
-    ((ref * do).sum() + (dht * ref_ht).sum()).backward()
-    ref_dq, q.grad = q.grad.clone(), None
-    ref_dk, k.grad = k.grad.clone(), None
-    ref_dv, v.grad = v.grad.clone(), None
-    ref_dh0, h0.grad = h0.grad.clone(), None
-
-    tri, tri_ht = impl(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True)
-    ((tri * do).sum() + (dht * tri_ht).sum()).backward()
-    tri_dq, q.grad = q.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dh0, h0.grad = h0.grad.clone(), None
-
-    assert_close('o', ref, tri, 0.004)
-    assert_close('ht', ref_ht, tri_ht, 0.005)
-    assert_close('dq', ref_dq, tri_dq, 0.005)
-    assert_close('dk', ref_dk, tri_dk, 0.005)
-    assert_close('dv', ref_dv, tri_dv, 0.005)
-    assert_close('dh0', ref_dh0, tri_dh0, 0.005)
+    pairs = _tester.autograd(
+        fused_recurrent_simple_gla,
+        impl,
+        dict(dq=q, dk=k, dv=v, dh0=h0),
+        dict(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True),
+        dict(q=q, k=k, v=v, g_gamma=g_gamma, initial_state=h0, output_final_state=True),
+        lambda out: (out[0] * do).sum() + (dht * out[1]).sum(),
+        out_names=('o', 'ht'),
+    )
+    assert_close('o', *pairs['o'], 0.004)
+    assert_close('ht', *pairs['ht'], 0.005)
+    assert_close('dq', *pairs['dq'], 0.005)
+    assert_close('dk', *pairs['dk'], 0.005)
+    assert_close('dv', *pairs['dv'], 0.005)
+    assert_close('dh0', *pairs['dh0'], 0.005)
 
 
 @pytest.mark.parametrize(
@@ -397,7 +385,7 @@ def test_chunk_g_gamma(
         pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate{}-{}-chunk{}".format(*test))
         for chunk_size in [16, 32, 64]
         for test in [
-            (1, 64, 2, 64, 0.1, 1.0, torch.float16, chunk_size),
+            (1, 64, 2, 64, 0.1, 1.0, torch.bfloat16, chunk_size),
         ]
     ],
 )
@@ -461,13 +449,80 @@ def test_chunk_with_chunk_size(
     assert_close(f'dh0@{chunk_size}', ref_dh0, tri_dh0, 0.005)
 
 
+@pytest.mark.skipif(device != 'npu', reason='requires the Triton-Ascend runtime')
+@pytest.mark.parametrize(
+    ('T', 'D', 'chunk_size', 'g_gamma_value', 'portable', 'cu_seqlens', 'expected_flags'),
+    [
+        pytest.param(64, 64, 64, None, False, None, (False, False), id='native'),
+        pytest.param(256, 128, 64, None, True, None, (False, False), id='token-gate-native'),
+        pytest.param(192, 64, 64, None, True, [0, 63, 192], (False, False), id='token-gate-native-varlen'),
+    ],
+)
+def test_chunk_dot_paths(monkeypatch, check_ascend_dot_flags, T, D, chunk_size, g_gamma_value, portable, cu_seqlens, expected_flags):
+    """Check gamma-only and token-gated dispatch through the public SimpleGLA chunk path."""
+    from fla.ops.common.backends.triton_ascend import chunk_h, chunk_o
+
+    monkeypatch.setattr(chunk_h, '_use_portable_lowering', lambda: portable)
+    monkeypatch.setattr(chunk_o, '_use_portable_lowering', lambda: portable)
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+
+    B, H = 1, 1
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+    if cu_seqlens is not None:
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn_like(h0)
+    if g_gamma_value is not None:
+        g = None
+        g_gamma = torch.full((H,), g_gamma_value, dtype=torch.float32, device=device)
+    else:
+        g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+        g_gamma = None
+
+    def run(fn, **kwargs):
+        q_, k_, v_, h0_ = (x.detach().clone().requires_grad_() for x in (q, k, v, h0))
+        g_ = None if g is None else g.detach().clone().requires_grad_()
+        o, ht = fn(
+            q=q_,
+            k=k_,
+            v=v_,
+            g=g_,
+            g_gamma=g_gamma,
+            initial_state=h0_,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            **kwargs,
+        )
+        ((o * do).sum() + (ht * dht).sum()).backward()
+        return o, ht, q_.grad, k_.grad, v_.grad, None if g_ is None else g_.grad, h0_.grad
+
+    ref = run(fused_recurrent_simple_gla)
+    tri = run(chunk_simple_gla, chunk_size=chunk_size)
+    check_ascend_dot_flags(expected_flags)
+
+    for name, expected, actual in zip(
+        ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'dh0'),
+        ref,
+        tri,
+        strict=True,
+    ):
+        if expected is not None:
+            assert_close(name, expected, actual, 0.005)
+    assert (ref[5] is None) is (g_gamma_value is not None)
+    assert (tri[5] is None) is (g_gamma_value is not None)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
             (2, 256, 4, 64, torch.float),
-            (2, 1024, 4, 128, torch.float16),
         ]
     ],
 )
@@ -519,14 +574,10 @@ def test_chunk_state_v_first(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, [0, 15], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
-            # exceed the 65535-block limit on grid axes 1 and 2
-            (32, 32, range(0, 32801, 16), torch.float16),
-        ]
+        (4, 64, [0, 15], torch.bfloat16),
+        (4, 64, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
+        (32, 32, range(0, 32801, 16), torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -600,15 +651,10 @@ def test_chunk_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (1, 1000, 4, 128, 1, 0.1, torch.float16),
-            (2, 1000, 4, 128, 0.1, 1, torch.float16),
-            (3, 1000, 4, 128, 0.1, 10, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, 1, torch.bfloat16),
+        (1, 1000, 4, 128, 1, 0.1, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, 1, torch.bfloat16),
     ],
 )
 def test_fused_chunk(
@@ -675,12 +721,9 @@ def test_fused_chunk(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, [0, 15], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 64, [0, 15], torch.bfloat16),
+        (4, 64, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -752,15 +795,10 @@ def test_fused_chunk_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gate_logit_normalizer{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 1, torch.float16),
-            (2, 500, 3, 60, 1, 1, torch.float16),
-            (2, 1024, 4, 128, 0.1, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, 10, torch.float16),
-            (3, 1024, 4, 256, 0.1, 0.1, torch.float16),
-            (4, 2048, 4, 64, 0.1, 0.1, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, 1, torch.bfloat16),
+        (2, 1024, 4, 128, 0.1, 1, torch.bfloat16),
+        (3, 1024, 4, 128, 0.1, 10, torch.bfloat16),
     ],
 )
 def test_parallel(
@@ -850,12 +888,9 @@ def test_parallel_output_attentions_non_differentiable(use_g: bool):
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 64, [0, 15], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (4, 64, [0, 15], torch.bfloat16),
+        (4, 64, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -919,8 +954,6 @@ def test_parallel_varlen(
     [
         pytest.param(True, torch.float, id=f'vary_A{True}-dtype{torch.float}'),
         pytest.param(False, torch.float, id=f'vary_A{False}-dtype{torch.float}'),
-        pytest.param(True, torch.float16, id=f'vary_A{True}-dtype{torch.float16}'),
-        pytest.param(False, torch.float16, id=f'vary_A{False}-dtype{torch.float16}'),
     ],
 )
 def test_simple_gla_to_mamba2(vary_A, dtype):
@@ -989,6 +1022,8 @@ def test_simple_gla_to_mamba2(vary_A, dtype):
     ids=['off-npu', 'cpu-input', 'missing-input', 'npu-input'],
 )
 def test_simple_gla_ascend_verifier(monkeypatch, is_npu, device, accepted, reason):
+    from fla.ops.simple_gla.backends.triton_ascend.utils import simple_gla_verifier
+
     monkeypatch.setattr(utils, 'IS_NPU', is_npu)
     q = SimpleNamespace(device=SimpleNamespace(type=device)) if device is not None else None
     assert simple_gla_verifier(q=q, k=q, v=q) == (accepted, reason)

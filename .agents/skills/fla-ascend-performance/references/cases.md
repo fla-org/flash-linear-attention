@@ -27,7 +27,7 @@ Implementation: `fla/ops/common/backends/triton_ascend/chunk_delta_h.py`.
 
 Gate loads along time use the [contiguous gate layout](g-contiguous-loading.md). The aligned fixed-length path can precompute gate terms, while variable-length or unaligned paths compute them inline. Model these paths separately: inline exponentials and temporary tiles can exceed the UB estimate for the precomputed path.
 
-Choose K and V tiles together. Reducing one dimension merely to maximize the other can increase repeated work. Rebuild task-local pointers from base addresses and return the corrected value gradient separately to keep the caller's `dv` unchanged. Backward also reuses dot operands across K slabs; apply the [operand lifetime rule](TRAPS.md#reused-tldot-operands).
+Choose K and V tiles together. Reducing one dimension merely to maximize the other can increase repeated work. Rebuild task-local pointers from base addresses and return the corrected value gradient separately to keep the caller's `dv` unchanged.
 
 ## `chunk_o.py` — fusion and gate loading
 
@@ -40,19 +40,3 @@ Forward combines inter- and intra-chunk contributions when their live tiles fit 
 Implementation: `fla/ops/kda/backends/triton_ascend/chunk_bwd.py`.
 
 Packed offsets multiplied by head and value dimensions can overflow int32 far before the token count reaches its limit. Load sequence boundaries as int64 and promote fixed-batch indices before multiplication. Narrow only a local length whose range is known to fit in int32.
-
-## `tl.dot` lhs clobber — repo-wide case catalog
-
-The common rule is in [TRAPS.md](TRAPS.md#reused-tldot-operands). This index identifies where to inspect operand reuse without prescribing variable names or a fixed number of copies.
-
-| Implementation                                               | Reuse to inspect                                                                               |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `fla/ops/common/backends/triton_ascend/chunk_o.py`           | Query/key tiles shared by multiple dots; attention tiles reused across value blocks.           |
-| `fla/ops/common/backends/triton_ascend/chunk_delta_h.py`     | Output-gradient and corrected residual tiles reused across K slabs.                            |
-| `fla/ops/gated_delta_rule/backends/triton_ascend/chunk_bwd_wy.py` | Inverse tiles reused between stages; gradient tiles used first on the left, then on the right. |
-| `fla/ops/kda/backends/triton_ascend/chunk_fwd_wy.py`         | Inverse tiles reused across the value and key loops.                                           |
-| `fla/ops/kda/backends/triton_ascend/chunk_intra.py`          | Triangular block merges that reuse operands for several products and final stores.             |
-| `fla/ops/utils/triton_ascend/solve_tril.py`                  | Block inverse operands used in multiple products or stored after a dot.                        |
-| `fla/ops/kda/backends/triton_ascend/chunk_bwd.py`            | Output gradients used as both left and right operands.                                         |
-
-Audit the changed kernel's first left-operand use and every subsequent read. Copies must precede that first use; reloads must come from pristine storage. Validate with the operator's kernel tests, including `tests/ops/test_gdn.py` and `tests/ops/test_solve_tril.py` where relevant.

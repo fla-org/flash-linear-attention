@@ -152,7 +152,7 @@ def _launch_l2norm_bwd_kernel(
 @register(l2norm_fwd, backend=TritonAscendBackend)
 def l2norm_fwd_npu(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None):
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
+    x = x.reshape(-1, x.shape[-1]).contiguous()
     if output_dtype is None:
         y = torch.empty_like(x)
     else:
@@ -171,10 +171,10 @@ def l2norm_bwd_npu(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: f
     # epsilon is already included in the saved inverse norms.
     del eps
     y_shape_og = y.shape
-    y = y.view(-1, dy.shape[-1])
-    dy = dy.view(-1, dy.shape[-1])
     assert dy.shape == y.shape
-    rstd = rstd.reshape(-1)
+    y = y.reshape(-1, y.shape[-1]).contiguous()
+    dy = dy.reshape(-1, dy.shape[-1]).contiguous()
+    rstd = rstd.reshape(-1).contiguous()
     dx = torch.empty_like(y)
     T, D = y.shape[0], y.shape[-1]
     assert rstd.numel() == T

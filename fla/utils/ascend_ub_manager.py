@@ -208,7 +208,7 @@ class UBManager:
 
         if is_npu_available():
             try:
-                from tbe.common.platform import get_soc_spec, set_current_compile_soc_info
+                from asc_op_compile_base.common.platform import get_soc_spec, set_current_compile_soc_info
 
                 # set current SOC info for get_soc_spec to work correctly
                 device = torch.npu
@@ -225,7 +225,7 @@ class UBManager:
 
             except ImportError:
                 return _fallback_ub_capacity(
-                    "Cannot import tbe.common.platform.get_soc_spec. "
+                    "Cannot import asc_op_compile_base.common.platform.get_soc_spec. "
                     "Source CANN set_env.sh or set ASCEND_UB_CAPACITY_BITS."
                 )
             except Exception as e:

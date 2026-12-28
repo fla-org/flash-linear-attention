@@ -149,7 +149,7 @@ def chunk_momentum_delta_kkt_fwd_kernel_npu(
             b_p = _ld(p_eff + (i_n * T * H + i_h) * K + offs_t + offs_k, m_ld, T_K_ALIGNED).to(tl.float32)
             b_k = _ld(k_eta + (i_n * T * H + i_h) * K + offs_t + offs_k, m_ld, T_K_ALIGNED).to(tl.float32)
             # acc is a fresh product; the carried tile is added outside the dot
-            b_A = tl.dot(b_p + 0.0, tl.trans(b_k + 0.0), b_A * 0.0, allow_tf32=False) + b_A
+            b_A = tl.dot(b_p, tl.trans(b_k), b_A * 0.0, allow_tf32=False) + b_A
 
         g_off = (i_n * H + i_h) * NT * BT + i_t * BT
         b_la = tl.load(log_a_cum + g_off + o_i)
@@ -242,6 +242,7 @@ def chunk_momentum_delta_wy_fwd_kernel_npu(
 
         p_A = A + (i_n * NT * BT) * H * BT + o_t[:, None] * (H * BT) + i_h * BT + o_i[None, :]
 
+        b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
         p_bar_a = bar_a_tm1 + (i_n * H + i_h) * NT * BT + o_t
         p_b_tm1 = b_tm1 + (i_n * H + i_h) * NT * BT + o_t
         b_bar_a = tl.load(p_bar_a, mask=m_t, other=0.0)
@@ -252,8 +253,6 @@ def chunk_momentum_delta_wy_fwd_kernel_npu(
             offs_v = i_v * BV + o_v[None, :]
             m_v = m_t[:, None] & (offs_v < V)
             b_v = _ld(v + (i_n * T * H + i_h) * V + offs_t + offs_v, m_v, T_V_ALIGNED).to(tl.float32)
-            # ascend tl.dot clobbers the lhs; reload the inverse tile each pass
-            b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
             b_u = tl.dot(b_A, b_v, allow_tf32=False)
             _st(u_c + (i_n * NT * BT * H + i_h) * V + offs_t + offs_v, b_u, m_v, T_V_ALIGNED)
 
@@ -262,9 +261,7 @@ def chunk_momentum_delta_wy_fwd_kernel_npu(
             offs_k = i_k * BK + o_k[None, :]
             m_k = m_t[:, None] & (offs_k < K)
             b_p = _ld(p_eff + (i_n * T * H + i_h) * K + offs_t + offs_k, m_k, T_K_ALIGNED).to(tl.float32)
-            b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
             b_y = tl.dot(b_A, b_p * b_bar_a[:, None], allow_tf32=False)
-            b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
             b_z = tl.dot(b_A, b_p * b_btm1[:, None], allow_tf32=False)
             p_yz = (i_n * NT * BT * H + i_h) * K + offs_t + offs_k
             _st(y_c + p_yz, b_y, m_k, T_K_ALIGNED)
@@ -689,7 +686,7 @@ def chunk_momentum_delta_fwd_o_kernel_npu(
             b_o = tl.dot(b_q * b_a_cum[:, None], b_hs, allow_tf32=False)
             b_o = b_o - tl.dot(b_q * b_bt[:, None], b_hm, allow_tf32=False)
             # intra: qk masked by the precomputed gamma_mask_q (see above)
-            b_qk = tl.dot(b_q + 0.0, tl.trans(b_k + 0.0), allow_tf32=False)
+            b_qk = tl.dot(b_q, tl.trans(b_k), allow_tf32=False)
             b_qk = tl.where(b_r[:, None] >= b_r[None, :], b_qk * b_mask, 0.0)
             b_o = b_o + tl.dot(b_qk, b_v, allow_tf32=False)
 
@@ -704,7 +701,7 @@ def chunk_momentum_delta_fwd_o_kernel_npu(
                 b_hm = tl.load(p_hm2, mask=(o_k2[:, None] < K) & (o_vs[None, :] < V), other=0.0)
                 b_o = b_o + tl.dot(b_q * b_a_cum[:, None], b_hs, allow_tf32=False)
                 b_o = b_o - tl.dot(b_q * b_bt[:, None], b_hm, allow_tf32=False)
-                b_qk = tl.dot(b_q + 0.0, tl.trans(b_k + 0.0), allow_tf32=False)
+                b_qk = tl.dot(b_q, tl.trans(b_k), allow_tf32=False)
                 b_o = b_o + tl.dot(tl.where(b_r[:, None] >= b_r[None, :], b_qk * b_mask, 0.0), b_v, allow_tf32=False)
             if K > BK * 2:
                 o_k3 = BK * 2 + o_k1
@@ -717,7 +714,7 @@ def chunk_momentum_delta_fwd_o_kernel_npu(
                 b_hm = tl.load(p_hm3, mask=(o_k3[:, None] < K) & (o_vs[None, :] < V), other=0.0)
                 b_o = b_o + tl.dot(b_q * b_a_cum[:, None], b_hs, allow_tf32=False)
                 b_o = b_o - tl.dot(b_q * b_bt[:, None], b_hm, allow_tf32=False)
-                b_qk = tl.dot(b_q + 0.0, tl.trans(b_k + 0.0), allow_tf32=False)
+                b_qk = tl.dot(b_q, tl.trans(b_k), allow_tf32=False)
                 b_o = b_o + tl.dot(tl.where(b_r[:, None] >= b_r[None, :], b_qk * b_mask, 0.0), b_v, allow_tf32=False)
             if K > BK * 3:
                 o_k4 = BK * 3 + o_k1
@@ -730,7 +727,7 @@ def chunk_momentum_delta_fwd_o_kernel_npu(
                 b_hm = tl.load(p_hm4, mask=(o_k4[:, None] < K) & (o_vs[None, :] < V), other=0.0)
                 b_o = b_o + tl.dot(b_q * b_a_cum[:, None], b_hs, allow_tf32=False)
                 b_o = b_o - tl.dot(b_q * b_bt[:, None], b_hm, allow_tf32=False)
-                b_qk = tl.dot(b_q + 0.0, tl.trans(b_k + 0.0), allow_tf32=False)
+                b_qk = tl.dot(b_q, tl.trans(b_k), allow_tf32=False)
                 b_o = b_o + tl.dot(tl.where(b_r[:, None] >= b_r[None, :], b_qk * b_mask, 0.0), b_v, allow_tf32=False)
 
             p_o = o + (i_n * T * H + i_h) * V + offs_tv + offs_v

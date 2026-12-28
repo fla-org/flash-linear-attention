@@ -105,6 +105,7 @@ def chunk_precond_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
         state_v_first=transpose_state_layout,
     )
+    del w, u
 
     o = chunk_fwd_o(
         q=q,
@@ -182,6 +183,7 @@ def chunk_precond_gated_delta_rule_bwd(
         chunk_indices=chunk_indices,
         state_v_first=transpose_state_layout,
     )
+    del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k_precond,
@@ -221,6 +223,7 @@ def chunk_precond_gated_delta_rule_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del w, h, dh, v_new
     # Asymmetric WY backward: produces separate grads for k_read and k_precond
     dk_read_wy, dk_precond_wy, dv, dbeta_wy, dg2 = prepare_precond_wy_repr_bwd(
         k=k_read,
@@ -237,6 +240,7 @@ def chunk_precond_gated_delta_rule_bwd(
 
     dbeta = dbeta_wy
     dk_precond.add_(dk_precond_wy)
+    del dw, dk_precond_wy, k_precond
 
     # ATK backward (uses precomputed forward intermediates)
     dk_write_atk, dbeta_atk, dg_atk, d_log_atk_scale, dh0_atk = chunk_atk_bwd(
@@ -254,6 +258,7 @@ def chunk_precond_gated_delta_rule_bwd(
         log_atk_scale=log_atk_scale,
         dat=dat,
     )
+    del ac_atk, a_atk, sa_atk, dk_precond
 
     dk_read = dk_read_wy
     dk_write = dk_write_atk
@@ -389,6 +394,7 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
         )
 
         dk_read.add_(dk_write)
+        del dk_write
         dk = dk_read
 
         if ctx.use_qk_l2norm_in_kernel:
@@ -439,6 +445,7 @@ def chunk_precond_gated_delta_rule(
         v (torch.Tensor):
             values of shape `[B, T, HV, V]`.
             GVA (Grouped Value Attention) is applied if `HV > H`, where `HV` must be divisible by `H`.
+            For 16-bit inputs (`float16`/`bfloat16`), `K` and `V` must be even.
         g_atk (torch.Tensor):
             ATK gates (decays) in log space of shape `[B, T, H]`.
         g (torch.Tensor):
@@ -528,6 +535,12 @@ def chunk_precond_gated_delta_rule(
         raise ValueError(
             f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
             f"num_heads (H={H}), but got HV % H = {HV % H}"
+        )
+
+    K, V = q.shape[-1], v.shape[-1]
+    if q.dtype in (torch.float16, torch.bfloat16) and (K % 2 != 0 or V % 2 != 0):
+        raise ValueError(
+            f"chunk_precond_gated_delta_rule requires even head dims for {q.dtype}, but got K={K} and V={V}."
         )
 
     if cp_context is not None:

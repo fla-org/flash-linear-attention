@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
+from fla.backends import dispatch
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs, input_guard
 
@@ -173,6 +174,7 @@ def relu(x):
 
 
 @input_guard
+@dispatch
 def matmul(a, b, activation=''):
     assert a.dim() in [2, 3], "a must be 2D or 3D"
     assert b.dim() == 2, "b must be 2D"
@@ -205,6 +207,7 @@ def matmul(a, b, activation=''):
 
 
 @input_guard
+@dispatch
 def addmm(
     x: torch.Tensor,
     a: torch.Tensor,

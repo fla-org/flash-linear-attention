@@ -251,6 +251,7 @@ def chunk_global_cumsum_vector_kernel(
         b_z += tl.sum(b_s, 0)
 
 
+@input_guard
 def chunk_local_cumsum_scalar(
     g: torch.Tensor,
     chunk_size: int,
@@ -294,6 +295,7 @@ def chunk_local_cumsum_scalar(
     return o
 
 
+@input_guard
 def chunk_local_cumsum_vector(
     g: torch.Tensor,
     chunk_size: int,

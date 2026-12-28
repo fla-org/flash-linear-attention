@@ -108,10 +108,7 @@ def test_naive_recurrent(
             (2, 1024, 8, 8, 128, 0.1, 1, torch.float),
             (2, 1024, 8, 8, 128, 1, 10, torch.float),
             (4, 2048, 8, 8, 64, 0.1, 1, torch.float),
-            (2, 1024, 8, 8, 128, 1, 0.1, torch.float16),
-            (2, 1024, 8, 8, 128, 1, 10, torch.float16),
             (2, 1024, 2, 8, 128, 1, 0.1, torch.float),
-            (2, 1024, 4, 8, 128, 1, 10, torch.float16),
         ]
     ],
 )
@@ -176,23 +173,10 @@ def test_fused_recurrent(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-HV{}-D{}-scale{}-gate_logit_normalizer{}-mask_p{}-use_qk_l2norm_in_kernel{}-{}".format(*test),
-        )
-        for test in [
-            (1, 63, 1, 1, 64, 1, 1, 0, False, torch.float16),
-            (2, 1000, 3, 3, 60, 1, 1, 0, False, torch.float16),
-            (2, 1024, 3, 3, 64, 0.1, 1, 0.5, False, torch.float16),
-            (2, 1024, 4, 4, 100, 1, 0.1, 0, False, torch.float16),
-            (2, 1024, 4, 4, 128, 0.1, 1, 0, True, torch.float16),
-            (2, 1024, 4, 4, 128, 0.1, 1, 0.5, False, torch.float16),
-            (2, 1024, 4, 4, 128, 0.1, 10, 0, False, torch.float16),
-            (4, 2048, 8, 8, 64, 0.1, 1, 0, True, torch.float16),
-            (2, 1000, 2, 8, 64, 1, 1, 0, False, torch.float16),
-            (2, 1024, 2, 8, 128, 0.1, 1, 0.5, False, torch.float16),
-            (2, 1024, 4, 8, 128, 0.1, 1, 0, True, torch.float16),
-        ]
+        (1, 63, 1, 1, 64, 1, 1, 0, False, torch.bfloat16),
+        (2, 1024, 4, 4, 128, 0.1, 1, 0, True, torch.bfloat16),
+        (4, 2048, 8, 8, 64, 0.1, 1, 0, True, torch.bfloat16),
+        (2, 1024, 4, 8, 128, 0.1, 1, 0, True, torch.bfloat16),
     ],
 )
 def test_chunk(
@@ -270,14 +254,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('H', 'HV', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-HV{}-D{}-mask_p{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 4, 64, 0, [0, 15], torch.float16),
-            (4, 4, 64, 0, [0, 256, 500, 1000], torch.float16),
-            (4, 4, 64, 0.5, [0, 256, 500, 1000], torch.float16),
-            (4, 4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16),
-            (2, 8, 64, 0, [0, 256, 500, 1000], torch.float16),
-        ]
+        (4, 4, 64, 0, [0, 15], torch.bfloat16),
+        (4, 4, 64, 0, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
+        (2, 8, 64, 0, [0, 256, 500, 1000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

@@ -110,8 +110,10 @@ def naive_nsa_selection(
             k_i, v_i = map(lambda x: x.gather(0, i_i.clamp(0, TK-1).unsqueeze(-1).expand(*i_i.shape, x.shape[-1])),
                            (k_b, v_b))
             # [S*BS, HQ]
-            attn = torch.einsum('h d, n h d -> n h', q_i, k_i).masked_fill(
-                torch.logical_or(i_i > i_q, i_i < 0), float('-inf')).softmax(0)
+            mask = torch.logical_or(i_i > i_q, i_i < 0)
+            has_valid = ~mask.all(dim=0, keepdim=True)
+            scores = torch.einsum('h d, n h d -> n h', q_i, k_i).masked_fill(mask, float('-inf'))
+            attn = torch.where(has_valid, scores.masked_fill(~has_valid, 0.0).softmax(0), 0.0)
             if not varlen:
                 o[i, i_q] = torch.einsum('n h, n h v -> h v', attn, v_i)
             else:

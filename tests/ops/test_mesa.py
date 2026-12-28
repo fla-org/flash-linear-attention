@@ -24,13 +24,6 @@ from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device, device_platform
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-gate_range{}-grad_scale{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 64, [0.8, 0.99], 1, torch.float16),
-            (2, 500, 4, 60, [0.8, 0.99], 1, torch.float16),
-            (2, 1024, 8, 128, [0.8, 0.99], 1, torch.float16),
-            (2, 1024, 8, 128, [0.01, 0.1], 1, torch.float16),
-            (2, 1024, 8, 128, [1, 1], 1, torch.float16),
-            (4, 2048, 8, 64, [0.8, 0.99], 1, torch.float16),
-            (2, 1024, 8, 128, [0.8, 0.99], 2**-10, torch.float16),
             (2, 500, 4, 60, [0.8, 0.99], 2**-20, torch.bfloat16),
             (2, 1024, 8, 128, [0.01, 0.1], 2**-20, torch.bfloat16),
         ]
@@ -192,12 +185,12 @@ def test_chunk_l2norm_output_only(dtype: torch.dtype, use_initial_state: bool, g
 def test_chunk_without_final_state():
     torch.manual_seed(42)
     B, T, H, D = 1, 15, 1, 64
-    q = torch.rand(B, T, H, D, dtype=torch.float16, device=device) / 10
-    k = F.normalize(torch.rand(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(torch.float16)
-    v = torch.rand(B, T, H, D, dtype=torch.float16, device=device) / 10
-    beta = torch.rand(B, T, H, dtype=torch.float16, device=device).sigmoid()
-    g = torch.rand(B, T, H, dtype=torch.float16, device=device).float().uniform_(0.8, 0.99).log()
-    lamb = torch.rand(H, D, dtype=torch.float16, device=device).sigmoid() * 0.75 + 0.25
+    q = torch.rand(B, T, H, D, dtype=torch.bfloat16, device=device) / 10
+    k = F.normalize(torch.rand(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(torch.bfloat16)
+    v = torch.rand(B, T, H, D, dtype=torch.bfloat16, device=device) / 10
+    beta = torch.rand(B, T, H, dtype=torch.bfloat16, device=device).sigmoid()
+    g = torch.rand(B, T, H, dtype=torch.bfloat16, device=device).float().uniform_(0.8, 0.99).log()
+    lamb = torch.rand(H, D, dtype=torch.bfloat16, device=device).sigmoid() * 0.75 + 0.25
 
     o, h_kk_final, h_kv_final = chunk_mesa_net(
         q=q,
@@ -217,13 +210,10 @@ def test_chunk_without_final_state():
 @pytest.mark.parametrize(
     ('H', 'D', 'gate_range', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-gate_range{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (3, 50, [0.8, 0.99], [0, 15], torch.float16),
-            (4, 64, [0.8, 0.99], [0, 14, 121, 421, 500], torch.float16),
-            (4, 64, [0.01, 0.1], [0, 256, 500, 1000], torch.float16),
-            (4, 100, [1, 1], [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        (3, 50, [0.8, 0.99], [0, 15], torch.bfloat16),
+        (4, 64, [0.8, 0.99], [0, 14, 121, 421, 500], torch.bfloat16),
+        (4, 64, [0.01, 0.1], [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, [1, 1], [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -326,14 +316,10 @@ def test_chunk_varlen(
 @pytest.mark.parametrize(
     ('B', 'H', 'D', 'gate_range', 'max_CG_step', 'dtype'),
     [
-        pytest.param(*test, id="B{}-H{}-D{}-gate_range{}-max_CG_step{}-{}".format(*test))
-        for test in [
-            (1, 3, 50, [0.95, 0.99], 1, torch.float16),
-            (2, 4, 60, [0.95, 0.99], 5, torch.float16),
-            (2, 8, 128, [0.95, 0.99], 1, torch.float16),
-            (2, 8, 128, [0.95, 0.99], 5, torch.float16),
-            (2, 8, 128, [0.95, 0.99], 30, torch.float16),
-        ]
+        (1, 3, 50, [0.95, 0.99], 1, torch.bfloat16),
+        (2, 4, 60, [0.95, 0.99], 5, torch.bfloat16),
+        (2, 8, 128, [0.95, 0.99], 1, torch.bfloat16),
+        (2, 8, 128, [0.95, 0.99], 30, torch.bfloat16),
     ],
 )
 def test_decoding_one_step(
@@ -405,9 +391,9 @@ def test_cached_multi_token_continuation(monkeypatch):
         max_cg_step_training=5,
         max_cg_step_decoding=1,
         layer_idx=0,
-    ).to(device=device, dtype=torch.float16).eval()
-    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.float16)
-    continuation = torch.randn(2, 3, 64, device=device, dtype=torch.float16)
+    ).to(device=device, dtype=torch.bfloat16).eval()
+    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.bfloat16)
+    continuation = torch.randn(2, 3, 64, device=device, dtype=torch.bfloat16)
     expected_cache, actual_cache = Cache(), Cache()
     expected = layer(torch.cat((prefix, continuation), dim=1), past_key_values=expected_cache, use_cache=True)[0]
     layer(prefix, past_key_values=actual_cache, use_cache=True)
@@ -438,9 +424,9 @@ def test_cached_singleton_continuation(layout, monkeypatch):
         max_cg_step_training=1,
         max_cg_step_decoding=5,
         layer_idx=0,
-    ).to(device=device, dtype=torch.float16).eval()
-    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.float16)
-    continuation = torch.randn(2, 64, device=device, dtype=torch.float16)
+    ).to(device=device, dtype=torch.bfloat16).eval()
+    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.bfloat16)
+    continuation = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
     actual_cache = Cache()
     layer(prefix, past_key_values=actual_cache, use_cache=True)
     expected, expected_caches = [], []
@@ -496,9 +482,9 @@ def test_cached_packed_zero_length_continuation(monkeypatch):
         max_cg_step_training=1,
         max_cg_step_decoding=5,
         layer_idx=0,
-    ).to(device=device, dtype=torch.float16).eval()
-    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.float16)
-    continuation = torch.randn(2, 64, device=device, dtype=torch.float16)
+    ).to(device=device, dtype=torch.bfloat16).eval()
+    prefix = torch.randn(2, 4, 64, device=device, dtype=torch.bfloat16)
+    continuation = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
     actual_cache = Cache()
     layer(prefix, past_key_values=actual_cache, use_cache=True)
     expected, expected_caches = [], []

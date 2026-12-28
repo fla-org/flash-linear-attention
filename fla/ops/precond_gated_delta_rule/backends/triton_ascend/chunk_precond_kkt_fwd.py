@@ -103,9 +103,7 @@ def chunk_precond_kkt_fwd_kernel_npu(
                     k_precond + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :],
                     mask=m_tk, other=0.0,
                 ).to(tl.float32)
-                # ascend tl.dot may clobber lhs; keep rhs on the original tile.
-                b_k_lhs = b_k + 0.0
-                b_A = tl.dot(b_k_lhs, tl.trans(b_kp), b_A, allow_tf32=False)
+                b_A = tl.dot(b_k, tl.trans(b_kp), b_A, allow_tf32=False)
 
             # mask first so upper-triangle g_i-g_j cannot overflow to inf.
             b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0)

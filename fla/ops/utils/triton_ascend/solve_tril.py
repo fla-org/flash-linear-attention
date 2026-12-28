@@ -45,6 +45,21 @@ def _launch_solve_tril_kernel(kernel, *, NT: int, bh_total: int, kernel_kwargs: 
         # Batch independent inverses to amortize SIMT block scheduling and row reductions.
         kernel = solve_tril_16x16_kernel_simt_npu
         H = kernel_kwargs['H']
+        if (NT * bh_total > 256 and kernel_kwargs['cu_seqlens'] is None and kernel_kwargs['T'] % 64 == 0
+                and kernel_kwargs['A'].dtype == torch.float32):
+            tasks = NT * bh_total * sub_chunks
+            grid = triton.cdiv(tasks, 32)
+            if 0 < grid <= ASCEND_MAX_GRID_DIM:
+                # pack complete leaves across heads and chunks without per-head-group padding.
+                kernel[(grid,)](
+                    **kernel_kwargs,
+                    BLOCK_H=32,
+                    FLAT_TASKS=True,
+                    B=bh_total // H,
+                    num_warps=8,
+                    compile_mode='simt_only',
+                )
+                return
         block_h = 32 if H == 24 else min(16, triton.next_power_of_2(H))
         if kernel_kwargs['BT'] == 64 and kernel_kwargs['cu_seqlens'] is None and kernel_kwargs['T'] % 64 == 0:
             if H >= 24:
@@ -149,22 +164,31 @@ def solve_tril_16x16_kernel_simt_npu(
     NT_OFFSET,
     BH_OFFSET,
     BLOCK_H: tl.constexpr = 1,
+    FLAT_TASKS: tl.constexpr = False,
+    B: tl.constexpr = 1,
 ):
-    i_t = tl.program_id(0) + NT_OFFSET
-    i_group = tl.program_id(1) + BH_OFFSET
-    # Keep each padded head group within one batch/sequence.
-    i_b = i_group // tl.cdiv(H, BLOCK_H)
-    i_h = (i_group % tl.cdiv(H, BLOCK_H)) * BLOCK_H + tl.arange(0, BLOCK_H)
-    m_h = i_h < H
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
+    if FLAT_TASKS:
+        task = tl.program_id(0).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+        i_b = task // (T // 16 * H)
+        i_h = task % H
+        i_t = (task // H) % (T // 16)
+        m_h = i_b < B
+        bos = i_b * T
     else:
-        bos = tl.cast(i_b, tl.int64) * T
-        eos = bos + T
-    if BT == 64:
-        i_t = i_t * 4 + tl.program_id(2)
+        i_t = tl.program_id(0) + NT_OFFSET
+        i_group = tl.program_id(1) + BH_OFFSET
+        # Keep each padded head group within one batch/sequence.
+        i_b = i_group // tl.cdiv(H, BLOCK_H)
+        i_h = (i_group % tl.cdiv(H, BLOCK_H)) * BLOCK_H + tl.arange(0, BLOCK_H)
+        m_h = i_h < H
+        if IS_VARLEN:
+            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+            bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+            T = (eos - bos).to(tl.int32)
+        else:
+            bos = tl.cast(i_b, tl.int64) * T
+        if BT == 64:
+            i_t = i_t * 4 + tl.program_id(2)
     i_t = tl.cast(i_t, tl.int64)
 
     o_i = tl.arange(0, 16)
@@ -175,17 +199,30 @@ def solve_tril_16x16_kernel_simt_npu(
     Ai = Ai + (bos * H + i_h) * 16
 
     offset = (i_t * 16) % BT
-    o_i_2 = i_t * 16 + tl.arange(0, 16)
+    if FLAT_TASKS:
+        offset = offset[:, None]
+        o_i_2 = i_t[:, None] * 16 + tl.arange(0, 16)[None, :]
+    else:
+        o_i_2 = i_t * 16 + tl.arange(0, 16)
     m_i_2 = (o_i_2 >= 0) & (o_i_2 < T)
     o_i_3 = offset + tl.arange(0, 16)
     m_i_3 = (o_i_3 >= 0) & (o_i_3 < BT)
-    m_p_A = m_i_2[:, None] & m_i_3[None, :]
-    p_A = A[:, None, None] + o_i_2[None, :, None] * (H * BT) + o_i_3[None, None, :]
-    b_A = tl.load(p_A, mask=m_h[:, None, None] & m_p_A[None, :, :], other=0).to(tl.float32)
+    if FLAT_TASKS:
+        m_p_A = m_h[:, None, None]
+        p_A = A[:, None, None] + o_i_2[:, :, None] * (H * BT) + o_i_3[:, None, :]
+    else:
+        m_p_A = m_h[:, None, None] & (m_i_2[:, None] & m_i_3[None, :])[None, :, :]
+        p_A = A[:, None, None] + o_i_2[None, :, None] * (H * BT) + o_i_3[None, None, :]
+    b_A = tl.load(p_A, mask=m_p_A, other=0).to(tl.float32)
     b_A = tl.where(m_A[None, :, :], b_A, 0)
     b_A = -b_A
 
-    for i in range(2, min(16, T - i_t * 16)):
+    if FLAT_TASKS:
+        i_t = i_t[:, None]
+        loop_end = 16
+    else:
+        loop_end = min(16, T - i_t * 16)
+    for i in range(2, loop_end):
         b_a = -tl.load(
             A[:, None] + (i_t * 16 + i) * H * BT + o_i[None, :] + offset,
             mask=m_h[:, None], other=0,
@@ -197,10 +234,14 @@ def solve_tril_16x16_kernel_simt_npu(
 
     o_i_4 = tl.arange(0, 16)
     m_i_4 = (o_i_4 >= 0) & (o_i_4 < 16)
-    m_p_Ai = m_i_2[:, None] & m_i_4[None, :]
-    p_Ai = Ai[:, None, None] + o_i_2[None, :, None] * (H * 16) + o_i_4[None, None, :]
+    if FLAT_TASKS:
+        m_p_Ai = m_h[:, None, None]
+        p_Ai = Ai[:, None, None] + o_i_2[:, :, None] * (H * 16) + o_i_4[None, None, :]
+    else:
+        m_p_Ai = m_h[:, None, None] & (m_i_2[:, None] & m_i_4[None, :])[None, :, :]
+        p_Ai = Ai[:, None, None] + o_i_2[None, :, None] * (H * 16) + o_i_4[None, None, :]
     tl.store(p_Ai, b_A.to(p_Ai.dtype.element_ty, fp_downcast_rounding='rtne'),
-             mask=m_h[:, None, None] & m_p_Ai[None, :, :])
+             mask=m_p_Ai)
 
 
 @triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
@@ -266,7 +307,6 @@ def merge_16x16_to_32x32_inverse_kernel_npu(
     m_p_A_21 = m_i_4[:, None] & m_i_3[None, :]
     p_A_21 = A + o_i_4[:, None] * (H * BT) + o_i_3[None, :]
     b_A_21 = tl.load(p_A_21, mask=m_p_A_21, other=0).to(tl.float32)
-    b_Ai_22_c = b_Ai_22 + 0.0
     b_Ai_21 = -tl.dot(
         tl.dot(b_Ai_22, b_A_21, input_precision='ieee'),
         b_Ai_11,
@@ -277,7 +317,7 @@ def merge_16x16_to_32x32_inverse_kernel_npu(
     p_Ai_21 = Ai + o_i_4[:, None] * (H * BT) + o_i_3[None, :]
     p_Ai_22 = Ai + o_i_4[:, None] * (H * BT) + o_i_5[None, :]
     tl.store(p_Ai_11, b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_11)
-    tl.store(p_Ai_22, b_Ai_22_c.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
+    tl.store(p_Ai_22, b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
     tl.store(p_Ai_21, b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_21)
 
 
@@ -443,15 +483,6 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     b_A_42 = tl.load(p_A_42, mask=m_p_A_42, other=0).to(tl.float32)
     b_A_43 = tl.load(p_A_43, mask=m_p_A_43, other=0).to(tl.float32)
 
-    b_Ai_22_c = b_Ai_22 + 0.0
-    b_Ai_33_c = b_Ai_33 + 0.0
-    b_Ai_33_c2 = b_Ai_33 + 0.0
-    b_Ai_44_c = b_Ai_44 + 0.0
-    b_Ai_44_c2 = b_Ai_44 + 0.0
-    b_Ai_44_store = b_Ai_44 + 0.0
-    b_A_42_c = b_A_42 + 0.0
-    b_A_43_c = b_A_43 + 0.0
-
     b_Ai_21 = -tl.dot(
         tl.dot(b_Ai_22, b_A_21, input_precision='ieee'),
         b_Ai_11,
@@ -459,31 +490,31 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     )
     b_Ai_32 = -tl.dot(
         tl.dot(b_Ai_33, b_A_32, input_precision='ieee'),
-        b_Ai_22_c,
+        b_Ai_22,
         input_precision='ieee',
     )
     b_Ai_43 = -tl.dot(
         tl.dot(b_Ai_44, b_A_43, input_precision='ieee'),
-        b_Ai_33_c,
+        b_Ai_33,
         input_precision='ieee',
     )
     b_Ai_31 = -tl.dot(
-        b_Ai_33_c2,
+        b_Ai_33,
         tl.dot(b_A_31, b_Ai_11, input_precision='ieee')
         + tl.dot(b_A_32, b_Ai_21, input_precision='ieee'),
         input_precision='ieee',
     )
     b_Ai_42 = -tl.dot(
-        b_Ai_44_c,
-        tl.dot(b_A_42, b_Ai_22_c, input_precision='ieee')
+        b_Ai_44,
+        tl.dot(b_A_42, b_Ai_22, input_precision='ieee')
         + tl.dot(b_A_43, b_Ai_32, input_precision='ieee'),
         input_precision='ieee',
     )
     b_Ai_41 = -tl.dot(
-        b_Ai_44_c2,
+        b_Ai_44,
         tl.dot(b_A_41, b_Ai_11, input_precision='ieee')
-        + tl.dot(b_A_42_c, b_Ai_21, input_precision='ieee')
-        + tl.dot(b_A_43_c, b_Ai_31, input_precision='ieee'),
+        + tl.dot(b_A_42, b_Ai_21, input_precision='ieee')
+        + tl.dot(b_A_43, b_Ai_31, input_precision='ieee'),
         input_precision='ieee',
     )
 
@@ -498,9 +529,9 @@ def _merge_16x16_to_64x64_inverse_tile_npu(
     p_Ai_42 = Ai + o_i_8[:, None] * (H * BT) + o_i_5[None, :]
     p_Ai_43 = Ai + o_i_8[:, None] * (H * BT) + o_i_7[None, :]
     tl.store(p_Ai_11, b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_11)
-    tl.store(p_Ai_22, b_Ai_22_c.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
-    tl.store(p_Ai_33, b_Ai_33_c.to(p_Ai_33.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_33)
-    tl.store(p_Ai_44, b_Ai_44_store.to(p_Ai_44.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_44)
+    tl.store(p_Ai_22, b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_22)
+    tl.store(p_Ai_33, b_Ai_33.to(p_Ai_33.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_33)
+    tl.store(p_Ai_44, b_Ai_44.to(p_Ai_44.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_44)
     tl.store(p_Ai_21, b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_21)
     tl.store(p_Ai_31, b_Ai_31.to(p_Ai_31.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_31)
     tl.store(p_Ai_32, b_Ai_32.to(p_Ai_32.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_p_A_32)

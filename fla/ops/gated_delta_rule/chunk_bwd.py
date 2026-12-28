@@ -68,6 +68,7 @@ def chunk_gated_delta_rule_bwd(
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
+        del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -111,6 +112,7 @@ def chunk_gated_delta_rule_bwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del w
     dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
         q=q,
         k=k,
