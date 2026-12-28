@@ -75,9 +75,14 @@ def grpo_fwd_kernel(
             logits = tl.load(logits_ptr+cols, mask=mask, other=-float('inf')).to(tl.float32)
             m_ij = tl.max(logits)
             new_m_i = tl.maximum(m_i, m_ij)
-            l_i = l_i * exp(m_i - new_m_i) + tl.sum(exp(logits - new_m_i))
+            new_m_safe = tl.where(new_m_i == -float("inf"), 0.0, new_m_i)
+            l_i = tl.where(
+                new_m_i == -float("inf"),
+                0.0,
+                l_i * exp(m_i - new_m_safe) + tl.sum(exp(logits - new_m_safe)),
+            )
             m_i = new_m_i
-        lse = log(l_i) + m_i
+        lse = tl.where(m_i == -float("inf"), -float("inf"), log(l_i) + m_i)
 
         idx = tl.load(input_ids_ptr)
         x = tl.load(logits_ptr+idx).to(tl.float32)
@@ -357,7 +362,7 @@ def grpo_loss_with_old_logps(
 
     Returns:
         torch.Tensor:
-            Scalar loss averaged over valid completion tokens.
+            Scalar loss averaged over valid completion tokens, or zero if all tokens are masked.
     """
     B = logps.shape[0]
     assert B > 1, "Batch * Num generations should be greater than 1"
@@ -365,15 +370,17 @@ def grpo_loss_with_old_logps(
     rewards_shaped = rewards.view(-1, B)  # B,num_generations
     advantages = (rewards_shaped - rewards_shaped.mean(dim=1, keepdim=True)) / (rewards_shaped.std(dim=1, keepdim=True) + 1e-8)
     advantages = advantages.view(-1)  # B*num_generations
+    completion_mask = (torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0) & pad_mask
+    padding = completion_mask == 0
+
+    # a masked log probability can be -inf, so exclude padding before forming either log ratio
+    logps = logps.masked_fill(padding, 0.0)
+    ref_logps = ref_logps.masked_fill(padding, 0.0)
+    old_logps = old_logps.masked_fill(padding, 0.0)
     per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
 
     importance_weights = torch.exp(logps - old_logps)
-
     importance_weights_clipped = torch.clamp(importance_weights, 1 - epsilon, 1 + epsilon)
-
-    completion_mask = torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0
-
-    completion_mask = completion_mask & pad_mask
 
     advantages = advantages.unsqueeze(1)
 
@@ -381,6 +388,6 @@ def grpo_loss_with_old_logps(
         torch.min(advantages * importance_weights, advantages * importance_weights_clipped) - beta * per_token_kl
     ) * completion_mask
 
-    loss = token_loss.sum() / completion_mask.sum()
+    loss = token_loss.sum() / completion_mask.sum().clamp_min(1)
 
     return loss

@@ -143,6 +143,7 @@ def chunk_kda_bwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
         )
+        del u
 
     if fuse_dhu_dv:
         dh, dh0, dv = chunk_kda_bwd_dhu_dv(
@@ -162,6 +163,7 @@ def chunk_kda_bwd(
             chunk_size=chunk_size,
             use_graph=use_graph,
         )
+        del w, qg, kg
         if fuse_wy_intra_safe:
             dq, dk, dv, db, dg, dA, dbias = chunk_kda_bwd_wy_dqkg_intra_safe(
                 q=q,
@@ -189,6 +191,7 @@ def chunk_kda_bwd(
                 use_graph=use_graph,
                 output_dtype=q.dtype if fuse_l2norm else output_dtype,
             )
+            del v_new, h, dh, g
             if use_qk_l2norm and not fuse_l2norm:
                 dq = l2norm_bwd(q, q_rstd, dq)
                 dk = l2norm_bwd(k, k_rstd, dk)
@@ -251,6 +254,7 @@ def chunk_kda_bwd(
             chunk_offsets=chunk_offsets,
             use_graph=use_graph,
         )
+        del w, qg, kg
 
     dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
         q=q,
@@ -273,6 +277,7 @@ def chunk_kda_bwd(
         chunk_offsets=chunk_offsets,
         use_graph=use_graph,
     )
+    del v_new, h, dh
 
     dq, dk, db, dg = chunk_kda_bwd_intra(
         q=q,
@@ -292,6 +297,7 @@ def chunk_kda_bwd(
         use_graph=use_graph,
         output_dtype=output_dtype if HV == H else None,
     )
+    del dAqk, dAkk, g
 
     # For GVA, reduce dq and dk from [B, T, HV, K] back to [B, T, H, K]
     if HV > H:

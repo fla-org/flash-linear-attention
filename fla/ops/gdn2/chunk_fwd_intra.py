@@ -642,6 +642,7 @@ def chunk_gdn2_fwd_intra(
         BC=BC,
         USE_SAFE_GATE=safe_gate,
     )
+    del Akkd
 
     w, u, qg, kg = chunk_gdn2_fwd_wy(
         k=k,

@@ -23,7 +23,7 @@ from triton import language as tl
 
 from fla.ops.gated_delta_rule.gate import gdn_gate_fwd
 from fla.ops.utils.softplus import softplus_nv, softplus_triton
-from fla.utils import IS_NVIDIA, device
+from fla.utils import IS_NPU, IS_NVIDIA, device
 
 
 @triton.jit
@@ -44,7 +44,9 @@ def test_softplus_negative_tail(mode, name, skip):
     x = torch.tensor([-16.5, -17.0, -18.0, -20.0, -10.0, 0.0, 1.0, 20.0], device=device, dtype=torch.float32)
     y = torch.empty_like(x)
     _softplus_kernel[(1,)](x, y, mode, x.numel())
-    ref = F.softplus(x.double()).float()
+    # Ascend NPU does not support fp64 softplus
+    ref_x = x.cpu() if IS_NPU else x
+    ref = F.softplus(ref_x.double()).float().to(device)
     torch.testing.assert_close(y, ref, rtol=1e-4, atol=1e-12)
 
 
@@ -54,10 +56,11 @@ def test_gdn_gate_preserves_small_negative_softplus():
 
     gate = gdn_gate_fwd(g, A_log)
 
-    single_step = -16.0 * F.softplus(torch.tensor(-17.0, device=device, dtype=torch.float64)).float()
+    ref_device = 'cpu' if IS_NPU else device
+    single_step = -16.0 * F.softplus(torch.tensor(-17.0, device=ref_device, dtype=torch.float64)).float().to(device)
     torch.testing.assert_close(gate[0], single_step.expand(1), rtol=1e-4, atol=1e-12)
 
     # q = k = v = 0 leaves only the gate decay, so the state is exp(sum(gate)).
-    state = torch.exp(gate.double().sum(dim=0))
+    state = torch.exp(gate.to(ref_device).double().sum(dim=0))
     expected = math.exp(8192 * (-16.0 * math.log1p(math.exp(-17.0))))
     torch.testing.assert_close(state, torch.full_like(state, expected), rtol=1e-4, atol=1e-9)

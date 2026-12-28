@@ -327,7 +327,8 @@ def chunk_kda_bwd_wy_dqkg_tilelang(
     CONST_TILING = 64 if check_shared_mem() else 32
     BK = min(max(triton.next_power_of_2(K), 16), CONST_TILING)
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
-    num_warps = 8 if K <= 64 else 4
+    # 8 warps do not compile for several tiles that are 16 wide
+    num_warps = 4 if K > 64 or min(BK, BV) == 16 else 8
 
     kernel = chunk_kda_bwd_kernel_wy_dqkg_tilelang(
         B=B,

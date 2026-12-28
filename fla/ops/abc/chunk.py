@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import softmax_bwd, softmax_fwd
 from fla.ops.utils.logcumsumexp import logcumsumexp_fwd_kernel
 from fla.ops.utils.op import exp, unflatten_program_id
@@ -1211,6 +1212,7 @@ class ChunkABCFunction(torch.autograd.Function):
 
 
 @torch.compiler.disable
+@dispatch
 def chunk_abc(
     q: torch.Tensor,
     k: torch.Tensor,

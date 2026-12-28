@@ -47,6 +47,7 @@ def chunk_delta_rule_fwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, u
 
     o = chunk_fwd_o(
         q=q,
@@ -95,6 +96,7 @@ def chunk_delta_rule_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -134,6 +136,7 @@ def chunk_delta_rule_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, h, dh, v_new
     dk2, dv, db = prepare_wy_repr_bwd(
         k=k,
         v=v,

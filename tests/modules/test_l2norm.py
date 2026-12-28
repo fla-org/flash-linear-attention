@@ -48,74 +48,6 @@ def test_l2norm(B: int, T: int, H: int, D: int, dtype: torch.dtype):
     assert_close('dx', ref_dx, tri_dx, 0.005)
 
 
-@pytest.mark.parametrize(
-    ('layout', 'D', 'dtype'),
-    [
-        ('slice_2d', 16, torch.float32),
-        ('slice_2d', 1024, torch.bfloat16),
-        ('expand_2d', 128, torch.float32),
-        ('expand_2d', 1024, torch.bfloat16),
-        ('transpose_2d', 128, torch.bfloat16),
-        ('slice_3d', 1024, torch.float32),
-    ],
-    ids=[
-        'slice_2d-D16-fp32',
-        'slice_2d-D1024-bf16',
-        'expand_2d-D128-fp32',
-        'expand_2d-D1024-bf16',
-        'transpose_2d-D128-bf16',
-        'slice_3d-D1024-fp32',
-    ],
-)
-def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
-    """l2norm_fwd and l2norm_bwd must handle 2D/3D non-contiguous and expanded tensors."""
-    torch.manual_seed(42)
-    T = 8
-    eps = 1e-6
-    if layout == 'slice_2d':
-        buf = torch.randn(T, 2 * D, dtype=dtype, device=device)
-        x = buf[:, :D]
-        dy_buf = torch.randn(T, 2 * D, dtype=dtype, device=device)
-        dy = dy_buf[:, :D]
-    elif layout == 'expand_2d':
-        row = torch.randn(1, D, dtype=dtype, device=device)
-        x = row.expand(T, D)
-        dy_row = torch.randn(1, D, dtype=dtype, device=device)
-        dy = dy_row.expand(T, D)
-    elif layout == 'transpose_2d':
-        buf = torch.randn(D, T, dtype=dtype, device=device)
-        x = buf.t()
-        dy_buf = torch.randn(D, T, dtype=dtype, device=device)
-        dy = dy_buf.t()
-    else:
-        buf = torch.randn(2, 4, 2 * D, dtype=dtype, device=device)
-        x = buf[:, :, :D]
-        dy_buf = torch.randn(2, 4, 2 * D, dtype=dtype, device=device)
-        dy = dy_buf[:, :, :D]
-
-    x_ref = x.contiguous().float().requires_grad_(True)
-    rstd_ref = torch.rsqrt((x_ref * x_ref).sum(-1, keepdim=True) + eps)
-    y_ref_f = x_ref * rstd_ref
-    dx_ref = torch.autograd.grad((y_ref_f * dy.contiguous().float()).sum(), x_ref)[0].to(dtype)
-    y_ref = y_ref_f.detach().to(dtype)
-    rstd_ref_flat = rstd_ref.detach().squeeze(-1)
-
-    y_out, rstd_out = l2norm_fwd(x, eps=eps)
-    assert y_out.shape == x.shape
-    assert rstd_out.shape == x.shape[:-1]
-    assert_close('y', y_ref, y_out, 0.005)
-    assert_close('rstd', rstd_ref_flat, rstd_out, 0.005)
-
-    y_nc = torch.cat([y_out, torch.zeros_like(y_out)], dim=-1)[..., :D]
-    rstd_buf = torch.zeros((*rstd_out.shape[:-1], rstd_out.shape[-1] * 2), dtype=rstd_out.dtype, device=device)
-    rstd_buf[..., ::2] = rstd_out
-    rstd_nc = rstd_buf[..., ::2]
-
-    dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
-    assert dx_out.shape == y_out.shape
-    assert_close('dx', dx_ref, dx_out, 0.005)
-
-
 requires_ascend = pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend L2Norm dispatch')
 
 
@@ -220,3 +152,135 @@ def test_l2norm_near_parallel(dtype):
     assert torch.isfinite(actual).all()
     assert not ((dx_ref.to(dtype) != 0) & (actual == 0)).any()
     assert ((actual - dx_ref).norm(dim=-1) < 0.005 * dx_ref.norm(dim=-1)).all()
+
+
+@pytest.mark.parametrize(
+    ('layout', 'D', 'dtype'),
+    [
+        ('slice_2d', 16, torch.float32),
+        ('slice_2d', 1024, torch.bfloat16),
+        ('expand_2d', 128, torch.float32),
+        ('expand_2d', 1024, torch.bfloat16),
+        ('transpose_2d', 128, torch.bfloat16),
+        ('slice_3d', 1024, torch.float32),
+    ],
+    ids=[
+        'slice_2d-D16-fp32',
+        'slice_2d-D1024-bf16',
+        'expand_2d-D128-fp32',
+        'expand_2d-D1024-bf16',
+        'transpose_2d-D128-bf16',
+        'slice_3d-D1024-fp32',
+    ],
+)
+def test_l2norm_fwd_bwd_noncontiguous(layout: str, D: int, dtype: torch.dtype):
+    """l2norm_fwd and l2norm_bwd must handle 2D/3D non-contiguous and expanded tensors."""
+    torch.manual_seed(42)
+    T = 8
+    eps = 1e-6
+    if layout == 'slice_2d':
+        buf = torch.randn(T, 2 * D, dtype=dtype, device=device)
+        x = buf[:, :D]
+        dy_buf = torch.randn(T, 2 * D, dtype=dtype, device=device)
+        dy = dy_buf[:, :D]
+    elif layout == 'expand_2d':
+        row = torch.randn(1, D, dtype=dtype, device=device)
+        x = row.expand(T, D)
+        dy_row = torch.randn(1, D, dtype=dtype, device=device)
+        dy = dy_row.expand(T, D)
+    elif layout == 'transpose_2d':
+        buf = torch.randn(D, T, dtype=dtype, device=device)
+        x = buf.t()
+        dy_buf = torch.randn(D, T, dtype=dtype, device=device)
+        dy = dy_buf.t()
+    else:
+        buf = torch.randn(2, 4, 2 * D, dtype=dtype, device=device)
+        x = buf[:, :, :D]
+        dy_buf = torch.randn(2, 4, 2 * D, dtype=dtype, device=device)
+        dy = dy_buf[:, :, :D]
+
+    x_ref = x.contiguous().float().requires_grad_(True)
+    rstd_ref = torch.rsqrt((x_ref * x_ref).sum(-1, keepdim=True) + eps)
+    y_ref_f = x_ref * rstd_ref
+    dx_ref = torch.autograd.grad((y_ref_f * dy.contiguous().float()).sum(), x_ref)[0].to(dtype)
+    y_ref = y_ref_f.detach().to(dtype)
+    rstd_ref_flat = rstd_ref.detach().squeeze(-1)
+
+    y_out, rstd_out = l2norm_fwd(x, eps=eps)
+    assert y_out.shape == x.shape
+    assert rstd_out.shape == x.shape[:-1]
+    assert_close('y', y_ref, y_out, 0.005)
+    assert_close('rstd', rstd_ref_flat, rstd_out, 0.005)
+
+    y_nc = torch.cat([y_out, torch.zeros_like(y_out)], dim=-1)[..., :D]
+    rstd_buf = torch.zeros((*rstd_out.shape[:-1], rstd_out.shape[-1] * 2), dtype=rstd_out.dtype, device=device)
+    rstd_buf[..., ::2] = rstd_out
+    rstd_nc = rstd_buf[..., ::2]
+
+    dx_out = l2norm_bwd(y_nc, rstd_nc, dy, eps=eps)
+    assert dx_out.shape == y_out.shape
+    assert_close('dx', dx_ref, dx_out, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('T', 'D', 'scale'),
+    [
+        pytest.param(
+            64,
+            256,
+            1e20,
+            id='2d-fp32-1e20',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(
+            64,
+            1024,
+            1e20,
+            id='row-fp32-1e20',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(
+            16,
+            1024,
+            1e37,
+            id='row-fp32-1e37',
+            marks=pytest.mark.skipif(IS_NPU, reason='Ascend uses separate l2norm kernels'),
+        ),
+        pytest.param(16, 256, 1e-10, id='2d-fp32-1e-10'),
+        pytest.param(16, 1024, 0.0, id='row-fp32-zero'),
+    ],
+)
+def test_l2norm_extreme_scale_fp32(T: int, D: int, scale: float):
+    """Both 2D (D<=512) and row (D>512) kernels avoid FP32 sum-of-squares overflow."""
+    torch.manual_seed(42)
+    eps = 1e-6
+    x = torch.randn((T, D), device=device, dtype=torch.float32) * scale
+    dy = torch.randn((T, D), device=device, dtype=torch.float32)
+
+    x64 = x.double().requires_grad_(True)
+    y64 = x64 * torch.rsqrt((x64 * x64).sum(dim=-1, keepdim=True) + eps)
+    y64.backward(dy.double())
+    dx64 = x64.grad
+
+    y, rstd = l2norm_fwd(x, eps=eps)
+    dx = l2norm_bwd(y, rstd, dy, eps=eps)
+
+    assert torch.isfinite(y).all()
+    assert torch.isfinite(rstd).all()
+    assert torch.isfinite(dx).all()
+
+    if scale == 0.0:
+        assert torch.equal(y, torch.zeros_like(y))
+        assert torch.allclose(rstd, torch.full_like(rstd, eps**-0.5), rtol=1e-6, atol=0.0)
+        assert torch.allclose(dx.double(), dx64, rtol=1e-6, atol=0.0)
+    else:
+        assert y.count_nonzero().item() > 0
+        assert (rstd > 0).all()
+        y_rel = ((y.double() - y64.detach()).norm() / y64.detach().norm()).item()
+        assert y_rel < 1e-6, f'y_rel_l2={y_rel:.3e}'
+        if scale < 1e35:
+            dx_rel = ((dx.double() - dx64).norm() / dx64.norm()).item()
+            assert dx_rel < 1e-6, f'dx_rel_l2={dx_rel:.3e}'
+        else:
+            dx_rel = ((dx.double() - dx64).norm() / dx64.norm()).item()
+            assert dx_rel < 1e-3, f'dx_rel_l2={dx_rel:.3e}'

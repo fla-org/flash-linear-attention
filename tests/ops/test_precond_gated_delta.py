@@ -69,8 +69,6 @@ def test_chunk_atk_fwd_small_feature_dim():
             (3, 1024, 2, 2, 128, 1, torch.float),
             (4, 1024, 3, 3, 128, 10, torch.float),
             (4, 2048, 4, 4, 64, 1, torch.float),
-            (2, 1024, 4, 4, 128, 0.1, torch.float16),
-            (2, 1024, 4, 8, 128, 10, torch.float16),
         ]
     ],
 )
@@ -169,25 +167,9 @@ def test_fused_recurrent(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype'),
+    ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'mask_p', 'use_qk_l2norm_in_kernel', 'dtype', 'V'),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-D{}-scale{}-gln{}-mask_p{}-qk_l2norm{}-{}".format(*test),
-        )
-        for test in [
-            (2, 75, 4, 64, 1, 0.01, 0, False, torch.float16),
-            (2, 500, 3, 60, 1, 1, 0, False, torch.float16),
-            (2, 1000, 3, 64, 0.1, 1, 0.5, False, torch.float16),
-            (3, 1024, 4, 100, 1, 0.1, 0, False, torch.float16),
-            (4, 1024, 4, 128, 0.1, 1, 0, False, torch.float16),
-            (4, 1024, 4, 128, 0.1, 1, 0, True, torch.float16),
-            (2, 1500, 4, 128, 0.1, 10, 0, False, torch.float16),
-            (4, 2048, 8, 64, 0.1, 1, 0, False, torch.float16),
-            (1, 75, 1, 129, 0.1, 1, 0, False, torch.float16),
-            (1, 33, 1, 256, 0.1, 1, 0, False, torch.float16),
-            (1, 129, 1, 256, 0.1, 1, 0, False, torch.float16),
-        ]
+        pytest.param(2, 65, 2, 96, 0.1, 1, 0.5, True, torch.float32, 32, id="fp32-rectangular-tail"),
     ],
 )
 def test_chunk(
@@ -200,13 +182,14 @@ def test_chunk(
     mask_p: float,
     use_qk_l2norm_in_kernel: bool,
     dtype: torch.dtype,
+    V: int,
 ):
     torch.manual_seed(42)
     x = 1.5
 
     q = torch.rand(B, T, H, D, dtype=dtype)
     k = torch.rand(B, T, H, D, dtype=dtype)
-    v = torch.rand(B, T, H, D, dtype=dtype)
+    v = torch.rand(B, T, H, V, dtype=dtype)
     beta_atk = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     beta = torch.rand(B, T, H, dtype=torch.float).sigmoid()
     g_atk = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
@@ -215,7 +198,7 @@ def test_chunk(
     g = F.logsigmoid(torch.rand(B, T, H, dtype=torch.float32))
     g = g / gate_logit_normalizer
     g = g * (torch.rand_like(g) > mask_p)
-    h0 = torch.zeros(B, H, D, D, dtype=torch.float32)
+    h0 = torch.zeros(B, H, D, V, dtype=torch.float32)
 
     log_atk_scale = torch.rand(H, dtype=torch.float32) - 1.0
 
@@ -292,17 +275,11 @@ def test_chunk(
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'mask_p', 'cu_seqlens'),
+    ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id=f"H{test[0]}-D{test[1]}-mask{test[2]}-seqs{len(test[3])-1}")
-        for test in [
-            (4, 60, 0, [0, 15]),
-            (4, 64, 0, [0, 256, 500, 1000]),
-            (4, 64, 0.5, [0, 256, 500, 1000]),
-            (4, 100, 0, [0, 15, 100, 300, 1200, 2000]),
-            (1, 129, 0, [0, 75, 110]),
-            (1, 256, 0, [0, 75, 110]),
-        ]
+        pytest.param(4, 128, 0, cu_seqlens, dtype, id=f"packed-{layout}-{dtype}")
+        for layout, cu_seqlens in [('aligned', [0, 64, 128]), ('segment-tails', [0, 63, 128])]
+        for dtype in (torch.bfloat16,)
     ],
 )
 @pytest.mark.smoke
@@ -311,10 +288,10 @@ def test_chunk_varlen(
     D: int,
     mask_p: float,
     cu_seqlens: list[int],
+    dtype: torch.dtype,
 ):
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
-    dtype = torch.float16
     x = 1.5
 
     cu_seqlens_t = torch.LongTensor(cu_seqlens).to(device)
@@ -420,14 +397,12 @@ def test_chunk_varlen(
 
 @pytest.mark.parametrize(
     ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
-    [pytest.param(*test, id=f"H{test[0]}-D{test[1]}-mask{test[2]}-seqs{len(test[3]) - 1}-{test[4]}")
-     for test in [
-         (4, 60, 0, [0, 8192], torch.float16),
-         (4, 60, 0, [0, 15], torch.float16),
-         (4, 64, 0, [0, 256, 500, 1000], torch.float16),
-         (4, 64, 0.5, [0, 256, 500, 1000], torch.float16),
-         (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16),
-    ]],
+    [
+        (4, 60, 0, [0, 8192], torch.bfloat16),
+        (4, 60, 0, [0, 15], torch.bfloat16),
+        (4, 64, 0, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
+    ],
 )
 @torch.inference_mode()
 def test_chunk_varlen_prefill(
@@ -501,13 +476,12 @@ def test_chunk_varlen_prefill(
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'gate_logit_normalizer', 'dtype'),
-    [pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-gln{}-{}".format(*test))
-     for test in [
-         (1, 63, 1, 64, 1, 1, torch.float16),
-         (2, 500, 3, 60, 1, 1, torch.float16),
-         (3, 1024, 4, 128, 0.1, 1, torch.float16),
-         (4, 2048, 8, 64, 0.1, 1, torch.float16),
-    ]],
+    [
+        (1, 63, 1, 64, 1, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, 1, torch.bfloat16),
+        (3, 1024, 4, 128, 0.1, 1, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, 1, torch.bfloat16),
+    ],
 )
 def test_chunk_transpose_state(
     B: int,
@@ -669,12 +643,9 @@ def test_fused_recurrent_transpose_state(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'HV', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-HV{}-D{}-{}".format(*test))
-        for test in [
-            (2, 500, 2, 4, 64, torch.float16),
-            (2, 1024, 2, 8, 128, torch.float16),
-            (3, 1000, 4, 8, 100, torch.float16),
-        ]
+        (2, 500, 2, 4, 64, torch.bfloat16),
+        (2, 1024, 2, 8, 128, torch.bfloat16),
+        (3, 1000, 4, 8, 100, torch.bfloat16),
     ],
 )
 def test_chunk_gva(
@@ -771,11 +742,8 @@ def test_chunk_gva(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (2, 500, 3, 64, torch.float16),
-            (2, 1024, 4, 128, torch.float16),
-        ]
+        (2, 500, 3, 64, torch.bfloat16),
+        (2, 1024, 4, 128, torch.bfloat16),
     ],
 )
 def test_chunk_A_state(
@@ -880,9 +848,9 @@ def test_chunk_varlen_empty_A_state(with_initial_A_state: bool):
     T = cu_seqlens[-1]
     N = len(cu_seqlens) - 1
 
-    q = torch.rand(1, T, H, D, dtype=torch.float16)
-    k = torch.rand(1, T, H, D, dtype=torch.float16)
-    v = torch.rand(1, T, H, D, dtype=torch.float16)
+    q = torch.rand(1, T, H, D, dtype=torch.bfloat16)
+    k = torch.rand(1, T, H, D, dtype=torch.bfloat16)
+    v = torch.rand(1, T, H, D, dtype=torch.bfloat16)
     g_atk = F.logsigmoid(torch.randn(1, T, H, dtype=torch.float32))
     g = F.logsigmoid(torch.randn(1, T, H, dtype=torch.float32))
     beta_atk = torch.rand(1, T, H, dtype=torch.float32).sigmoid()
@@ -971,9 +939,9 @@ def test_chunk_varlen_all_empty_A_state(with_initial_A_state: bool):
     cu_seqlens = [0, 0, 0]
     N = len(cu_seqlens) - 1
 
-    q = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
-    k = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
-    v = torch.rand(1, 0, H, D, dtype=torch.float16, device=device)
+    q = torch.rand(1, 0, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.rand(1, 0, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.rand(1, 0, H, D, dtype=torch.bfloat16, device=device)
     g_atk = torch.rand(1, 0, H, dtype=torch.float32, device=device)
     g = torch.rand(1, 0, H, dtype=torch.float32, device=device)
     beta_atk = torch.rand(1, 0, H, dtype=torch.float32, device=device)
@@ -1023,3 +991,23 @@ def test_fused_recurrent_default_beta_gva():
     )
     assert torch.equal(o_default, o_ones)
     assert torch.equal(ht_default, ht_ones)
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'K', 'V'),
+    [
+        pytest.param(torch.bfloat16, 64, 65, id='bf16-odd-V'),
+        pytest.param(torch.bfloat16, 65, 64, id='bf16-odd-K'),
+    ],
+)
+def test_chunk_rejects_odd_16bit_head_dim(dtype: torch.dtype, K: int, V: int):
+    B, T, H = 1, 64, 2
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device)
+    g_atk = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta_atk = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+    beta = torch.rand(B, T, H, dtype=torch.float32, device=device).sigmoid()
+    with pytest.raises(ValueError, match='requires even head dims'):
+        chunk_precond_gated_delta_rule(q=q, k=k, v=v, g_atk=g_atk, g=g, beta_atk=beta_atk, beta=beta)

@@ -1277,6 +1277,7 @@ class ChunkRWKV6Function(torch.autograd.Function):
 
 
 @torch.compiler.disable
+@dispatch
 def chunk_rwkv6(
     r: torch.Tensor,
     k: torch.Tensor,

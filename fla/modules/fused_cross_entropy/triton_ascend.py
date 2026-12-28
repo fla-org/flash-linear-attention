@@ -63,7 +63,12 @@ def cross_entropy_fwd_kernel(
     max_logits = tl.max(logits, 0)
     if HAS_SMOOTHING:
         sum_logits = tl.sum(tl.where(col_offsets < n_cols, logits, 0.0), 0)
-    lse = log(tl.sum(exp(logits - max_logits), 0)) + max_logits
+    max_safe = tl.where(max_logits == -float("inf"), 0.0, max_logits)
+    lse = tl.where(
+        max_logits == -float("inf"),
+        -float("inf"),
+        log(tl.sum(exp(logits - max_safe), 0)) + max_logits,
+    )
     tl.store(lse_ptr + col_block_idx * n_rows + abs_row_idx, lse)
     if label_idx == ignore_index:
         loss = 0.0
@@ -128,10 +133,14 @@ def cross_entropy_bwd_kernel(
     dlogits_ptr = dlogits_ptr + tl.cast(row_idx, tl.int64) * dlogits_row_stride
     col_offsets = col_block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     label_idx = tl.load(labels_ptr + row_idx)
-    if label_idx != ignore_index:
-        dloss = tl.load(dloss_ptr + abs_row_idx * dloss_row_stride)
-    else:
-        dloss = 0.0
+    if label_idx == ignore_index:
+        tl.store(
+            dlogits_ptr + col_offsets,
+            tl.zeros((BLOCK_SIZE,), dtype=tl.float32),
+            mask=col_offsets < n_cols,
+        )
+        return
+    dloss = tl.load(dloss_ptr + abs_row_idx * dloss_row_stride)
     logits = tl.load(logits_ptr + col_offsets, mask=col_offsets < n_cols, other=-float("inf")).to(tl.float32) * logit_scale
     if HAS_SOFTCAPPING:
         t = tanh(logits / logit_softcapping)
