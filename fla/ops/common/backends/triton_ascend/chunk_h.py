@@ -54,8 +54,8 @@ def _chunk_h_tile_size(K: int, V: int, T: int, portable_dot: bool) -> tuple[int,
 
 
 def _split_state_tail(T: int, BT: int) -> bool:
-    # On Ascend 950, fused transpose loads can overwrite masked padding with invalid tail data.
-    # Split only partial chunks so aligned sequences keep the original single loop.
+    # Fused transpose loads can overwrite masked padding on Ascend 950 (triton-ascend#4000).
+    # Keep the original single loop for aligned sequences.
     # For packed inputs, T is the local segment length.
     return IS_ASCEND_950 and T % BT != 0
 
