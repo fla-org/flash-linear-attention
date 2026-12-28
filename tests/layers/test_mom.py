@@ -75,3 +75,38 @@ def test_causal(T: int, topk: int):
     # the prefix can use fused_recurrent while the full sequence uses chunk
     prefix = layer(hidden_states[:, :T // 2])[0]
     assert_close('prefix', reference[:, :T // 2], prefix, 1e-3, err_atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ('lengths', 'dtype'),
+    [
+        pytest.param([7], torch.int32, id='one'),
+        pytest.param([2, 0, 5, 1, 4], torch.int64, id='mixed'),
+    ],
+)
+def test_packed_padding(lengths, dtype):
+    layer = MomAttention(hidden_size=64, num_heads=2, head_dim=32, conv_size=4)
+    cu = torch.tensor([0, *lengths], dtype=dtype, device=device).cumsum(0, dtype=dtype)
+    xs = [torch.randn(1, sum(lengths), d, device=device, requires_grad=True) for d in (8, 8, 16)]
+    dense, mask = layer.cu2pad(xs[0], cu)
+    conv_cu, q, k, v, pads = layer.pad_for_conv(cu, *xs)
+    restored = layer.unpad_after_conv(conv_cu, cu, q, k, v, pads)
+    offset = conv_offset = 0
+    for i, length in enumerate(lengths):
+        start = max(lengths) - length
+        assert not mask[i, :start].any() and mask[i, start:].all()
+        assert not dense[i, :start].any()
+        torch.testing.assert_close(dense[i, start:], xs[0][0, offset:offset + length], rtol=0, atol=0)
+        conv_start = conv_offset + max(0, layer.conv_size - length)
+        for src, padded in zip(xs, (q, k, v), strict=True):
+            assert not padded[0, conv_offset:conv_start].any()
+            torch.testing.assert_close(
+                padded[0, conv_start:conv_start + length], src[0, offset:offset + length], rtol=0, atol=0,
+            )
+        offset += length
+        conv_offset = conv_start + length
+        assert conv_cu[i + 1] == conv_offset
+    torch.testing.assert_close(restored, tuple(xs), rtol=0, atol=0)
+    (dense.sum() + sum(x.sum() for x in restored)).backward()
+    for i, x in enumerate(xs):
+        torch.testing.assert_close(x.grad, torch.full_like(x, 2 if i == 0 else 1), rtol=0, atol=0)

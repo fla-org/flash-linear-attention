@@ -777,62 +777,45 @@ class MomAttention(nn.Module):
         o = repad_hidden_states(o, indices, batch_size, q_len)
         return o
 
+    @staticmethod
+    def _padded_indices(cu_seqlens, padded_starts, total):
+        # Left padding shifts each token by the distance between the two sequence starts.
+        lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        shifts = torch.repeat_interleave(padded_starts - cu_seqlens[:-1], lengths, output_size=total)
+        return torch.arange(total, device=cu_seqlens.device) + shifts
+
     def cu2pad(self, x, cu_seqlens):
         batch_size = cu_seqlens.shape[0] - 1
-        max_len = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
-        indices = torch.tensor([], dtype=torch.long, device=x.device)
-        attention_mask = torch.ones((batch_size, max_len), dtype=torch.bool, device=x.device)
-        for i in range(batch_size):
-            seq_len = cu_seqlens[i+1] - cu_seqlens[i]
-            pad_len = max_len - seq_len
-            batch_indices = torch.arange(pad_len, max_len, device=x.device)
-            batch_indices = batch_indices + i * max_len
-            indices = torch.cat([indices, batch_indices])
-            attention_mask[i, :pad_len] = False
-        x = pad_input(x.squeeze(0), indices, batch_size, max_len)
+        lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_len = lengths.max().item()
+        if batch_size == 1 and max_len == x.shape[1]:
+            mask = torch.ones((1, max_len), dtype=torch.bool, device=x.device)
+            return x.clone(memory_format=torch.contiguous_format), mask
+        pad_lengths = max_len - lengths
+        attention_mask = torch.arange(max_len, device=x.device) >= pad_lengths.to(x.device)[:, None]
+        starts = torch.arange(batch_size, device=cu_seqlens.device) * max_len + pad_lengths
+        indices = self._padded_indices(cu_seqlens, starts, x.shape[1])
+        x = pad_input(x.squeeze(0), indices.to(x.device), batch_size, max_len)
         return x, attention_mask
 
     def pad_for_conv(self, cu_seqlens, cu_q, cu_k, cu_v):
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         pad_lengths = torch.clamp(self.conv_size - lengths, min=0)
-        new_lengths = lengths + pad_lengths
-        new_cu_seqlens = torch.cat([
-            torch.tensor([0], device=cu_seqlens.device, dtype=cu_seqlens.dtype),
-            torch.cumsum(new_lengths, dim=0),
-        ])
-        final_total_len = new_cu_seqlens[-1].item()
-        new_q = torch.zeros((1, final_total_len, cu_q.shape[-1]), dtype=cu_q.dtype, device=cu_q.device)
-        new_k = torch.zeros((1, final_total_len, cu_k.shape[-1]), dtype=cu_k.dtype, device=cu_k.device)
-        new_v = torch.zeros((1, final_total_len, cu_v.shape[-1]), dtype=cu_v.dtype, device=cu_v.device)
-        num_sequences = len(lengths)
-        for i in range(num_sequences):
-            src_start = cu_seqlens[i]
-            src_end = cu_seqlens[i+1]
-            dest_start = new_cu_seqlens[i] + pad_lengths[i]
-            dest_end = new_cu_seqlens[i+1]
-            new_q[:, dest_start:dest_end, ...] = cu_q[:, src_start:src_end, ...]
-            new_k[:, dest_start:dest_end, ...] = cu_k[:, src_start:src_end, ...]
-            new_v[:, dest_start:dest_end, ...] = cu_v[:, src_start:src_end, ...]
+        new_cu_seqlens = F.pad((lengths + pad_lengths).cumsum(0), (1, 0))
+        total = new_cu_seqlens[-1].item()
+        starts = new_cu_seqlens[:-1] + pad_lengths
+        indices = self._padded_indices(cu_seqlens, starts, cu_q.shape[1]).to(cu_q.device)
 
-        return new_cu_seqlens, new_q, new_k, new_v, pad_lengths
+        def pad(x):
+            return x.new_zeros(total, x.shape[-1]).index_copy_(0, indices, x[0]).unsqueeze(0)
+
+        return new_cu_seqlens, pad(cu_q), pad(cu_k), pad(cu_v), pad_lengths
 
     def unpad_after_conv(self, conv_cu_seqlens, cu_seqlens, cu_q, cu_k, cu_v, pad_lengths):
-        original_total_len = cu_seqlens[-1].item()
-        orig_q = torch.empty((1, original_total_len, cu_q.shape[-1]), dtype=cu_q.dtype, device=cu_q.device)
-        orig_k = torch.empty((1, original_total_len, cu_k.shape[-1]), dtype=cu_k.dtype, device=cu_k.device)
-        orig_v = torch.empty((1, original_total_len, cu_v.shape[-1]), dtype=cu_v.dtype, device=cu_v.device)
-
-        num_sequences = len(pad_lengths)
-        for i in range(num_sequences):
-            dest_start = cu_seqlens[i]
-            dest_end = cu_seqlens[i+1]
-            src_start = conv_cu_seqlens[i] + pad_lengths[i]
-            src_end = conv_cu_seqlens[i+1]
-
-            orig_q[:, dest_start:dest_end, ...] = cu_q[:, src_start:src_end, ...]
-            orig_k[:, dest_start:dest_end, ...] = cu_k[:, src_start:src_end, ...]
-            orig_v[:, dest_start:dest_end, ...] = cu_v[:, src_start:src_end, ...]
-        return orig_q, orig_k, orig_v
+        total = cu_seqlens[-1].item()
+        starts = conv_cu_seqlens[:-1] + pad_lengths
+        indices = self._padded_indices(cu_seqlens, starts, total).to(cu_q.device)
+        return tuple(x.index_select(1, indices) for x in (cu_q, cu_k, cu_v))
 
     def prepare_recurrent_state(self, recurrent_state, cu_seqlens, cu_seqlen_all, reverse_indices, batch_size):
         if recurrent_state is None:
