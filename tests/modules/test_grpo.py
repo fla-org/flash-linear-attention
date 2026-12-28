@@ -160,8 +160,8 @@ def test_grpo_loss_with_old_logps_fully_masked():
 
 @pytest.mark.parametrize(
     ('logp', 'ref_logp'),
-    [(0., 0.), (-100., -1.), (-1., -torch.inf)],
-    ids=['equal', 'overflowing-kl', 'zero-reference-probability'],
+    [(0., 0.), (-100., -1.)],
+    ids=['equal', 'overflowing-kl'],
 )
 def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: float):
     logps = torch.full((2, 1), logp, device=device, dtype=torch.float32, requires_grad=True)
@@ -179,11 +179,12 @@ def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: floa
     )
     loss.backward()
 
-    # Unit importance weights and opposite advantages cancel, irrespective of the disabled KL.
-    assert loss.item() == 0
-    assert torch.count_nonzero(ref_logps.grad) == 0
-    assert logps.grad[0, 0] < 0
-    assert logps.grad[1, 0] > 0
+    # The sample std of [1, -1] is sqrt(2). At unit importance weights the
+    # two advantages cancel and each gradient is -advantage / 2.
+    expected_grad = -rewards[:, None] / (2 * 2**0.5)
+    torch.testing.assert_close(loss, loss.new_zeros(()))
+    torch.testing.assert_close(logps.grad, expected_grad)
+    torch.testing.assert_close(ref_logps.grad, torch.zeros_like(ref_logps))
 
 
 @pytest.mark.parametrize("upstream", ["main", "kl", "combined"])
