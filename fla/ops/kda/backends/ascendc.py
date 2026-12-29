@@ -16,17 +16,19 @@ from typing import TYPE_CHECKING
 import torch
 
 from fla.backends import AscendCBackend, register
-from fla.modules.norm.l2norm import l2norm_bwd
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd
-from fla.ops.kda.chunk_fwd import chunk_kda_fwd
+from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
+from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
+from fla.ops.kda.chunk import chunk_kda
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.utils.index import ensure_cu_seqlens_cpu
 from fla.utils import ascendc as ascendc_utils
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_LOW_PREC_DTYPES = (torch.bfloat16, torch.float16)
 _BF16_FP32_DTYPES = (torch.bfloat16, torch.float32)
 _INT_DTYPES = (torch.int32, torch.int64)
 
@@ -50,14 +52,6 @@ def _host_ints(value, fallback=None):
         else:
             flat.append(int(item))
     return tuple(flat)
-
-
-def _swap_seq_head(tensor: torch.Tensor | None, role: str) -> torch.Tensor | None:
-    if tensor is None:
-        return None
-    if tensor.ndim != 4:
-        raise RuntimeError(f'AscendC KDA expected rank-4 {role} tensor, got rank {tensor.ndim}')
-    return tensor.permute(0, 2, 1, 3).contiguous()
 
 
 def _promote_fp32(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -87,183 +81,56 @@ def _is_valid_state_tensor(
     return tuple(state.shape[2:]) == expected_tail
 
 
-def _verify_chunk_kda_common(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor | None,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    use_gate_in_kernel: bool,
-    safe_gate: bool,
-    lower_bound: float | None,
-    disable_recompute: bool,
-    state_v_first: bool,
-    cu_seqlens: torch.LongTensor | None,
-    chunk_offsets: torch.LongTensor | None,
-    chunk_size: int,
-    cp_context: FLACPContext | None,
-    use_graph: bool,
-) -> tuple[bool, str | None]:
-    if q.device.type != 'npu':
-        return False, 'AscendC KDA requires NPU tensors'
-    arch = ascendc_utils.get_npu_arch(q.device)
-    if arch != 'arch22':
-        return False, f'AscendC KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
-    if not _same_device(q.device, k, v, beta, initial_state, A_log, dt_bias):
-        return False, 'AscendC KDA requires all non-metadata tensors on q.device'
-    if cp_context is not None:
-        return False, 'AscendC KDA defers CP orchestration to staged dispatch'
-    if use_graph or chunk_offsets is not None:
-        return False, 'AscendC KDA requires host chunk metadata and is not graph-capturable'
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or beta.ndim != 3:
-        return False, 'AscendC KDA requires 4D BSND q/k/v and 3D beta'
+class _AscendCChunkKDAFunction(torch.autograd.Function):
+    """Atomic forward/backward autograd binding for ``fla_npu`` chunk KDA."""
 
-    batch, seqlen, hk, k_dim = q.shape
-    hv, v_dim = v.shape[2], v.shape[3]
-    if (
-        tuple(k.shape) != (batch, seqlen, hk, k_dim)
-        or tuple(v.shape[:2]) != (batch, seqlen)
-        or tuple(beta.shape) != (batch, seqlen, hv)
+    @staticmethod
+    @input_guard
+    @autocast_custom_fwd
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        A_log: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        scale: float,
+        initial_state: torch.Tensor | None,
+        output_final_state: bool,
+        use_qk_l2norm_in_kernel: bool,
+        use_gate_in_kernel: bool,
+        use_beta_sigmoid_in_kernel: bool,
+        allow_neg_eigval: bool,
+        state_v_first: bool,
+        cu_seqlens: torch.LongTensor | None,
+        cu_seqlens_cpu: torch.LongTensor | None,
+        safe_gate: bool,
+        lower_bound: float | None,
+        chunk_size: int,
+        disable_recompute: bool,
+        return_intermediate_states: bool,
     ):
-        return False, 'AscendC KDA input shapes must match BSND contract'
-    if min(batch, seqlen, hk, hv, k_dim, v_dim) <= 0:
-        return False, 'AscendC KDA requires positive batch, sequence, head, and feature dimensions'
-    if hv < hk or hv % hk != 0 or hk > 128 or hv > 128:
-        return False, f'AscendC KDA requires HV % HK == 0 and HK/HV <= 128, got HK={hk}, HV={hv}'
-    if cu_seqlens is not None and batch != 1:
-        return False, f'AscendC KDA varlen requires B=1, got B={batch}'
-    if not math.isfinite(float(scale)):
-        return False, 'AscendC KDA requires finite scale'
-    if lower_bound is not None and not math.isfinite(float(lower_bound)):
-        return False, 'AscendC KDA requires finite lower_bound'
-    if not use_gate_in_kernel and (A_log is not None or dt_bias is not None):
-        return False, 'A_log and dt_bias require use_gate_in_kernel=True'
-    if A_log is not None and (A_log.ndim != 1 or A_log.shape[0] != hv):
-        return False, f'AscendC KDA expects 1D A_log of length {hv}'
-    if dt_bias is not None and tuple(dt_bias.shape) != (hv * k_dim,):
-        return False, f'AscendC KDA expects 1D dt_bias of shape [{hv * k_dim}]'
-    if not _is_valid_state_tensor(initial_state, hv, k_dim, v_dim, state_v_first):
-        return False, 'AscendC KDA requires FP32 4D initial_state matching [N, HV, K/V, V/K]'
-    if q.dtype != k.dtype or q.dtype != v.dtype:
-        return False, 'AscendC KDA requires q, k, and v to share the same dtype'
-    if chunk_size not in (32, 64):
-        return False, f'AscendC KDA on A2/A3 supports chunk_size 32 or 64, got {chunk_size}'
-    if q.dtype not in _FLOAT_DTYPES or beta.dtype not in _FLOAT_DTYPES:
-        return False, f'AscendC KDA on A2/A3 requires FP16/BF16/FP32 inputs, got q={q.dtype}, beta={beta.dtype}'
+        from fla_npu.ops.ascendc import chunk_kda_fwd as npu_chunk_kda_fwd
 
-    is_kv256 = k_dim == 256 and v_dim == 256
-    if not (is_kv256 or (1 <= k_dim <= 128 and 1 <= v_dim <= 128)):
-        return False, f'AscendC KDA on A2/A3 supports 1<=K,V<=128 or K=V=256, got K={k_dim}, V={v_dim}'
-    if is_kv256:
-        if hv != hk:
-            return False, f'AscendC KDA KV256 on A2/A3 requires equal heads, got HK={hk}, HV={hv}'
-        if chunk_size == 64 and not disable_recompute and use_gate_in_kernel and not safe_gate:
-            return False, 'AscendC KDA KV256 C64 recompute with raw gate requires safe_gate=True'
-        if chunk_size == 64 and state_v_first and not disable_recompute:
-            return False, 'AscendC KDA KV256 C64 recompute requires state_v_first=False'
-    effective_lb = -5.0 if lower_bound is None else float(lower_bound)
-    if use_gate_in_kernel and safe_gate:
-        if is_kv256 and not (effective_lb < 0.0):
-            return False, f'AscendC KDA KV256 safe_gate requires lower_bound < 0, got {effective_lb}'
-        if not is_kv256 and chunk_size == 64 and not (-5.0 <= effective_lb < 0.0):
-            return False, f'AscendC KDA safe_gate requires -5 <= lower_bound < 0, got {effective_lb}'
-    return True, None
+        q_rstd, k_rstd = None, None
+        if use_qk_l2norm_in_kernel:
+            q, q_rstd = l2norm_fwd(q)
+            k, k_rstd = l2norm_fwd(k)
 
+        beta_raw = beta
+        if use_beta_sigmoid_in_kernel:
+            beta = fused_beta_sigmoid(x=beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
-def _chunk_kda_fwd_verifier(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor | None,
-    output_final_state: bool,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    use_gate_in_kernel: bool = False,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    disable_recompute: bool = False,
-    return_intermediate_states: bool = False,
-    state_v_first: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    cu_seqlens_cpu: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    cp_context: FLACPContext | None = None,
-    use_graph: bool = False,
-) -> tuple[bool, str | None]:
-    ok, reason = _verify_chunk_kda_common(
-        q=q,
-        k=k,
-        v=v,
-        beta=beta,
-        scale=scale,
-        initial_state=initial_state,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        use_gate_in_kernel=use_gate_in_kernel,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
-        chunk_size=chunk_size,
-        cp_context=cp_context,
-        use_graph=use_graph,
-    )
-    if not ok:
-        return False, reason
-    if g.device != q.device or g.ndim != 4 or tuple(g.shape) != (q.shape[0], q.shape[1], v.shape[2], q.shape[3]):
-        return False, 'AscendC KDA forward requires 4D g matching [B, T, HV, K] on q.device'
-    if g.dtype not in _FLOAT_DTYPES:
-        return False, f'AscendC KDA forward requires FP16/BF16/FP32 g, got {g.dtype}'
-    if (
-        cu_seqlens is not None
-        and torch.is_inference_mode_enabled()
-        and os.environ.get('FLA_INTRACARD_CP', '0') != '0'
-    ):
-        return False, 'AscendC KDA forward defers intra-card CP to staged dispatch'
-    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_fwd')
+        cu_host = _host_ints(cu_seqlens, cu_seqlens_cpu)
+        g_input = g if use_gate_in_kernel else None
+        effective_safe_gate = bool(safe_gate) if use_gate_in_kernel else False
+        effective_lb = float(lower_bound) if (use_gate_in_kernel and safe_gate) else -5.0
 
-
-@register(chunk_kda_fwd, backend=AscendCBackend, verifier=_chunk_kda_fwd_verifier, env_var='FLA_KDA_ASCENDC')
-def _chunk_kda_fwd_ascendc(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor | None,
-    output_final_state: bool,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    use_gate_in_kernel: bool = False,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    disable_recompute: bool = False,
-    return_intermediate_states: bool = False,
-    state_v_first: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    cu_seqlens_cpu: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    cp_context: FLACPContext | None = None,
-    use_graph: bool = False,
-):
-    from fla_npu.ops.ascendc import chunk_kda_fwd as npu_chunk_kda_fwd
-
-    # let fla_npu derive canonical chunk_indices from host cu_seqlens to avoid a device-to-host readback.
-    outputs = list(
-        npu_chunk_kda_fwd(
+        # Let fla_npu derive canonical chunk_indices from host cu_seqlens and keep
+        # saved intermediates in native BNSD layout so backward avoids round-trip transposes.
+        outputs = npu_chunk_kda_fwd(
             q=q,
             k=k,
             v=v,
@@ -274,10 +141,10 @@ def _chunk_kda_fwd_ascendc(
             layout='BSND',
             initial_state=initial_state,
             output_final_state=output_final_state,
-            cu_seqlens=_host_ints(cu_seqlens, cu_seqlens_cpu),
+            cu_seqlens=cu_host,
             chunk_indices=None,
-            safe_gate=safe_gate,
-            lower_bound=lower_bound,
+            safe_gate=effective_safe_gate,
+            lower_bound=effective_lb,
             use_gate_in_kernel=use_gate_in_kernel,
             A_log=_promote_fp32(A_log),
             dt_bias=_promote_fp32(dt_bias),
@@ -286,183 +153,340 @@ def _chunk_kda_fwd_ascendc(
             state_v_first=state_v_first,
             use_exp2=True,
         )
-    )
-    if len(outputs) != 12:
-        raise RuntimeError(f'fla_npu chunk_kda_fwd returned {len(outputs)} values; expected 12')
-    # fla_npu returns saved token intermediates [2:10] in head-major BNSD layout.
-    for index in range(2, 10):
-        outputs[index] = _swap_seq_head(outputs[index], 'intermediate')
-    return tuple(outputs)
+        if len(outputs) != 12:
+            raise RuntimeError(f'fla_npu chunk_kda_fwd returned {len(outputs)} values; expected 12')
+        o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, init_state_out = outputs
+
+        if return_intermediate_states:
+            return o.type_as(q), final_state, h
+
+        ctx.save_for_backward(
+            q,
+            q_rstd,
+            k,
+            k_rstd,
+            v,
+            g_cumsum,
+            g_input,
+            beta_raw,
+            beta,
+            A_log,
+            dt_bias,
+            Aqk,
+            Akk,
+            w,
+            u,
+            qg,
+            kg,
+            v_new,
+            h,
+            init_state_out,
+        )
+        ctx.cu_host = cu_host
+        ctx.scale = scale
+        ctx.chunk_size = chunk_size
+        ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+        ctx.use_gate_in_kernel = use_gate_in_kernel
+        ctx.use_beta_sigmoid_in_kernel = use_beta_sigmoid_in_kernel
+        ctx.allow_neg_eigval = allow_neg_eigval
+        ctx.effective_safe_gate = effective_safe_gate
+        ctx.effective_lb = effective_lb
+        ctx.disable_recompute = disable_recompute
+        ctx.state_v_first = state_v_first
+        ctx.g_dtype = g.dtype
+        return o.type_as(q), final_state
+
+    @staticmethod
+    @input_guard
+    @autocast_custom_bwd
+    def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
+        from fla_npu.ops.ascendc import chunk_kda_bwd as npu_chunk_kda_bwd
+
+        (
+            q,
+            q_rstd,
+            k,
+            k_rstd,
+            v,
+            g_cumsum,
+            g_input,
+            beta_raw,
+            beta,
+            A_log,
+            dt_bias,
+            Aqk,
+            Akk,
+            w,
+            _u,
+            qg,
+            kg,
+            v_new,
+            h,
+            initial_state,
+        ) = ctx.saved_tensors
+
+        dq, dk, dv, db, dg, dh0, dA, dbias = npu_chunk_kda_bwd(
+            q=q,
+            k=k,
+            v=v,
+            beta=beta,
+            gk=g_cumsum,
+            Aqk=Aqk,
+            Akk=Akk,
+            w=w,
+            qg=qg,
+            kg=kg,
+            v_new=v_new,
+            h=h,
+            d_o=do,
+            scale=ctx.scale,
+            raw_g=g_input if ctx.use_gate_in_kernel else None,
+            A_log=_promote_fp32(A_log),
+            dt_bias=_promote_fp32(dt_bias),
+            initial_state=initial_state,
+            dht=dht,
+            cu_seqlens=ctx.cu_host,
+            chunk_indices=None,
+            chunk_size=ctx.chunk_size,
+            safe_gate=ctx.effective_safe_gate,
+            lower_bound=ctx.effective_lb,
+            use_gate_in_kernel=ctx.use_gate_in_kernel,
+            disable_recompute=ctx.disable_recompute,
+            use_exp2=True,
+            state_v_first=ctx.state_v_first,
+            layout='BSND',
+            use_beta_sigmoid_in_kernel=False,
+            allow_neg_eigval=False,
+        )
+        if q_rstd is not None and k_rstd is not None:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        if ctx.use_beta_sigmoid_in_kernel:
+            db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
+        return (
+            dq.to(q),
+            dk.to(k),
+            dv.to(v),
+            dg.to(ctx.g_dtype),
+            db.to(beta_raw),
+            dA,
+            dbias,
+            None,
+            dh0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-def _chunk_kda_bwd_verifier(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    Aqk: torch.Tensor,
-    Akk: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor | None,
-    do: torch.Tensor,
-    dht: torch.Tensor | None,
-    g: torch.Tensor | None = None,
-    g_org: torch.Tensor | None = None,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    q_rstd: torch.Tensor | None = None,
-    k_rstd: torch.Tensor | None = None,
-    w: torch.Tensor | None = None,
-    u: torch.Tensor | None = None,
-    qg: torch.Tensor | None = None,
-    kg: torch.Tensor | None = None,
-    v_new: torch.Tensor | None = None,
-    h: torch.Tensor | None = None,
-    use_gate_in_kernel: bool = False,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    disable_recompute: bool = False,
-    state_v_first: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    cu_seqlens_cpu: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    cp_context: FLACPContext | None = None,
-    use_graph: bool = False,
-    output_dtype: torch.dtype | None = None,
-    **kwargs,
-) -> tuple[bool, str | None]:
-    ok, reason = _verify_chunk_kda_common(
-        q=q,
-        k=k,
-        v=v,
-        beta=beta,
-        scale=scale,
-        initial_state=initial_state,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        use_gate_in_kernel=use_gate_in_kernel,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
-        chunk_size=chunk_size,
-        cp_context=cp_context,
-        use_graph=use_graph,
-    )
-    if not ok:
-        return False, reason
-    if do is None or Aqk is None or Akk is None:
-        return False, 'AscendC KDA backward requires non-None do, Aqk, and Akk'
-    if not _same_device(q.device, do, dht, Aqk, Akk, g, g_org, w, qg, kg, v_new, h):
-        return False, 'AscendC KDA backward requires all non-metadata tensors on q.device'
+@register(chunk_kda)
+class AscendCKDABackend(AscendCBackend):
+    """Opt-in Ascend C backend for public ``chunk_kda`` with atomic fwd/bwd selection."""
 
-    batch, seqlen, _, k_dim = q.shape
-    hv, v_dim = v.shape[2], v.shape[3]
-    if do.ndim != 4 or tuple(do.shape) != (batch, seqlen, hv, v_dim) or do.dtype != v.dtype:
-        return False, 'AscendC KDA backward requires do matching v shape and dtype'
-    if Aqk.dtype != Akk.dtype:
-        return False, 'AscendC KDA backward requires Aqk and Akk to share the same dtype'
-    if not _is_valid_state_tensor(dht, hv, k_dim, v_dim, state_v_first):
-        return False, 'AscendC KDA backward requires FP32 4D dht matching [N, HV, K/V, V/K]'
-    if use_gate_in_kernel:
-        if g_org is None or g_org.ndim != 4 or tuple(g_org.shape) != (batch, seqlen, hv, k_dim):
-            return False, 'AscendC KDA backward requires 4D g_org matching [B, T, HV, K] when use_gate_in_kernel=True'
-        if g_org.dtype not in _FLOAT_DTYPES:
-            return False, f'AscendC KDA backward requires FP16/BF16/FP32 g_org, got {g_org.dtype}'
-    if g is not None and (g.ndim != 4 or tuple(g.shape) != (batch, seqlen, hv, k_dim)):
-        return False, 'AscendC KDA backward requires 4D g matching [B, T, HV, K]'
-    if Aqk.dtype != torch.float32 and ((k_dim == 256 and v_dim == 256) or Aqk.dtype != v.dtype):
-        return False, f'AscendC KDA backward on A2/A3 rejected Aqk dtype {Aqk.dtype} for v dtype {v.dtype}'
-    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_bwd')
+    env_var = 'FLA_KDA_ASCENDC'
 
+    def chunk_kda_verifier(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float | None = None,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_gate_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        safe_gate: bool = False,
+        lower_bound: float | None = None,
+        disable_recompute: bool = False,
+        return_intermediate_states: bool = False,
+        state_v_first: bool = False,
+        cu_seqlens: torch.LongTensor | None = None,
+        cu_seqlens_cpu: torch.LongTensor | None = None,
+        cp_context: FLACPContext | None = None,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
+        **kwargs,
+    ) -> tuple[bool, str | None]:
+        if 'transpose_state_layout' in kwargs:
+            return False, 'AscendC KDA defers deprecated transpose_state_layout to default chunk_kda'
+        if return_intermediate_states and (torch.is_grad_enabled() or disable_recompute):
+            return False, 'AscendC KDA defers invalid return_intermediate_states combinations to chunk_kda'
+        if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
+            return False, 'allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True'
+        if ascendc_utils.get_npu_arch(q.device) != 'arch22':
+            return False, f'AscendC KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
+        if cp_context is not None:
+            return False, 'AscendC KDA defers CP orchestration to staged dispatch'
+        if use_graph:
+            return False, 'AscendC KDA requires host chunk metadata and is not graph-capturable'
+        if (
+            cu_seqlens is not None
+            and torch.is_inference_mode_enabled()
+            and os.environ.get('FLA_INTRACARD_CP', '0') != '0'
+        ):
+            return False, 'AscendC KDA defers intra-card CP to staged dispatch'
 
-@register(chunk_kda_bwd, backend=AscendCBackend, verifier=_chunk_kda_bwd_verifier, env_var='FLA_KDA_ASCENDC')
-def _chunk_kda_bwd_ascendc(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    Aqk: torch.Tensor,
-    Akk: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor | None,
-    do: torch.Tensor,
-    dht: torch.Tensor | None,
-    g: torch.Tensor | None = None,
-    g_org: torch.Tensor | None = None,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    q_rstd: torch.Tensor | None = None,
-    k_rstd: torch.Tensor | None = None,
-    w: torch.Tensor | None = None,
-    u: torch.Tensor | None = None,
-    qg: torch.Tensor | None = None,
-    kg: torch.Tensor | None = None,
-    v_new: torch.Tensor | None = None,
-    h: torch.Tensor | None = None,
-    use_gate_in_kernel: bool = False,
-    safe_gate: bool = False,
-    lower_bound: float | None = None,
-    disable_recompute: bool = False,
-    state_v_first: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
-    cu_seqlens_cpu: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
-    chunk_offsets: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    cp_context: FLACPContext | None = None,
-    use_graph: bool = False,
-    output_dtype: torch.dtype | None = None,
-    **kwargs,
-):
-    from fla_npu.ops.ascendc import chunk_kda_bwd as npu_chunk_kda_bwd
+        A_log = kwargs.get('A_log') if use_gate_in_kernel else None
+        dt_bias = kwargs.get('dt_bias') if use_gate_in_kernel else None
+        chunk_size = kwargs.get('chunk_size', 64)
 
-    # let fla_npu derive canonical chunk_indices from host cu_seqlens to avoid a device-to-host readback.
-    dq, dk, dv, db, dg, dh0, dA, dbias = npu_chunk_kda_bwd(
-        q=q,
-        k=k,
-        v=v,
-        beta=beta,
-        gk=_swap_seq_head(g, 'saved'),
-        Aqk=_swap_seq_head(Aqk, 'saved'),
-        Akk=_swap_seq_head(Akk, 'saved'),
-        w=_swap_seq_head(w, 'saved'),
-        qg=_swap_seq_head(qg, 'saved'),
-        kg=_swap_seq_head(kg, 'saved'),
-        v_new=_swap_seq_head(v_new, 'saved'),
-        h=h,
-        d_o=do,
-        scale=scale,
-        raw_g=g_org if use_gate_in_kernel else None,
-        A_log=_promote_fp32(A_log),
-        dt_bias=_promote_fp32(dt_bias),
-        initial_state=initial_state,
-        dht=dht,
-        cu_seqlens=_host_ints(cu_seqlens, cu_seqlens_cpu),
-        chunk_indices=None,
-        chunk_size=chunk_size,
-        safe_gate=safe_gate,
-        lower_bound=-5.0 if lower_bound is None else lower_bound,
-        use_gate_in_kernel=use_gate_in_kernel,
-        disable_recompute=disable_recompute,
-        use_exp2=True,
-        state_v_first=state_v_first,
-        layout='BSND',
-        use_beta_sigmoid_in_kernel=False,
-        allow_neg_eigval=False,
-    )
-    # apply l2norm backward externally so q/k stay in BSND layout without rstd format mismatch.
-    if q_rstd is not None and k_rstd is not None:
-        dq = l2norm_bwd(q, q_rstd, dq)
-        dk = l2norm_bwd(k, k_rstd, dk)
-    elif output_dtype is not None:
-        dq = dq.to(output_dtype)
-        dk = dk.to(output_dtype)
-    return dq, dk, dv, db, dg, dh0, dA, dbias
+        if not _same_device(q.device, k, v, g, beta, initial_state, A_log, dt_bias):
+            return False, 'AscendC KDA requires all non-metadata tensors on q.device'
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or g.ndim != 4 or beta.ndim != 3:
+            return False, 'AscendC KDA requires 4D BSND q/k/v/g and 3D beta'
+
+        batch, seqlen, hk, k_dim = q.shape
+        hv, v_dim = v.shape[2], v.shape[3]
+        if (
+            tuple(k.shape) != (batch, seqlen, hk, k_dim)
+            or tuple(v.shape[:2]) != (batch, seqlen)
+            or tuple(g.shape) != (batch, seqlen, hv, k_dim)
+            or tuple(beta.shape) != (batch, seqlen, hv)
+        ):
+            return False, 'AscendC KDA input shapes must match BSND contract'
+        if min(batch, seqlen, hk, hv, k_dim, v_dim) <= 0:
+            return False, 'AscendC KDA requires positive batch, sequence, head, and feature dimensions'
+        if hv < hk or hv % hk != 0 or hk > 128 or hv > 128:
+            return False, f'AscendC KDA requires HV % HK == 0 and HK/HV <= 128, got HK={hk}, HV={hv}'
+        if cu_seqlens is not None:
+            if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or cu_seqlens.dtype not in _INT_DTYPES:
+                return False, 'AscendC KDA requires 1D int32/int64 cu_seqlens with at least 2 entries'
+            if batch != 1:
+                return False, f'AscendC KDA varlen requires B=1, got B={batch}'
+        num_seqs = batch if cu_seqlens is None else int(cu_seqlens.shape[0]) - 1
+
+        if scale is not None and not math.isfinite(float(scale)):
+            return False, 'AscendC KDA requires finite scale'
+        if lower_bound is not None and not math.isfinite(float(lower_bound)):
+            return False, 'AscendC KDA requires finite lower_bound'
+        if A_log is not None and (A_log.ndim != 1 or A_log.shape[0] != hv):
+            return False, f'AscendC KDA expects 1D A_log of length {hv}'
+        if dt_bias is not None and tuple(dt_bias.shape) != (hv * k_dim,):
+            return False, f'AscendC KDA expects 1D dt_bias of shape [{hv * k_dim}]'
+        if not _is_valid_state_tensor(initial_state, hv, k_dim, v_dim, state_v_first):
+            return False, 'AscendC KDA requires FP32 4D initial_state matching [N, HV, K/V, V/K]'
+        if initial_state is not None and initial_state.shape[0] != num_seqs:
+            return False, f'AscendC KDA expects initial_state batch {num_seqs}, got {initial_state.shape[0]}'
+
+        if chunk_size not in (32, 64):
+            return False, f'AscendC KDA on A2/A3 supports chunk_size 32 or 64, got {chunk_size}'
+        if q.dtype != k.dtype or q.dtype != v.dtype:
+            return False, 'AscendC KDA requires q, k, and v to share the same dtype'
+        if chunk_size == 32:
+            # fla_npu C32 backward (KdaFused32) accepts only FP16/BF16 q/k/v and {v.dtype, FP32} beta/raw_g.
+            if q.dtype not in _LOW_PREC_DTYPES:
+                return False, f'AscendC KDA C32 on A2/A3 requires FP16/BF16 q/k/v, got {q.dtype}'
+            if beta.dtype not in (v.dtype, torch.float32):
+                return False, f'AscendC KDA C32 requires beta in ({v.dtype}, float32), got {beta.dtype}'
+            if use_gate_in_kernel and g.dtype not in (v.dtype, torch.float32):
+                return False, f'AscendC KDA C32 requires raw g in ({v.dtype}, float32), got {g.dtype}'
+            if not use_gate_in_kernel and g.dtype not in _FLOAT_DTYPES:
+                return False, f'AscendC KDA C32 requires FP16/BF16/FP32 g, got {g.dtype}'
+        else:
+            if q.dtype not in _FLOAT_DTYPES or beta.dtype not in _FLOAT_DTYPES or g.dtype not in _FLOAT_DTYPES:
+                return False, (
+                    f'AscendC KDA on A2/A3 requires FP16/BF16/FP32 inputs, '
+                    f'got q={q.dtype}, beta={beta.dtype}, g={g.dtype}'
+                )
+
+        is_kv256 = k_dim == 256 and v_dim == 256
+        if not (is_kv256 or (1 <= k_dim <= 128 and 1 <= v_dim <= 128)):
+            return False, f'AscendC KDA on A2/A3 supports 1<=K,V<=128 or K=V=256, got K={k_dim}, V={v_dim}'
+        if is_kv256:
+            if hv != hk:
+                return False, f'AscendC KDA KV256 on A2/A3 requires equal heads, got HK={hk}, HV={hv}'
+            if chunk_size == 64 and not disable_recompute and use_gate_in_kernel and not safe_gate:
+                return False, 'AscendC KDA KV256 C64 recompute with raw gate requires safe_gate=True'
+            if chunk_size == 64 and state_v_first and not disable_recompute:
+                return False, 'AscendC KDA KV256 C64 recompute requires state_v_first=False'
+
+        # FLA selects bounded-sigmoid gate by `lower_bound is not None`, while fla_npu couples it to `safe_gate`.
+        if use_gate_in_kernel:
+            if bool(safe_gate) != (lower_bound is not None):
+                return False, 'AscendC KDA requires safe_gate=True iff lower_bound is provided when use_gate_in_kernel=True'
+            if safe_gate:
+                lb = float(lower_bound)
+                if not (-5.0 <= lb < 0.0):
+                    return False, f'AscendC KDA safe_gate requires -5 <= lower_bound < 0, got {lb}'
+
+        ok, reason = ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_fwd')
+        if not ok:
+            return False, reason
+        if torch.is_grad_enabled():
+            ok, reason = ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_bwd')
+            if not ok:
+                return False, reason
+        return True, None
+
+    def chunk_kda(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        scale: float | None = None,
+        initial_state: torch.Tensor | None = None,
+        output_final_state: bool = False,
+        use_qk_l2norm_in_kernel: bool = False,
+        use_gate_in_kernel: bool = False,
+        use_beta_sigmoid_in_kernel: bool = False,
+        allow_neg_eigval: bool = False,
+        safe_gate: bool = False,
+        lower_bound: float | None = None,
+        disable_recompute: bool = False,
+        return_intermediate_states: bool = False,
+        state_v_first: bool = False,
+        cu_seqlens: torch.LongTensor | None = None,
+        cu_seqlens_cpu: torch.LongTensor | None = None,
+        cp_context: FLACPContext | None = None,
+        use_graph: bool = False,
+        max_num_seqs: int | None = None,
+        **kwargs,
+    ):
+        A_log = kwargs.get('A_log') if use_gate_in_kernel else None
+        dt_bias = kwargs.get('dt_bias') if use_gate_in_kernel else None
+        chunk_size = kwargs.get('chunk_size', 64)
+        if scale is None:
+            scale = q.shape[-1] ** -0.5
+        return _AscendCChunkKDAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel,
+            allow_neg_eigval,
+            state_v_first,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            chunk_size,
+            disable_recompute,
+            return_intermediate_states,
+        )
 
 
 def _fused_recurrent_kda_fwd_verifier(
@@ -489,10 +513,7 @@ def _fused_recurrent_kda_fwd_verifier(
     out: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[bool, str | None]:
-    if q.device.type != 'npu':
-        return False, 'AscendC recurrent KDA requires NPU tensors'
-    arch = ascendc_utils.get_npu_arch(q.device)
-    if arch != 'arch22':
+    if ascendc_utils.get_npu_arch(q.device) != 'arch22':
         return False, f'AscendC recurrent KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
     if not _same_device(
         q.device,

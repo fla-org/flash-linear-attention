@@ -399,3 +399,100 @@ def test_chunk(
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
     )
+
+
+@pytest.mark.parametrize(
+    'route',
+    ['accepted-gk', 'disabled', 'scalar-g-rejected', 'd64-rejected', 'dplr-rejected', 'use-graph-rejected', 'a5-rejected'],
+)
+def test_ascendc_cp_kda_dispatch(monkeypatch, route: str):
+    from types import SimpleNamespace
+
+    from fla import backends
+    from fla.ops.cp import chunk_delta_h
+    from fla.ops.cp.backends.ascendc import AscendCCPBackend
+    from fla.ops.cp.backends.triton_ascend import TritonAscendCPBackend
+    from fla.ops.cp.chunk_delta_h import (
+        chunk_gated_delta_rule_bwd_dhu_pre_process,
+        chunk_gated_delta_rule_fwd_h_pre_process,
+    )
+    from fla.utils import ascendc as ascendc_utils
+
+    if backends._DISPATCH_DISABLED:
+        pytest.skip('Backend dispatch was disabled before import')
+
+    class _FallbackSentinel(RuntimeError):
+        pass
+
+    calls = []
+    monkeypatch.setenv('FLA_ASCENDC', '0')
+    monkeypatch.setenv('FLA_CP_ASCENDC', '0' if route == 'disabled' else '1')
+    monkeypatch.setattr(AscendCCPBackend, 'is_available', classmethod(lambda cls: True))
+    monkeypatch.setattr(TritonAscendCPBackend, 'is_available', classmethod(lambda cls: False))
+    monkeypatch.setattr(ascendc_utils, 'get_npu_arch', lambda dev: 'arch35' if route == 'a5-rejected' else 'arch22')
+    monkeypatch.setattr(ascendc_utils, 'has_fla_npu_entrypoint', lambda mod, sym: (True, None))
+    monkeypatch.setattr(
+        AscendCCPBackend,
+        'chunk_gated_delta_rule_fwd_h_pre_process',
+        lambda self, *a, **kw: (calls.append('ascendc_fwd'), None)[1],
+    )
+    monkeypatch.setattr(
+        AscendCCPBackend,
+        'chunk_gated_delta_rule_bwd_dhu_pre_process',
+        lambda self, *a, **kw: (calls.append('ascendc_bwd'), (None, None))[1],
+    )
+    monkeypatch.setattr(chunk_delta_h, '_check_cp_device', lambda dev: (_ for _ in ()).throw(_FallbackSentinel()))
+
+    D = 64 if route == 'd64-rejected' else 128
+    k = torch.ones(1, 64, 2, D, dtype=torch.bfloat16)
+    u = torch.ones(1, 64, 4, D, dtype=torch.bfloat16)
+    gk = None if route == 'scalar-g-rejected' else torch.ones(1, 64, 4, D, dtype=torch.float32)
+    g = torch.ones(1, 64, 4, dtype=torch.float32) if route == 'scalar-g-rejected' else None
+    bg = torch.ones(1, 64, 4, D, dtype=torch.float32) if route == 'dplr-rejected' else None
+    cu = torch.tensor([0, 64], dtype=torch.long)
+    ctx = SimpleNamespace(group=object())
+
+    if route == 'accepted-gk':
+        chunk_gated_delta_rule_fwd_h_pre_process(
+            k=k, w=u, u=u, g=g, gk=gk, bg=bg, cu_seqlens=cu, context=ctx, use_graph=False,
+        )
+        chunk_gated_delta_rule_bwd_dhu_pre_process(
+            q=k, k=k, w=u, do=u, dv=u, g=g, gk=gk, bg=bg, cu_seqlens=cu, context=ctx, use_graph=False,
+        )
+        assert calls == ['ascendc_fwd', 'ascendc_bwd']
+    else:
+        with pytest.raises(_FallbackSentinel):
+            chunk_gated_delta_rule_fwd_h_pre_process(
+                k=k, w=u, u=u, g=g, gk=gk, bg=bg, cu_seqlens=cu, context=ctx,
+                use_graph=route == 'use-graph-rejected',
+            )
+        with pytest.raises(_FallbackSentinel):
+            chunk_gated_delta_rule_bwd_dhu_pre_process(
+                q=k, k=k, w=u, do=u, dv=u, g=g, gk=gk, bg=bg, cu_seqlens=cu, context=ctx,
+                use_graph=route == 'use-graph-rejected',
+            )
+        assert calls == []
+
+
+@pytest.mark.parametrize('layout', ['contiguous', 'zigzag'])
+def test_ascendc_cp_chunk(monkeypatch, run_distributed, layout: str):
+    from fla import backends
+
+    if not IS_NPU or backends._DISPATCH_DISABLED or not backends.AscendCBackend.is_available():
+        pytest.skip('Requires enabled dispatch on Ascend NPU with fla_npu installed')
+    monkeypatch.setenv('FLA_CP_ASCENDC', '1')
+    run_distributed(
+        worker=_run_chunk,
+        world_size=2,
+        H=4,
+        D=128,
+        lengths=[256, 256],
+        dtype=torch.bfloat16,
+        disable_recompute=False,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        state_v_first=False,
+        use_tf32x3_affine_chain=None,
+        layout=layout,
+    )

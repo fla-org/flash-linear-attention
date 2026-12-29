@@ -18,16 +18,30 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SUBMODULE_REL = Path('third_party') / 'flash-linear-attention-npu'
+_DEFAULT_PINNED_COMMIT = '6f7ea1c6d08fe6589fe491fe4d07a8b73ba3ef1c'
 
 
 def _read_pinned_commit(repo_root: Path) -> str:
-    result = subprocess.run(
-        ['git', '-C', str(repo_root), 'rev-parse', f'HEAD:{SUBMODULE_REL.as_posix()}'],
+    submodule_posix = SUBMODULE_REL.as_posix()
+    head_lookup = subprocess.run(
+        ['git', '-C', str(repo_root), 'rev-parse', f'HEAD:{submodule_posix}'],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    return result.stdout.strip()
+    if head_lookup.returncode == 0 and len(head_lookup.stdout.strip()) == 40:
+        return head_lookup.stdout.strip()
+    index_lookup = subprocess.run(
+        ['git', '-C', str(repo_root), 'ls-files', '--stage', '--', submodule_posix],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if index_lookup.returncode == 0:
+        parts = index_lookup.stdout.strip().split()
+        if len(parts) >= 2 and parts[0] == '160000' and len(parts[1]) == 40:
+            return parts[1]
+    return _DEFAULT_PINNED_COMMIT
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], dry_run: bool) -> None:

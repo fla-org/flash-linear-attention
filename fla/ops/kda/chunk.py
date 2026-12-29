@@ -17,7 +17,7 @@ from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
-from fla.ops.utils.index import ensure_cu_seqlens_cpu, prepare_chunk_indices, prepare_chunk_indices_static
+from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
 from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
 
 
@@ -79,15 +79,11 @@ class ChunkKDAFunction(torch.autograd.Function):
                     nt_max=nt_max,
                 )
             else:
-                if cu_seqlens.device.type == 'npu':
-                    cu_seqlens_cpu = ensure_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
                 chunk_indices = prepare_chunk_indices(
                     cu_seqlens=cu_seqlens,
                     chunk_size=chunk_size,
                     cu_seqlens_cpu=cu_seqlens_cpu,
                 )
-        else:
-            cu_seqlens_cpu = None
 
         g_input = g if use_gate_in_kernel else None
 
@@ -157,7 +153,6 @@ class ChunkKDAFunction(torch.autograd.Function):
         ctx.disable_recompute = disable_recompute
         ctx.cp_context = cp_context
         ctx.state_v_first = state_v_first
-        ctx.cu_seqlens_cpu = cu_seqlens_cpu
         ctx.g_dtype = g.dtype
         return o.type_as(q), final_state
 
@@ -200,7 +195,6 @@ class ChunkKDAFunction(torch.autograd.Function):
             disable_recompute=ctx.disable_recompute,
             state_v_first=ctx.state_v_first,
             cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=ctx.cu_seqlens_cpu,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             chunk_size=ctx.chunk_size,

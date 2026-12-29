@@ -43,12 +43,20 @@ def get_npu_arch(device: torch.device) -> str | None:
 
 
 def get_fla_npu_version() -> str:
-    """Return the loaded or installed ``fla_npu`` version string."""
+    """Return the loaded or installed ``fla_npu`` distribution version string."""
     try:
         module = importlib.import_module('fla_npu')
         version = getattr(module, '__version__', None)
         if version:
             return str(version)
+    except Exception:
+        pass
+    try:
+        for dist_name in importlib.metadata.packages_distributions().get('fla_npu', ()):
+            try:
+                return importlib.metadata.version(dist_name)
+            except importlib.metadata.PackageNotFoundError:
+                continue
     except Exception:
         pass
     try:

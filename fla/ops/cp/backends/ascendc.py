@@ -50,8 +50,6 @@ def _verify_cp_common(
     *,
     allowed_model_dtypes: tuple[torch.dtype, ...],
 ) -> tuple[bool, str | None]:
-    if k.device.type != 'npu':
-        return False, 'AscendC CP pre-process requires NPU tensors'
     arch = ascendc_utils.get_npu_arch(k.device)
     if arch != 'arch22':
         return False, f'AscendC CP pre-process currently supports Ascend A2/A3 (910B/910C/910_93) only, got {k.device}'

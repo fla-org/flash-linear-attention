@@ -1743,3 +1743,216 @@ def test_chunk_bwd_wy_verifier():
     bound_daqk.apply_defaults()
     assert tilelang.chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    'route',
+    [
+        'accepted',
+        'disabled',
+        'unavailable',
+        'non-npu-device',
+        'a5-rejected',
+        'missing-fwd-symbol',
+        'missing-bwd-symbol',
+        'c32-fp32-rejected',
+        'c32-mixed-raw-g-rejected',
+        'lower-bound-without-safe-gate',
+        'heads-over-128',
+        'dt-bias-2d',
+        'fp64-g',
+        'use-graph',
+        'cp-context',
+        'kv192',
+    ],
+)
+def test_ascendc_kda_dispatch(monkeypatch, route: str):
+    from fla.ops.kda.backends.ascendc import AscendCKDABackend
+    from fla.utils import ascendc as ascendc_utils
+
+    monkeypatch.setenv('FLA_ASCENDC', '0')
+    monkeypatch.setenv('FLA_KDA_ASCENDC', '0' if route == 'disabled' else '1')
+    monkeypatch.setattr(AscendCKDABackend, 'is_available', classmethod(lambda cls: route != 'unavailable'))
+    if route != 'non-npu-device':
+        arch = 'arch35' if route == 'a5-rejected' else 'arch22'
+        monkeypatch.setattr(ascendc_utils, 'get_npu_arch', lambda dev, a=arch: a)
+
+    def fake_has_entry(mod: str, sym: str):
+        if route == 'missing-fwd-symbol' and sym == 'chunk_kda_fwd':
+            return False, 'missing chunk_kda_fwd'
+        if route == 'missing-bwd-symbol' and sym == 'chunk_kda_bwd':
+            return False, 'missing chunk_kda_bwd'
+        return True, None
+
+    monkeypatch.setattr(ascendc_utils, 'has_fla_npu_entrypoint', fake_has_entry)
+
+    calls = []
+
+    def ascendc_forward(self, *args, **kwargs):
+        calls.append('ascendc')
+        return kwargs['v'] if 'v' in kwargs else args[2], None
+
+    def triton_forward(*args):
+        calls.append('triton')
+        return args[2], None
+
+    monkeypatch.setattr(AscendCKDABackend, 'chunk_kda', ascendc_forward)
+    monkeypatch.setattr(ChunkKDAFunction, 'apply', triton_forward)
+
+    H = 256 if route == 'heads-over-128' else 2
+    D = 192 if route == 'kv192' else 64
+    q_dtype = torch.float32 if route == 'c32-fp32-rejected' else torch.bfloat16
+    g_dtype = (
+        torch.float64
+        if route == 'fp64-g'
+        else (torch.float16 if route == 'c32-mixed-raw-g-rejected' else torch.bfloat16)
+    )
+    q = torch.ones(1, 64, H, D, dtype=q_dtype)
+    v = torch.ones(1, 64, H, D, dtype=q_dtype)
+    g = torch.ones(1, 64, H, D, dtype=g_dtype)
+    beta = torch.ones(1, 64, H, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 64], dtype=torch.long)
+
+    use_gate = route in ('c32-mixed-raw-g-rejected', 'lower-bound-without-safe-gate', 'dt-bias-2d')
+    dt_bias = torch.ones(H, D) if route == 'dt-bias-2d' else (torch.ones(H * D) if use_gate else None)
+    chunk_size = 32 if route in ('c32-fp32-rejected', 'c32-mixed-raw-g-rejected') else 64
+
+    with torch.set_grad_enabled(route == 'missing-bwd-symbol'):
+        result = chunk_kda(
+            q=q,
+            k=q,
+            v=v,
+            g=g,
+            beta=beta,
+            use_gate_in_kernel=use_gate,
+            safe_gate=False,
+            lower_bound=-2.0 if route == 'lower-bound-without-safe-gate' else None,
+            cu_seqlens=cu if route == 'use-graph' else None,
+            cp_context=FLACPContext(cu_seqlens=cu) if route == 'cp-context' else None,
+            use_graph=route == 'use-graph',
+            max_num_seqs=1 if route == 'use-graph' else None,
+            A_log=torch.ones(H) if use_gate else None,
+            dt_bias=dt_bias,
+            chunk_size=chunk_size,
+        )
+    assert result[0] is v
+    assert result[1] is None
+    assert calls == ['ascendc' if route == 'accepted' else 'triton']
+
+
+@pytest.mark.skipif(
+    backends._DISPATCH_DISABLED or not backends.AscendCBackend.is_available(),
+    reason='Requires enabled dispatch on NPU with fla_npu installed',
+)
+def test_ascendc_kda_live_npu_parity(monkeypatch):
+    from fla.ops.kda.backends.ascendc import AscendCKDABackend
+    from fla.ops.utils.index import prepare_chunk_indices_static
+    from fla.utils import ascendc as ascendc_utils
+
+    torch.manual_seed(42)
+    is_arch22 = ascendc_utils.get_npu_arch(torch.device(device)) == 'arch22'
+    monkeypatch.setenv('FLA_KDA_ASCENDC', '1')
+    monkeypatch.setenv('FLA_GRAPH_ASCENDC', '1')
+
+    ascendc_hits = []
+    orig_chunk = AscendCKDABackend.chunk_kda
+
+    def spy_chunk(self, *args, **kwargs):
+        ascendc_hits.append('chunk_kda')
+        return orig_chunk(self, *args, **kwargs)
+
+    monkeypatch.setattr(AscendCKDABackend, 'chunk_kda', spy_chunk)
+
+    def check_case(
+        D: int,
+        chunk_size: int,
+        dtype: torch.dtype,
+        *,
+        use_gate: bool = False,
+        safe_gate: bool = False,
+        lower_bound: float | None = None,
+        cu_seqlens_cpu: torch.Tensor | None = None,
+        expect_ascendc: bool,
+    ):
+        q = F.normalize(torch.randn(1, 64, 2, D, dtype=dtype, device=device), dim=-1)
+        k = F.normalize(torch.randn(1, 64, 2, D, dtype=dtype, device=device), dim=-1)
+        v = torch.randn(1, 64, 2, D, dtype=dtype, device=device)
+        if use_gate:
+            g = torch.randn(1, 64, 2, D, dtype=dtype, device=device)
+        else:
+            g = F.logsigmoid(torch.randn(1, 64, 2, D, dtype=torch.float32, device=device))
+        beta = torch.rand(1, 64, 2, dtype=dtype, device=device)
+        A_log = torch.log(torch.empty(2, dtype=torch.float32, device=device).uniform_(1, 8)) if use_gate else None
+        dt_bias = torch.randn(2 * D, dtype=torch.float32, device=device) if use_gate else None
+        do = torch.randn_like(v)
+
+        ref_t = [t.detach().clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        ref_A = A_log.detach().clone().requires_grad_(True) if use_gate else None
+        ref_b = dt_bias.detach().clone().requires_grad_(True) if use_gate else None
+        if use_gate:
+            if lower_bound is not None:
+                ref_g = naive_kda_lowerbound_gate(ref_t[3], ref_A, ref_b, lower_bound=lower_bound)
+            else:
+                ref_g = naive_kda_gate(ref_t[3], ref_A, ref_b)
+        else:
+            ref_g = ref_t[3]
+        ref_o, _ = naive_recurrent_kda(ref_t[0], ref_t[1], ref_t[2], ref_g, ref_t[4])
+        (ref_o * do).sum().backward()
+
+        tri_t = [t.detach().clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        tri_A = A_log.detach().clone().requires_grad_(True) if use_gate else None
+        tri_b = dt_bias.detach().clone().requires_grad_(True) if use_gate else None
+        ascendc_hits.clear()
+        o, _ = chunk_kda(
+            *tri_t,
+            use_gate_in_kernel=use_gate,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=tri_A,
+            dt_bias=tri_b,
+            cu_seqlens=None,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_size=chunk_size,
+        )
+        (o * do).sum().backward()
+
+        assert_close('o', ref_o, o, 0.005)
+        for name, rt, tt in zip(('dq', 'dk', 'dv', 'dg', 'db'), ref_t, tri_t):
+            assert_close(name, rt.grad, tt.grad, 0.01)
+        if use_gate:
+            assert_close('dA', ref_A.grad, tri_A.grad, 0.01)
+            assert_close('dbias', ref_b.grad, tri_b.grad, 0.01)
+        assert ascendc_hits == (['chunk_kda'] if (expect_ascendc and is_arch22) else [])
+
+    # accepted A2/A3 paths (C64, C32 BF16, stale cu_seqlens_cpu with cu_seqlens=None, ignored lower_bound)
+    check_case(64, 64, torch.bfloat16, expect_ascendc=True)
+    check_case(64, 32, torch.bfloat16, expect_ascendc=True)
+    check_case(64, 64, torch.bfloat16, cu_seqlens_cpu=torch.tensor([0, 32, 64]), expect_ascendc=True)
+    check_case(64, 64, torch.bfloat16, use_gate=False, safe_gate=False, lower_bound=1.0, expect_ascendc=True)
+
+    # fallback paths (K=V=192, C32 FP32, lower_bound without safe_gate)
+    check_case(192, 64, torch.bfloat16, expect_ascendc=False)
+    check_case(64, 32, torch.float32, expect_ascendc=False)
+    check_case(64, 64, torch.bfloat16, use_gate=True, safe_gate=False, lower_bound=-2.0, expect_ascendc=False)
+
+    # recurrent 3D beta (AscendC on A2/A3) and 4D headwise beta (fallback) both match naive_recurrent_kda
+    q = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
+    k = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
+    v = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
+    g = F.logsigmoid(torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device))
+    beta = torch.rand(1, 64, 2, dtype=torch.bfloat16, device=device)
+    ref_o, _ = naive_recurrent_kda(q, k, v, g, beta)
+    rec_o, _ = fused_recurrent_kda(q, k, v, g, beta, inplace_final_state=False)
+    assert_close('recurrent_3d_beta', ref_o, rec_o, 0.005)
+
+    beta_4d = torch.rand(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
+    ref_o_4d, _ = naive_recurrent_kda(q, k, v, g, beta_4d)
+    rec_o_4d, _ = fused_recurrent_kda(q, k, v, g, beta_4d, inplace_final_state=False)
+    assert_close('recurrent_4d_beta', ref_o_4d, rec_o_4d, 0.005)
+
+    # static graph index builder matches CPU reference element-for-element
+    cu_cpu = torch.tensor([0, 32, 64], dtype=torch.int64)
+    ref_idx, ref_off = prepare_chunk_indices_static(cu_cpu, 64, 2)
+    idx, off = prepare_chunk_indices_static(cu_cpu.to(device), 64, 2)
+    assert torch.equal(idx.cpu(), ref_idx) and torch.equal(off.cpu(), ref_off)

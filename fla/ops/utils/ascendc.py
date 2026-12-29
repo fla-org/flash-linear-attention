@@ -21,8 +21,6 @@ def _prepare_chunk_indices_static_verifier(
     chunk_size: int,
     nt_max: int,
 ) -> tuple[bool, str | None]:
-    if cu_seqlens.device.type != 'npu':
-        return False, 'fla_npu static chunk-index builder requires an NPU tensor'
     if ascendc_utils.get_npu_arch(cu_seqlens.device) != 'arch22':
         return False, 'fla_npu static chunk-index builder currently supports Ascend A2/A3 (910B/910C/910_93) only'
     if cu_seqlens.ndim != 1 or cu_seqlens.numel() == 0:

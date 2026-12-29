@@ -89,6 +89,7 @@ pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra
 pip install --no-deps -e .
 
 # 2. initialize the opt-in submodule and build fla_npu from source
+# (because .gitmodules sets update = none, pass --checkout on init and after pulling gitlink updates)
 git submodule update --init --checkout third_party/flash-linear-attention-npu
 python scripts/build_ascendc.py --soc ascend910_93  # or ascend910b
 ```
