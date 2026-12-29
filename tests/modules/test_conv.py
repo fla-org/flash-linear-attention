@@ -16,7 +16,7 @@ from einops import rearrange
 
 from fla import backends
 from fla.modules.causal_conv1d import ShortConvolution, causal_conv1d, causal_conv1d_update
-from fla.utils import IS_NPU, IS_NVIDIA, IS_NVIDIA_BLACKWELL, assert_close, device, get_device_arch
+from fla.utils import IS_NPU, IS_NVIDIA, IS_NVIDIA_BLACKWELL, assert_close, device, device_torch_lib, get_device_arch
 
 try:
     from causal_conv1d import causal_conv1d_fn
@@ -1773,3 +1773,104 @@ def test_conv_update_without_cache(
     tol = 1e-5 if dtype == torch.float32 else 1e-2
     assert_close('y_none vs ref', ref, y_none, tol)
     assert_close('y_none vs zero_cache', y_zero, y_none, 0.0)
+
+
+@pytest.mark.parametrize(
+    'is_varlen',
+    [
+        pytest.param(False, id='dense-B65536'),
+        pytest.param(True, id='varlen-NT65536'),
+    ],
+)
+def test_conv_large_grid(is_varlen: bool):
+    """Linearized (NT * B) grid must handle B >= 65536 and NT >= 65536 without CUDA launch failure."""
+    torch.manual_seed(42)
+    N, D, W = 65536, 16, 4
+    dtype = torch.bfloat16
+    shape = (1, N, D) if is_varlen else (N, 1, D)
+    cu_seqlens = torch.arange(N + 1, device=device, dtype=torch.int32) if is_varlen else None
+
+    x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, W, device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    dy = torch.randn(shape, device=device, dtype=dtype)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    w_ref = weight.detach().float().requires_grad_(True)
+    b_ref = bias.detach().float().requires_grad_(True)
+    # every sequence has length 1, so causal conv1d reduces to the last tap weight[:, -1] plus bias.
+    ref = F.silu(x_ref * w_ref[:, -1] + b_ref)
+    ref.backward(dy.float())
+    ref_y = ref.to(dtype)
+    ref_dx = x_ref.grad.to(dtype)
+    ref_dw = torch.zeros_like(w_ref)
+    ref_dw[:, -1] = w_ref.grad[:, -1]
+    ref_dw = ref_dw.to(dtype)
+    ref_db = b_ref.grad.to(dtype)
+
+    tri, _ = causal_conv1d(
+        x=x,
+        weight=weight,
+        bias=bias,
+        activation='silu',
+        backend='triton',
+        cu_seqlens=cu_seqlens,
+    )
+    tri.backward(dy)
+
+    edge = [0, N - 1]
+    if is_varlen:
+        assert_close('y', ref_y[:, edge], tri[:, edge], 1e-2)
+        assert_close('dx', ref_dx[:, edge], x.grad[:, edge], 1e-2)
+    else:
+        assert_close('y', ref_y[edge], tri[edge], 1e-2)
+        assert_close('dx', ref_dx[edge], x.grad[edge], 1e-2)
+    assert_close('dw', ref_dw, weight.grad, 1e-2)
+    assert_close('db', ref_db, bias.grad, 1e-2)
+
+
+def test_conv_varlen_large_dw_int64_offset():
+    """Varlen backward with NT * D * W > 2**31 - 1 must compute dw/db offsets in int64."""
+    if hasattr(device_torch_lib, 'empty_cache'):
+        device_torch_lib.empty_cache()
+    if hasattr(device_torch_lib, 'mem_get_info'):
+        free_bytes, total_bytes = device_torch_lib.mem_get_info()
+        if total_bytes < 24 * 1024**3 or free_bytes < 18 * 1024**3:
+            pytest.skip(f"requires >= 18 GiB free / 24 GiB total device memory (free={free_bytes / 1024**3:.1f} GiB)")
+
+    torch.manual_seed(42)
+    N, D, W = 32769, 16384, 4
+    dtype = torch.bfloat16
+    cu_seqlens = torch.arange(N + 1, device=device, dtype=torch.int32)
+
+    x = torch.randn(1, N, D, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, W, device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    dy = torch.randn(1, N, D, device=device, dtype=dtype)
+
+    tri, _ = causal_conv1d(
+        x=x,
+        weight=weight,
+        bias=bias,
+        backend='triton',
+        cu_seqlens=cu_seqlens,
+    )
+    tri.backward(dy)
+
+    assert torch.isfinite(tri).all()
+    assert torch.isfinite(x.grad).all()
+    assert torch.isfinite(weight.grad).all()
+    assert torch.isfinite(bias.grad).all()
+
+    edge = [0, N - 1]
+    w_last = weight.detach()[:, -1].float()
+    ref_y_edge = (x.detach()[:, edge].float() * w_last + bias.detach().float()).to(dtype)
+    ref_dx_edge = (dy[:, edge].float() * w_last).to(dtype)
+    ref_dw = torch.zeros(D, W, device=device, dtype=torch.float32)
+    ref_dw[:, -1] = (dy.float() * x.detach().float()).sum(dim=(0, 1))
+    ref_db = dy.float().sum(dim=(0, 1)).to(dtype)
+
+    assert_close('y', ref_y_edge, tri[:, edge], 1e-2)
+    assert_close('dx', ref_dx_edge, x.grad[:, edge], 1e-2)
+    assert_close('dw', ref_dw.to(dtype), weight.grad, 1e-2)
+    assert_close('db', ref_db, bias.grad, 1e-2)
