@@ -362,7 +362,7 @@ def grpo_loss_with_old_logps(
 
     Returns:
         torch.Tensor:
-            Scalar loss averaged over valid completion tokens.
+            Scalar loss averaged over valid completion tokens, or zero if all tokens are masked.
     """
     B = logps.shape[0]
     assert B > 1, "Batch * Num generations should be greater than 1"
@@ -377,7 +377,11 @@ def grpo_loss_with_old_logps(
     logps = logps.masked_fill(padding, 0.0)
     ref_logps = ref_logps.masked_fill(padding, 0.0)
     old_logps = old_logps.masked_fill(padding, 0.0)
-    per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
+    if isinstance(beta, (int, float)) and beta == 0:
+        # Keep a zero gradient for the reference even if expm1 would overflow.
+        per_token_kl = (ref_logps - logps).zero_()
+    else:
+        per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
 
     importance_weights = torch.exp(logps - old_logps)
     importance_weights_clipped = torch.clamp(importance_weights, 1 - epsilon, 1 + epsilon)
@@ -388,6 +392,6 @@ def grpo_loss_with_old_logps(
         torch.min(advantages * importance_weights, advantages * importance_weights_clipped) - beta * per_token_kl
     ) * completion_mask
 
-    loss = token_loss.sum() / completion_mask.sum()
+    loss = token_loss.sum() / completion_mask.sum().clamp_min(1)
 
     return loss

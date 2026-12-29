@@ -143,13 +143,34 @@ def test_grpo_loss_with_old_logps_padding(dtype: torch.dtype, mask_dtype: torch.
     assert torch.count_nonzero(logps.grad[padding]) == 0
 
 
-def test_grpo_loss_with_old_logps_gradient_direction():
-    logps = torch.zeros(2, 1, device=device, dtype=torch.float32, requires_grad=True)
+def test_grpo_loss_with_old_logps_fully_masked():
+    logps = torch.full((2, 3), -torch.inf, device=device, requires_grad=True)
+    ref_logps = logps.detach().clone().requires_grad_()
+    old_logps = logps.detach().clone().requires_grad_()
+    pad_mask = torch.zeros_like(logps, dtype=torch.bool)
+    rewards = torch.tensor([0., 1.], device=device, requires_grad=True)
+
+    loss = grpo_loss_with_old_logps(logps, ref_logps, old_logps, pad_mask, logits_to_keep=3, rewards=rewards)
+    loss.backward()
+
+    assert loss.item() == 0
+    for tensor in (logps, ref_logps, old_logps, rewards):
+        assert torch.count_nonzero(tensor.grad) == 0
+
+
+@pytest.mark.parametrize(
+    ('logp', 'ref_logp'),
+    [(0., 0.), (-100., -1.)],
+    ids=['equal', 'overflowing-kl'],
+)
+def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: float):
+    logps = torch.full((2, 1), logp, device=device, dtype=torch.float32, requires_grad=True)
+    ref_logps = torch.full_like(logps, ref_logp, requires_grad=True)
     rewards = torch.tensor([1.0, -1.0], device=device)
     loss = grpo_loss_with_old_logps(
         logps=logps,
-        ref_logps=torch.zeros_like(logps),
-        old_logps=torch.zeros_like(logps),
+        ref_logps=ref_logps,
+        old_logps=torch.full_like(logps, logp),
         pad_mask=torch.ones_like(logps, dtype=torch.bool),
         logits_to_keep=1,
         rewards=rewards,
@@ -158,8 +179,12 @@ def test_grpo_loss_with_old_logps_gradient_direction():
     )
     loss.backward()
 
-    assert logps.grad[0, 0] < 0
-    assert logps.grad[1, 0] > 0
+    # The sample std of [1, -1] is sqrt(2). At unit importance weights the
+    # two advantages cancel and each gradient is -advantage / 2.
+    expected_grad = -rewards[:, None] / (2 * 2**0.5)
+    torch.testing.assert_close(loss, loss.new_zeros(()))
+    torch.testing.assert_close(logps.grad, expected_grad)
+    torch.testing.assert_close(ref_logps.grad, torch.zeros_like(ref_logps))
 
 
 @pytest.mark.parametrize("upstream", ["main", "kl", "combined"])
