@@ -99,6 +99,8 @@ def test_chunk_abc_initial_state(B: int, T: int, H: int, D: int, M: int):
         pytest.param(70, torch.bfloat16, 12.0, id='T70-bf16-shift12'),
         pytest.param(70, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
         pytest.param(85, torch.float32, 100.0, id='T85-fp32-shift100'),
+        pytest.param(1, torch.float32, -100.0, id='T1-fp32-shift-100'),
+        pytest.param(17, torch.float32, -100.0, id='T17-fp32-shift-100'),
     ],
 )
 def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s_shift: float):
@@ -222,30 +224,3 @@ def test_chunk_abc_bwd_normalizer_clamp_and_tile_mask():
         num_warps=2, num_stages=1,
     )
     assert torch.isfinite(dk2_k[:, :, :64]).all(), 'bwd_K interior chunk dk poisoned by cross-row z load'
-
-
-@pytest.mark.parametrize('T', [1, 17])
-def test_chunk_abc_tail_padding_extreme_negative_gate(T: int):
-    torch.manual_seed(0)
-    q = torch.ones(1, T, 1, 32, dtype=torch.float32, device=device, requires_grad=True)
-    k = torch.ones(1, T, 1, 32, dtype=torch.float32, device=device, requires_grad=True)
-    v = torch.ones(1, T, 1, 32, dtype=torch.float32, device=device, requires_grad=True)
-    s = torch.full((1, T, 1, 16), -90.0, dtype=torch.float32, device=device, requires_grad=True)
-
-    o, ht = chunk_abc(q, k, v, s, output_final_state=True)
-    assert torch.isfinite(o).all(), 'chunk_abc output contains non-finite values'
-    assert torch.isfinite(ht[0]).all(), 'chunk_abc final state ht[0] contains NaN/Inf on partial chunk'
-    assert torch.isfinite(ht[1]).all(), 'chunk_abc final state ht[1] contains NaN/Inf on partial chunk'
-
-    (o.sum() + ht[0].sum() + ht[1].sum()).backward()
-    for name, grad in (('dq', q.grad), ('dk', k.grad), ('dv', v.grad), ('ds', s.grad)):
-        assert torch.isfinite(grad).all(), f'chunk_abc {name} contains non-finite values'
-
-    with torch.no_grad():
-        ref_o, ref_ht = naive_recurrent_abc(
-            *(x.detach().float().transpose(1, 2) for x in (q, k, v, s)),
-            output_final_state=True,
-        )
-    assert_close('o', ref_o.transpose(1, 2), o, 1e-4)
-    assert_close('ht0', ref_ht[0], ht[0], 1e-4)
-    assert_close('ht1', ref_ht[1], ht[1], 1e-4)
