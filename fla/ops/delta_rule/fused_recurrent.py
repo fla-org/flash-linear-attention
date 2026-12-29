@@ -57,7 +57,8 @@ def fused_recurrent_delta_rule_fwd_kernel(
     p_q = q + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)
     p_k = k + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)
     p_v = v + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
-    p_u = u + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
+    if u is not None:
+        p_u = u + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
     if IS_BETA_HEADWISE:
         p_beta = beta + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
     else:
@@ -83,7 +84,9 @@ def fused_recurrent_delta_rule_fwd_kernel(
             b_beta = tl.load(p_beta, mask=mask_v, other=0).to(tl.float32)
         else:
             b_beta = tl.load(p_beta).to(tl.float32)
-        tl.store(p_u, b_v.to(p_v.dtype.element_ty), mask=mask_v)
+        if u is not None:
+            tl.store(p_u, b_v.to(p_v.dtype.element_ty), mask=mask_v)
+            p_u += H*V
         b_v *= b_beta
         b_h += b_k[None, :] * b_v[:, None]
         b_o = b_h * b_q[None, :]
@@ -94,7 +97,6 @@ def fused_recurrent_delta_rule_fwd_kernel(
         p_k += H*K
         p_o += H*V
         p_v += H*V
-        p_u += H*V
         p_beta += H * (V if IS_BETA_HEADWISE else 1)
 
     if STORE_FINAL_STATE:
@@ -270,7 +272,8 @@ def fused_recurrent_delta_rule_fwd(
     inplace_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    save_u: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
@@ -299,7 +302,7 @@ def fused_recurrent_delta_rule_fwd(
         final_state = None
 
     grid = (NV * NK * N * H,)
-    u = torch.empty_like(v)
+    u = torch.empty_like(v) if save_u else None
     fused_recurrent_delta_rule_fwd_kernel[grid](
         q,
         k,
@@ -411,6 +414,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         output_final_state: bool,
         use_qk_l2norm_in_kernel: bool = False,
         cu_seqlens: torch.LongTensor | None = None,
+        grad_enabled: bool = True,
     ):
         if use_qk_l2norm_in_kernel:
             q, q_rstd = l2norm_fwd(q)
@@ -427,6 +431,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            save_u=grad_enabled and any(ctx.needs_input_grad),
         )
 
         ctx.save_for_backward(q, q_rstd, k, k_rstd, u, beta, initial_state)
@@ -453,7 +458,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
-        return dq.to(q), dk.to(k), dv.to(v), db.to(beta), None, dh0, None, None, None
+        return dq.to(q), dk.to(k), dv.to(v), db.to(beta), None, dh0, None, None, None, None
 
 
 @torch.compiler.disable
@@ -554,5 +559,7 @@ def fused_recurrent_delta_rule(
         output_final_state,
         use_qk_l2norm_in_kernel,
         cu_seqlens,
+        # Autograd runs the custom forward with grad disabled even during training.
+        torch.is_grad_enabled(),
     )
     return o, final_state
