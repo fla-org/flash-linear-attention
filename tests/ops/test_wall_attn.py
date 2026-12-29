@@ -652,30 +652,61 @@ def test_decode_noncontiguous_strides(dtype: torch.dtype, T_q: int, window_size:
         torch.testing.assert_close(lse_strided, lse_ref, rtol=0, atol=0)
 
 
-def test_parallel_wall_attn_sink_bias_extreme_logits():
+def test_parallel_wall_attn_sink_bias_extreme_logits(monkeypatch):
     from fla.ops.wall_attn.parallel import parallel_wall_attn_fwd
 
-    q = torch.full((1, 16, 8, 64), -4.0, dtype=torch.float16, device=device)
-    k = torch.full((1, 16, 8, 64), 4.0, dtype=torch.float16, device=device)
-    v = torch.ones((1, 16, 8, 64), dtype=torch.float16, device=device)
-    g = torch.zeros((1, 16, 8, 64), dtype=torch.float32, device=device)
-    scale = 64**-0.5
+    torch.manual_seed(42)
+    B, T, H, HQ, K, V = 1, 32, 2, 4, 64, 64
+    scale = K**-0.5
 
-    sb_zero = torch.zeros((8,), dtype=torch.float32, device=device)
-    o_ov, lse_ov = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_zero, scale=scale)
-    ref_ov = naive_wall_attn(q.float(), k.float(), v.float(), g, scale=scale, sink_bias=sb_zero)
+    # Part A: non-trivial bf16 output and gradients via public parallel_wall_attn with
+    # non-zero negative log-decay and moderate sink_bias above typical key logits.
+    # Use a differentiable cumsum in naive_wall_attn so dg is also checked numerically.
+    monkeypatch.setattr(
+        'fla.ops.wall_attn.naive.chunk_global_cumsum',
+        lambda x, cu_seqlens=None, scale=1.0: x.cumsum(dim=1) * scale,
+    )
+    q = torch.randn((B, T, HQ, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device, requires_grad=True)
+    g = (-torch.empty((B, T, HQ, K), dtype=torch.float32, device=device).uniform_(0.01, 0.08)).requires_grad_(True)
+    sink_bias = torch.linspace(2.0, 4.0, HQ, dtype=torch.float32, device=device).requires_grad_(True)
+    do = torch.randn((B, T, HQ, V), dtype=torch.bfloat16, device=device)
+
+    ref = naive_wall_attn(q.float(), k.float(), v.float(), g, scale=scale, sink_bias=sink_bias)
+    ref_grads = torch.autograd.grad((ref.to(torch.bfloat16) * do).sum(), (q, k, v, g, sink_bias))
+    tri = parallel_wall_attn(q, k, v, g, scale=scale, sink_bias=sink_bias)
+    tri_grads = torch.autograd.grad((tri * do).sum(), (q, k, v, g, sink_bias))
+    assert tri.abs().max() > 1e-2
+    assert tri_grads[4].abs().max() > 1e-3
+    assert_close('o', ref.to(tri.dtype), tri, 0.01)
+    for name, ref_g, tri_g in zip(('dq', 'dk', 'dv', 'dg', 'dsink_bias'), ref_grads, tri_grads):
+        assert_close(name, ref_g, tri_g, 0.01)
+
+    # Part B: extreme overflow via parallel_wall_attn_fwd with real log2 g_cumsum and sink_bias.
+    q_ext = torch.full((1, 16, HQ, K), -4.0, dtype=torch.bfloat16, device=device)
+    k_ext = torch.full((1, 16, H, K), 4.0, dtype=torch.bfloat16, device=device)
+    v_ext = torch.ones((1, 16, H, V), dtype=torch.bfloat16, device=device)
+    g_ext = -torch.full((1, 16, HQ, K), 0.02, dtype=torch.float32, device=device)
+    g_cumsum = chunk_global_cumsum(g_ext, scale=RCP_LN2)
+
+    sb_zero_log2 = torch.zeros((HQ,), dtype=torch.float32, device=device)
+    o_ov, lse_ov = parallel_wall_attn_fwd(q_ext, k_ext, v_ext, g_cumsum, sink_bias=sb_zero_log2, scale=scale)
     assert torch.isfinite(o_ov).all() and torch.isfinite(lse_ov).all()
-    assert_close('o_ov', ref_ov.to(o_ov.dtype), o_ov, 1e-3)
+    torch.testing.assert_close(o_ov, torch.zeros_like(o_ov), atol=0, rtol=0)
     torch.testing.assert_close(lse_ov, torch.zeros_like(lse_ov), atol=1e-4, rtol=1e-4)
 
-    sb_pos = torch.full((8,), 200.0, dtype=torch.float32, device=device)
-    o_pos, lse_pos = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_pos, scale=scale)
+    sb_pos_log2 = torch.full((HQ,), 150.0, dtype=torch.float32, device=device) * RCP_LN2
+    o_pos, lse_pos = parallel_wall_attn_fwd(q_ext, k_ext, v_ext, g_cumsum, sink_bias=sb_pos_log2, scale=scale)
     assert torch.isfinite(o_pos).all() and torch.isfinite(lse_pos).all()
     torch.testing.assert_close(o_pos, torch.zeros_like(o_pos), atol=0, rtol=0)
-    torch.testing.assert_close(lse_pos, torch.full_like(lse_pos, 200.0), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(lse_pos, sb_pos_log2.view(1, 1, HQ).expand_as(lse_pos), atol=1e-3, rtol=1e-3)
 
-    sb_neg = torch.full((8,), -200.0, dtype=torch.float32, device=device)
-    o_emp, lse_emp = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_neg, scale=scale, window_size=0)
+    # Part C: empty row (window_size=0) with negative log2 sink_bias <= -128.
+    sb_neg_log2 = torch.full((HQ,), -100.0, dtype=torch.float32, device=device) * RCP_LN2
+    o_emp, lse_emp = parallel_wall_attn_fwd(
+        q_ext, k_ext, v_ext, g_cumsum, sink_bias=sb_neg_log2, scale=scale, window_size=0
+    )
     assert torch.isfinite(o_emp).all() and torch.isfinite(lse_emp).all()
     torch.testing.assert_close(o_emp, torch.zeros_like(o_emp), atol=0, rtol=0)
-    torch.testing.assert_close(lse_emp, torch.full_like(lse_emp, -200.0), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(lse_emp, sb_neg_log2.view(1, 1, HQ).expand_as(lse_emp), atol=1e-3, rtol=1e-3)

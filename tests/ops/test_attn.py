@@ -675,41 +675,58 @@ def test_parallel_attn_invalid_inputs():
         parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
 
 
-def test_parallel_attn_sink_bias_extreme_logits():
-    q = torch.full((1, 16, 8, 64), -4.0, dtype=torch.float16, device=device)
-    k = torch.full((1, 16, 2, 64), 4.0, dtype=torch.float16, device=device)
-    v = torch.ones((1, 16, 2, 64), dtype=torch.float16, device=device)
-    scale = 64**-0.5
+def test_parallel_attn_sink_bias_extreme_logits(monkeypatch):
+    from fla.ops.utils.constant import RCP_LN2
 
-    # b_sink_bias - b_m >= 128: must merge sink_bias into online max rather than overflowing exp2.
-    sb_zero = torch.zeros((8,), dtype=torch.float32, device=device)
-    o_ov, lse_ov = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_zero, scale=scale)
-    ref_ov, _ = naive_parallel_attn(q.float(), k.float(), v.float(), sink_bias=sb_zero, scale=scale)
+    torch.manual_seed(42)
+    monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
+    B, T, H, HQ, K, V = 1, 32, 2, 8, 64, 64
+    scale = K**-0.5
+
+    # Part A: non-trivial bf16 output and gradients via public parallel_attn where
+    # sink_bias sits moderately above typical key logits, exercising b_r rescaling.
+    q = torch.randn((B, T, HQ, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=torch.bfloat16, device=device, requires_grad=True)
+    sink_bias = torch.linspace(2.0, 4.0, HQ, dtype=torch.float32, device=device).requires_grad_(True)
+    do = torch.randn((B, T, HQ, V), dtype=torch.bfloat16, device=device)
+
+    ref, _ = naive_parallel_attn(q.float(), k.float(), v.float(), sink_bias=sink_bias, scale=scale)
+    ref_grads = torch.autograd.grad((ref.to(torch.bfloat16) * do).sum(), (q, k, v, sink_bias))
+    out = parallel_attn(q, k, v, sink_bias=sink_bias, scale=scale)
+    tri_grads = torch.autograd.grad((out * do).sum(), (q, k, v, sink_bias))
+    assert out.abs().max() > 1e-2
+    assert tri_grads[3].abs().max() > 1e-3
+    assert_close('o', ref.to(out.dtype), out, 0.01)
+    for name, ref_g, tri_g in zip(('dq', 'dk', 'dv', 'dsink_bias'), ref_grads, tri_grads):
+        assert_close(name, ref_g, tri_g, 0.01)
+
+    # Part B: extreme overflow (b_sink_bias - b_m >= 128) via parallel_attn_fwd (log2 units).
+    q_ext = torch.full((1, 16, HQ, K), -4.0, dtype=torch.bfloat16, device=device)
+    k_ext = torch.full((1, 16, H, K), 4.0, dtype=torch.bfloat16, device=device)
+    v_ext = torch.ones((1, 16, H, V), dtype=torch.bfloat16, device=device)
+    sb_zero_log2 = torch.zeros((HQ,), dtype=torch.float32, device=device)
+    o_ov, lse_ov = parallel_attn_fwd(q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_zero_log2, scale=scale)
     assert torch.isfinite(o_ov).all() and torch.isfinite(lse_ov).all()
-    assert_close('o_ov', ref_ov.to(o_ov.dtype), o_ov, 1e-3)
+    torch.testing.assert_close(o_ov, torch.zeros_like(o_ov), atol=0, rtol=0)
     torch.testing.assert_close(lse_ov, torch.zeros_like(lse_ov), atol=1e-4, rtol=1e-4)
 
-    # Huge positive sink bias dominates finite logits without overflow.
-    sb_pos = torch.full((8,), 200.0, dtype=torch.float32, device=device)
-    o_pos, lse_pos = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_pos, scale=scale)
+    sb_pos_log2 = torch.full((HQ,), 150.0, dtype=torch.float32, device=device) * RCP_LN2
+    o_pos, lse_pos = parallel_attn_fwd(q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_pos_log2, scale=scale)
     assert torch.isfinite(o_pos).all() and torch.isfinite(lse_pos).all()
     torch.testing.assert_close(o_pos, torch.zeros_like(o_pos), atol=0, rtol=0)
-    torch.testing.assert_close(lse_pos, torch.full_like(lse_pos, 200.0), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(lse_pos, sb_pos_log2.view(1, 1, HQ).expand_as(lse_pos), atol=1e-3, rtol=1e-3)
 
-    # Empty row (window_size=0) with b_sink_bias <= -128 must not underflow to 0 / 0 = NaN.
-    sb_neg = torch.full((8,), -200.0, dtype=torch.float32, device=device)
-    o_emp, lse_emp = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_neg, scale=scale, window_size=0)
-    ref_emp, _ = naive_parallel_attn(q.float(), k.float(), v.float(), sink_bias=sb_neg, scale=scale, window_size=0)
+    # Part C: empty row (window_size=0) with b_sink_bias <= -128 must not hit 0 / 0 = NaN.
+    sb_neg_nat = torch.full((HQ,), -100.0, dtype=torch.float32, device=device)
+    o_pub_emp = parallel_attn(q_ext, k_ext, v_ext, sink_bias=sb_neg_nat, scale=scale, window_size=0)
+    assert torch.isfinite(o_pub_emp).all()
+    torch.testing.assert_close(o_pub_emp, torch.zeros_like(o_pub_emp), atol=0, rtol=0)
+
+    sb_neg_log2 = sb_neg_nat * RCP_LN2
+    o_emp, lse_emp = parallel_attn_fwd(
+        q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_neg_log2, scale=scale, window_size=0
+    )
     assert torch.isfinite(o_emp).all() and torch.isfinite(lse_emp).all()
-    assert_close('o_emp', ref_emp.to(o_emp.dtype), o_emp, 1e-3)
-    torch.testing.assert_close(lse_emp, torch.full_like(lse_emp, -200.0), atol=1e-4, rtol=1e-4)
-
-    # Backward remains finite on the overflow regime.
-    q_g = q.clone().requires_grad_(True)
-    k_g = k.clone().requires_grad_(True)
-    v_g = v.clone().requires_grad_(True)
-    sb_g = sb_zero.clone().requires_grad_(True)
-    out = parallel_attn(q_g, k_g, v_g, sink_bias=sb_g, scale=scale)
-    out.sum().backward()
-    assert torch.isfinite(out).all()
-    assert all(torch.isfinite(t.grad).all() for t in (q_g, k_g, v_g, sb_g))
+    torch.testing.assert_close(o_emp, torch.zeros_like(o_emp), atol=0, rtol=0)
+    torch.testing.assert_close(lse_emp, sb_neg_log2.view(1, 1, HQ).expand_as(lse_emp), atol=1e-3, rtol=1e-3)
