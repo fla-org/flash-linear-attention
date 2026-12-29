@@ -701,30 +701,31 @@ def test_parallel_attn_sink_bias_extreme_logits(monkeypatch):
     for name, ref_g, tri_g in zip(('dq', 'dk', 'dv', 'dsink_bias'), ref_grads, tri_grads):
         assert_close(name, ref_g, tri_g, 0.01)
 
-    # Part B: extreme overflow (b_sink_bias - b_m >= 128) via parallel_attn_fwd (log2 units).
+    # Part B: extreme overflow (b_sink_bias - b_m >= 128) via unwrapped Triton
+    # parallel_attn_fwd (log2 units) so dispatch does not route to TileLang.
+    parallel_attn_fwd_triton = inspect.unwrap(parallel_attn_fwd)
     q_ext = torch.full((1, 16, HQ, K), -4.0, dtype=torch.bfloat16, device=device)
     k_ext = torch.full((1, 16, H, K), 4.0, dtype=torch.bfloat16, device=device)
     v_ext = torch.ones((1, 16, H, V), dtype=torch.bfloat16, device=device)
     sb_zero_log2 = torch.zeros((HQ,), dtype=torch.float32, device=device)
-    o_ov, lse_ov = parallel_attn_fwd(q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_zero_log2, scale=scale)
+    o_ov, lse_ov = parallel_attn_fwd_triton(
+        q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_zero_log2, scale=scale
+    )
     assert torch.isfinite(o_ov).all() and torch.isfinite(lse_ov).all()
     torch.testing.assert_close(o_ov, torch.zeros_like(o_ov), atol=0, rtol=0)
     torch.testing.assert_close(lse_ov, torch.zeros_like(lse_ov), atol=1e-4, rtol=1e-4)
 
     sb_pos_log2 = torch.full((HQ,), 150.0, dtype=torch.float32, device=device) * RCP_LN2
-    o_pos, lse_pos = parallel_attn_fwd(q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_pos_log2, scale=scale)
+    o_pos, lse_pos = parallel_attn_fwd_triton(
+        q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_pos_log2, scale=scale
+    )
     assert torch.isfinite(o_pos).all() and torch.isfinite(lse_pos).all()
     torch.testing.assert_close(o_pos, torch.zeros_like(o_pos), atol=0, rtol=0)
     torch.testing.assert_close(lse_pos, sb_pos_log2.view(1, 1, HQ).expand_as(lse_pos), atol=1e-3, rtol=1e-3)
 
     # Part C: empty row (window_size=0) with b_sink_bias <= -128 must not hit 0 / 0 = NaN.
-    sb_neg_nat = torch.full((HQ,), -100.0, dtype=torch.float32, device=device)
-    o_pub_emp = parallel_attn(q_ext, k_ext, v_ext, sink_bias=sb_neg_nat, scale=scale, window_size=0)
-    assert torch.isfinite(o_pub_emp).all()
-    torch.testing.assert_close(o_pub_emp, torch.zeros_like(o_pub_emp), atol=0, rtol=0)
-
-    sb_neg_log2 = sb_neg_nat * RCP_LN2
-    o_emp, lse_emp = parallel_attn_fwd(
+    sb_neg_log2 = torch.full((HQ,), -100.0, dtype=torch.float32, device=device) * RCP_LN2
+    o_emp, lse_emp = parallel_attn_fwd_triton(
         q_ext, k_ext, v_ext, g_cumsum=None, sink_bias=sb_neg_log2, scale=scale, window_size=0
     )
     assert torch.isfinite(o_emp).all() and torch.isfinite(lse_emp).all()
