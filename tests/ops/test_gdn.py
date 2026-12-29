@@ -1265,7 +1265,8 @@ def gdn_graph_inputs(monkeypatch):
     torch.manual_seed(42)
     monkeypatch.setattr('fla.utils.testing.FLA_CI_ENV', False)
 
-    def make_inputs(D=64, dtype=torch.bfloat16, active=None, requires_grad=False, capacity=193):
+    def make_inputs(D=64, active=None, requires_grad=False, capacity=193):
+        dtype = torch.bfloat16
         shape = (1, capacity, 2, D)
         if active is None:
             active = capacity
@@ -1299,15 +1300,15 @@ def _gdn_graph_step(q, k, v, g, beta, h0, cu_seqlens, *, scale=None, output_fina
 
 @SKIP_GDN_NPU_GRAPH
 @pytest.mark.parametrize(
-    ('dtype', 'D', 'initial', 'final'),
+    ('D', 'initial', 'final'),
     [
-        pytest.param(torch.float16, 64, False, True, id='fp16-d64-zero-initial'),
-        pytest.param(torch.bfloat16, 128, True, False, id='bf16-d128-no-final'),
+        pytest.param(64, False, True, id='bf16-d64-zero-initial'),
+        pytest.param(128, True, False, id='bf16-d128-no-final'),
     ],
 )
 @torch.no_grad()
-def test_chunk_varlen_graph_npu(gdn_graph_inputs, dtype, D, initial, final):
-    sample = gdn_graph_inputs(D, dtype)
+def test_chunk_varlen_graph_npu(gdn_graph_inputs, D, initial, final):
+    sample = gdn_graph_inputs(D)
     cu = torch.tensor([0, 64, 128, 192, 193], dtype=torch.int32, device=device)
 
     def run(inputs, offsets, use_graph=True, n=None):
@@ -1332,7 +1333,7 @@ def test_chunk_varlen_graph_npu(gdn_graph_inputs, dtype, D, initial, final):
 
     for offsets in ([0, 1, 17, 64, 65], [0, 33, 96, 160, 193]):
         n = offsets[-1]
-        inputs = gdn_graph_inputs(D, dtype, active=n)
+        inputs = gdn_graph_inputs(D, active=n)
         live_cu = cu.new_tensor(offsets)
         for dst, src in zip(sample, inputs):
             dst.copy_(src)
@@ -1349,16 +1350,16 @@ def test_chunk_varlen_graph_npu(gdn_graph_inputs, dtype, D, initial, final):
 
 @SKIP_GDN_NPU_GRAPH
 @pytest.mark.parametrize(
-    ('dtype', 'D', 'cu_dtype', 'loss', 'initial', 'split_grid'),
+    ('D', 'cu_dtype', 'loss', 'initial', 'split_grid'),
     [
-        pytest.param(torch.float16, 64, torch.int32, 'both', True, False, id='fp16-d64-both'),
-        pytest.param(torch.bfloat16, 128, torch.int64, 'both', True, True, id='bf16-d128-both-split-grid'),
-        pytest.param(torch.float16, 128, torch.int64, 'o', True, False, id='fp16-d128-output-only'),
-        pytest.param(torch.bfloat16, 64, torch.int32, 'ht', True, False, id='bf16-d64-state-only'),
-        pytest.param(torch.float16, 64, torch.int64, 'both', False, False, id='fp16-d64-no-initial'),
+        pytest.param(64, torch.int32, 'both', True, False, id='bf16-d64-both'),
+        pytest.param(128, torch.int64, 'both', True, True, id='bf16-d128-both-split-grid'),
+        pytest.param(128, torch.int64, 'o', True, False, id='bf16-d128-output-only'),
+        pytest.param(64, torch.int32, 'ht', True, False, id='bf16-d64-state-only'),
+        pytest.param(64, torch.int64, 'both', False, False, id='bf16-d64-no-initial'),
     ],
 )
-def test_chunk_varlen_graph_npu_backward(gdn_graph_inputs, dtype, D, cu_dtype, loss, initial, split_grid, monkeypatch):
+def test_chunk_varlen_graph_npu_backward(gdn_graph_inputs, D, cu_dtype, loss, initial, split_grid, monkeypatch):
     if split_grid:
         from fla.ops.common.backends.triton_ascend import chunk_o
         from fla.ops.gated_delta_rule.backends.triton_ascend import chunk_fwd_wy
@@ -1376,7 +1377,7 @@ def test_chunk_varlen_graph_npu_backward(gdn_graph_inputs, dtype, D, cu_dtype, l
         return o if loss == 'o' else (o, ht)
 
     capacity = 256 if split_grid else 193
-    sample = gdn_graph_inputs(D, dtype, requires_grad=True, capacity=capacity)
+    sample = gdn_graph_inputs(D, requires_grad=True, capacity=capacity)
     if not initial:
         sample = sample[:-1]
     capture_offsets = [0, 64, 128, 192, capacity]
@@ -1390,7 +1391,7 @@ def test_chunk_varlen_graph_npu_backward(gdn_graph_inputs, dtype, D, cu_dtype, l
         replays.append(capture_offsets)
     for offsets in replays:
         n = offsets[-1]
-        inputs = gdn_graph_inputs(D, dtype, active=n, requires_grad=True, capacity=capacity)
+        inputs = gdn_graph_inputs(D, active=n, requires_grad=True, capacity=capacity)
         q, k, v, g, beta, h0 = inputs
         if offsets == capture_offsets:
             # strong decay would overflow the exponential in the discarded triangle.
@@ -1483,7 +1484,7 @@ def test_chunk_varlen_graph_npu_invalid_args(gdn_graph_inputs):
     with pytest.raises(ValueError, match='initial_state'):
         chunk_gated_delta_rule(**{**args, 'initial_state': h0[:1]})
     with pytest.raises(ValueError, match='fp32 g'):
-        chunk_gated_delta_rule(**{**args, 'g': g.half()})
+        chunk_gated_delta_rule(**{**args, 'g': g.bfloat16()})
     with pytest.raises(ValueError, match='contiguous'):
         chunk_gated_delta_rule(**{**args, 'k': k.transpose(-1, -2).contiguous().transpose(-1, -2)})
     with pytest.raises(ValueError, match='max_num_seqs'):

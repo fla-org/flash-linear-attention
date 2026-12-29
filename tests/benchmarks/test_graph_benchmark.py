@@ -70,7 +70,6 @@ def test_kda_shape_rejects_dense_batch_and_invalid_fused_options():
 def test_gdn_registry_forward_backward():
     config = get_graph_op('chunk_gdn')
     assert config.supported_modes == ('fwd', 'fwdbwd')
-    dtypes = set()
     aligned = []
     partial_ragged = False
     for raw in config.default_shapes.values():
@@ -82,7 +81,7 @@ def test_gdn_registry_forward_backward():
         assert shape['H'] == shape['HV']
         assert shape['D'] == shape['DV'] and shape['D'] in (64, 128)
         assert shape['chunk_size'] == 64
-        dtypes.add(shape['dtype'])
+        assert shape['dtype'] == 'bfloat16'
         offsets = make_cu_seqlens(shape['actual_T'], shape['N'], shape['sequence_profile'])
         lengths = {end - start for start, end in zip(offsets, offsets[1:])}
         if shape['actual_T'] == shape['T'] and shape['sequence_profile'] == 'balanced':
@@ -90,7 +89,6 @@ def test_gdn_registry_forward_backward():
                 aligned.append(shape)
         elif shape['actual_T'] < shape['T'] and shape['sequence_profile'] == 'ragged' and len(lengths) > 1:
             partial_ragged = True
-    assert dtypes == {'float16', 'bfloat16'}
     assert {s['D'] for s in aligned} == {64, 128}
     # The state-backward regression needs multiple full chunks per sequence.
     assert any(s['D'] == 128 and s['T'] > s['N'] * s['chunk_size'] for s in aligned)
@@ -110,15 +108,14 @@ def test_gdn_normalization_rejects_noninteger_dimensions(override):
 @pytest.mark.parametrize(
     'ref,delta,tolerance,passes',
     [
-        (0.01, 1e-4, 0.003, False),
         (1.0, 0.02, 0.015, False),
         (1.0, 0.014, 0.015, True),
         (0.0, 5e-7, 0.003, True),
     ],
-    ids=['fp16-rms-underflow', 'above-budget', 'below-budget', 'absolute-shortcut'],
+    ids=['above-budget', 'below-budget', 'absolute-shortcut'],
 )
 def test_gdn_error_budget_is_strict(ref, delta, tolerance, passes):
-    reference = torch.full((4096,), ref, dtype=torch.float16)
+    reference = torch.full((4096,), ref, dtype=torch.float32)
     actual = reference + delta
     if passes:
         _check_gdn_error('o', reference, actual, tolerance)
@@ -148,7 +145,7 @@ def test_gdn_registry_rejects_invalid_metadata(override):
 @pytest.mark.parametrize(
     'override,match',
     [
-        ({'dtype': 'float32'}, 'fp16 or bf16'),
+        ({'dtype': 'float32'}, 'must be bf16'),
         ({'fused_options': True}, 'use_qk_l2norm_in_kernel'),
         ({'disable_recompute': True}, 'disable_recompute'),
     ],

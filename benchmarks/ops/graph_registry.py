@@ -302,7 +302,7 @@ register_graph_op(GraphOpConfig(
 ))
 
 
-def normalize_gdn_shape(shape: dict[str, Any], default_dtype: str = "float16") -> dict[str, Any]:
+def normalize_gdn_shape(shape: dict[str, Any]) -> dict[str, Any]:
     """Validate the GDN workload before the operator checks its graph capabilities."""
     dimensions = ("B", "T", "H", "D", "N", "actual_T", "HV", "DV", "chunk_size")
     flags = ("fused_options", "safe_gate", "allow_neg_eigval", "disable_recompute")
@@ -319,7 +319,7 @@ def normalize_gdn_shape(shape: dict[str, Any], default_dtype: str = "float16") -
         "HV": shape["H"],
         "DV": shape["D"],
         "chunk_size": 64,
-        "dtype": default_dtype,
+        "dtype": "bfloat16",
         "sequence_profile": "balanced",
         **shape,
     }
@@ -344,7 +344,6 @@ def _check_gdn_error(name: str, reference, actual, tolerance: float) -> None:
 
     if not torch.isfinite(actual).all() or not torch.isfinite(reference).all():
         raise AssertionError(f"Non-finite GDN {name}")
-    # squared differences can underflow in FP16 before the RMS reduction.
     reference, actual = reference.float(), actual.float()
     abs_error = get_abs_err(reference, actual)
     rms_error = get_err_ratio(reference, actual)
@@ -375,14 +374,15 @@ def _gdn_options(shape: dict[str, Any], validate_config: Callable | None) -> dic
     return options
 
 
-def select_gdn_shapes(shapes: dict[str, dict[str, Any]], default_dtype: str) -> dict[str, dict[str, Any]]:
+def select_gdn_shapes(shapes: dict[str, dict[str, Any]], default_dtype: str | None) -> dict[str, dict[str, Any]]:
     """Keep custom workloads accepted by GDN when benchmarking all graph operators."""
     from fla.ops.gated_delta_rule.graph import _validate_graph_config
 
     selected = {}
     for name, shape in shapes.items():
-        normalized = normalize_gdn_shape(shape, default_dtype)
-        normalize_kda_shape(shape, default_dtype)
+        workload = shape if default_dtype is None else {"dtype": default_dtype, **shape}
+        normalized = normalize_gdn_shape(workload)
+        normalize_kda_shape(workload)
         try:
             _gdn_options(normalized, _validate_graph_config)
         except ValueError as error:
@@ -517,11 +517,10 @@ register_graph_op(GraphOpConfig(
     name="chunk_gdn",
     build_case=_build_gdn_case,
     default_shapes={
-        'baseline_fp16': {'B': 1, 'T': 128, 'H': 2, 'D': 64, 'N': 2, 'dtype': 'float16'},
         'baseline_bf16': {'B': 1, 'T': 128, 'H': 2, 'D': 64, 'N': 2, 'dtype': 'bfloat16'},
         'full_bf16': {'B': 1, 'T': 1024, 'H': 8, 'D': 128, 'N': 4, 'dtype': 'bfloat16'},
-        'ragged_fp16': {
-            'B': 1, 'T': 512, 'H': 8, 'D': 64, 'N': 4, 'dtype': 'float16',
+        'ragged_bf16': {
+            'B': 1, 'T': 512, 'H': 8, 'D': 64, 'N': 4, 'dtype': 'bfloat16',
             'actual_T': 129, 'sequence_profile': 'ragged',
         },
     },

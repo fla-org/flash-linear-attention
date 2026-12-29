@@ -196,7 +196,7 @@ def benchmark_graph_op(
     shapes: dict[str, dict[str, Any]],
     modes: tuple[str, ...],
     engines: tuple[str, ...],
-    default_dtype: str,
+    default_dtype: str | None,
     device: str,
     warmup: int,
     iterations: int,
@@ -222,7 +222,8 @@ def benchmark_graph_op(
     results = []
     for shape_index, (shape_name, raw_shape) in enumerate(shapes.items()):
         shape = dict(raw_shape)
-        shape.setdefault("dtype", default_dtype)
+        if default_dtype is not None:
+            shape.setdefault("dtype", default_dtype)
         for mode in modes:
             if progress:
                 print(f"  [{op_name}] {shape_name} {mode}: building case", flush=True)
@@ -276,8 +277,7 @@ def _worker_command(
         *modes,
         "--engines",
         *engines,
-        "--dtype",
-        args.dtype,
+        *(["--dtype", args.dtype] if args.dtype is not None else []),
         "--device",
         args.device,
         "--warmup",
@@ -427,7 +427,7 @@ def _parse_args(argv=None):
     parser.add_argument("--custom-shapes", help="JSON object keyed by shape name; B/T/H/D are required")
     parser.add_argument("--modes", nargs="+", choices=("fwd", "fwdbwd"), default=["fwdbwd"])
     parser.add_argument("--engines", nargs="+", choices=("eager", "graph"), default=["eager", "graph"])
-    parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
+    parser.add_argument("--dtype", choices=("float16", "bfloat16"))
     parser.add_argument("--device", default="npu:0")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iterations", type=int, default=30)

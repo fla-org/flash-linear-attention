@@ -29,8 +29,8 @@ def _validate_graph_config(q_shape, v_shape, dtype, options):
         raise ValueError("graph q must have shape [1, T_max>0, H>0, D]")
     if q_shape[-1] not in (64, 128) or v_shape != q_shape:
         raise ValueError("graph requires equal q/k/v shapes and K=V in {64, 128}")
-    if dtype not in ('float16', 'bfloat16'):
-        raise ValueError("graph q/k/v must have the same fp16 or bf16 dtype")
+    if dtype != 'bfloat16':
+        raise ValueError("graph q/k/v must be bf16")
 
 
 def _validate_graph_inputs(
@@ -57,7 +57,7 @@ def _validate_graph_inputs(
     if g.shape != q.shape[:3] or beta.shape != q.shape[:3]:
         raise ValueError("graph g and beta must have shape [1, T_max, H]")
     if k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError("graph q/k/v must have the same fp16 or bf16 dtype")
+        raise ValueError("graph q/k/v must be bf16")
     if g.dtype != torch.float32 or beta.dtype != q.dtype:
         raise ValueError("graph requires fp32 g and beta with q dtype")
     if cu_seqlens is None or cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:

@@ -289,7 +289,7 @@ def chunk_gated_delta_rule(
             Build a fixed-capacity varlen chunk list on-device for graph capture. Pad `cu_seqlens`
             with empty tail sequences to `max_num_seqs + 1` entries and shape any `initial_state`
             as `[max_num_seqs, ...]`. Warm up before capture. CP and precomputed indices are unsupported.
-            On Ascend, use contiguous packed fp16/bf16 q, k, v and post-sigmoid beta, fp32 log-space g,
+            On Ascend, use contiguous packed bf16 q, k, v and post-sigmoid beta, fp32 log-space g,
             optional fp32 initial state and device offsets on a single NPU. Requires B=1, equal head counts,
             K=V in {64, 128}, chunk_size=64 and backend dispatch.
             Active `g` values and their within-chunk prefix sums must be finite (see #1758 and #2081).
