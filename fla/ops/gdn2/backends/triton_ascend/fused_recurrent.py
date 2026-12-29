@@ -198,7 +198,10 @@ def fused_recurrent_gdn2_fwd_kernel_npu(
                         else:
                             b_gk = lower_bound * tl.sigmoid(b_g)
                     else:
-                        b_gk = -exp(b_A) * softplus(b_g)
+                        if HAS_A:
+                            b_gk = -exp(b_A) * softplus(b_g)
+                        else:
+                            b_gk = -softplus(b_g)
                 else:
                     b_gk = b_g
 

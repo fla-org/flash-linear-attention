@@ -189,7 +189,7 @@ def fused_recurrent_gdn2_fwd_kernel(
             if USE_LOWER_BOUND:
                 b_gk = lower_bound * tl.sigmoid((exp(b_A) if HAS_A else b_A) * b_g)
             else:
-                b_gk = -exp(b_A) * softplus(b_g)
+                b_gk = -(exp(b_A) if HAS_A else b_A) * softplus(b_g)
         else:
             b_gk = b_g
 
@@ -397,8 +397,7 @@ def fused_recurrent_gdn2(
             channel-wise write gate of shape ``[B, T, HV, V]``.
         A_log (torch.Tensor, Optional):
             decay parameter of shape ``[HV]``.
-            When ``use_gate_in_kernel=True`` together with ``lower_bound``,
-            may be ``None`` to use ``lower_bound * sigmoid(g + dt_bias)``.
+            When ``None``, uses a unit decay scale, equivalent to ``A_log=0``.
         dt_bias (torch.Tensor, Optional):
             per-channel bias of shape ``[HV * K]``, only used when ``use_gate_in_kernel=True``.
         scale (float, Optional):
@@ -456,6 +455,11 @@ def fused_recurrent_gdn2(
     )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if use_gate_in_kernel and dt_bias is not None and dt_bias.numel() != v.shape[2] * k.shape[-1]:
+        raise ValueError(
+            f"`dt_bias` is expected to have shape `[HV * K]` = [{v.shape[2] * k.shape[-1]}], "
+            f"got {list(dt_bias.shape)}.",
+        )
 
     o, final_state = fused_recurrent_gdn2_fwd(
         q=q,

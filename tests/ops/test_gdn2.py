@@ -149,6 +149,7 @@ def test_naive_chunk(
             (16, 1, 2, 4, 64, 128, True, True, 0.1, False, False, True, True, -5.0, False, torch.bfloat16),
             (2, 128, 2, 2, 64, 64, False, False, 0.5, True, True, False, False, None, True, torch.float32),
             (2, 100, 3, 3, 64, 64, True, True, 1.0, True, True, True, True, None, False, torch.float32),
+            (2, 32, 2, 4, 64, 64, False, True, 1.0, True, True, False, True, None, False, torch.float32),
             (2, 63, 2, 4, 64, 64, False, True, 1.0, False, True, True, True, -5.0, False, torch.bfloat16),
             (1, 64, 1, 1, 256, 256, False, False, 1.0, True, True, True, False, None, False, torch.bfloat16),
             # non-power-of-2 head dim exercises masked tail loads against poisoned trailing storage
@@ -245,6 +246,54 @@ def test_fused_recurrent(
         assert_close('ht', ref_ht, tri_ht.transpose(-1, -2) if state_v_first else tri_ht, 0.005)
     else:
         assert tri_ht is None
+
+
+@pytest.mark.parametrize('dt_bias_shape', ['HV', 'H', 'HV*K+1'])
+def test_fused_recurrent_dt_bias_shape(dt_bias_shape: str):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V = 2, 16, 2, 4, 64, 32
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    v = torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
+    g = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    b = torch.rand(B, T, HV, K, dtype=torch.float32, device=device)
+    w = torch.rand(B, T, HV, V, dtype=torch.float32, device=device)
+    A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16))
+    numel = {'HV': HV, 'H': H, 'HV*K+1': HV * K + 1}[dt_bias_shape]
+    with pytest.raises(ValueError, match=r'`dt_bias` is expected to have shape `\[HV \* K\]`'):
+        fused_recurrent_gdn2(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            b=b,
+            w=w,
+            A_log=A_log,
+            dt_bias=torch.randn(numel, dtype=torch.float32, device=device),
+            use_gate_in_kernel=True,
+        )
+
+    dt_bias = torch.randn(HV * K, dtype=torch.float32, device=device)
+    ref, _ = naive_recurrent_gdn2(
+        q=q.repeat_interleave(HV // H, dim=2),
+        k=k.repeat_interleave(HV // H, dim=2),
+        v=v,
+        g=naive_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias),
+        b=b,
+        w=w,
+    )
+    tri, _ = fused_recurrent_gdn2(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        b=b,
+        w=w,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        use_gate_in_kernel=True,
+    )
+    assert_close('o', ref, tri, 0.005)
 
 
 @pytest.mark.smoke
