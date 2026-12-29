@@ -449,7 +449,8 @@ def fused_recurrent_rwkv6_fwd(
         BV=BV,
         REVERSE=reverse,
     )
-    o = o.sum(0)
+    # These partial buffers are fresh. Drop the singleton tile axis without returning a view.
+    o = o.squeeze_(0) if NK == 1 else o.sum(0)
     return o, ht
 
 
@@ -507,9 +508,10 @@ def fused_recurrent_rwkv6_bwd(
         BV=BV,
         REVERSE=reverse,
     )
-    dq = dq.sum(0)
-    dq1 = dq1.sum(0)
-    z0 = z0.sum(2).contiguous() if z0 is not None else None
+    dq = dq.squeeze_(0) if NV == 1 else dq.sum(0)
+    dq1 = dq1.squeeze_(0) if NV == 1 else dq1.sum(0)
+    if z0 is not None:
+        z0 = z0.squeeze(2) if NV == 1 else z0.sum(2).contiguous()
 
     BK, BV = min(triton.next_power_of_2(K), 32), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
@@ -543,9 +545,9 @@ def fused_recurrent_rwkv6_bwd(
         BV=BV,
         REVERSE=reverse,
     )
-    dk = dk.sum(0)
-    dk1 = dk1.sum(0)
-    dv = dv.sum(0)
+    dk = dk.squeeze_(0) if NV == 1 else dk.sum(0)
+    dk1 = dk1.squeeze_(0) if NV == 1 else dk1.sum(0)
+    dv = dv.squeeze_(0) if NK == 1 else dv.sum(0)
 
     dw = torch.empty_like(w)
     def grid(meta): return (triton.cdiv(meta['K'], meta['BK']) * N * H,)
@@ -564,6 +566,8 @@ def fused_recurrent_rwkv6_bwd(
         REVERSE=not reverse,
         USE_INITIAL_STATE=initial_state is not None or dht is None,
     )
+    # The gate scan is the last consumer of these FP32 partials.
+    del dq1, dk1, z0
     du = (do.float() * v).sum(-1, True, dtype=torch.float) * q * k * scale
     du = du.sum((0, 1))
     return dq, dk, dv, dw, du, dh0
