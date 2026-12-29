@@ -597,5 +597,5 @@ def chunk_gsa_bwd(
     )
 
     ds = dsv.add_(dsk)
-    dg = dg.to(s.dtype)
+    # Autograd casts dg to the gate dtype. The slot tensor may have lower precision.
     return dq, dk, dv, ds, dg, dhk0, dhv0
