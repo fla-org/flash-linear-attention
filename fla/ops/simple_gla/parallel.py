@@ -557,10 +557,10 @@ def parallel_simple_gla_fwd(
         BK=BK,
         BV=BV,
     )
-    o = o.sum(0)
-
+    o = o.squeeze_(0) if NK == 1 else o.sum(0)
     if output_attentions:
-        attn = attn.sum(0)
+        # A single key tile already owns the complete score matrix.
+        attn = attn.squeeze_(0) if NK == 1 else attn.sum(0)
     return o, g, attn
 
 
@@ -627,10 +627,12 @@ def parallel_simple_gla_bwd(
         BK=BK,
         BV=BV,
     )
-    dq = dq.sum(0)
-    dk = dk.sum(0)
-    dv = dv.sum(0)
-    dg = chunk_global_cumsum(dg.sum(0), reverse=True, cu_seqlens=cu_seqlens) if g is not None else None
+    dq = dq.squeeze_(0) if NV == 1 else dq.sum(0)
+    dk = dk.squeeze_(0) if NV == 1 else dk.sum(0)
+    dv = dv.squeeze_(0) if NK == 1 else dv.sum(0)
+    if dg is not None:
+        dg = dg.squeeze_(0) if NK * NV == 1 else dg.sum(0)
+        dg = chunk_global_cumsum(dg, reverse=True, cu_seqlens=cu_seqlens)
     return dq, dk, dv, dg
 
 
@@ -665,6 +667,8 @@ class ParallelSimpleGLAFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         if attn is not None:
             ctx.mark_non_differentiable(attn)
+            # Otherwise autograd allocates a full zero gradient for the unused scores.
+            ctx.set_materialize_grads(False)
         return o.to(q.dtype), attn
 
     @staticmethod
@@ -672,6 +676,8 @@ class ParallelSimpleGLAFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, do, da=None):
         q, k, v, g, cu_seqlens, chunk_indices = ctx.saved_tensors
+        if do is None:
+            do = torch.zeros_like(v, dtype=q.dtype)
         dq, dk, dv, dg = parallel_simple_gla_bwd(
             q=q,
             k=k,
