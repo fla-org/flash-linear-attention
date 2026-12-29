@@ -27,7 +27,8 @@ _RCP_LN2 = tl.constexpr(RCP_LN2)
         for num_warps in [1, 2, 4] + ([] if check_shared_mem('hopper') else [8])
         for num_stages in [2, 3, 4, 5]
     ],
-    key=['H', 'G', 'K', 'V', 'W', 'BK', 'BV', 'SPLIT', 'USE_G', 'USE_SINK_BIAS'],
+    # A warp count tuned for a small batch can underfill a larger grid.
+    key=['N_BUCKET', 'H', 'G', 'K', 'V', 'W', 'BK', 'BV', 'SPLIT', 'USE_G', 'USE_SINK_BIAS'],
     **autotune_cache_kwargs,
 )
 @triton.jit
@@ -43,7 +44,7 @@ def naive_attn_decoding_kernel(
     scale,
     cu_seqlens,
     T,
-    B: tl.constexpr,
+    N_BUCKET: tl.constexpr,
     H: tl.constexpr,
     HQ: tl.constexpr,
     G: tl.constexpr,
@@ -324,7 +325,7 @@ def attn_decoding_one_step(
     assert cu_seqlens is not None, "The cu_seqlens must be provided for varlen decoding"
     if window_size is not None and window_size < 0:
         raise ValueError("window_size must be nonnegative")
-    B, T, H, K, V = *k.shape, v.shape[-1]
+    _, T, H, K, V = *k.shape, v.shape[-1]
     N = len(cu_seqlens) - 1
     HQ = q.shape[2]
     if H == 0 or HQ % H != 0:
@@ -417,7 +418,7 @@ def attn_decoding_one_step(
             sink_bias=sink_bias if NS == 1 else None,
             scale=scale,
             cu_seqlens=cu_seqlens,
-            B=B,
+            N_BUCKET=triton.next_power_of_2(N),
             T=T,
             H=H,
             HQ=HQ,
