@@ -1012,3 +1012,129 @@ def test_chunk_tilelang_checkpoint_elision(monkeypatch):
     assert elided_calls, 'checkpoint forward did not take the ctx-elided route'
     for name, r, t in zip(('o', 'ht', 'dq', 'dk', 'dv', 'da', 'db', 'dgk', 'dh0'), ref, tri):
         assert_close(name, r, t, 0.01)
+
+
+@pytest.mark.smoke
+@requires_cuda
+def test_varlen_layout_cache_invalidation_and_inference_mode(monkeypatch):
+    from collections import deque
+
+    from fla.ops.generalized_delta_rule.dplr.backends.tilelang import layout as tl_layout
+
+    monkeypatch.setattr(tl_layout, '_VARLEN_LAYOUT_CACHE', deque(maxlen=4))
+    cache = tl_layout._VARLEN_LAYOUT_CACHE
+
+    # Normal eager call populates cache and reuses entry while unchanged.
+    cu = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
+    layout1 = tl_layout.build_varlen_chunk_layout(cu, 16, 32)
+    layout2 = tl_layout.build_varlen_chunk_layout(cu, 16, 32)
+    assert layout2 is layout1
+    assert len(cache) == 1
+    assert not layout1.chunk_indices.is_inference()
+    assert not layout1.chunk_offsets.is_inference()
+
+    # In-place mutation with unchanged total_tokens/chunk_size invalidates cache.
+    cu.copy_(torch.tensor([0, 32, 32], dtype=torch.int32, device=device))
+    layout3 = tl_layout.build_varlen_chunk_layout(cu, 16, 32)
+    ref = tl_layout.build_varlen_chunk_layout(cu.clone(), 16, 32)
+    assert layout3 is not layout1
+    assert torch.equal(layout3.chunk_offsets, ref.chunk_offsets)
+    assert torch.equal(layout3.chunk_indices, ref.chunk_indices)
+
+    # Calling under torch.inference_mode() with a normal cu_seqlens must bypass cache.
+    cache.clear()
+    cu_norm = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        inf_layout = tl_layout.build_varlen_chunk_layout(cu_norm, 16, 32)
+        assert inf_layout.chunk_indices.is_inference()
+        assert inf_layout.chunk_offsets.is_inference()
+    assert len(cache) == 0
+
+    grad_layout = tl_layout.build_varlen_chunk_layout(cu_norm, 16, 32)
+    assert not grad_layout.chunk_indices.is_inference()
+    assert not grad_layout.chunk_offsets.is_inference()
+    assert len(cache) == 1
+
+    # Inference tensor inputs must bypass cache without reading _version and reflect in-place updates.
+    cache.clear()
+    with torch.inference_mode():
+        cu_inf = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
+        assert cu_inf.is_inference()
+        inf1 = tl_layout.build_varlen_chunk_layout(cu_inf, 16, 32)
+        assert len(cache) == 0
+        cu_inf.copy_(torch.tensor([0, 32, 32], dtype=torch.int32, device=device))
+        inf2 = tl_layout.build_varlen_chunk_layout(cu_inf, 16, 32)
+        assert len(cache) == 0
+        inf_ref = tl_layout.build_varlen_chunk_layout(cu_inf.clone(), 16, 32)
+        assert torch.equal(inf2.chunk_offsets, inf_ref.chunk_offsets)
+        assert torch.equal(inf2.chunk_indices, inf_ref.chunk_indices)
+        assert not torch.equal(inf1.chunk_offsets, inf2.chunk_offsets)
+
+    # torch.compiler.is_compiling() must bypass cache lookup and insertion.
+    cache.clear()
+    cached = tl_layout.build_varlen_chunk_layout(cu_norm, 16, 32)
+    assert len(cache) == 1
+    with monkeypatch.context() as m:
+        m.setattr(torch.compiler, 'is_compiling', lambda: True)
+        compiling_layout = tl_layout.build_varlen_chunk_layout(cu_norm, 16, 32)
+        assert compiling_layout is not cached
+        assert len(cache) == 1
+    cache.clear()
+    with monkeypatch.context() as m:
+        m.setattr(torch.compiler, 'is_compiling', lambda: True)
+        tl_layout.build_varlen_chunk_layout(cu_norm, 16, 32)
+        assert len(cache) == 0
+
+
+@requires_tilelang_route
+def test_chunk_tilelang_varlen_layout_cache_end_to_end(monkeypatch):
+    from collections import deque
+
+    from fla.ops.generalized_delta_rule.dplr.backends.tilelang import layout as tl_layout
+    from fla.ops.generalized_delta_rule.dplr.backends.tilelang.chunk import chunk_dplr_delta_rule_tilelang
+
+    monkeypatch.setattr(tl_layout, '_VARLEN_LAYOUT_CACHE', deque(maxlen=4))
+    torch.manual_seed(42)
+    T, H, D = 32, 2, 64
+    dtype = torch.bfloat16
+    q = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(1, T, H, D, dtype=dtype, device=device)
+    a = F.normalize(torch.rand(1, T, H, D, dtype=dtype, device=device), p=2, dim=-1)
+    b = -a
+    gk = F.logsigmoid(torch.randn(1, T, H, D, dtype=torch.float, device=device)).clamp(-5, 0).to(dtype)
+
+    # In-place cu_seqlens mutation must not reuse stale cached layout.
+    cu = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
+    chunk_dplr_delta_rule_tilelang(
+        q=q, k=k, v=v, a=a, b=b, gk=gk,
+        output_final_state=True, cu_seqlens=cu, safe_gate=True, chunk_size=16,
+    )
+    cu.copy_(torch.tensor([0, 32, 32], dtype=torch.int32, device=device))
+    o_updated, s_updated = chunk_dplr_delta_rule_tilelang(
+        q=q, k=k, v=v, a=a, b=b, gk=gk,
+        output_final_state=True, cu_seqlens=cu, safe_gate=True, chunk_size=16,
+    )
+    tl_layout._VARLEN_LAYOUT_CACHE.clear()
+    o_ref, s_ref = chunk_dplr_delta_rule_tilelang(
+        q=q, k=k, v=v, a=a, b=b, gk=gk,
+        output_final_state=True, cu_seqlens=cu, safe_gate=True, chunk_size=16,
+    )
+    assert torch.equal(o_updated, o_ref)
+    assert torch.equal(s_updated, s_ref)
+
+    # Inference-mode call with a normal cu_seqlens must not poison a subsequent grad call.
+    tl_layout._VARLEN_LAYOUT_CACHE.clear()
+    cu_inf_test = torch.tensor([0, 16, 32], dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        chunk_dplr_delta_rule_tilelang(
+            q=q, k=k, v=v, a=a, b=b, gk=gk,
+            output_final_state=True, cu_seqlens=cu_inf_test, safe_gate=True, chunk_size=16,
+        )
+    qg = q.detach().clone().requires_grad_(True)
+    o_grad, s_grad = chunk_dplr_delta_rule_tilelang(
+        q=qg, k=k, v=v, a=a, b=b, gk=gk,
+        output_final_state=True, cu_seqlens=cu_inf_test, safe_gate=True, chunk_size=16,
+    )
+    assert o_grad.requires_grad
+    assert s_grad.requires_grad

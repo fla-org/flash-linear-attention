@@ -54,10 +54,12 @@ def _as_cuda_cu_seqlens(cu_seqlens: torch.Tensor) -> torch.Tensor:
     return cu_seqlens.to(dtype=torch.int32).contiguous()
 
 
-# Bounded cache keyed on cu_seqlens identity + int values. fla.utils.tensor_cache
-# is not reusable here: it identity-keys every arg, which only works for small
-# interned ints like chunk_size — total_tokens is a fresh object per call.
-# Cached tensors are kept alive by the cache itself, so ids cannot recycle.
+# Bounded cache keyed on cu_seqlens identity, mutation version, and int
+# values. fla.utils.tensor_cache is not reusable here: it identity-keys every
+# arg, which only works for small interned ints like chunk_size — total_tokens
+# is a fresh object per call. Cached tensors are kept alive by the cache
+# itself, so ids cannot recycle. Bypass the cache for inference tensors,
+# inference mode, and torch.compile tracing.
 _VARLEN_LAYOUT_CACHE: deque = deque(maxlen=4)
 
 
@@ -67,9 +69,12 @@ def build_varlen_chunk_layout(
     total_tokens: int,
 ) -> ChunkLayout:
     """Build fixed-shape varlen chunk indices/offsets on CUDA."""
-    for cu_cached, cs_cached, tt_cached, layout in _VARLEN_LAYOUT_CACHE:
-        if cu_cached is cu_seqlens and cs_cached == chunk_size and tt_cached == total_tokens:
-            return layout
+    use_cache = not (cu_seqlens.is_inference() or torch.is_inference_mode_enabled() or torch.compiler.is_compiling())
+    cu_version = cu_seqlens._version if use_cache else None
+    if use_cache:
+        for cu_cached, ver_cached, cs_cached, tt_cached, layout in _VARLEN_LAYOUT_CACHE:
+            if cu_cached is cu_seqlens and ver_cached == cu_version and cs_cached == chunk_size and tt_cached == total_tokens:
+                return layout
 
     cu = _as_cuda_cu_seqlens(cu_seqlens)
     n_seqs = cu.shape[0] - 1
@@ -96,7 +101,8 @@ def build_varlen_chunk_layout(
 
     chunk_indices = torch.stack([seq, local_chunk], dim=1).contiguous()
     layout = ChunkLayout(cu, chunk_indices, chunk_offsets)
-    _VARLEN_LAYOUT_CACHE.append((cu_seqlens, chunk_size, total_tokens, layout))
+    if use_cache:
+        _VARLEN_LAYOUT_CACHE.append((cu_seqlens, cu_version, chunk_size, total_tokens, layout))
     return layout
 
 
