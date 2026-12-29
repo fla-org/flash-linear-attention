@@ -378,7 +378,7 @@ def fused_recurrent_kda(
             Decay parameter of shape `[HV]`.
             When `None`, uses a unit decay scale, equivalent to `A_log=0`.
         dt_bias (Optional[torch.Tensor]):
-            Bias added to `g` before activation, of shape `[HV]`. Only used when `use_gate_in_kernel=True`.
+            Bias added to `g` before activation, of shape `[HV * K]`. Only used when `use_gate_in_kernel=True`.
         scale (Optional[float]):
             Scale factor for the RetNet attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
@@ -471,6 +471,11 @@ def fused_recurrent_kda(
         scale = k.shape[-1] ** -0.5
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError("`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`.")
+    if use_gate_in_kernel and dt_bias is not None and dt_bias.numel() != v.shape[2] * k.shape[-1]:
+        raise ValueError(
+            f"`dt_bias` is expected to have shape `[HV * K]` = [{v.shape[2] * k.shape[-1]}], "
+            f"got {list(dt_bias.shape)}.",
+        )
 
     o, final_state = fused_recurrent_kda_fwd(
         q=q,
