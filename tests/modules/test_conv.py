@@ -1783,7 +1783,7 @@ def test_conv_update_without_cache(
     ],
 )
 def test_conv_large_grid(is_varlen: bool):
-    """Linearized (NT * B) grid must handle B >= 65536 and NT >= 65536 without CUDA launch failure."""
+    """Linearized 1D cdiv(D, BD) * NT * B grid must handle B >= 65536 and NT >= 65536 without CUDA launch failure."""
     torch.manual_seed(42)
     N, D, W = 65536, 16, 4
     dtype = torch.bfloat16
@@ -1818,13 +1818,52 @@ def test_conv_large_grid(is_varlen: bool):
     )
     tri.backward(dy)
 
-    edge = [0, N - 1]
-    if is_varlen:
-        assert_close('y', ref_y[:, edge], tri[:, edge], 1e-2)
-        assert_close('dx', ref_dx[:, edge], x.grad[:, edge], 1e-2)
-    else:
-        assert_close('y', ref_y[edge], tri[edge], 1e-2)
-        assert_close('dx', ref_dx[edge], x.grad[edge], 1e-2)
+    assert_close('y', ref_y, tri, 1e-2)
+    assert_close('dx', ref_dx, x.grad, 1e-2)
+    assert_close('dw', ref_dw, weight.grad, 1e-2)
+    assert_close('db', ref_db, bias.grad, 1e-2)
+
+
+def test_conv_large_grid_dense_multi_chunk():
+    """1D grid unflatten must map both i_b and i_t accurately when B >= 65536 and NT > 1."""
+    if hasattr(device_torch_lib, 'empty_cache'):
+        device_torch_lib.empty_cache()
+    if hasattr(device_torch_lib, 'mem_get_info'):
+        free_bytes, _ = device_torch_lib.mem_get_info()
+        if free_bytes < 4 * 1024**3:
+            pytest.skip(f"requires >= 4 GiB free device memory (free={free_bytes / 1024**3:.1f} GiB)")
+
+    torch.manual_seed(42)
+    B, T, D, W = 65536, 100, 16, 4
+    dtype = torch.bfloat16
+
+    x = torch.randn(B, T, D, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, W, device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    dy = torch.randn(B, T, D, device=device, dtype=dtype)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    w_ref = weight.detach().float().requires_grad_(True)
+    b_ref = bias.detach().float().requires_grad_(True)
+    ref = F.conv1d(x_ref.transpose(1, 2), w_ref.unsqueeze(1), b_ref, padding=W - 1, groups=D)[..., :T]
+    ref = F.silu(ref.transpose(1, 2))
+    ref.backward(dy.float())
+    ref_y = ref.to(dtype)
+    ref_dx = x_ref.grad.to(dtype)
+    ref_dw = w_ref.grad.to(dtype)
+    ref_db = b_ref.grad.to(dtype)
+
+    tri, _ = causal_conv1d(
+        x=x,
+        weight=weight,
+        bias=bias,
+        activation='silu',
+        backend='triton',
+    )
+    tri.backward(dy)
+
+    assert_close('y', ref_y, tri, 1e-2)
+    assert_close('dx', ref_dx, x.grad, 1e-2)
     assert_close('dw', ref_dw, weight.grad, 1e-2)
     assert_close('db', ref_db, bias.grad, 1e-2)
 

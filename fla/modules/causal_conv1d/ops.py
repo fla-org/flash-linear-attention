@@ -18,6 +18,7 @@ from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.op import unflatten_program_id
 from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
 
 try:
@@ -75,8 +76,8 @@ def causal_conv1d_fwd_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_tb = tl.program_id(0).to(tl.int64)
-    i_d = tl.program_id(1).to(tl.int64)
+    i_d, i_tb = unflatten_program_id(tl.cdiv(D, BD))
+    i_d = i_d.to(tl.int32)
 
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
@@ -90,8 +91,8 @@ def causal_conv1d_fwd_kernel(
         bos, eos = i_b * T, i_b * T + T
         p_x = x + i_b * stride_x_n
 
-    o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
-    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+    o_d = i_d * BD + tl.arange(0, BD)
+    o_t = i_t * BT + tl.arange(0, BT)
     o_w = tl.arange(0, BW) + W - BW
     m_d = o_d < D
     m_w = o_w >= 0
@@ -122,13 +123,13 @@ def causal_conv1d_fwd_kernel(
                 b_yi *= tl.sum(b_w * (o_w == (i_w + W - 1)), 1)
             b_y += b_yi
     else:
-        o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
         for i_w in tl.static_range(-W + 1, 1):
             o_x = o_t + i_w
             m_x = ((o_x >= 0) & (o_x < T))[:, None] & m_d
             m_c = ((o_x + W >= 0) & (o_x < 0))[:, None] & m_d
 
-            b_yi = tl.load(p_x + o_x[:, None] * stride_x_t + o_d * stride_x_d, mask=m_x, other=0).to(tl.float32)
+            b_yi = tl.load(p_x + o_x[:, None] * stride_x_t + o_d.to(tl.int64) * stride_x_d, mask=m_x, other=0).to(tl.float32)
 
             b_yi += tl.load(initial_state + i_n * D * W + o_d * W + (o_x + W)[:, None], mask=m_c, other=0).to(tl.float32)
 
@@ -204,8 +205,8 @@ def causal_conv1d_bwd_kernel(
     USE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_tb = tl.program_id(0).to(tl.int64)
-    i_d = tl.program_id(1).to(tl.int64)
+    i_d, i_tb = unflatten_program_id(tl.cdiv(D, BD))
+    i_d = i_d.to(tl.int32)
     i_tg = i_tb
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
@@ -221,8 +222,8 @@ def causal_conv1d_bwd_kernel(
         p_x = x + i_b * stride_x_n
         p_dy = dy + i_b * stride_dy_n
 
-    o_d = i_d * BD + tl.arange(0, BD).to(tl.int64)
-    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+    o_d = i_d * BD + tl.arange(0, BD)
+    o_t = i_t * BT + tl.arange(0, BT)
     o_w = tl.arange(0, BW) + W - BW
     m_d = o_d < D
     m_w = o_w >= 0
@@ -282,7 +283,7 @@ def causal_conv1d_bwd_kernel(
                 b_db += tl.sum(b_dy, 0)
             b_dx += b_wdy
     else:
-        o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
         for i_w in tl.static_range(0, W):
             o_dy = o_t + i_w
             p_dy_blk = p_dy + o_dy[:, None] * stride_dy_t + o_d[None, :].to(tl.int64) * stride_dy_d
@@ -333,7 +334,7 @@ def causal_conv1d_bwd_kernel(
     if USE_FINAL_STATE:
         if i_t * BT + BT >= T - W:
             start_tok = max(0, T - W)
-            offset = i_t * BT + tl.arange(0, BT).to(tl.int64)
+            offset = i_t * BT + tl.arange(0, BT)
             mask = (offset >= start_tok) & (offset < T)
             # state slot w is token T - W + w, so token t takes dht[:, t + W - T].
             # start_tok is clamped, which only matters for the mask (offset >= 0 anyway),
@@ -638,7 +639,7 @@ def causal_conv1d_fwd(
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
 
     def grid(meta) -> tuple[int, ...]:
-        return (NT * B, triton.cdiv(D, meta['BD']))
+        return (triton.cdiv(D, meta['BD']) * NT * B,)
     causal_conv1d_fwd_kernel[grid](
         x=x,
         y=y,
@@ -767,7 +768,7 @@ def causal_conv1d_bwd(
     stride_dx_n, stride_dx_t, stride_dx_d = dx.stride()
 
     def grid(meta) -> tuple[int, ...]:
-        return (NT * B, triton.cdiv(D, meta['BD']))
+        return (triton.cdiv(D, meta['BD']) * NT * B,)
     causal_conv1d_bwd_kernel[grid](
         x=x,
         y=y,
