@@ -239,6 +239,40 @@ def test_tail_final_state_bias_gradient(op):
 
 
 @pytest.mark.parametrize(
+    'op',
+    [
+        pytest.param(chunk_ttt_linear, id="chunk"),
+        pytest.param(fused_chunk_ttt_linear, id="fused_chunk"),
+    ],
+)
+def test_bwd_fp16_large_b_ds_no_overflow(op):
+    for B, T, H, D in ((1, 16, 1, 64), (1, 20, 2, 64)):
+        torch.manual_seed(0)
+        q, k, v, do = [
+            torch.randn(B, T, H, D, dtype=torch.float16, device=device)
+            for _ in range(4)
+        ]
+        w = torch.ones(H, D, dtype=torch.float16, device=device)
+        b = torch.zeros(H, D, dtype=torch.float16, device=device)
+        e = torch.full((B, T, H, 1), 1e-4, dtype=torch.float16, device=device)
+
+        tri_xs = [t.clone().requires_grad_(True) for t in (q, k, v, w, b, e)]
+        (op(*tri_xs, chunk_size=16)[0] * do).sum().backward()
+
+        ref_xs = [t.clone().requires_grad_(True) for t in (q, k, v, w, b, e)]
+        (chunk_ttt_linear_ref(*ref_xs, mini_batch_size=16)[0] * do).sum().backward()
+
+        for name, ref_x, tri_x in zip(("dq", "dk", "dv", "dw", "db"), ref_xs, tri_xs):
+            assert torch.isfinite(tri_x.grad).all(), f"{name} has non-finite values for {(B, T, H, D)}"
+            assert_close(f"{name}_{T}", ref_x.grad, tri_x.grad, 0.01)
+
+        ref_de, tri_de = ref_xs[5].grad, tri_xs[5].grad
+        assert not torch.isnan(tri_de).any(), f"de has NaN for {(B, T, H, D)}"
+        finite_mask = torch.isfinite(ref_de)
+        assert_close(f"de_{T}", ref_de[finite_mask], tri_de[finite_mask], 0.01)
+
+
+@pytest.mark.parametrize(
     ('H', 'D', 'chunk_size', 'cu_seqlens', 'dtype'),
     [
         (2, 64, 16, [0, 15], torch.bfloat16),

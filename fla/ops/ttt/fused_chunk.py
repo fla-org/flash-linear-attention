@@ -263,9 +263,8 @@ def fused_chunk_ttt_linear_bwd_kernel_h(
         b_v2 = tl.where((v_i < V)[None, :], b_v2, 0.)
         b_ds = tl.dot(b_do, tl.trans(b_v2).to(b_do.dtype))
         b_ds = tl.where(m_A, b_ds, 0)
-        b_ds = b_ds.to(b_k.dtype)
         b_dq = tl.dot(b_do, tl.trans(b_h).to(b_do.dtype))
-        b_dq -= tl.dot(b_ds, tl.trans(b_k)) * b_e[:, None]
+        b_dq -= tl.dot(b_ds, tl.trans(b_k).to(tl.float32)) * b_e[:, None]
         b_dq *= scale
 
         b_e_last = tl.load(p_e_last)
@@ -421,14 +420,13 @@ def fused_chunk_ttt_linear_bwd_kernel_dh(
 
         b_ds = tl.dot(b_do, tl.trans(b_v2))
         b_ds = tl.where(m_A, b_ds, 0)
-        b_ds = b_ds.to(b_k.dtype)
         i_last = (BT-1) if (i_t*BT+BT) <= T else (T % BT-1)
         mask = (o_i == i_last)
         b_dk -= b_e_last * tl.dot(b_v2, tl.trans(b_dh).to(b_v2.dtype))
-        b_dk -= tl.dot(tl.trans(b_ds), tl.trans(b_q) * b_e[:, None])
+        b_dk -= tl.dot(tl.trans(b_ds), tl.trans(b_q).to(tl.float32) * b_e[:, None].to(tl.float32))
         b_de = tl.where(mask, tl.sum(- b_dh * tl.trans(tl.dot(tl.trans(b_v2), b_k))), 0.0)
         b_de -= tl.where(mask, tl.sum(b_dhb * tl.sum(b_v2, axis=0)), 0.0)
-        b_de -= tl.sum(tl.dot(b_ds, b_k) * tl.trans(b_q).to(b_k.dtype), axis=1)
+        b_de -= tl.sum(tl.dot(b_ds, b_k.to(tl.float32)) * tl.trans(b_q).to(tl.float32), axis=1)
         b_de -= tl.sum(b_ds, axis=1)
         b_dh += tl.dot(b_q, b_do.to(b_q.dtype)) + tl.dot(tl.trans(b_k).to(b_dkh.dtype), b_dkh)
         b_dhb += tl.sum(b_do + b_dkh, axis=0)

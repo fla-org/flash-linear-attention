@@ -718,10 +718,10 @@ def chunk_bwd_kernel_dqke(
     p_de = de + o_t * stride_e
 
     b_ds = tl.where(o_i[:, None] >= o_i[None, :], b_ds, 0)
-    b_ds = b_ds.to(b_k.dtype)
-    b_dq -= tl.dot(b_ds, b_k) * b_e[:, None]
-    b_dk -= tl.dot(tl.trans(b_ds), b_q * b_e[:, None]) * scale
-    b_de -= tl.sum(scale * tl.dot(b_ds, b_k) * b_q, axis=1)
+    b_dsk = tl.dot(b_ds, b_k.to(tl.float32))
+    b_dq -= b_dsk * b_e[:, None]
+    b_dk -= tl.dot(tl.trans(b_ds), b_q.to(tl.float32) * b_e[:, None].to(tl.float32)) * scale
+    b_de -= tl.sum(scale * b_dsk * b_q, axis=1)
     b_de -= tl.sum(b_ds, axis=1)
     b_dq *= scale
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_k)
