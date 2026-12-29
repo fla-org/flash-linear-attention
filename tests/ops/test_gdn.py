@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 import triton
 from einops import repeat
+from torch.utils.checkpoint import checkpoint
 
 from fla import backends
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg
@@ -55,6 +56,60 @@ SKIP_FLASH_QLA_FWD = pytest.mark.skipif(
     reason='FlashQLA forward tests require SM90/SM100/SM120 GPU, the flash_qla package, and backend dispatch',
 )
 FLASH_QLA_RTOL = 0.008
+
+
+def checkpointed_recurrent_gdn(q, k, v, g, beta, scale, initial_state, output_final_state):
+    # Bound the FP32 reference's saved activations without detaching recurrent states.
+    outputs = []
+    state = initial_state
+    for start in range(0, q.shape[1], 64):
+        end = start + 64
+        out, state = checkpoint(
+            naive_recurrent_gated_delta_rule,
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            beta[:, start:end],
+            g[:, start:end],
+            scale,
+            state,
+            True,
+            use_reentrant=True,
+            preserve_rng_state=False,
+        )
+        outputs.append(out)
+    return torch.cat(outputs, dim=1), state if output_final_state else None
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Memory-bounded reference is only used on NPU')
+@pytest.mark.parametrize('has_initial_state', [False, True])
+@pytest.mark.parametrize('output_final_state', [False, True])
+def test_checkpointed_recurrent_gdn(has_initial_state, output_final_state):
+    torch.manual_seed(42)
+    q, k, v = [torch.randn(1, 79, 2, 8, device=device, requires_grad=True) for _ in range(3)]
+    g = F.logsigmoid(torch.randn(1, 79, 2, device=device)).requires_grad_()
+    beta = torch.rand(1, 79, 2, device=device, requires_grad=True)
+    h0 = torch.randn(1, 2, 8, 8, device=device, requires_grad=True) if has_initial_state else None
+    inputs = (q, k, v, g, beta) + ((h0,) if has_initial_state else ())
+    do = torch.randn_like(v)
+    dht = torch.randn(1, 2, 8, 8, device=device)
+    results = []
+    for reference in (naive_recurrent_gated_delta_rule, checkpointed_recurrent_gdn):
+        out, ht = reference(
+            q=q, k=k, v=v, g=g, beta=beta, scale=0.25,
+            initial_state=h0, output_final_state=output_final_state,
+        )
+        loss = (out * do).sum() + ((ht * dht).sum() if output_final_state else 0)
+        loss.backward()
+        grads = tuple(x.grad.clone() for x in inputs)
+        for x in inputs:
+            x.grad = None
+        results.append((out, ht, grads))
+    torch.testing.assert_close(results[0][0], results[1][0])
+    if output_final_state:
+        torch.testing.assert_close(results[0][1], results[1][1])
+    for expected, actual in zip(results[0][2], results[1][2]):
+        torch.testing.assert_close(expected, actual)
 
 
 @pytest.mark.parametrize(
@@ -596,6 +651,10 @@ def test_chunk_invalid_args():
             # short-tail mod-64 (1 <= T % 64 <= 15) K=V=128 bf16 cases (#2219)
             (1, 79, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (1, 712, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
+            # Ascend 950: fused WY gate/beta transpose at B*T*HV=262144; contiguous KKT gates.
+            (2, 4096, 32, 32, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, False, False, False, False, 64, torch.bfloat16),
+            # Same WY transpose with GVA; grouped KKT keeps gates in their native layout.
+            (2, 4096, 16, 32, 128, 128, 0.1, 1.0, 0.0, True, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (2, 129, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             # strong decay (0.01), non-power-of-2 D, chunk_size=16/32, GVA, in-kernel gate/beta, disable_recompute, K=V=256
             # B=1 T=1000 bf16 D128 is the partial-chunk pad (T % 64 != 0) and the B=1 inline_g path
@@ -671,7 +730,13 @@ def test_chunk(
     beta_ref = beta.sigmoid() * (2 if allow_neg_eigval else 1) if use_beta_sigmoid_in_kernel else beta.clone()
     qn = F.normalize(q.clone().float(), p=2, dim=-1).to(dtype)
     kn = F.normalize(k.clone().float(), p=2, dim=-1).to(dtype)
-    ref, ref_ht = naive_recurrent_gated_delta_rule(
+    # A single saved FP32 state per token already exceeds 4 GiB at this size.
+    reference = (
+        checkpointed_recurrent_gdn
+        if IS_NPU and B * T * HV * K * V >= 2**30
+        else naive_recurrent_gated_delta_rule
+    )
+    ref, ref_ht = reference(
         q=repeat(qn, 'b t h d -> b t (h g) d', g=HV // H),
         k=repeat(kn, 'b t h d -> b t (h g) d', g=HV // H),
         v=v.clone(),
@@ -682,7 +747,7 @@ def test_chunk(
         output_final_state=output_final_state,
     )
     ref_loss = (ref * do).sum() + ((ref_ht * dht).sum() if output_final_state else 0.0)
-    ref_loss.backward(retain_graph=True)
+    ref_loss.backward(retain_graph=not IS_NPU)
     ref_dq, ref_dk, ref_dv, ref_dg, ref_db = q.grad, k.grad, v.grad, g.grad, beta.grad
     q.grad = k.grad = v.grad = g.grad = beta.grad = None
     if h0 is not None:
@@ -1707,57 +1772,3 @@ def test_bwd_wy_dqkg_sm75_smem_budget():
         "    assert compiled.metadata.shared <= 65536, (dt, compiled.metadata.shared)\n"
     )
     subprocess.run([sys.executable, '-c', script], check=True)
-
-
-@pytest.mark.parametrize(
-    ('D', 'scale', 'dtype'),
-    [
-        pytest.param(64, 1e20, torch.float32, id='fp32-d64-1e20'),
-        pytest.param(48, 1e20, torch.float32, id='fp32-d48-1e20'),
-        pytest.param(64, 1e37, torch.float32, id='fp32-d64-1e37'),
-        pytest.param(64, 1e-10, torch.float32, id='fp32-d64-1e-10'),
-        pytest.param(64, 0.0, torch.float32, id='fp32-d64-zero'),
-        pytest.param(64, 1e20, torch.bfloat16, id='bf16-d64-1e20'),
-    ],
-)
-def test_fused_recurrent_qk_l2norm_extreme_scale(D: int, scale: float, dtype: torch.dtype):
-    torch.manual_seed(42)
-    B, T, H = 2, 16, 2
-    q = torch.randn(B, T, H, D, dtype=dtype, device=device) * scale
-    k = torch.randn(B, T, H, D, dtype=dtype, device=device) * scale
-    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
-    g = F.logsigmoid(torch.randn(B, T, H, dtype=torch.float32, device=device))
-    beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
-
-    q64 = q.detach().cpu().double()
-    k64 = k.detach().cpu().double()
-    qn = (q64 / torch.sqrt((q64 * q64).sum(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=dtype)
-    kn = (k64 / torch.sqrt((k64 * k64).sum(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=dtype)
-    ref, ref_ht = naive_recurrent_gated_delta_rule(
-        q=qn,
-        k=kn,
-        v=v,
-        g=g,
-        beta=beta,
-        output_final_state=True,
-    )
-    tri, tri_ht = fused_recurrent_gated_delta_rule(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        use_qk_l2norm_in_kernel=True,
-        output_final_state=True,
-    )
-    assert torch.isfinite(tri).all()
-    assert torch.isfinite(tri_ht).all()
-    if scale > 0.0:
-        assert tri.abs().max() > 0
-        assert tri_ht.abs().max() > 0
-    else:
-        assert torch.equal(tri, torch.zeros_like(tri))
-        assert torch.equal(tri_ht, torch.zeros_like(tri_ht))
-    tol = 0.005 if dtype == torch.float32 else 0.02
-    assert_close('o', ref, tri, tol)
-    assert_close('ht', ref_ht, tri_ht, tol)

@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.index import prepare_chunk_offsets
+from fla.utils import input_guard
 
 
 @triton.heuristics({
@@ -85,6 +86,7 @@ def prepare_block_csr_kernel(
         tl.store(csr_indices + dst, b_q.to(csr_indices.dtype.element_ty), mask=b_m)
 
 
+@input_guard
 def prepare_block_csr(
     block_indices: torch.LongTensor,
     block_counts: torch.LongTensor | int,
