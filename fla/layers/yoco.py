@@ -421,7 +421,7 @@ class YOCOCrossAttention(nn.Module):
             _, cu_seqlens = cu_seqlens
             max_seqlen_q, max_seqlen_k = max_seq_lens
             if max_seqlen_q != max_seqlen_k:
-                o = attn_decoding_one_step(q, shared_k, shared_v, cu_seqlens=cu_seqlens)
+                o = attn_decoding_one_step(q, shared_k, shared_v, window_size=self.window_size, cu_seqlens=cu_seqlens)
             else:
                 o = parallel_attn(q, shared_k, shared_v, window_size=self.window_size, cu_seqlens=cu_seqlens)
             o = pad_input(o.squeeze(0), indices_q, batch_size, q_len)
@@ -439,7 +439,7 @@ class YOCOCrossAttention(nn.Module):
             q = rearrange(q, 'b t h d -> t b h d').contiguous()
             shared_k = rearrange(shared_k, 'b t h d -> 1 (b t) h d').contiguous()
             shared_v = rearrange(shared_v, 'b t h d -> 1 (b t) h d').contiguous()
-            o = attn_decoding_one_step(q, shared_k, shared_v, cu_seqlens=cu_seqlens)
+            o = attn_decoding_one_step(q, shared_k, shared_v, window_size=self.window_size, cu_seqlens=cu_seqlens)
             o = rearrange(o, 't b h d -> b t h d')
         else:
             o = parallel_attn(q, shared_k, shared_v, window_size=self.window_size, cu_seqlens=cu_seqlens)
