@@ -649,7 +649,9 @@ def parallel_attn_bwd(
 
     delta = parallel_attn_bwd_preprocess(o=o, do=do)
 
-    dq = torch.empty(B, T, HQ, K, dtype=k.dtype if H == HQ else torch.float, device=q.device)
+    # Each program finishes a full query gradient in FP32. Only dK and dV
+    # have partials to sum across query heads for grouped attention.
+    dq = torch.empty(B, T, HQ, K, dtype=q.dtype, device=q.device)
     dk = torch.empty(B, T, HQ, K, dtype=k.dtype if H == HQ else torch.float, device=q.device)
     dv = torch.empty(B, T, HQ, V, dtype=v.dtype if H == HQ else torch.float, device=q.device)
     grid = (NV * NT, B * HQ)
@@ -714,8 +716,9 @@ def parallel_attn_bwd(
         BV=BV,
         num_warps=num_warps,
     )
-    dk = reduce(dk, 'b t (h g) k -> b t h k', g=G, reduction='sum')
-    dv = reduce(dv, 'b t (h g) v -> b t h v', g=G, reduction='sum')
+    if G > 1:
+        dk = reduce(dk, 'b t (h g) k -> b t h k', g=G, reduction='sum')
+        dv = reduce(dv, 'b t (h g) v -> b t h v', g=G, reduction='sum')
     if g_cumsum is not None:
         dg_cumsum.add_(dg_cumsum_k)
 

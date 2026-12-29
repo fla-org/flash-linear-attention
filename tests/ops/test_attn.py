@@ -189,6 +189,35 @@ def test_parallel_fp32(
     assert_close("dv", ref_dv, tri_dv, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('hq', 'output_dtype'),
+    [
+        pytest.param(2, None, id='mha'),
+        pytest.param(32, None, id='gqa'),
+        pytest.param(32, torch.float32, id='gqa-fp32-output'),
+    ],
+)
+def test_parallel_native_gradient_storage(hq, output_dtype):
+    # The default backend can choose TileLang. Exercise the Triton helpers
+    # directly, before the public backward casts gradients to the input dtype.
+    torch.manual_seed(42)
+    q = torch.randn(1, 129, hq, 64, dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.randn(1, 129, 2, 64, dtype=q.dtype, device=device, requires_grad=True)
+    v = torch.randn(1, 129, 2, 32, dtype=q.dtype, device=device, requires_grad=True)
+    do = torch.randn(1, 129, hq, 32, dtype=output_dtype or q.dtype, device=device)
+    ref, _ = naive_parallel_attn(q=q.float(), k=k.float(), v=v.float(), scale=0.1)
+    grads = torch.autograd.grad(ref.to(do.dtype), (q, k, v), do)
+
+    args = dict(q=q, k=k, v=v, g_cumsum=None, sink_bias=None, scale=0.1)
+    out, lse = inspect.unwrap(parallel_attn_fwd)(**args, output_dtype=output_dtype)
+    dq, dk, dv, _, _ = inspect.unwrap(parallel_attn_bwd)(**args, o=out, lse=lse, do=do)
+    assert dq.dtype == q.dtype
+    assert_close('o', ref.to(do.dtype), out, 0.005)
+    for name, x, dx, expected in zip(('dq', 'dk', 'dv'), (q, k, v), (dq, dk, dv), grads, strict=True):
+        assert dx.shape == x.shape
+        assert_close(name, expected, dx.to(x), 0.005)
+
+
 def test_parallel_bwd_full_value_reduction(monkeypatch):
     """Regression test: the backward must not split the value dim (NV == 1).
 
