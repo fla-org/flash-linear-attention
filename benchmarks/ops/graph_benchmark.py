@@ -241,12 +241,12 @@ def benchmark_graph_op(
                 synchronize=torch.npu.synchronize,
             )
             results.append({
-                **shape,
-                **case.metadata,
-                **measured,
                 "op": op_name,
                 "shape": shape_name,
                 "mode": mode,
+                **shape,
+                **case.metadata,
+                **measured,
             })
             del case
             torch.npu.empty_cache()
