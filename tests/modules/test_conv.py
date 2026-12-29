@@ -674,6 +674,65 @@ def test_conv_final_state_gradients(W: int, lengths: list[int] | None):
 
 
 @pytest.mark.parametrize(
+    ('W', 'lengths'),
+    [
+        pytest.param(1, [0, 5], id='width-one-leading-empty'),
+        pytest.param(3, [2, 0, 1], id='width-three-short-and-empty'),
+        pytest.param(4, [0, 3, 65], id='width-four-leading-empty-across-chunk'),
+    ],
+)
+def test_conv_empty_varlen_initial_state_grad(W: int, lengths: list[int]):
+    torch.manual_seed(42)
+    D = 16
+    cu_seqlens = torch.tensor([0, *torch.cumsum(torch.tensor(lengths), 0).tolist()], device=device, dtype=torch.int32)
+    total = sum(lengths)
+    x = torch.randn(1, total, D, device=device, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(D, W, device=device, dtype=torch.float32, requires_grad=True)
+    h0 = torch.randn(len(lengths), D, W, device=device, dtype=torch.float32, requires_grad=True)
+    dy = torch.randn_like(x)
+    dht = torch.randn_like(h0)
+    dht[..., 0] = 1.0
+
+    ref_x = x.detach().clone().requires_grad_()
+    ref_weight = weight.detach().clone().requires_grad_()
+    ref_h0 = h0.detach().clone().requires_grad_()
+    ref_loss = ref_h0.sum() * 0
+    ref_states = []
+    pos = 0
+    for idx, seq_len in enumerate(lengths):
+        h_i = ref_h0[idx:idx + 1]
+        if seq_len == 0:
+            st_i = h_i
+        else:
+            x_i = ref_x[:, pos:pos + seq_len].transpose(1, 2)
+            joined = torch.cat([h_i, x_i], dim=-1)
+            y_i = F.silu(F.conv1d(joined, ref_weight.unsqueeze(1), groups=D)[:, :, -seq_len:].transpose(1, 2))
+            st_i = joined[:, :, -W:]
+            ref_loss = ref_loss + (y_i * dy[:, pos:pos + seq_len]).sum()
+            pos += seq_len
+        ref_states.append(st_i)
+        ref_loss = ref_loss + (st_i * dht[idx:idx + 1]).sum()
+    ref_ht = torch.cat(ref_states, dim=0)
+    ref_loss.backward()
+
+    tri_y, tri_ht = causal_conv1d(
+        x=x,
+        weight=weight,
+        initial_state=h0,
+        output_final_state=True,
+        activation='silu',
+        cu_seqlens=cu_seqlens,
+        backend='triton',
+    )
+    ((tri_y * dy).sum() + (tri_ht * dht).sum()).backward()
+
+    assert_close('ht', ref_ht, tri_ht, 1e-4)
+    assert_close('dx', ref_x.grad, x.grad, 1e-4)
+    assert_close('dw', ref_weight.grad, weight.grad, 1e-4)
+    assert_close('dh0', ref_h0.grad, h0.grad, 1e-4)
+
+
+@pytest.mark.parametrize(
     ('T', 'D', 'lengths'),
     [
         pytest.param(256, 128, None, id='random_split_T256'),
