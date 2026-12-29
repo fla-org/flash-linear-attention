@@ -133,6 +133,7 @@ def test_split_wheels(split_wheels):
     ext_meta = read_wheel_metadata(ext_wheel)
     assert core_meta["Version"] == version
     assert ext_meta["Version"] == version
+    assert "fla/ops/mamba2/third_party/mamba_ssm/LICENSE" in core_meta.get_all("License-File")
 
     core_reqs = [Requirement(value) for value in core_meta.get_all("Requires-Dist") or []]
     core_base = {req.name: str(req.specifier) for req in core_reqs if req.marker is None}
