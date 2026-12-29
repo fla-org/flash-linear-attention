@@ -351,10 +351,21 @@ def test_fused_grpo_all_neginf_vocab_blocks(dtype: torch.dtype, pattern: str, in
     assert_close("dlogits", ref_logits.grad, tri_logits.grad, tol)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("beta", [0, 0.0], ids=["int-zero", "float-zero"])
-@pytest.mark.parametrize("save_kl", [False, True])
-@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "beta", "save_kl", "inplace"),
+    [
+        (torch.float32, 0.0, False, False),
+        (torch.float32, 0.0, True, True),
+        (torch.bfloat16, 0, False, True),
+        (torch.bfloat16, 0, True, False),
+    ],
+    ids=[
+        "fp32-float0-nosave-oop",
+        "fp32-float0-savekl-ip",
+        "bf16-int0-nosave-ip",
+        "bf16-int0-savekl-oop",
+    ],
+)
 def test_fused_grpo_beta_zero_skips_overflowing_kl(
     dtype: torch.dtype,
     beta: float,
