@@ -116,17 +116,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         if USE_QK_L2NORM_IN_KERNEL:
-            b_q_max = tl.max(tl.abs(b_q))
-            b_q_scale = tl.where(b_q_max > 1e16, b_q_max, 1.0)
-            b_q_inv = 1.0 / b_q_scale
-            b_q_s = b_q * b_q_inv
-            b_q = b_q_s / tl.sqrt(tl.sum(b_q_s * b_q_s) + (1e-6 * b_q_inv) * b_q_inv)
-
-            b_k_max = tl.max(tl.abs(b_k))
-            b_k_scale = tl.where(b_k_max > 1e16, b_k_max, 1.0)
-            b_k_inv = 1.0 / b_k_scale
-            b_k_s = b_k * b_k_inv
-            b_k = b_k_s / tl.sqrt(tl.sum(b_k_s * b_k_s) + (1e-6 * b_k_inv) * b_k_inv)
+            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
         b_q = b_q * scale
         if IS_BETA_HEADWISE:
             b_beta = tl.load(p_beta).to(tl.float32)
