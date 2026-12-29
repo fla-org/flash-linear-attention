@@ -75,3 +75,26 @@ def test_causal(T: int, topk: int):
     # the prefix can use fused_recurrent while the full sequence uses chunk
     prefix = layer(hidden_states[:, :T // 2])[0]
     assert_close('prefix', reference[:, :T // 2], prefix, 1e-3, err_atol=1e-3)
+
+
+@torch.no_grad()
+def test_zero_weight_route():
+    torch.manual_seed(42)
+    layer = MomAttention(
+        hidden_size=64,
+        head_dim=32,
+        num_heads=2,
+        expand_v=1,
+        num_memories=2,
+        topk=1,
+    ).to(device=device, dtype=torch.float32).eval()
+    hidden_states = torch.randn(1, 8, 64, device=device)
+    hidden_states[..., 0] = 1
+    layer.gate.weight.zero_()
+    layer.gate.weight[1, 0] = 120
+
+    # Memory 0 sorts first but has zero weight for every token.
+    reference = layer(hidden_states)[0]
+    layer.topk = 2
+    actual = layer(hidden_states)[0]
+    torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-5)
