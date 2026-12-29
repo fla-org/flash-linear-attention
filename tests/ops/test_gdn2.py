@@ -545,6 +545,9 @@ def test_chunk_invalid_args():
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
             (1, 128, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, True, -5.0, True, False, True, True, torch.float32),
             (1, 70, 2, 64, 32, 1.0, 1.0, 0.0, True, True, True, True, True, -2.0, False, False, False, True, torch.bfloat16),
+            (2, 131, 2, 96, 112, 1.0, 0.05, 0.0, True, True, False, False, False, None, False, False, False, False, torch.float16),
+            (2, 131, 2, 128, 256, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, False, False, False, torch.float32),
+            (1, 131, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, False, False, False, torch.float16),
         ]
     ],
 )
@@ -860,6 +863,8 @@ def test_chunk_ascend_regression(B: int, T: int, H: int, K: int, V: int, strict:
         pytest.param(128, 256, True, torch.bfloat16, id='K128-V256-vfirst-bfloat16'),
         pytest.param(256, 128, False, torch.bfloat16, id='K256-V128-kfirst-bfloat16'),
         pytest.param(128, 128, True, torch.bfloat16, id='K128-V128-vfirst-bfloat16'),
+        pytest.param(96, 112, False, torch.float16, id='K96-V112-kfirst-float16'),
+        pytest.param(256, 256, False, torch.bfloat16, id='K256-V256-kfirst-bfloat16'),
     ],
 )
 def test_chunk_bwd_wy_dqkg_gate_reduction(K: int, V: int, state_v_first: bool, dtype: torch.dtype, monkeypatch):
@@ -1042,6 +1047,7 @@ def test_chunk_causality(
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 128, 128, 0.0, True, True, True, -5.0, False, False, [0, 17, 146], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
+            (2, 96, 112, 0.0, True, True, False, None, False, False, [0, 1, 2, 65, 66, 131], torch.float16),
         ]
     ],
 )
