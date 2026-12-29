@@ -28,7 +28,7 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT'],
+    key=['BT', 'COMPUTE_A'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -52,6 +52,7 @@ def chunk_oja_fwd_inter(
     BV: tl.constexpr,
     NG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    COMPUTE_A: tl.constexpr = True,
 ):
     i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
@@ -76,41 +77,44 @@ def chunk_oja_fwd_inter(
     m_t = o_t < T
     m_tv = m_t[:, None] & (o_v[None, :] < V)
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
-    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    if COMPUTE_A:
+        b_A = tl.zeros([BT, BT], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_tk = m_t[:, None] & (o_k[None, :] < K)
-        m_kt = (o_k[:, None] < K) & m_t[None, :]
         m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
         p_q = q + (bos * HQ + i_hq) * K + o_t[:, None] * (HQ*K) + o_k[None, :]
-        p_k = k + (bos * H + i_h) * K + o_k[:, None] + o_t[None, :] * (H*K)
         p_h = h + (i_tg * H + i_h) * K*V + o_k[:, None] * V + o_v[None, :]
 
         # [BT, BK]
         b_q = tl.load(p_q, mask=m_tk, other=0.0)
         b_q = (b_q * scale).to(b_q.dtype)
-        # [BK, BT]
-        b_k = tl.load(p_k, mask=m_kt, other=0.0)
         # [BK, BV]
         b_h = tl.load(p_h, mask=m_kv, other=0.0)
         # [BT, BV]
         b_o = tl.dot(b_q.to(b_h.dtype), b_h, b_o)
-        # [BT, BT]
-        b_A = tl.dot(b_q, b_k.to(b_q.dtype), b_A)
+        if COMPUTE_A:
+            m_kt = (o_k[:, None] < K) & m_t[None, :]
+            p_k = k + (bos * H + i_h) * K + o_k[:, None] + o_t[None, :] * (H*K)
+            # [BK, BT]
+            b_k = tl.load(p_k, mask=m_kt, other=0.0)
+            # [BT, BT]
+            b_A = tl.dot(b_q, b_k.to(b_q.dtype), b_A)
     p_g = gv + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
     p_o = o + (bos * HQ + i_hq) * V + o_t[:, None] * (HQ*V) + o_v[None, :]
-    o_A = tl.arange(0, BT)
-    m_AT = m_t[:, None] & (o_A[None, :] < BT)
-    p_A = A + (bos * HQ + i_hq) * BT + o_t[:, None] * (HQ*BT) + o_A[None, :]
     # [BT, BV]
     b_g = tl.load(p_g, mask=m_tv, other=0.0)
     b_o = b_o * exp(b_g)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
-    # [BT, BT]
-    b_A = tl.where(m_s, b_A, 0.)
-    if i_v == 0:
-        tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_AT)
+    if COMPUTE_A:
+        o_A = tl.arange(0, BT)
+        m_AT = m_t[:, None] & (o_A[None, :] < BT)
+        p_A = A + (bos * HQ + i_hq) * BT + o_t[:, None] * (HQ*BT) + o_A[None, :]
+        # [BT, BT]
+        b_A = tl.where(m_s, b_A, 0.)
+        if i_v == 0:
+            tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_AT)
 
 
 @triton.heuristics({
@@ -211,7 +215,9 @@ def chunk_oja_fwd_o(
     scale: float = 1.,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
-    chunk_size: int = 64
+    chunk_size: int = 64,
+    output_dtype: torch.dtype | None = None,
+    A: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
@@ -225,8 +231,10 @@ def chunk_oja_fwd_o(
     NC = triton.cdiv(BT, BC)
     NG = HQ // H
 
-    o = v.new_empty(B, T, HQ, V)
-    A = q.new_empty(B, T, HQ, BT)
+    o = v.new_empty(B, T, HQ, V, dtype=output_dtype or v.dtype)
+    compute_a = A is None
+    if compute_a:
+        A = q.new_empty(B, T, HQ, BT)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HQ)
     chunk_oja_fwd_inter[grid](
         q,
@@ -245,6 +253,7 @@ def chunk_oja_fwd_o(
         V=V,
         BT=BT,
         NG=NG,
+        COMPUTE_A=compute_a,
     )
 
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT * NC, B * HQ)
@@ -547,7 +556,7 @@ def chunk_oja_bwd_dqk(
 
     dq = torch.empty_like(q)
     dk = torch.empty_like(k)
-    A = dA.new_empty(NK, B, T, H, BT)
+    A = dA.new_empty(NK, B, T, H, BT, dtype=torch.float32 if NK > 1 else dA.dtype)
     # compute A, dq and dk
     grid = (NK * NT, B * H)
     chunk_oja_bwd_kernel_dqk[grid](
@@ -573,7 +582,10 @@ def chunk_oja_bwd_dqk(
         BV=BV
     )
 
-    A = A.sum(0, dtype=A.dtype)
+    if NK > 1:
+        A = A.sum(0, dtype=torch.float32).to(dA.dtype)
+    else:
+        A = A.squeeze(0)
 
     return A, dq, dk
 
