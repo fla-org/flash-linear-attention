@@ -571,6 +571,29 @@ def test_decode_streaming_matches_full_forward(dtype):
         assert_close("o_stream", o_ref[:, t: t + 1], o_t, RTOL_DECODE)
 
 
+@pytest.mark.parametrize("T, G", [(7, 1), (32, 4), (67, 3)])
+def test_decode_cache_rescaling(T, G):
+    torch.manual_seed(42)
+    H, C, K = 2, 32, 16
+    k = torch.randn(1, H, T, K, device=device, dtype=torch.bfloat16).transpose(1, 2).requires_grad_()
+    prefix = (-torch.rand(1, T, H * G, K, device=device).cumsum(1) * 0.01).requires_grad_()
+    keys, anchors = build_wall_kv_cache(k, prefix, C)
+    assert keys.is_contiguous() and anchors.is_contiguous()
+    assert anchors.untyped_storage().nbytes() == anchors.nbytes
+    assert torch.equal(anchors, prefix[:, ::C])
+    ref_scale = torch.exp2(prefix[:, ::C].repeat_interleave(C, 1)[:, :T] - prefix)
+    ref = (k.repeat_interleave(G, 2).float() * ref_scale).to(k.dtype)
+    assert torch.equal(keys, ref)
+    with torch.no_grad():
+        inference, _ = build_wall_kv_cache(k.detach(), prefix.detach(), C)
+    assert torch.equal(inference, ref)
+    grad = torch.randn_like(keys)
+    dk, dp = torch.autograd.grad(keys, (k, prefix), grad)
+    ref_dk, ref_dp = torch.autograd.grad(ref, (k, prefix), grad)
+    assert torch.equal(dk, ref_dk)
+    torch.testing.assert_close(dp, ref_dp)
+
+
 def test_decode_cache_layout_shapes():
     """Pre-rescaled cache has documented shapes; r_cache size == ceil(T/C)."""
     torch.manual_seed(3)
