@@ -16,6 +16,7 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp, exp2, unflatten_program_id
 from fla.utils import (
+    IS_AMD_RDNA4,
     IS_BF16X3_SUPPORTED,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
@@ -52,8 +53,8 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
         for BK in BK_LIST
         for BV in BV_LIST
         for num_warps in NUM_WARPS
-        for num_stages in [1, 2, 3, 4]
-        if not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
+        for num_stages in ([1] if IS_AMD_RDNA4 else [1, 2, 3, 4])
+        if IS_AMD_RDNA4 or not (num_stages == 1 and not (BK == 64 and num_warps == 4 and (BV == 128 or (IS_NVIDIA_HOPPER and BV == 64))))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))

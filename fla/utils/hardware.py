@@ -120,6 +120,8 @@ IS_GATHER_SUPPORTED = hasattr(triton.language, 'gather')
 # AMD architectures whose Triton backend lowers `tl.make_tensor_descriptor` onto real
 # hardware tensor-descriptor loads/stores. gfx1250 is the first one; gfx942/gfx950 are not.
 IS_AMD_TMA_ARCH = (IS_AMD and get_device_arch() in ('gfx1250',))
+# AMD RDNA 4 (gfx1200 / gfx1201, 64 KiB LDS, no async global-to-shared copy), excluding gfx1250.
+IS_AMD_RDNA4 = (IS_AMD and get_device_arch() in ('gfx1200', 'gfx1201'))
 
 IS_TMA_SUPPORTED = (
     (

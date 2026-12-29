@@ -15,7 +15,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import IS_BF16X3_SUPPORTED, IS_NPU, IS_NVIDIA, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_AMD_RDNA4, IS_BF16X3_SUPPORTED, IS_NPU, IS_NVIDIA, autotune_cache_kwargs, check_shared_mem
 
 # TF32 rounding makes safe-gate gradient error grow with context length; bf16x3 reduces it and runs faster than TF32.
 SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'ieee')
@@ -28,7 +28,7 @@ SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if IS_BF16X3_SUPPORTED else 'iee
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in ([1] if IS_AMD_RDNA4 else [2, 3, 4])
     ],
     key=['BK', 'NC', 'BT', 'HV'],
     restore_value=['dq2', 'dk2', 'dg'],

@@ -22,7 +22,7 @@ from fla.ops.utils.solve_tril import (
     forward_substitution_16x16,
     recursive_doubling_16x16,
 )
-from fla.utils import IS_BF16X3_SUPPORTED, IS_NPU, IS_TF32_SUPPORTED, autotune_cache_kwargs
+from fla.utils import IS_AMD_RDNA4, IS_BF16X3_SUPPORTED, IS_NPU, IS_TF32_SUPPORTED, autotune_cache_kwargs
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
     if (
@@ -159,7 +159,7 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
     configs=[
         triton.Config({'BK': BK}, num_warps=1, num_stages=num_stages)
         for BK in [32, 64]
-        for num_stages in [2, 3]
+        for num_stages in ([1] if IS_AMD_RDNA4 else [2, 3])
     ],
     key=['H', 'HV', 'K', 'BT', 'SAFE_GATE'],
     **autotune_cache_kwargs,
@@ -353,7 +353,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for BK, num_warps in [(32, 1), (32, 2), (64, 2)]
-        for num_stages in [2, 3]
+        for num_stages in ([1] if IS_AMD_RDNA4 else [2, 3])
     ],
     key=['H', 'HV', 'K', 'BT'],
     **autotune_cache_kwargs,

@@ -39,6 +39,7 @@ from fla.utils.env import (
 )
 from fla.utils.hardware import (
     IS_AMD,
+    IS_AMD_RDNA4,
     IS_AMD_TMA_ARCH,
     IS_ARM,
     IS_ASCEND_950,
@@ -77,6 +78,7 @@ from fla.utils.hardware import (
 from fla.utils.testing import assert_close, get_abs_err, get_err_ratio
 
 is_amd = IS_AMD
+is_amd_rdna4 = IS_AMD_RDNA4
 is_amd_tma_arch = IS_AMD_TMA_ARCH
 is_arm = IS_ARM
 is_ascend_950 = IS_ASCEND_950
