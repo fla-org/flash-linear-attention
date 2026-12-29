@@ -291,8 +291,11 @@ def parallel_wall_attn_fwd_kernel(
         b_mp = b_m
 
     if USE_SINK_BIAS:
-        b_m = tl.where(b_m == float('-inf'), 0., b_m)
-        b_acc += exp2(b_sink_bias - b_m)
+        b_m, b_mp = tl.maximum(b_m, b_sink_bias), b_m
+        b_mw = tl.where(b_m == float('-inf'), 0., b_m)
+        b_r = exp2(b_mp - b_mw)
+        b_acc = b_acc * b_r + exp2(b_sink_bias - b_mw)
+        b_o = b_o * b_r[:, None]
 
     b_o = b_o / b_acc[:, None]
     b_m += log2(b_acc)

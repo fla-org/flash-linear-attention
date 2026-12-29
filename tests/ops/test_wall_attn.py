@@ -650,3 +650,32 @@ def test_decode_noncontiguous_strides(dtype: torch.dtype, T_q: int, window_size:
 
         torch.testing.assert_close(out_strided, out_ref, rtol=0, atol=0)
         torch.testing.assert_close(lse_strided, lse_ref, rtol=0, atol=0)
+
+
+def test_parallel_wall_attn_sink_bias_extreme_logits():
+    from fla.ops.wall_attn.parallel import parallel_wall_attn_fwd
+
+    q = torch.full((1, 16, 8, 64), -4.0, dtype=torch.float16, device=device)
+    k = torch.full((1, 16, 8, 64), 4.0, dtype=torch.float16, device=device)
+    v = torch.ones((1, 16, 8, 64), dtype=torch.float16, device=device)
+    g = torch.zeros((1, 16, 8, 64), dtype=torch.float32, device=device)
+    scale = 64**-0.5
+
+    sb_zero = torch.zeros((8,), dtype=torch.float32, device=device)
+    o_ov, lse_ov = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_zero, scale=scale)
+    ref_ov = naive_wall_attn(q.float(), k.float(), v.float(), g, scale=scale, sink_bias=sb_zero)
+    assert torch.isfinite(o_ov).all() and torch.isfinite(lse_ov).all()
+    assert_close('o_ov', ref_ov.to(o_ov.dtype), o_ov, 1e-3)
+    torch.testing.assert_close(lse_ov, torch.zeros_like(lse_ov), atol=1e-4, rtol=1e-4)
+
+    sb_pos = torch.full((8,), 200.0, dtype=torch.float32, device=device)
+    o_pos, lse_pos = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_pos, scale=scale)
+    assert torch.isfinite(o_pos).all() and torch.isfinite(lse_pos).all()
+    torch.testing.assert_close(o_pos, torch.zeros_like(o_pos), atol=0, rtol=0)
+    torch.testing.assert_close(lse_pos, torch.full_like(lse_pos, 200.0), atol=1e-4, rtol=1e-4)
+
+    sb_neg = torch.full((8,), -200.0, dtype=torch.float32, device=device)
+    o_emp, lse_emp = parallel_wall_attn_fwd(q, k, v, g, sink_bias=sb_neg, scale=scale, window_size=0)
+    assert torch.isfinite(o_emp).all() and torch.isfinite(lse_emp).all()
+    torch.testing.assert_close(o_emp, torch.zeros_like(o_emp), atol=0, rtol=0)
+    torch.testing.assert_close(lse_emp, torch.full_like(lse_emp, -200.0), atol=1e-4, rtol=1e-4)

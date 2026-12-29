@@ -673,3 +673,43 @@ def test_parallel_attn_invalid_inputs():
         parallel_attn(q, k, v_bad_t)
     with pytest.raises(ValueError, match='window_size must be positive'):
         parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
+
+
+def test_parallel_attn_sink_bias_extreme_logits():
+    q = torch.full((1, 16, 8, 64), -4.0, dtype=torch.float16, device=device)
+    k = torch.full((1, 16, 2, 64), 4.0, dtype=torch.float16, device=device)
+    v = torch.ones((1, 16, 2, 64), dtype=torch.float16, device=device)
+    scale = 64**-0.5
+
+    # b_sink_bias - b_m >= 128: must merge sink_bias into online max rather than overflowing exp2.
+    sb_zero = torch.zeros((8,), dtype=torch.float32, device=device)
+    o_ov, lse_ov = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_zero, scale=scale)
+    ref_ov, _ = naive_parallel_attn(q.float(), k.float(), v.float(), sink_bias=sb_zero, scale=scale)
+    assert torch.isfinite(o_ov).all() and torch.isfinite(lse_ov).all()
+    assert_close('o_ov', ref_ov.to(o_ov.dtype), o_ov, 1e-3)
+    torch.testing.assert_close(lse_ov, torch.zeros_like(lse_ov), atol=1e-4, rtol=1e-4)
+
+    # Huge positive sink bias dominates finite logits without overflow.
+    sb_pos = torch.full((8,), 200.0, dtype=torch.float32, device=device)
+    o_pos, lse_pos = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_pos, scale=scale)
+    assert torch.isfinite(o_pos).all() and torch.isfinite(lse_pos).all()
+    torch.testing.assert_close(o_pos, torch.zeros_like(o_pos), atol=0, rtol=0)
+    torch.testing.assert_close(lse_pos, torch.full_like(lse_pos, 200.0), atol=1e-4, rtol=1e-4)
+
+    # Empty row (window_size=0) with b_sink_bias <= -128 must not underflow to 0 / 0 = NaN.
+    sb_neg = torch.full((8,), -200.0, dtype=torch.float32, device=device)
+    o_emp, lse_emp = parallel_attn_fwd(q, k, v, g_cumsum=None, sink_bias=sb_neg, scale=scale, window_size=0)
+    ref_emp, _ = naive_parallel_attn(q.float(), k.float(), v.float(), sink_bias=sb_neg, scale=scale, window_size=0)
+    assert torch.isfinite(o_emp).all() and torch.isfinite(lse_emp).all()
+    assert_close('o_emp', ref_emp.to(o_emp.dtype), o_emp, 1e-3)
+    torch.testing.assert_close(lse_emp, torch.full_like(lse_emp, -200.0), atol=1e-4, rtol=1e-4)
+
+    # Backward remains finite on the overflow regime.
+    q_g = q.clone().requires_grad_(True)
+    k_g = k.clone().requires_grad_(True)
+    v_g = v.clone().requires_grad_(True)
+    sb_g = sb_zero.clone().requires_grad_(True)
+    out = parallel_attn(q_g, k_g, v_g, sink_bias=sb_g, scale=scale)
+    out.sum().backward()
+    assert torch.isfinite(out).all()
+    assert all(torch.isfinite(t.grad).all() for t in (q_g, k_g, v_g, sb_g))
