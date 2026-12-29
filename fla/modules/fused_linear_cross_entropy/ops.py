@@ -242,18 +242,17 @@ def fused_linear_cross_entropy_fwd(
 def fused_linear_cross_entropy_bwd(do: torch.Tensor, dx: torch.Tensor, dw: torch.Tensor, db: torch.Tensor | None):
     # in-place gradient storage across repeated backward calls causes PyTorch anomalies; use Triton.
     N, H = dx.shape
+    BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
+
     if dx.numel() > 0:
-        BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
         elementwise_mul_kernel[(triton.cdiv(N * H, BN),)](x=dx, g=do, N=N*H, BN=BN, num_warps=STATIC_WARPS)
 
-    if dw is not None and dw.numel() > 0:
+    if dw is not None:
         V, H = dw.shape
-        BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
         elementwise_mul_kernel[(triton.cdiv(V * H, BN),)](x=dw, g=do, N=V*H, BN=BN, num_warps=STATIC_WARPS)
 
-    if db is not None and db.numel() > 0:
+    if db is not None:
         V = db.shape[0]
-        BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
         elementwise_mul_kernel[(triton.cdiv(V, BN),)](x=db, g=do, N=V, BN=BN, num_warps=STATIC_WARPS)
     return dx, dw, db
 

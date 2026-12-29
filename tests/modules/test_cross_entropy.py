@@ -811,8 +811,10 @@ def test_fused_linear_cross_entropy_empty_batch(
         pytest.param('triton', 128, 'none', False, False, torch.bfloat16, id='triton-none'),
         pytest.param('triton', 65600, 'none', True, True, torch.bfloat16, id='triton-split-none-zloss-inplace'),
         pytest.param('triton', 128, 'sum', True, False, torch.float32, id='triton-sum-zloss'),
+        pytest.param('triton', 128, 'mean', True, False, torch.float32, id='triton-mean-zloss'),
         pytest.param('gluon', 65600, 'none', True, False, torch.bfloat16, id='gluon-split-none-zloss'),
         pytest.param('gluon', 65600, 'sum', False, True, torch.bfloat16, id='gluon-split-sum-inplace'),
+        pytest.param('gluon', 65600, 'mean', False, False, torch.bfloat16, id='gluon-split-mean'),
     ],
 )
 @pytest.mark.skipif(IS_INTEL, reason="Intel Triton Failure")
@@ -849,12 +851,16 @@ def test_fused_cross_entropy_empty_batch(
     assert loss.dtype == torch.float32
     if reduction == 'sum':
         assert torch.isfinite(loss) and loss.item() == 0.0
+    elif reduction == 'mean':
+        assert torch.isnan(loss)
     if return_z_loss:
         assert z_loss.shape == expected_shape
         assert z_loss.dtype == torch.float32
         assert not z_loss.requires_grad
         if reduction == 'sum':
             assert torch.isfinite(z_loss) and z_loss.item() == 0.0
+        elif reduction == 'mean':
+            assert torch.isnan(z_loss)
 
     dlogits, = torch.autograd.grad(loss, logits, grad_outputs=torch.ones_like(loss))
     assert dlogits.shape == (0, V)
