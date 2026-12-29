@@ -43,6 +43,7 @@ def grpo_fwd_kernel(
     lse_ptr,
     beta,
     save_kl: tl.constexpr,
+    has_beta: tl.constexpr,
     B,
     M,
     N,
@@ -84,14 +85,18 @@ def grpo_fwd_kernel(
             m_i = new_m_i
         lse = tl.where(m_i == -float("inf"), -float("inf"), log(l_i) + m_i)
 
-        idx = tl.load(input_ids_ptr)
-        x = tl.load(logits_ptr+idx).to(tl.float32)
         advantage = tl.load(advantages_ptr).to(tl.float32)
-        ref_logp = tl.load(ref_logp_ptr)
-        logp = x - lse
-        diff = ref_logp - logp
-        kl = expm1(diff) - diff
-        loss = kl * beta - advantage
+        if has_beta or save_kl:
+            idx = tl.load(input_ids_ptr)
+            x = tl.load(logits_ptr+idx).to(tl.float32)
+            ref_logp = tl.load(ref_logp_ptr)
+            logp = x - lse
+            diff = ref_logp - logp
+            kl = expm1(diff) - diff
+        if has_beta:
+            loss = kl * beta - advantage
+        else:
+            loss = -advantage
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
         tl.store(lse_ptr, lse.to(lse_ptr.dtype.element_ty))
@@ -125,6 +130,7 @@ def grpo_bwd_kernel(
     lse_ptr,
     beta,
     save_kl: tl.constexpr,
+    has_beta: tl.constexpr,
     B,
     N,
     L,
@@ -152,17 +158,23 @@ def grpo_bwd_kernel(
         dloss = tl.load(dloss_ptr).to(tl.float32)
         lse = tl.load(lse_ptr).to(tl.float32)
         idx = tl.load(input_ids_ptr)
-        x = tl.load(logits_ptr+idx).to(tl.float32)
         advantage = tl.load(advantages_ptr).to(tl.float32)
-        ref_logp = tl.load(ref_logp_ptr)
+        if has_beta or save_kl:
+            x = tl.load(logits_ptr+idx).to(tl.float32)
+            ref_logp = tl.load(ref_logp_ptr)
         # Need for in-place grad.
         tl.debug_barrier()
-        logp = x - lse
+        if has_beta or save_kl:
+            logp = x - lse
 
-        dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
+        if has_beta:
+            dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
+        else:
+            dlogp = -advantage * dloss
         if save_kl:
             dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += -expm1(ref_logp - logp) * dkl
+            if dkl != 0.0:
+                dlogp += -expm1(ref_logp - logp) * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols
@@ -204,6 +216,7 @@ class GrpoLoss(torch.autograd.Function):
         else:
             loss[:B].masked_fill_(completion_mask.logical_not(), 0.0)
 
+        has_beta = not (isinstance(beta, int | float) and beta == 0)
         grpo_fwd_kernel[(M,)](
             logits_ptr=logits,
             ref_logp_ptr=ref_logp,
@@ -214,6 +227,7 @@ class GrpoLoss(torch.autograd.Function):
             lse_ptr=lse,
             beta=beta,
             save_kl=save_kl,
+            has_beta=has_beta,
             B=B,
             M=M,
             N=N,
@@ -221,6 +235,7 @@ class GrpoLoss(torch.autograd.Function):
             start_idx=input_ids_start_index,
         )
         ctx.beta = beta
+        ctx.has_beta = has_beta
         ctx.save_for_backward(lse, logits, input_ids, advantages, completion_mask)
         ctx.ref_logp = ref_logp
         ctx.inplace = inplace
@@ -252,6 +267,7 @@ class GrpoLoss(torch.autograd.Function):
             lse_ptr=lse,
             beta=ctx.beta,
             save_kl=dloss.shape[0] == 2 * B,
+            has_beta=ctx.has_beta,
             B=B,
             N=N,
             L=L,
@@ -317,10 +333,15 @@ def grpo_loss_torch(logits, ref_logp, input_ids, advantages, beta=0.1, completio
     logits = logits[:, :-1]
     per_token_logps = get_log_probs(logits, input_ids)
     ref_per_token_logps = ref_logp
-    per_token_kl = torch.expm1(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps)
+    has_beta = not (isinstance(beta, int | float) and beta == 0)
+    per_token_kl = (
+        torch.expm1(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps)
+        if has_beta or save_kl
+        else None
+    )
 
     per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
-    per_token_loss = -(per_token_loss - beta * per_token_kl)
+    per_token_loss = -(per_token_loss - beta * per_token_kl) if has_beta else -per_token_loss
     if completion_mask is not None:
         per_token_loss *= completion_mask
         if save_kl:
