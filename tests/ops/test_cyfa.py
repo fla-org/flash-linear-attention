@@ -16,7 +16,7 @@ from fla.ops.cyfa.chunk import _prune_table_grad_configs
 from fla.ops.cyfa.fused_recurrent import _fused_recurrent_cyfa_fwd
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
 from fla.ops.cyfa.qk_norm import qk_rmsnorm_fwd
-from fla.ops.cyfa.utils import build_readout_table
+from fla.ops.cyfa.utils import build_readout_table, cyfa_clock_cumsum
 from fla.utils import IS_NVIDIA, IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, assert_close, device
 
 pytestmark = pytest.mark.skipif(not IS_NVIDIA, reason='CyFA kernels currently require NVIDIA GPUs')
@@ -51,6 +51,23 @@ def test_prune_table_grad_configs(dtype, as_kwargs):
         elif IS_NVIDIA_HOPPER:
             expected = [configs[0], *configs[2:]]
     assert actual == expected
+
+
+@pytest.mark.parametrize('store_total', [False, True])
+def test_clock_initial_offset(store_total):
+    # The small first block total would disappear if the large offset seeded the running sum.
+    cu = torch.tensor([0, 0, 513, 513, 517], device=device)
+    initial = torch.tensor([[2., 4.], [2**20, 2**21], [8., 16.], [32., 64.]], device=device)
+    delta = torch.full((1, 517, 2), 2**-13, device=device)
+    total = torch.empty_like(initial) if store_total else None
+    actual = cyfa_clock_cumsum(delta, cu, clock_total=total, initial_clock=initial)
+    expected = torch.cat([
+        delta[:, :513].cumsum(1) + initial[1],
+        delta[:, 513:].cumsum(1) + initial[3],
+    ], dim=1)
+    assert torch.equal(actual, expected)
+    if store_total:
+        assert torch.equal(total, initial + cu.diff()[:, None] * 2**-13)
 
 
 def make_inputs(B, T, H, K, V, M, dtype, initial_state=False, cu_seqlens=None):
