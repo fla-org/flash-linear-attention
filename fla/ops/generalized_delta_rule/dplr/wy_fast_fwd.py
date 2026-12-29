@@ -65,13 +65,13 @@ def prepare_wy_repr_fwd_kernel_chunk32(
 @triton.jit
 def _inv_diag16(b_L):
     o_i = tl.arange(0, 16)
-    b_I = (o_i[:, None] == o_i[None, :]).to(tl.float16)
-    b_L2 = tl.dot(b_L, b_L).to(tl.float16)
-    b_L4 = tl.dot(b_L2, b_L2).to(tl.float16)
-    b_L8 = tl.dot(b_L4, b_L4).to(tl.float16)
-    b_T = tl.dot(b_I + b_L, b_I + b_L2)
-    b_T = tl.dot(b_T.to(tl.float16), b_I + b_L4)
-    b_T = tl.dot(b_T.to(tl.float16), b_I + b_L8)
+    b_I = (o_i[:, None] == o_i[None, :]).to(tl.float32)
+    b_L2 = tl.dot(b_L, b_L, allow_tf32=False)
+    b_L4 = tl.dot(b_L2, b_L2, allow_tf32=False)
+    b_L8 = tl.dot(b_L4, b_L4, allow_tf32=False)
+    b_T = tl.dot(b_I + b_L, b_I + b_L2, allow_tf32=False)
+    b_T = tl.dot(b_T, b_I + b_L4, allow_tf32=False)
+    b_T = tl.dot(b_T, b_I + b_L8, allow_tf32=False)
     return b_T
 
 
@@ -118,7 +118,7 @@ def prepare_wy_repr_fwd_kernel_safe(
     m_r0 = r_0 < T
     o_A0 = A_ab + (bos * H + i_h) * BT + r_0[:, None] * (H * BT)
     o_I0 = A_ab_inv + (bos * H + i_h) * BT + r_0[:, None] * (H * BT)
-    b_L00 = tl.where(m_lo, tl.load(o_A0 + o_i[None, :], mask=m_r0[:, None], other=0.0), 0.0).to(tl.float16)
+    b_L00 = tl.where(m_lo, tl.load(o_A0 + o_i[None, :], mask=m_r0[:, None], other=0.0), 0.0).to(tl.float32)
     b_T00 = _inv_diag16(b_L00)
     tl.store(o_I0 + o_i[None, :], b_T00, mask=m_r0[:, None])
     if NS >= 2:
@@ -126,10 +126,10 @@ def prepare_wy_repr_fwd_kernel_safe(
         m_r1 = r_1 < T
         o_A1 = A_ab + (bos * H + i_h) * BT + r_1[:, None] * (H * BT)
         o_I1 = A_ab_inv + (bos * H + i_h) * BT + r_1[:, None] * (H * BT)
-        b_L11 = tl.where(m_lo, tl.load(o_A1 + o_c1[None, :], mask=m_r1[:, None], other=0.0), 0.0).to(tl.float16)
-        b_L10 = tl.load(o_A1 + o_i[None, :], mask=m_r1[:, None], other=0.0).to(tl.float16)
+        b_L11 = tl.where(m_lo, tl.load(o_A1 + o_c1[None, :], mask=m_r1[:, None], other=0.0), 0.0).to(tl.float32)
+        b_L10 = tl.load(o_A1 + o_i[None, :], mask=m_r1[:, None], other=0.0).to(tl.float32)
         b_T11 = _inv_diag16(b_L11)
-        b_T10 = tl.dot(b_T11.to(tl.float16), tl.dot(b_L10, b_T00.to(tl.float16)).to(tl.float16))
+        b_T10 = tl.dot(b_T11, tl.dot(b_L10, b_T00, allow_tf32=False), allow_tf32=False)
         tl.store(o_I1 + o_i[None, :], b_T10, mask=m_r1[:, None])
         tl.store(o_I1 + o_c1[None, :], b_T11, mask=m_r1[:, None])
         tl.store(o_I0 + o_c1[None, :], b_zero, mask=m_r0[:, None])
@@ -144,24 +144,24 @@ def prepare_wy_repr_fwd_kernel_safe(
             o_A3 = A_ab + (bos * H + i_h) * BT + r_3[:, None] * (H * BT)
             o_I2 = A_ab_inv + (bos * H + i_h) * BT + r_2[:, None] * (H * BT)
             o_I3 = A_ab_inv + (bos * H + i_h) * BT + r_3[:, None] * (H * BT)
-            b_L22 = tl.where(m_lo, tl.load(o_A2 + o_c2[None, :], mask=m_r2[:, None], other=0.0), 0.0).to(tl.float16)
-            b_L33 = tl.where(m_lo, tl.load(o_A3 + o_c3[None, :], mask=m_r3[:, None], other=0.0), 0.0).to(tl.float16)
-            b_L20 = tl.load(o_A2 + o_i[None, :], mask=m_r2[:, None], other=0.0).to(tl.float16)
-            b_L21 = tl.load(o_A2 + o_c1[None, :], mask=m_r2[:, None], other=0.0).to(tl.float16)
-            b_L30 = tl.load(o_A3 + o_i[None, :], mask=m_r3[:, None], other=0.0).to(tl.float16)
-            b_L31 = tl.load(o_A3 + o_c1[None, :], mask=m_r3[:, None], other=0.0).to(tl.float16)
-            b_L32 = tl.load(o_A3 + o_c2[None, :], mask=m_r3[:, None], other=0.0).to(tl.float16)
+            b_L22 = tl.where(m_lo, tl.load(o_A2 + o_c2[None, :], mask=m_r2[:, None], other=0.0), 0.0).to(tl.float32)
+            b_L33 = tl.where(m_lo, tl.load(o_A3 + o_c3[None, :], mask=m_r3[:, None], other=0.0), 0.0).to(tl.float32)
+            b_L20 = tl.load(o_A2 + o_i[None, :], mask=m_r2[:, None], other=0.0).to(tl.float32)
+            b_L21 = tl.load(o_A2 + o_c1[None, :], mask=m_r2[:, None], other=0.0).to(tl.float32)
+            b_L30 = tl.load(o_A3 + o_i[None, :], mask=m_r3[:, None], other=0.0).to(tl.float32)
+            b_L31 = tl.load(o_A3 + o_c1[None, :], mask=m_r3[:, None], other=0.0).to(tl.float32)
+            b_L32 = tl.load(o_A3 + o_c2[None, :], mask=m_r3[:, None], other=0.0).to(tl.float32)
 
             b_T22 = _inv_diag16(b_L22)
             b_T33 = _inv_diag16(b_L33)
-            b_T32 = tl.dot(b_T33.to(tl.float16), tl.dot(b_L32, b_T22.to(tl.float16)).to(tl.float16))
-            b_P1 = tl.dot(b_L20, b_T00.to(tl.float16)) + tl.dot(b_L21, b_T10.to(tl.float16))
-            b_P2 = tl.dot(b_L30, b_T00.to(tl.float16)) + tl.dot(b_L31, b_T10.to(tl.float16))
-            b_T20 = tl.dot(b_T22.to(tl.float16), b_P1.to(tl.float16))
-            b_T21 = tl.dot(b_T22.to(tl.float16), tl.dot(b_L21, b_T11.to(tl.float16)).to(tl.float16))
-            b_T30 = tl.dot(b_T32.to(tl.float16), b_P1.to(tl.float16)) + tl.dot(b_T33.to(tl.float16), b_P2.to(tl.float16))
-            b_T31 = tl.dot(b_T32.to(tl.float16), tl.dot(b_L21, b_T11.to(tl.float16)).to(tl.float16)) \
-                + tl.dot(b_T33.to(tl.float16), tl.dot(b_L31, b_T11.to(tl.float16)).to(tl.float16))
+            b_T32 = tl.dot(b_T33, tl.dot(b_L32, b_T22, allow_tf32=False), allow_tf32=False)
+            b_P1 = tl.dot(b_L20, b_T00, allow_tf32=False) + tl.dot(b_L21, b_T10, allow_tf32=False)
+            b_P2 = tl.dot(b_L30, b_T00, allow_tf32=False) + tl.dot(b_L31, b_T10, allow_tf32=False)
+            b_T20 = tl.dot(b_T22, b_P1, allow_tf32=False)
+            b_T21 = tl.dot(b_T22, tl.dot(b_L21, b_T11, allow_tf32=False), allow_tf32=False)
+            b_T30 = tl.dot(b_T32, b_P1, allow_tf32=False) + tl.dot(b_T33, b_P2, allow_tf32=False)
+            b_T31 = tl.dot(b_T32, tl.dot(b_L21, b_T11, allow_tf32=False), allow_tf32=False) \
+                + tl.dot(b_T33, tl.dot(b_L31, b_T11, allow_tf32=False), allow_tf32=False)
 
             tl.store(o_I0 + o_c2[None, :], b_zero, mask=m_r0[:, None])
             tl.store(o_I0 + o_c3[None, :], b_zero, mask=m_r0[:, None])

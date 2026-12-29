@@ -653,3 +653,22 @@ def test_chunk_bwd_o_gate_reduction_fp32(dtype: torch.dtype):
     assert_close('dk', dk_ref.reshape(B, T, H, K).float().to(device), dk, 0.006)
     assert_close('dw', dw_ref, dw, 0.006)
     assert_close('db', db_ref.reshape(B, T, H, K).float().to(device), db, 0.006)
+
+
+@pytest.mark.parametrize(('chunk_size', 'subdiag'), [(16, 4.0), (32, 2.0), (64, 1.5)])
+def test_prepare_wy_repr_fwd_safe_no_fp16_overflow(chunk_size: int, subdiag: float):
+    from fla.ops.generalized_delta_rule.dplr.wy_fast_fwd import prepare_wy_repr_fwd
+
+    ag = torch.zeros(1, chunk_size, 1, 16, dtype=torch.float16, device=device)
+    v = torch.zeros(1, chunk_size, 1, 16, dtype=torch.float16, device=device)
+    A_ak = torch.zeros(1, chunk_size, 1, chunk_size, dtype=torch.float32, device=device)
+    A_ab = torch.zeros(1, chunk_size, 1, chunk_size, dtype=torch.float32, device=device)
+    A_ab[0, range(1, chunk_size), 0, range(chunk_size - 1)] = subdiag
+
+    _, _, inv_safe = prepare_wy_repr_fwd(ag, v, A_ak, A_ab, cu_seqlens=None, chunk_size=chunk_size, safe_gate=True)
+    assert torch.isfinite(inv_safe).all(), 'prepare_wy_repr_fwd(safe_gate=True) overflowed to inf/NaN'
+    eye = torch.eye(chunk_size, dtype=torch.float64)
+    inv_ref = torch.linalg.inv(eye - torch.tril(A_ab[0, :, 0, :].cpu().double(), diagonal=-1)).to(
+        device=device, dtype=torch.float32
+    )
+    torch.testing.assert_close(inv_safe[0, :, 0, :], inv_ref, rtol=1e-5, atol=1e-5)
