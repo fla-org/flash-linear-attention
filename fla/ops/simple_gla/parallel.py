@@ -513,14 +513,14 @@ def parallel_simple_gla_fwd(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT, BS = chunk_size, 32
     if check_shared_mem('hopper', k.device.index):
-        BK = min(256, triton.next_power_of_2(K))
-        BV = min(256, triton.next_power_of_2(V))
+        BK = min(256, max(16, triton.next_power_of_2(K)))
+        BV = min(256, max(16, triton.next_power_of_2(V)))
     elif check_shared_mem('ampere', k.device.index):
-        BK = min(128, triton.next_power_of_2(K))
-        BV = min(128, triton.next_power_of_2(V))
+        BK = min(128, max(16, triton.next_power_of_2(K)))
+        BV = min(128, max(16, triton.next_power_of_2(V)))
     else:
-        BK = min(64, triton.next_power_of_2(K))
-        BV = min(64, triton.next_power_of_2(V))
+        BK = min(64, max(16, triton.next_power_of_2(K)))
+        BV = min(64, max(16, triton.next_power_of_2(V)))
 
     NK = triton.cdiv(K, BK)
     NV = triton.cdiv(V, BV)
@@ -578,17 +578,17 @@ def parallel_simple_gla_bwd(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT, BS = chunk_size, 32
     if check_shared_mem('hopper', k.device.index):
-        BK = min(256, triton.next_power_of_2(K))
-        BV = min(256, triton.next_power_of_2(V))
+        BK = min(256, max(16, triton.next_power_of_2(K)))
+        BV = min(256, max(16, triton.next_power_of_2(V)))
     elif check_shared_mem('ampere', k.device.index):
-        BK = min(128, triton.next_power_of_2(K))
-        BV = min(128, triton.next_power_of_2(V))
+        BK = min(128, max(16, triton.next_power_of_2(K)))
+        BV = min(128, max(16, triton.next_power_of_2(V)))
     elif check_shared_mem('ada', k.device.index):
-        BK = min(64, triton.next_power_of_2(K))
-        BV = min(64, triton.next_power_of_2(V))
+        BK = min(64, max(16, triton.next_power_of_2(K)))
+        BV = min(64, max(16, triton.next_power_of_2(V)))
     else:
-        BK = min(32, triton.next_power_of_2(K))
-        BV = min(32, triton.next_power_of_2(V))
+        BK = min(32, max(16, triton.next_power_of_2(K)))
+        BV = min(32, max(16, triton.next_power_of_2(V)))
 
     NK = triton.cdiv(K, BK)
     NV = triton.cdiv(V, BV)
