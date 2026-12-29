@@ -15,22 +15,28 @@ from fla.ops.attnres import naive_attnres
 from fla.utils import assert_close, device, device_platform
 
 
+def test_attnres_constructor_positional_args():
+    residual = AttentionResidual(128, 4, 1e-5)
+    assert residual.block_size == 4
+    assert residual.norm.eps == 1e-5
+    assert (residual.sublayer_idx, residual.num_sublayers) == (0, 0)
+
+
 @pytest.mark.skipif(device_platform == 'cpu', reason='AttnRes requires an accelerator')
 @pytest.mark.parametrize(
-    ('block_size', 'dtype', 'input_dtype', 'output_norm'),
+    ('block_size', 'dtype', 'input_dtype'),
     [
-        pytest.param(1, torch.float32, torch.float32, False, id='full-fp32-readout'),
-        pytest.param(4, torch.float16, torch.float16, True, id='block-fp16'),
-        pytest.param(4, torch.bfloat16, torch.bfloat16, False, id='block-bf16-readout'),
-        pytest.param(4, torch.bfloat16, torch.float32, True, id='block-mixed-dtype'),
-        pytest.param(1, torch.bfloat16, torch.bfloat16, True, id='full-bf16'),
+        pytest.param(1, torch.float32, torch.float32, id='full-fp32'),
+        pytest.param(4, torch.float16, torch.float16, id='block-fp16'),
+        pytest.param(4, torch.bfloat16, torch.bfloat16, id='block-bf16'),
+        pytest.param(4, torch.bfloat16, torch.float32, id='block-mixed-dtype'),
+        pytest.param(1, torch.bfloat16, torch.bfloat16, id='full-bf16'),
     ],
 )
 def test_attnres(
     block_size: int,
     dtype: torch.dtype,
     input_dtype: torch.dtype,
-    output_norm: bool,
     request: pytest.FixtureRequest,
 ):
     """Check cross-layer attention and block sums against a differentiable six-branch reference."""
@@ -38,8 +44,10 @@ def test_attnres(
     allow_tf32 = torch.backends.cuda.matmul.allow_tf32
     request.addfinalizer(lambda: setattr(torch.backends.cuda.matmul, 'allow_tf32', allow_tf32))
     torch.backends.cuda.matmul.allow_tf32 = False
+    num_sublayers = 6
     modules = nn.ModuleList([
-        AttentionResidual(hidden_size=128, block_size=block_size) for _ in range(7)
+        AttentionResidual(hidden_size=128, block_size=block_size, sublayer_idx=index, num_sublayers=num_sublayers)
+        for index in range(num_sublayers + 1)
     ]).to(device=device, dtype=dtype)
     with torch.no_grad():
         for module in modules:
@@ -68,7 +76,7 @@ def test_attnres(
         query=module.query.weight,
         residuals=ref_states[-1],
         rms_weight=module.attnres_norm.weight,
-        output_rms_weight=module.norm.weight if output_norm else None,
+        output_rms_weight=module.norm.weight,
         rms_eps=module.norm.eps,
     )
 
@@ -79,7 +87,7 @@ def test_attnres(
         inputs.append(branch_input)
         state = module.post(branch_output=F.silu(branch_input).to(dtype), context=context)
         states.append(state)
-    out = modules[-1](state=state) if output_norm else modules[-1].readout(state=state)
+    out = modules[-1](state=state)
 
     for i, (expected, branch_input) in enumerate(zip(ref_inputs, inputs)):
         assert branch_input.dtype == expected.dtype

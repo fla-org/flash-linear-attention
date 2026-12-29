@@ -35,6 +35,7 @@ jobs:
             tests/models/test_configuration.py \
             tests/models/test_hybrid_attention.py \
             tests/models/test_transformers.py \
+            tests/models/test_model_residual_integration.py \
             tests/models/test_modeling_utils.py \
             tests/models/test_cache.py \
             tests/models/test_generation.py \
