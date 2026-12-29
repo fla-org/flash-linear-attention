@@ -1580,6 +1580,9 @@ def test_triton_ascend_backend_routing(monkeypatch):
     from fla.ops.kda.chunk_fwd_wy import chunk_kda_fwd_wy
     from fla.ops.kda.gate import kda_gate_bwd, kda_gate_fwd
 
+    monkeypatch.setenv('FLA_ASCENDC', '0')
+    monkeypatch.setenv('FLA_KDA_ASCENDC', '0')
+
     calls = []
     for entry in (
         chunk_gate_cumsum_fwd,

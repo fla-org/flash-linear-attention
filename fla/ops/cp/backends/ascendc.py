@@ -5,7 +5,7 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""Opt-in Ascend C backend for context-parallel state pre-process."""
+"""Opt-in Ascend C backend for KDA context-parallel state pre-process."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import torch.distributed as dist
 from fla.backends import AscendCBackend, register
 from fla.ops.cp.chunk_merge import chunk_cp_merge
 from fla.ops.cp.comm import all_gather_into_tensor
+from fla.utils import ascendc as ascendc_utils
 
 if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
@@ -51,7 +52,7 @@ def _verify_cp_common(
 ) -> tuple[bool, str | None]:
     if k.device.type != 'npu':
         return False, 'AscendC CP pre-process requires NPU tensors'
-    arch = AscendCBackend.get_npu_arch(k.device)
+    arch = ascendc_utils.get_npu_arch(k.device)
     if arch != 'arch22':
         return False, f'AscendC CP pre-process currently supports Ascend A2/A3 (910B/910C/910_93) only, got {k.device}'
     if context is None or context.group is None:
@@ -64,8 +65,8 @@ def _verify_cp_common(
         return False, f'AscendC CP pre-process requires chunk_size=64, got {chunk_size}'
     if bg is not None or v is not None:
         return False, 'AscendC CP pre-process does not support DPLR (bg/v)'
-    if (g is None) == (gk is None):
-        return False, 'AscendC CP pre-process requires exactly one of g or gk'
+    if g is not None or gk is None:
+        return False, 'AscendC CP pre-process currently supports KDA (4D gk) only'
     if k.ndim != 4 or w.ndim != 4 or val_tensor.ndim != 4:
         return False, 'AscendC CP pre-process requires 4D BSND tensors'
     if w.device != k.device or val_tensor.device != k.device:
@@ -84,16 +85,10 @@ def _verify_cp_common(
     if k.dtype not in allowed_model_dtypes or w.dtype != k.dtype or val_tensor.dtype != k.dtype:
         return False, f'AscendC CP pre-process requires matching {allowed_model_dtypes} tensors, got {k.dtype}'
 
-    if g is not None:
-        if g.device != k.device or tuple(g.shape) != (1, seqlen, hv):
-            return False, 'AscendC CP pre-process requires g shaped [1, T, HV] on k.device'
-        if g.dtype not in (torch.float32, k.dtype):
-            return False, f'AscendC CP pre-process requires FP32 or {k.dtype} g, got {g.dtype}'
-    else:
-        if gk.device != k.device or tuple(gk.shape) != (1, seqlen, hv, 128):
-            return False, 'AscendC CP pre-process requires gk shaped [1, T, HV, 128] on k.device'
-        if gk.dtype not in (torch.float32, torch.bfloat16, torch.float16):
-            return False, f'AscendC CP pre-process requires FP32/BF16/FP16 gk, got {gk.dtype}'
+    if gk.device != k.device or tuple(gk.shape) != (1, seqlen, hv, 128):
+        return False, 'AscendC CP pre-process requires gk shaped [1, T, HV, 128] on k.device'
+    if gk.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return False, f'AscendC CP pre-process requires FP32/BF16/FP16 gk, got {gk.dtype}'
     return True, None
 
 
@@ -181,9 +176,9 @@ class AscendCCPBackend(AscendCBackend):
         )
         if not ok:
             return False, reason
-        if gk is not None and gk.dtype not in (torch.float32, torch.bfloat16):
+        if gk.dtype not in (torch.float32, torch.bfloat16):
             return False, f'AscendC CP forward pre-process requires FP32/BF16 gk, got {gk.dtype}'
-        return True, None
+        return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'pre_process_fwd_kernel_merged')
 
     def chunk_gated_delta_rule_fwd_h_pre_process(
         self,
@@ -210,7 +205,7 @@ class AscendCCPBackend(AscendCBackend):
         HV, V = u.shape[2:]
 
         k_bnsd, w_bnsd, u_bnsd = _to_bnsd(k), _to_bnsd(w), _to_bnsd(u)
-        g_bnsd, gk_bnsd = _to_bnsd(g), _to_bnsd(gk)
+        gk_bnsd = _to_bnsd(gk)
         state_shape = (n_seqs, HV, V, K) if state_v_first else (n_seqs, HV, K, V)
         out_state = k.new_zeros(state_shape, dtype=torch.float32)
 
@@ -226,7 +221,7 @@ class AscendCCPBackend(AscendCBackend):
                         k=k_bnsd,
                         w=w_bnsd,
                         u=u_bnsd,
-                        g=g_bnsd,
+                        g=None,
                         gk=gk_bnsd,
                         cu_seqlens=cu_win,
                         chunk_size=chunk_size,
@@ -239,7 +234,7 @@ class AscendCCPBackend(AscendCBackend):
                     k=k_bnsd,
                     w=w_bnsd,
                     u=u_bnsd,
-                    g=g_bnsd,
+                    g=None,
                     gk=gk_bnsd,
                     cu_seqlens=cu_last,
                     chunk_size=chunk_size,
@@ -288,7 +283,7 @@ class AscendCCPBackend(AscendCBackend):
             return False, 'AscendC CP backward pre-process requires q matching k shape and dtype'
         if dv.ndim != 4 or tuple(dv.shape) != tuple(do.shape) or dv.dtype != do.dtype:
             return False, 'AscendC CP backward pre-process requires dv matching do shape and dtype'
-        return True, None
+        return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'pre_process_bwd_kernel_merged')
 
     def chunk_gated_delta_rule_bwd_dhu_pre_process(
         self,
@@ -320,8 +315,7 @@ class AscendCCPBackend(AscendCBackend):
 
         q_bnsd, k_bnsd, w_bnsd = _to_bnsd(q), _to_bnsd(k), _to_bnsd(w)
         do_bnsd, dv_bnsd = _to_bnsd(do), _to_bnsd(dv)
-        g_bnsd = _to_bnsd(g)
-        gk_bnsd = _to_bnsd(gk.float()) if gk is not None else None
+        gk_bnsd = _to_bnsd(gk.float())
         state_shape = (n_seqs, HV, V, K) if state_v_first else (n_seqs, HV, K, V)
         out_dht = q.new_zeros(state_shape, dtype=torch.float32)
 
@@ -341,7 +335,7 @@ class AscendCCPBackend(AscendCBackend):
                         dv=dv_bnsd,
                         scale=scale_val,
                         chunk_size=chunk_size,
-                        g=g_bnsd,
+                        g=None,
                         gk=gk_bnsd,
                         cu_seqlens=cu_win,
                     )
@@ -357,7 +351,7 @@ class AscendCCPBackend(AscendCBackend):
                     dv=dv_bnsd,
                     scale=scale_val,
                     chunk_size=chunk_size,
-                    g=g_bnsd,
+                    g=None,
                     gk=gk_bnsd,
                     cu_seqlens=cu_first,
                 )

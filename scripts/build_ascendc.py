@@ -10,9 +10,7 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -23,11 +21,13 @@ SUBMODULE_REL = Path('third_party') / 'flash-linear-attention-npu'
 
 
 def _read_pinned_commit(repo_root: Path) -> str:
-    backends_file = repo_root / 'fla' / 'backends.py'
-    match = re.search(r'^ASCENDC_SOURCE_COMMIT\s*=\s*(.+)$', backends_file.read_text(encoding='utf-8'), re.M)
-    if match is None:
-        raise RuntimeError(f'Could not find ASCENDC_SOURCE_COMMIT in {backends_file}')
-    return ast.literal_eval(match.group(1).strip())
+    result = subprocess.run(
+        ['git', '-C', str(repo_root), 'rev-parse', f'HEAD:{SUBMODULE_REL.as_posix()}'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], dry_run: bool) -> None:
@@ -43,19 +43,20 @@ def _ensure_submodule(repo_root: Path, submodule_dir: Path, *, init: bool, dry_r
     if not init:
         raise RuntimeError(
             f'Submodule {SUBMODULE_REL} is not initialized. '
-            f'Run `git submodule update --init {SUBMODULE_REL}` or pass --init.'
+            f'Run `git submodule update --init --checkout {SUBMODULE_REL}` or pass --init.'
         )
     _run(
-        ['git', 'submodule', 'update', '--init', SUBMODULE_REL.as_posix()],
+        ['git', 'submodule', 'update', '--init', '--checkout', SUBMODULE_REL.as_posix()],
         cwd=repo_root,
         env=os.environ.copy(),
         dry_run=dry_run,
     )
 
 
-def _verify_commit(submodule_dir: Path, expected: str, *, allow_mismatch: bool, dry_run: bool) -> None:
+def _verify_commit(repo_root: Path, submodule_dir: Path, *, allow_mismatch: bool, dry_run: bool) -> None:
     if allow_mismatch or dry_run or not (submodule_dir / 'setup.py').is_file():
         return
+    expected = _read_pinned_commit(repo_root)
     result = subprocess.run(
         ['git', '-C', str(submodule_dir), 'rev-parse', 'HEAD'],
         capture_output=True,
@@ -66,7 +67,7 @@ def _verify_commit(submodule_dir: Path, expected: str, *, allow_mismatch: bool, 
     if actual != expected:
         raise RuntimeError(
             f'{SUBMODULE_REL} is at {actual}, expected pinned commit {expected}. '
-            'Run `git submodule update` or pass --allow-commit-mismatch.'
+            f'Run `git submodule update --checkout {SUBMODULE_REL}` or pass --allow-commit-mismatch.'
         )
 
 
@@ -82,8 +83,7 @@ def build_and_install(
 ) -> list[list[str]]:
     submodule_dir = repo_root / SUBMODULE_REL
     _ensure_submodule(repo_root, submodule_dir, init=init, dry_run=dry_run)
-    expected_commit = _read_pinned_commit(repo_root)
-    _verify_commit(submodule_dir, expected_commit, allow_mismatch=allow_commit_mismatch, dry_run=dry_run)
+    _verify_commit(repo_root, submodule_dir, allow_mismatch=allow_commit_mismatch, dry_run=dry_run)
 
     env = os.environ.copy()
     if soc:

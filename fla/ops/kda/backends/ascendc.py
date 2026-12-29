@@ -20,6 +20,8 @@ from fla.modules.norm.l2norm import l2norm_bwd
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
+from fla.ops.utils.index import ensure_cu_seqlens_cpu
+from fla.utils import ascendc as ascendc_utils
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -30,11 +32,17 @@ _INT_DTYPES = (torch.int32, torch.int64)
 
 
 def _host_ints(value, fallback=None):
-    source = fallback if fallback is not None else value
-    if source is None:
+    if value is None:
         return None
+    if fallback is not None and not isinstance(fallback, torch.Tensor):
+        source = fallback
+    elif isinstance(value, torch.Tensor):
+        source = ensure_cu_seqlens_cpu(value, fallback)
+    else:
+        source = fallback if fallback is not None else value
     if hasattr(source, 'detach'):
-        source = source.detach().reshape(-1).cpu().tolist()
+        detached = source.detach().reshape(-1)
+        source = detached.cpu().tolist() if detached.device.type != 'cpu' else detached.tolist()
     flat: list[int] = []
     for item in source:
         if isinstance(item, (list, tuple)):
@@ -101,7 +109,7 @@ def _verify_chunk_kda_common(
 ) -> tuple[bool, str | None]:
     if q.device.type != 'npu':
         return False, 'AscendC KDA requires NPU tensors'
-    arch = AscendCBackend.get_npu_arch(q.device)
+    arch = ascendc_utils.get_npu_arch(q.device)
     if arch != 'arch22':
         return False, f'AscendC KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
     if not _same_device(q.device, k, v, beta, initial_state, A_log, dt_bias):
@@ -222,7 +230,7 @@ def _chunk_kda_fwd_verifier(
         and os.environ.get('FLA_INTRACARD_CP', '0') != '0'
     ):
         return False, 'AscendC KDA forward defers intra-card CP to staged dispatch'
-    return True, None
+    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_fwd')
 
 
 @register(chunk_kda_fwd, backend=AscendCBackend, verifier=_chunk_kda_fwd_verifier, env_var='FLA_KDA_ASCENDC')
@@ -316,6 +324,7 @@ def _chunk_kda_bwd_verifier(
     disable_recompute: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     chunk_size: int = 64,
@@ -368,7 +377,7 @@ def _chunk_kda_bwd_verifier(
         return False, 'AscendC KDA backward requires 4D g matching [B, T, HV, K]'
     if Aqk.dtype != torch.float32 and ((k_dim == 256 and v_dim == 256) or Aqk.dtype != v.dtype):
         return False, f'AscendC KDA backward on A2/A3 rejected Aqk dtype {Aqk.dtype} for v dtype {v.dtype}'
-    return True, None
+    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'chunk_kda_bwd')
 
 
 @register(chunk_kda_bwd, backend=AscendCBackend, verifier=_chunk_kda_bwd_verifier, env_var='FLA_KDA_ASCENDC')
@@ -401,6 +410,7 @@ def _chunk_kda_bwd_ascendc(
     disable_recompute: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     chunk_size: int = 64,
@@ -432,7 +442,7 @@ def _chunk_kda_bwd_ascendc(
         dt_bias=_promote_fp32(dt_bias),
         initial_state=initial_state,
         dht=dht,
-        cu_seqlens=_host_ints(cu_seqlens),
+        cu_seqlens=_host_ints(cu_seqlens, cu_seqlens_cpu),
         chunk_indices=None,
         chunk_size=chunk_size,
         safe_gate=safe_gate,
@@ -481,7 +491,7 @@ def _fused_recurrent_kda_fwd_verifier(
 ) -> tuple[bool, str | None]:
     if q.device.type != 'npu':
         return False, 'AscendC recurrent KDA requires NPU tensors'
-    arch = AscendCBackend.get_npu_arch(q.device)
+    arch = ascendc_utils.get_npu_arch(q.device)
     if arch != 'arch22':
         return False, f'AscendC recurrent KDA currently supports Ascend A2/A3 (910B/910C/910_93) only, got {q.device}'
     if not _same_device(
@@ -557,10 +567,14 @@ def _fused_recurrent_kda_fwd_verifier(
     state_dtypes = _BF16_FP32_DTYPES if inplace_final_state else _FLOAT_DTYPES
     if not _is_valid_state_tensor(initial_state, hv, k_dim, v_dim, state_v_first, allowed_dtypes=state_dtypes):
         return False, 'AscendC recurrent KDA requires valid 4D initial_state matching [N, HV, K/V, V/K]'
+    if initial_state is not None and not initial_state.is_contiguous():
+        return False, 'AscendC recurrent KDA requires contiguous initial_state'
     if initial_state is not None and ssm_state_indices is None and initial_state.shape[0] != num_seqs:
         return False, f'AscendC recurrent KDA expects initial_state batch {num_seqs}, got {initial_state.shape[0]}'
 
     if ssm_state_indices is not None:
+        if initial_state is None:
+            return False, 'AscendC recurrent KDA requires initial_state when ssm_state_indices is provided'
         if ssm_state_indices.dtype not in _INT_DTYPES:
             return False, f'AscendC recurrent KDA requires int32/int64 ssm_state_indices, got {ssm_state_indices.dtype}'
         total_tokens = batch * seqlen
@@ -587,7 +601,7 @@ def _fused_recurrent_kda_fwd_verifier(
 
     if out is not None and (tuple(out.shape) != tuple(v.shape) or out.dtype != v.dtype or not out.is_contiguous()):
         return False, 'AscendC recurrent KDA requires contiguous out matching v shape and dtype'
-    return True, None
+    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.ascendc', 'recurrent_kda')
 
 
 @register(

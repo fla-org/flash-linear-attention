@@ -2,3 +2,4 @@
 	path = third_party/flash-linear-attention-npu
 	url = https://github.com/flashserve/flash-linear-attention-npu.git
 	branch = feat/fla-compat
+	update = none

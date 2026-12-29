@@ -13,6 +13,7 @@ import torch
 
 from fla.backends import AscendCBackend, register
 from fla.ops.utils.index import prepare_chunk_indices_static
+from fla.utils import ascendc as ascendc_utils
 
 
 def _prepare_chunk_indices_static_verifier(
@@ -22,7 +23,7 @@ def _prepare_chunk_indices_static_verifier(
 ) -> tuple[bool, str | None]:
     if cu_seqlens.device.type != 'npu':
         return False, 'fla_npu static chunk-index builder requires an NPU tensor'
-    if AscendCBackend.get_npu_arch(cu_seqlens.device) != 'arch22':
+    if ascendc_utils.get_npu_arch(cu_seqlens.device) != 'arch22':
         return False, 'fla_npu static chunk-index builder currently supports Ascend A2/A3 (910B/910C/910_93) only'
     if cu_seqlens.ndim != 1 or cu_seqlens.numel() == 0:
         return False, 'cu_seqlens must be a nonempty 1D tensor'
@@ -30,7 +31,7 @@ def _prepare_chunk_indices_static_verifier(
         return False, f'cu_seqlens must be int32 or int64, got {cu_seqlens.dtype}'
     if chunk_size <= 0 or nt_max < 0:
         return False, 'chunk_size must be positive and nt_max must be nonnegative'
-    return True, None
+    return ascendc_utils.has_fla_npu_entrypoint('fla_npu.ops.triton', 'prepare_chunk_indices_static')
 
 
 @register(
