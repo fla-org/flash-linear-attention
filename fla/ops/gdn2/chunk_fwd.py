@@ -20,7 +20,7 @@ from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.kda.chunk_fwd_h import chunk_kda_fwd_h_o
 from fla.ops.utils.constant import RCP_LN2
-from fla.utils import IS_TF32_SUPPORTED
+from fla.utils import IS_NVIDIA_BLACKWELL, IS_NVIDIA_HOPPER, IS_TF32_SUPPORTED
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -78,11 +78,13 @@ def chunk_gdn2_fwd(
     B, T, H, K = q.shape
     num_seqs = B if cu_seqlens is None else len(cu_seqlens) - 1
     # low-parallelism long chains under-utilize SMs in fused h_o; keep split h + parallel o there
+    # Hopper/Blackwell cap h_o autotune warps, where split h + o beats fused on K=V=128
+    fuse_dims = (64,) if (IS_NVIDIA_HOPPER or IS_NVIDIA_BLACKWELL) else (64, 128)
     fuse_h_o = (
         IS_TF32_SUPPORTED
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and chunk_size == 64
-        and K == v.shape[-1] in (64, 128)
+        and K == v.shape[-1] in fuse_dims
         and not disable_recompute
         and not return_intermediate_states
         and cp_context is None
