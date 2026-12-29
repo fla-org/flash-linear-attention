@@ -10,6 +10,7 @@ from .attn import Attention
 from .based import BasedLinearAttention
 from .bitattn import BitAttention
 from .comba import Comba
+from .complex_kda import ComplexKimiDeltaAttention
 from .cyfa import CyclicFlowAttention
 from .delta_net import DeltaNet
 from .deltaformer import DeltaFormerAttention
@@ -58,6 +59,7 @@ __all__ = [
     'BasedLinearAttention',
     'BitAttention',
     'Comba',
+    'ComplexKimiDeltaAttention',
     'CyclicFlowAttention',
     'DeltaFormerAttention',
     'DeltaNet',

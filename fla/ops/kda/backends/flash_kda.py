@@ -64,11 +64,14 @@ class FlashKDABackend(BaseBackend):
         cp_context: FLACPContext | None = None,
         use_graph: bool = False,
         max_num_seqs: int | None = None,
+        sign: torch.Tensor | None = None,
         *,
         A_log: torch.Tensor | None = None,
         dt_bias: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[bool, str | None]:
+        if sign is not None:
+            return False, "FlashKDA does not support Complex KDA sign gates (sign is not None)"
         if torch.is_grad_enabled():
             return False, "FlashKDA only supports inference mode"
         if q.dtype != torch.bfloat16:
@@ -123,6 +126,7 @@ class FlashKDABackend(BaseBackend):
         cp_context: FLACPContext | None = None,
         use_graph: bool = False,
         max_num_seqs: int | None = None,
+        sign: torch.Tensor | None = None,
         *,
         A_log: torch.Tensor | None = None,
         dt_bias: torch.Tensor | None = None,
