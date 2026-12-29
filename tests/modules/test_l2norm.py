@@ -48,7 +48,7 @@ def test_l2norm(B: int, T: int, H: int, D: int, dtype: torch.dtype):
     assert_close('dx', ref_dx, tri_dx, 0.005)
 
 
-requires_ascend = pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend L2Norm dispatch')
+requires_ascend = pytest.mark.skipif(device != 'npu' or backends._DISPATCH_DISABLED, reason='requires Ascend L2Norm dispatch')
 
 
 def _check_parallel_dx(x, dy, eps, dx):
