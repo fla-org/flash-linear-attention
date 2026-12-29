@@ -293,8 +293,8 @@ class _L2NormFunction(torch.autograd.Function):
         BD, BT = _get_l2norm_tiles(D=D, is_forward=False, from_input=True)
         NT = triton.cdiv(T, BT)
         dx = torch.empty_like(x)
-        # unrolling wide rows breaks fusion on Ascend 950 (https://github.com/fla-org/flash-linear-attention/pull/2138).
-        unroll = not (is_ascend_950 and BD > 4096 and triton.__version__ == '3.6.0')
+        # Unrolling can break fusion or overflow UB on A5 (https://github.com/fla-org/flash-linear-attention/pull/2138).
+        unroll = not (is_ascend_950 and BD > 4096)
         for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
             l2norm_bwd_kernel_from_input[(nt_len,)](
                 x=x,
