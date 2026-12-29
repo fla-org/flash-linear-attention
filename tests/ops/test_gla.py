@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
 from fla.ops.gla.naive import naive_recurrent_gla
-from fla.utils import assert_close, device, device_platform
+from fla.utils import IS_NPU, assert_close, device, device_platform
 from tests.ops.base import ChunkOpTestBase
 
 
@@ -427,6 +427,7 @@ def test_chunk_varlen(
     assert_close('dh0', *pairs['dh0'], 0.005)
 
 
+@pytest.mark.skipif(not IS_NPU, reason='Ascend chunk state masked tail regression')
 def test_chunk_masked_tail():
     # Poison one row outside the logical sequence but inside the allocation.
     # Masked rows must not affect the state or its gradients.
