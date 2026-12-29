@@ -566,6 +566,13 @@ def layer_norm_gated_bwd(
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+    if T == 0:
+        # empty input: nothing to launch, the weight and bias gradients are zero
+        dw = torch.zeros_like(weight) if weight is not None else None
+        db = torch.zeros_like(bias) if bias is not None else None
+        if has_residual and dx.dtype == x.dtype:
+            dresidual_in = dx
+        return (dx, dg, dw, db, dresidual_in) if not recompute_output else (dx, dg, dw, db, dresidual_in, y)
     # cap the program count for short sequences.
     NS = min(get_multiprocessor_count(x.device.index), T)
     BS = math.ceil(T / NS)
