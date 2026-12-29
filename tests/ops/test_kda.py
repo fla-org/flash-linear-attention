@@ -1745,29 +1745,7 @@ def test_chunk_bwd_wy_verifier():
     assert chunk_kda_bwd_wy_dqkg_verifier(*bound_daqk.args, **bound_daqk.kwargs)[0] is False
 
 
-@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
-@pytest.mark.parametrize(
-    'route',
-    [
-        'accepted',
-        'disabled',
-        'unavailable',
-        'non-npu-device',
-        'a5-rejected',
-        'missing-fwd-symbol',
-        'missing-bwd-symbol',
-        'c32-fp32-rejected',
-        'c32-mixed-raw-g-rejected',
-        'lower-bound-without-safe-gate',
-        'heads-over-128',
-        'dt-bias-2d',
-        'fp64-g',
-        'use-graph',
-        'cp-context',
-        'kv192',
-    ],
-)
-def test_ascendc_kda_dispatch(monkeypatch, route: str):
+def _run_ascendc_kda_dispatch_case(monkeypatch, route: str):
     from fla.ops.kda.backends.ascendc import AscendCKDABackend
     from fla.utils import ascendc as ascendc_utils
 
@@ -1839,6 +1817,40 @@ def test_ascendc_kda_dispatch(monkeypatch, route: str):
     assert result[0] is v
     assert result[1] is None
     assert calls == ['ascendc' if route == 'accepted' else 'triton']
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    'route',
+    ['accepted', 'disabled', 'unavailable', 'non-npu-device', 'a5-rejected'],
+)
+def test_ascendc_kda_dispatch_selection(monkeypatch, route: str):
+    _run_ascendc_kda_dispatch_case(monkeypatch, route)
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    'route',
+    [
+        'c32-fp32-rejected',
+        'c32-mixed-raw-g-rejected',
+        'lower-bound-without-safe-gate',
+        'heads-over-128',
+        'dt-bias-2d',
+        'fp64-g',
+    ],
+)
+def test_ascendc_kda_dispatch_envelope(monkeypatch, route: str):
+    _run_ascendc_kda_dispatch_case(monkeypatch, route)
+
+
+@pytest.mark.skipif(backends._DISPATCH_DISABLED, reason='Backend dispatch was disabled before import')
+@pytest.mark.parametrize(
+    'route',
+    ['missing-fwd-symbol', 'missing-bwd-symbol', 'use-graph', 'cp-context', 'kv192'],
+)
+def test_ascendc_kda_dispatch_deferrals(monkeypatch, route: str):
+    _run_ascendc_kda_dispatch_case(monkeypatch, route)
 
 
 @pytest.mark.skipif(
@@ -1947,7 +1959,10 @@ def test_ascendc_kda_live_npu_parity(monkeypatch):
     assert_close('recurrent_3d_beta', ref_o, rec_o, 0.005)
 
     beta_4d = torch.rand(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
-    ref_o_4d, _ = naive_recurrent_kda(q, k, v, g, beta_4d)
+    with monkeypatch.context() as mp:
+        mp.setenv('FLA_ASCENDC', '0')
+        mp.setenv('FLA_KDA_ASCENDC', '0')
+        ref_o_4d, _ = fused_recurrent_kda(q, k, v, g, beta_4d, inplace_final_state=False)
     rec_o_4d, _ = fused_recurrent_kda(q, k, v, g, beta_4d, inplace_final_state=False)
     assert_close('recurrent_4d_beta', ref_o_4d, rec_o_4d, 0.005)
 
