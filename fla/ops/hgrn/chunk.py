@@ -145,6 +145,7 @@ def chunk_hgrn_bwd_kernel_h(
     D: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
+    dht=None,
 ):
     i_d, i_t = unflatten_program_id(tl.cdiv(D, BD))
     i_b = tl.program_id(1).to(tl.int64)
@@ -163,6 +164,10 @@ def chunk_hgrn_bwd_kernel_h(
     else:
         b_gc = tl.load(g + (i_b * T + i_t * BT + BT) * D + o_d, mask=mask, other=0).to(tl.float32)
     b_dh = tl.zeros([BD], dtype=tl.float32)
+    if dht is not None:
+        # The final state is the last output. Seed just that chunk before adding do.
+        if i_t == NT - 1:
+            b_dh = tl.load(dht + i_b * D + o_d, mask=mask, other=0).to(tl.float32)
     for _ in range(BC - 1, -1, -1):
         tl.store(p_gc, b_gc.to(p_gc.dtype.element_ty), mask=mask)
 
@@ -252,6 +257,7 @@ class ChunkHGRNFunction(torch.autograd.Function):
             BD=BD,
             num_warps=num_warps,
         )
+        del gc
         final_state = None
         if output_final_state:
             final_state = o[:, -1].clone()
@@ -266,15 +272,14 @@ class ChunkHGRNFunction(torch.autograd.Function):
         B, T, D = do.shape
         BT, BD = 128, min(64, triton.next_power_of_2(D))
         num_warps = 8 if BD == 64 else 4
-        if dht is not None:
-            # the final state is o[:, -1], so its gradient flows in through the last output
-            do = do.to(torch.float, copy=True)
-            do[:, -1] += dht
 
         gc = torch.empty_like(g, dtype=torch.float)
         dx = torch.empty_like(o, dtype=torch.float)
         def grid(meta): return (triton.cdiv(D, meta['BD']) * triton.cdiv(T, meta['BT']), B)
-        chunk_hgrn_bwd_kernel_h[grid](g, gc, dx, do, T=T, D=D, BT=BT)
+        if dht is None:
+            chunk_hgrn_bwd_kernel_h[grid](g, gc, dx, do, T=T, D=D, BT=BT)
+        else:
+            chunk_hgrn_bwd_kernel_h[grid](g, gc, dx, do, T=T, D=D, BT=BT, dht=dht)
 
         dg = torch.empty_like(g, dtype=torch.float)
         def grid(meta): return (triton.cdiv(D, meta['BD']), B)

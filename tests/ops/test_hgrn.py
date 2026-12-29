@@ -126,6 +126,30 @@ def test_fused_recurrent_varlen(
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
+@pytest.mark.parametrize('T', [1, 128, 129])
+@pytest.mark.parametrize('return_state', [False, True])
+def test_chunk_final_gradient(T, return_state):
+    torch.manual_seed(42)
+    shape = (2, T, 67)
+    x = torch.randn(shape, dtype=torch.bfloat16, device=device, requires_grad=True)
+    g = (-torch.rand(shape, device=device)).requires_grad_()
+    do = torch.randn_like(x)
+    original = do.clone()
+    dht = torch.randn_like(x[:, 0], dtype=torch.float32)
+
+    def run(fn):
+        out, state = fn(x, g, output_final_state=return_state)
+        if return_state:
+            return torch.autograd.grad((out, state), (x, g), (do, dht))
+        return torch.autograd.grad(out, (x, g), do)
+
+    ref = run(naive_recurrent_hgrn)
+    actual = run(chunk_hgrn)
+    assert torch.equal(do, original)
+    for name, a, b in zip(('dx', 'dg'), ref, actual, strict=True):
+        assert_close(name, a, b, 0.005)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'D', 'dtype', 'gate_scale', 'use_initial_state'),
     [
