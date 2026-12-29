@@ -104,9 +104,12 @@ def chunk_gka_solve_fwd_kernel(
         b_fro = tl.where(m_t, b_fro, 1.)
 
     # Chebyshev iteration on (H_t + lamb_t I) x = q_t; the matrix's spectrum lies in [lamb_t, lamb_t + fro_t]
-    b_lamb = (ridge_ratio * b_fro)[:, None]
-    b_step = 2 / (2 * b_lamb + b_fro[:, None])
-    b_rho = b_fro[:, None] / (2 * b_lamb + b_fro[:, None]) / 2.
+    m_nz = m_t & (b_fro > 0)
+    b_fro_safe = tl.where(m_nz, b_fro, 1.)
+    b_lamb = (ridge_ratio * b_fro_safe)[:, None]
+    b_denom = 2 * b_lamb + b_fro_safe[:, None]
+    b_step = tl.where(m_nz[:, None], 2 / b_denom, 0.)
+    b_rho = tl.where(m_nz[:, None], b_fro_safe[:, None] / b_denom / 2., 0.)
     b_rho = b_rho * b_rho
 
     b_x_prev = tl.zeros([BT, BK], dtype=tl.float32)

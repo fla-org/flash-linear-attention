@@ -230,9 +230,12 @@ def chunk_gka_solve_fwd_kernel_npu(
         b_gh = tl.where(row_mask, 1.0, 0.0)
 
     b_fro = tl.load(fro + (origin + rows) * H + i_h, mask=row_mask, other=1.0).to(tl.float32)
-    b_lamb = ridge_ratio * b_fro
-    b_step = 2.0 / (2.0 * b_lamb + b_fro)
-    b_rho = b_fro / (2.0 * b_lamb + b_fro) / 2.0
+    m_nz = row_mask & (b_fro > 0.0)
+    b_fro_safe = tl.where(m_nz, b_fro, 1.0)
+    b_lamb = ridge_ratio * b_fro_safe
+    b_denom = 2.0 * b_lamb + b_fro_safe
+    b_step = tl.where(m_nz, 2.0 / b_denom, 0.0)
+    b_rho = tl.where(m_nz, b_fro_safe / b_denom / 2.0, 0.0)
     b_rho = b_rho * b_rho
 
     # Full-width iterate: one dot each for scores, state, and the intra term.

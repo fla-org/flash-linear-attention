@@ -726,3 +726,37 @@ def test_chunk_solve_bwd_fp32_dq_x_reduction(dtype: torch.dtype, scale: float):
 
     assert torch.isfinite(dg).all(), 'dg contains non-finite values'
     assert_close('dg', dg_ref, dg, 1e-4)
+
+
+def test_gka_zero_key_prefix_no_nan():
+    from fla.ops.gka.chunk_solve_fwd import chunk_gka_solve_fwd
+
+    torch.manual_seed(0)
+    B, T, H, K, V = 1, 64, 2, 64, 64
+    q = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    k = torch.randn(B, T, H, K, dtype=torch.float16, device=device)
+    v = torch.randn(B, T, H, V, dtype=torch.float16, device=device)
+    q[:, 0] = 0.0
+    k[:, 0] = 0.0
+    h = torch.zeros(B, 1, H, K, K, dtype=torch.float16, device=device)
+    gk = torch.full((B, T, H), -0.05, dtype=torch.float32, device=device)
+
+    x, fro = chunk_gka_solve_fwd(q=q, k=k, h=h, gk=gk, ridge_ratio=0.02, num_iter=30, chunk_size=64)
+    assert torch.isfinite(x).all(), 'chunk_gka_solve_fwd produced non-finite values when b_fro == 0'
+    assert torch.equal(x[:, 0], torch.zeros_like(x[:, 0]))
+    assert torch.equal(fro[:, 0], torch.zeros_like(fro[:, 0]))
+
+    o_rec, _ = fused_recurrent_gka(q=q, k=k, v=v, gk=gk, ridge_ratio=0.02, num_iter=30)
+    assert torch.isfinite(o_rec).all(), 'fused_recurrent_gka produced non-finite values when b_fro == 0'
+    assert torch.equal(o_rec[:, 0], torch.zeros_like(o_rec[:, 0]))
+
+    q_t = q.clone().requires_grad_(True)
+    k_t = k.clone().requires_grad_(True)
+    v_t = v.clone().requires_grad_(True)
+    gk_t = gk.clone().requires_grad_(True)
+    o_ch, _ = chunk_gka(q=q_t, k=k_t, v=v_t, gk=gk_t, ridge_ratio=0.02, num_iter=30)
+    assert torch.isfinite(o_ch).all(), 'chunk_gka forward produced non-finite values when b_fro == 0'
+    assert torch.equal(o_ch[:, 0], torch.zeros_like(o_ch[:, 0]))
+    o_ch.sum().backward()
+    for name, grad in (('dq', q_t.grad), ('dk', k_t.grad), ('dv', v_t.grad), ('dgk', gk_t.grad)):
+        assert torch.isfinite(grad).all(), f'chunk_gka backward {name} produced non-finite values when b_fro == 0'

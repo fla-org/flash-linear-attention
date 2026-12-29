@@ -142,10 +142,11 @@ def chunk_gka_bwd_kernel_dk_intra(
     # path through lamb_t = ridge_ratio * ||H_t||_F
     if PART != 1:
         b_fro = tl.load(fro + o_t * H, mask=m_t, other=1.)
+        m_nz = m_t & (b_fro > 0)
         b_tmp = ridge_ratio * tl.sum(b_dq.to(tl.float32) * b_x.to(tl.float32), axis=1)
         if USE_GK:
             b_dg += b_tmp * b_fro
-        b_w = tl.where(m_t, 2 * b_tmp / b_fro, 0.)
+        b_w = tl.where(m_nz, 2 * b_tmp / tl.where(m_nz, b_fro, 1.), 0.)
         b_w1 = tl.sum(b_m * (b_gh * b_w)[None, :], axis=1)
         b_w2 = tl.dot(b_m * b_w[None, :], tl.trans(b_m))
         b_t = tl.dot((tl.dot(b_k, tl.trans(b_k)) * b_w2).to(b_k.dtype), b_k).to(tl.float32)

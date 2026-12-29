@@ -196,7 +196,8 @@ def _gka_bwd_gram_lamb_kernel(
             1,
         )
     tmp = ridge_ratio * qx
-    w = tl.where(rows < n_tokens, 2.0 * tmp / b_fro, 0.0)
+    m_nz = (rows < n_tokens) & (b_fro > 0.0)
+    w = tl.where(m_nz, 2.0 * tmp / tl.where(m_nz, b_fro, 1.0), 0.0)
     w1 = tl.sum(m * (gh * w)[None, :], 1)
     w2 = tl.dot(m * w[None, :], tl.trans(m))
     p_h = h + (i_tg * H + i_h) * K * K

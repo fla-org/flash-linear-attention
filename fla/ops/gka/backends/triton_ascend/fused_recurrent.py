@@ -146,9 +146,12 @@ def _panel_matvec(b0, b1, b2, b3, b_x, K, BK: tl.constexpr, BS: tl.constexpr):
 @triton.jit
 def _chebyshev(b0, b1, b2, b3, b_q, b_fro, ridge_ratio, num_iter, K, BK: tl.constexpr, BS: tl.constexpr):
     # Spectrum of H + lamb I lies in [lamb, lamb + ||H||_F], lamb = ridge_ratio * ||H||_F.
-    b_lamb = ridge_ratio * b_fro
-    b_step = 2.0 / (2.0 * b_lamb + b_fro)
-    b_rho = b_fro / (2.0 * b_lamb + b_fro) / 2.0
+    m_nz = b_fro > 0.0
+    b_fro_safe = tl.where(m_nz, b_fro, 1.0)
+    b_lamb = ridge_ratio * b_fro_safe
+    b_denom = 2.0 * b_lamb + b_fro_safe
+    b_step = tl.where(m_nz, 2.0 / b_denom, 0.0)
+    b_rho = tl.where(m_nz, b_fro_safe / b_denom / 2.0, 0.0)
     b_rho = b_rho * b_rho
     cols = tl.arange(0, BK)
     b_x_prev = tl.zeros([BK], dtype=tl.float32)

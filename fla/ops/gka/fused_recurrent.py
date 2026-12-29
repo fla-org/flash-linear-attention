@@ -74,9 +74,12 @@ def fused_recurrent_gka_solve_fwd_kernel(
 
         # Chebyshev iteration on (H_t + lamb_t I) x = q_t; the matrix's spectrum lies in [lamb_t, lamb_t + fro_t]
         b_fro = tl.sqrt(tl.sum(b_h * b_h))
-        b_lamb = ridge_ratio * b_fro
-        b_step = 2 / (2 * b_lamb + b_fro)
-        b_rho = b_fro / (2 * b_lamb + b_fro) / 2.
+        m_nz = b_fro > 0
+        b_fro_safe = tl.where(m_nz, b_fro, 1.)
+        b_lamb = ridge_ratio * b_fro_safe
+        b_denom = 2 * b_lamb + b_fro_safe
+        b_step = tl.where(m_nz, 2 / b_denom, 0.)
+        b_rho = tl.where(m_nz, b_fro_safe / b_denom / 2., 0.)
         b_rho = b_rho * b_rho
         b_x_prev = tl.zeros([BK], dtype=tl.float32)
         b_x = b_step * b_q
