@@ -261,3 +261,75 @@ def test_fused_retain_graph_repeated_backward(accumulate_grad_in_fp32: bool, dty
         tri_dx, tri_dw = torch.autograd.grad(tri, (x, w), grad_outputs=do_tri, retain_graph=True)
         assert_close('dx', ref_dx, tri_dx, 2e-2)
         assert_close('dw', ref_dw, tri_dw, 2e-2)
+
+
+@pytest.mark.parametrize(
+    ('accumulate_grad_in_fp32', 'dtype', 'x_grad', 'w_grad'),
+    [
+        pytest.param(True, torch.bfloat16, True, True, id='bf16-fp32_acc-both'),
+        pytest.param(False, torch.float16, True, True, id='fp16-native_acc-both'),
+        pytest.param(True, torch.float32, False, True, id='fp32-weight_only'),
+        pytest.param(True, torch.bfloat16, True, False, id='bf16-input_only'),
+    ],
+)
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_fused_empty_batch(
+    accumulate_grad_in_fp32: bool,
+    dtype: torch.dtype,
+    x_grad: bool,
+    w_grad: bool,
+):
+    """Empty batches (N == 0) must return finite zero loss and zero-initialized gradients."""
+    from fla.modules.fused_kl_div.ops import fused_kl_div_bwd, fused_kl_div_fwd
+
+    torch.manual_seed(42)
+    H, V = 64, 128
+    x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=x_grad)
+    tx = torch.empty(0, H, device=device, dtype=dtype)
+    w = torch.randn(V, H, device=device, dtype=dtype, requires_grad=w_grad)
+    tw = torch.randn(V, H, device=device, dtype=dtype)
+
+    loss = FusedKLDivLoss(reduction='batchmean', accumulate_grad_in_fp32=accumulate_grad_in_fp32)(x, tx, w, tw)
+    assert loss.shape == ()
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss)
+    assert loss.item() == 0.0
+
+    do = torch.tensor(2.5, device=device, dtype=torch.float32)
+    loss.backward(do)
+    if x_grad:
+        assert x.grad is not None
+        assert x.grad.shape == (0, H)
+        assert x.grad.dtype == dtype
+    else:
+        assert x.grad is None
+    if w_grad:
+        assert w.grad is not None
+        assert w.grad.shape == (V, H)
+        assert w.grad.dtype == dtype
+        assert torch.isfinite(w.grad).all()
+        assert torch.count_nonzero(w.grad).item() == 0
+    else:
+        assert w.grad is None
+
+    # also verify direct fwd/bwd with unit upstream grad (exercises INPLACE=True early exit)
+    if x_grad and w_grad:
+        direct_loss, direct_dx, direct_dw = fused_kl_div_fwd(
+            x=x.detach(),
+            target_x=tx,
+            weight=w.detach(),
+            target_weight=tw,
+            reduction='batchmean',
+            accumulate_grad_in_fp32=accumulate_grad_in_fp32,
+        )
+        assert direct_loss.shape == () and direct_loss.item() == 0.0
+        assert direct_dx.shape == (0, H) and direct_dx.dtype == dtype
+        assert direct_dw.shape == (V, H) and direct_dw.dtype == dtype
+        assert torch.isfinite(direct_dw).all() and torch.count_nonzero(direct_dw).item() == 0
+        bwd_dx, bwd_dw = fused_kl_div_bwd(
+            do=torch.tensor(1.0, device=device, dtype=torch.float32),
+            dx=direct_dx,
+            dw=direct_dw,
+        )
+        assert bwd_dx.shape == (0, H)
+        assert torch.isfinite(bwd_dw).all() and torch.count_nonzero(bwd_dw).item() == 0

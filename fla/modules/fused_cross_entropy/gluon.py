@@ -302,6 +302,11 @@ def cross_entropy_fwd_gluon(
     total_classes = world_size * V
     rank = 0 if process_group is None else torch.distributed.get_rank(group=process_group)
     class_start_idx = rank * V
+    if N == 0:
+        loss = logits.new_empty(0, dtype=torch.float)
+        z_loss = logits.new_empty(0, dtype=torch.float)
+        lse = logits.new_empty(0, dtype=torch.float)
+        return loss, z_loss, lse, total_classes, class_start_idx
 
     if logits.stride(-1) != 1:
         logits = logits.contiguous()
@@ -386,8 +391,10 @@ def cross_entropy_bwd_gluon(
     inplace_backward: bool = False,
 ) -> torch.Tensor:
     N, V = logits.shape
-    BV = min(triton.next_power_of_2(V), 1024 if logit_softcapping is not None else 4096)
     dlogits = logits if inplace_backward else torch.empty_like(logits)
+    if N == 0:
+        return dlogits
+    BV = min(triton.next_power_of_2(V), 1024 if logit_softcapping is not None else 4096)
     cross_entropy_bwd_kernel_gluon[(N, triton.cdiv(V, BV))](
         logits=logits,
         target=target,
