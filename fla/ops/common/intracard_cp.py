@@ -24,7 +24,7 @@ import triton
 
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
-from fla.ops.cp.chunk_merge import chunk_cp_fwd_bwd_kernel_merge
+from fla.ops.cp.chunk_merge import chunk_cp_intracard_merge
 from fla.ops.cp.context import _check_cp_device, _validate_cp_kwargs
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.utils import get_multiprocessor_count
@@ -274,12 +274,6 @@ def intracard_merge(
     if num_non_first == 0:
         return None, 0
 
-    _, HV, K, VK = hm.shape
-    V = VK - K
-    BK = triton.next_power_of_2(K)
-
-    num_split_seqs = split_info.num_split_seqs
-
     # combine metadata into one device transfer to reduce synchronization
     merge_metadata = merge_seq_offsets + merge_init_offsets + split_info.split_seq_ids
     merge_metadata_tensor = torch.tensor(merge_metadata, dtype=torch.int32, device=device)
@@ -289,32 +283,14 @@ def intracard_merge(
     init_offsets = merge_metadata_tensor[num_seq_offsets:num_seq_offsets+num_init_offsets]
     h0_seq_ids = merge_metadata_tensor[num_seq_offsets+num_init_offsets:]
 
-    if state_v_first:
-        merged_initial_state = hm.new_empty(num_non_first, HV, V, K, dtype=torch.float32)
-    else:
-        merged_initial_state = hm.new_empty(num_non_first, HV, K, V, dtype=torch.float32)
-
-    def grid(meta):
-        return (triton.cdiv(V, meta['BV']), num_split_seqs, HV)
-
-    chunk_cp_fwd_bwd_kernel_merge[grid](
-        h=merged_initial_state,
-        ag_hm=hm,
-        num_ranks=num_split_seqs,
-        rank=0,
+    merged_initial_state = chunk_cp_intracard_merge(
+        hm=hm,
         seq_offsets=seq_offsets,
-        init_offsets=init_offsets,
         h0_seq_ids=h0_seq_ids,
-        h0=initial_state,
-        h_seq_idx=None,
-        HV=HV,
-        K=K,
-        V=V,
-        BK=BK,
-        FORWARD=True,
-        IS_INTRACARD=True,
-        N=num_split_seqs,
-        STATE_V_FIRST=state_v_first,
+        initial_state=initial_state,
+        state_v_first=state_v_first,
+        init_offsets=init_offsets,
+        num_outputs=num_non_first,
     )
 
     return merged_initial_state, num_non_first

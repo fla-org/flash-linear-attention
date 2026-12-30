@@ -115,7 +115,8 @@ def run_precision(mode: str, output: Path):
                 module.CP_DOT_PRECISION = tl.constexpr(mode)
             # hold CP launch configurations fixed so only affine-dot precision differs
             chunk_fwd.chunk_cp_fwd_kernel_h.fn.configs = [triton.Config({}, num_warps=4, num_stages=2)]
-            chunk_merge.chunk_cp_fwd_bwd_kernel_merge.fn.configs = [triton.Config({'BV': 32}, num_warps=4, num_stages=2)]
+            chunk_merge.chunk_cp_merge_kernel.fn.configs = [triton.Config({'BV': 32}, num_warps=4, num_stages=2)]
+            chunk_merge.chunk_cp_intracard_merge_kernel.fn.configs = [triton.Config({'BV': 32}, num_warps=4, num_stages=2)]
             reference_parts = []
             for length in lengths:
                 saved = torch.load(output / f'reference-{length}.pt', weights_only=True)
