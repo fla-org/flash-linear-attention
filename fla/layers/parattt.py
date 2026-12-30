@@ -50,6 +50,7 @@ class ParaTTT(nn.Module):
     each parallel over all tokens; the exact token-by-token recurrence is their fixed point.
     With a cache, new tokens are processed by the exact recurrence (`fla.ops.parattt.fused_recurrent_step_parattt`),
     one kernel launch per token and layer, which does not support backward.
+    With `use_cache=False` the cache is read but not updated.
 
     Args:
         hidden_size (int, Optional):
@@ -57,11 +58,11 @@ class ParaTTT(nn.Module):
         expand_v (float, Optional):
             The expansion ratio for the value dimension. Default: 1.0.
         head_dim (int, Optional):
-            The dimension of each head. Default: 128.
+            The dimension of each head, at most 256. Default: 128.
         num_heads (int, Optional):
             The number of heads. Default: 16.
         memory_dim (int, Optional):
-            The hidden width of the memory MLP, equal to `head_dim` if `None`. Default: `None`.
+            The hidden width of the memory MLP, at most 256, equal to `head_dim` if `None`. Default: `None`.
         num_iters (int, Optional):
             The number of refinement iterations.
             `0` freezes the hidden layer of the memory, which leaves a gated delta rule on the features of the slow MLP.
@@ -178,8 +179,10 @@ class ParaTTT(nn.Module):
             raise ValueError(f"poisson_iters_max must be at least 1, got {poisson_iters_max}.")
         if poisson_iters and poisson_iters_mean <= 0:
             raise ValueError(f"poisson_iters_mean must be positive, got {poisson_iters_mean}.")
-        if self.memory_dim < 1:
-            raise ValueError(f"memory_dim must be positive, got {self.memory_dim}.")
+        if head_dim > 256:
+            raise ValueError(f"head_dim must be at most 256, got {head_dim}.")
+        if not 1 <= self.memory_dim <= 256:
+            raise ValueError(f"memory_dim must be in [1, 256], got {self.memory_dim}.")
         if swa_window_size is not None and swa_window_size < 1:
             raise ValueError(f"swa_window_size must be positive, got {swa_window_size}.")
 
@@ -190,17 +193,9 @@ class ParaTTT(nn.Module):
         # per-token learning rates of the two layers of the memory: [hidden | readout]
         self.lr_proj = nn.Linear(in_features=hidden_size, out_features=2 * self.num_heads, bias=False)
 
-        A = torch.empty(self.num_heads, dtype=torch.float32).uniform_(0, 16)
-        self.A_log = nn.Parameter(torch.log(A))
+        self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
         self.A_log._no_weight_decay = True
-        dt_min = 0.001
-        dt_max = 0.1
-        dt_init_floor = 1e-4
-        dt = torch.exp(torch.rand(self.num_heads) * (math.log(dt_max) - math.log(dt_min)) + math.log(dt_min))
-        dt = torch.clamp(dt, min=dt_init_floor)
-        # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
-        inv_dt = dt + torch.log(-torch.expm1(-dt))
-        self.dt_bias = nn.Parameter(inv_dt)
+        self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
         self.dt_bias._no_weight_decay = True
 
         # slow weights of the memory: hidden weight, hidden bias, gain on the fast hidden pre-activation, readout
@@ -253,6 +248,15 @@ class ParaTTT(nn.Module):
         self.o_proj = nn.Linear(in_features=self.value_dim, out_features=hidden_size, bias=False)
 
     def reset_parameters(self):
+        with torch.no_grad():
+            self.A_log.copy_(nn.init.uniform_(self.A_log, a=0, b=16).log())
+            dt_min = 0.001
+            dt_max = 0.1
+            dt_init_floor = 1e-4
+            dt = torch.exp(nn.init.uniform_(self.dt_bias) * (math.log(dt_max) - math.log(dt_min)) + math.log(dt_min))
+            dt = torch.clamp(dt, min=dt_init_floor)
+            # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
+            self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
         # the hidden weight follows nn.Linear's default init for each head; the readout starts at zero,
         # so that the memory is initially a delta rule on the features of the slow hidden layer
         bound = self.head_k_dim ** -0.5
@@ -331,10 +335,13 @@ class ParaTTT(nn.Module):
         The attention branch on the queries, keys and values of the memory, before the memory normalizes them.
 
         Returns the output in the layout of the inputs.
-        With `use_cache`, it also returns the rotated keys, the values and the positions of the new tokens for the cache.
+        With `use_cache`, it also returns the positions, the rotated keys and the values of the new tokens for the cache.
         Cached tokens are laid out as `[B, T, ...]` with the last token of every sequence in the last slot;
         slots without a token have position -1.
+        The cache counts the tokens along its first state, so the positions cover all `T` of them,
+        while the keys and values of a packed input cover only the window that the cache keeps.
         `q_len` is the length of the padded input when `cu_seqlens` come from an attention mask.
+        `seen_tokens` is the token count of the cache, `None` for a legacy cache, a tuple of layer states without one.
         """
         T, window_size = q.shape[1], self.swa_window_size
         if self.swa_norm:
@@ -353,16 +360,18 @@ class ParaTTT(nn.Module):
                 T = q_len if q_len is not None else int((eos - bos).max())
                 index = eos - T + torch.arange(T, device=q.device)
                 position = torch.where(index >= bos, index - bos, -1)
-                index = index.clamp(min=0)
+                index = index[:, -window_size:].clamp(min=0)
                 k, v = k[0, index], v[0, index]
         else:
-            k_cached, v_cached, position_cached = last_state['attn_state']
+            position_cached, k_cached, v_cached = last_state['attn_state']
             k_cached = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_k_dim)
             v_cached = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_v_dim)
             # sequences continue from their last cached positions, which padding may have left different
             position = position_cached[:, -1:] + 1 + torch.arange(T, device=q.device)
-            # an upper bound of the positions that needs no device synchronization,
-            # rounded up so that the rotary tables are rarely rebuilt
+            # an upper bound of the positions, rounded up so that the rotary tables are rarely rebuilt;
+            # the token count of the cache gives one without device synchronization
+            if seen_tokens is None:
+                seen_tokens = int(position_cached.max()) + 1
             max_seqlen = -(-(seen_tokens + T) // 1024) * 1024
             q, k = self.rotary(q, k, seqlen_offset=position[:, 0].contiguous(), max_seqlen=max_seqlen)
             o = self._decode_attention(
@@ -371,7 +380,7 @@ class ParaTTT(nn.Module):
                 v=torch.cat([v_cached, v], 1),
                 num_cached=(position_cached >= 0).sum(1),
             )
-        return o, (k.flatten(-2, -1), v.flatten(-2, -1), position)
+        return o, (position, k.flatten(-2, -1), v.flatten(-2, -1))
 
     def forward(
         self,
@@ -392,9 +401,10 @@ class ParaTTT(nn.Module):
         batch_size, q_len, _ = hidden_states.shape
         last_state = get_layer_cache(module=self, past_key_values=past_key_values)
         cache_active = bool(use_cache and past_key_values is not None)
-        if not cache_active or (last_state is not None and last_state['recurrent_state'] is None):
+        if last_state is not None and last_state['recurrent_state'] is None:
             last_state = None
         cu_seqlens = kwargs.get('cu_seqlens')
+        num_iters = kwargs.get('_parattt_num_iters')
 
         # tokens that continue a cached state follow the exact recurrence, which has no backward pass;
         # so does a single token without a cache, unless it is padded or gradients are tracked
@@ -419,6 +429,11 @@ class ParaTTT(nn.Module):
         if self.use_short_conv:
             if last_state is not None:
                 conv_state_q, conv_state_k, conv_state_v = last_state['conv_state']
+                if not cache_active:
+                    # the single-token convolution step updates its cache in place, so read-only calls work on copies
+                    conv_state_q, conv_state_k, conv_state_v = (
+                        state.clone() for state in (conv_state_q, conv_state_k, conv_state_v)
+                    )
             q, conv_state_q = self.q_conv1d(
                 x=self.q_proj(hidden_states),
                 cache=conv_state_q,
@@ -447,6 +462,7 @@ class ParaTTT(nn.Module):
 
         swa_out, attn_state = None, None
         if self.swa_window_size is not None:
+            has_token_count = hasattr(past_key_values, 'get_seq_length')
             swa_out, attn_state = self._sliding_window_attention(
                 q=q,
                 k=k,
@@ -454,7 +470,7 @@ class ParaTTT(nn.Module):
                 last_state=last_state,
                 cu_seqlens=cu_seqlens,
                 q_len=q_len if indices is not None else None,
-                seen_tokens=past_key_values.get_seq_length(self.layer_idx) if last_state is not None else 0,
+                seen_tokens=past_key_values.get_seq_length(self.layer_idx) if has_token_count else None,
                 use_cache=cache_active,
             )
 
@@ -478,7 +494,7 @@ class ParaTTT(nn.Module):
                 b1=self.b1,
                 W2=self.W2,
                 gain=self.log_gain.exp(),
-                num_iters=self._sample_num_iters(),
+                num_iters=self._sample_num_iters() if num_iters is None else num_iters[self.layer_idx],
                 damping=self.damping,
                 readout=self.readout,
                 output_final_state=cache_active,

@@ -242,24 +242,26 @@ class FusedRecurrentStepParaTTTFunction(torch.autograd.Function):
     ):
         if not _can_use_fused_kernel(k, W1, v):
             dtype = v.dtype
-            q, k = q.float(), k.float()
-            if normalize:
-                q, k = (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-8) for x in (q, k))
-            o, (S_new, M_k_new, M_q_new) = recurrent_step_parattt(
-                q=q,
-                k=k,
-                v=v.float(),
-                g=g.float(),
-                lr_readout=lr_readout.float(),
-                lr_hidden=lr_hidden.float(),
-                W1=W1,
-                b1=b1,
-                W2=W2,
-                gain=gain,
-                state=(S, M_k, M_q),
-                readout=readout,
-                update_hidden=update_hidden,
-            )
+            # autocast would run the reference recurrence in the autocast dtype; the kernel computes in fp32
+            with torch.amp.autocast(device_type=k.device.type, enabled=False):
+                q, k = q.float(), k.float()
+                if normalize:
+                    q, k = (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-8) for x in (q, k))
+                o, (S_new, M_k_new, M_q_new) = recurrent_step_parattt(
+                    q=q,
+                    k=k,
+                    v=v.float(),
+                    g=g.float(),
+                    lr_readout=lr_readout.float(),
+                    lr_hidden=lr_hidden.float(),
+                    W1=W1,
+                    b1=b1,
+                    W2=W2,
+                    gain=gain,
+                    state=(S, M_k, M_q),
+                    readout=readout,
+                    update_hidden=update_hidden,
+                )
             return o.to(dtype), S_new, M_k_new, M_q_new
 
         return _launch_fused_recurrent_step(
@@ -313,6 +315,15 @@ def fused_recurrent_step_parattt(
     Head dimensions that are not powers of two or exceed 128 fall back to the PyTorch implementation.
     """
     assert readout in READOUT_MODES, f"readout must be one of {READOUT_MODES}, got {readout!r}"
+    if (W2 is None) != (readout == 'zero'):
+        raise ValueError("W2 must be given for the 'centered' and 'uncentered' readouts and omitted for 'zero'.")
+    for name, x in (('g', g), ('lr_readout', lr_readout), ('lr_hidden', lr_hidden)):
+        if x.shape != k.shape[:2]:
+            raise ValueError(f"{name} must have shape [B, H]={list(k.shape[:2])}, got {list(x.shape)}.")
+    if b1 is not None and b1.shape != W1.shape[:2]:
+        raise ValueError(f"b1 must have shape [H, D]={list(W1.shape[:2])}, got {list(b1.shape)}.")
+    if gain is not None and gain.shape != W1.shape[:1]:
+        raise ValueError(f"gain must have shape [H]={list(W1.shape[:1])}, got {list(gain.shape)}.")
     S, M_k, M_q = state
     if not (len(k) == len(S) == len(M_k) == len(M_q)):
         raise ValueError(

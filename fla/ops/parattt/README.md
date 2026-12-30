@@ -127,7 +127,7 @@ Training back-propagates through all iterations and stores their activations, so
 
 Evaluation follows [`evals/`](../../../evals/README.md). To evaluate a checkpoint at a number of iterations other than the one it was trained with, set `num_iters` in its `config.json`.
 
-A full forward pass refines `num_iters` times, while tokens that continue a cache follow the exact recurrence. The two agree only at the fixed point, so the logits of a prompt computed in one forward pass differ from those obtained by decoding the same tokens one by one, by an amount that depends on `num_iters`, the sequence length and the training recipe. Tokens that continue a cached state always follow the exact recurrence, and so does a single token without a cache when no gradients are tracked and it comes without padding or `cu_seqlens`. The recurrence has no backward pass, and padding inside a continuation is not supported (padded prompts are).
+A full forward pass refines `num_iters` times, while tokens that continue a cache follow the exact recurrence. The two agree only at the fixed point, so the logits of a prompt computed in one forward pass differ from those obtained by decoding the same tokens one by one, by an amount that depends on `num_iters`, the sequence length and the training recipe. Tokens that continue a cached state always follow the exact recurrence, and so does a single token without a cache when no gradients are tracked and it comes without padding or `cu_seqlens`. The recurrence has no backward pass, and padding inside a continuation is not supported (padded prompts are). With `use_cache=False`, a ParaTTT layer continues a cache without updating it.
 
 The attention branch is the same function of the sequence in a forward pass and in cached decoding. Its cache holds the rotated keys and the values of the last `swa_window_size` tokens of every sequence.
 
@@ -165,7 +165,7 @@ The model tests check forward and backward passes with dense and variable-length
 
 The operator tests cover dense and variable-length inputs (`cu_seqlens`), all three readout modes (`'centered'`, `'uncentered'`, `'zero'`), asymmetric and non-power-of-two head dimensions (`K`, `D`, `V`), `hidden_grad_damping`, final-state gradients, `torch.no_grad()` fast paths, mixed precision (`bf16` autocast), and the fused decoding kernel (including the PyTorch fallback).
 
-All 101 tests pass with `FLA_CI_ENV=0` on an AMD Instinct MI325X (PyTorch 2.11.0+rocm7.1, Triton 3.6.0), and the smoke subset passes via:
+All 111 tests pass with `FLA_CI_ENV=0` on an AMD Instinct MI325X (PyTorch 2.11.0+rocm7.1, Triton 3.6.0), and the smoke subset passes via:
 
 ```sh
 pytest -m smoke tests/ops/test_parattt.py

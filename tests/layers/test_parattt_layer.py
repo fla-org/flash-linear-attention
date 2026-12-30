@@ -194,10 +194,35 @@ def test_cache_unsupported():
         layer(x[:, 8:], attention_mask=x.new_zeros(2, 1), past_key_values=past_key_values, use_cache=True)
     with pytest.raises(ValueError, match='The state holds 2 sequences'):
         layer(x[:1, 8:], past_key_values=past_key_values, use_cache=True)
-    # the exact recurrence has no backward pass
-    o, _, _ = layer(x[:, 8:], past_key_values=past_key_values, use_cache=True)
-    with pytest.raises(NotImplementedError, match='inference-only'):
-        o.sum().backward()
+    # the exact recurrence has no backward pass, whether or not the call updates the cache
+    for use_cache in (False, True):
+        o, _, _ = layer(x[:, 8:], past_key_values=past_key_values, use_cache=use_cache)
+        with pytest.raises(NotImplementedError, match='inference-only'):
+            o.sum().backward()
+
+
+def test_unsupported_sizes():
+    # the chunkwise kernels take keys of at most 256 dimensions, which the features of the memory are to its readout
+    with pytest.raises(ValueError, match='memory_dim'):
+        ParaTTT(hidden_size=64, head_dim=32, num_heads=2, memory_dim=512)
+    with pytest.raises(ValueError, match='head_dim'):
+        ParaTTT(hidden_size=1024, head_dim=512, num_heads=2)
+
+
+@torch.no_grad()
+def test_reset_parameters():
+    # every parameter of the memory is initialized again, including the decay parameters
+    torch.manual_seed(42)
+    layer = ParaTTT(hidden_size=64, head_dim=32, num_heads=2).to(device)
+    names = ('A_log', 'dt_bias', 'W1', 'b1', 'log_gain', 'W2')
+    for name in names:
+        getattr(layer, name).fill_(float('nan'))
+    layer.reset_parameters()
+    for name in names:
+        assert torch.isfinite(getattr(layer, name)).all(), name
+    # the decay of a token lies between exp(-16 * softplus(dt)) and 1, with dt in [0.001, 0.1]
+    assert (layer.A_log.exp() <= 16).all()
+    assert ((F.softplus(layer.dt_bias) >= 1e-3 - 1e-6) & (F.softplus(layer.dt_bias) <= 0.1 + 1e-6)).all()
 
 
 def test_iteration_options():
@@ -222,10 +247,17 @@ def test_iteration_options():
     assert not torch.allclose(grad, grad_damped, rtol=1e-3)
 
 
-@pytest.mark.parametrize('swa_window_size', [None, 8], ids=['memory', 'swa8'])
-@pytest.mark.parametrize('T', [1, 5], ids=['T1', 'T5'])
+@pytest.mark.parametrize(
+    ('swa_window_size', 'T'),
+    [
+        # a single token without autograd takes the convolution step that updates its cache in place
+        pytest.param(None, 1, id='memory-T1'),
+        # the attention branch continues from its cached positions, keys and values
+        pytest.param(8, 5, id='window8-T5'),
+    ],
+)
 def test_use_cache_false_preserves_cache(swa_window_size: int | None, T: int):
-    """`use_cache=False` leaves empty and populated caches untouched and keeps backward support."""
+    """`use_cache=False` leaves empty and populated caches untouched: it reads a populated cache without updating it."""
     torch.manual_seed(42)
     layer = ParaTTT(
         hidden_size=64,
@@ -257,18 +289,19 @@ def test_use_cache_false_preserves_cache(swa_window_size: int | None, T: int):
         o_fresh, _, _ = layer(prefix, past_key_values=fresh_cache, use_cache=True)
         assert_close('prefill_after_use_cache_false', o_fresh, o_after_empty, 1e-6)
 
-    # 2. Populated cache: `use_cache=False` leaves every cached tensor and token count unchanged,
-    #    still supports backward, and does not perturb subsequent `use_cache=True` decoding.
+    # 2. Populated cache: `use_cache=False` continues it as `use_cache=True` does,
+    #    leaves every cached tensor and token count unchanged, and does not perturb subsequent `use_cache=True` decoding.
     state = empty_cache[0]
     saved_rec = [s.clone() for s in state['recurrent_state']]
     saved_conv = [s.clone() for s in state['conv_state']]
     saved_attn = [s.clone() for s in state['attn_state']] if state['attn_state'] is not None else None
     saved_seen = empty_cache.get_seq_length()
 
-    probe2 = probe.detach().clone().requires_grad_(True)
-    out_pop, _, _ = layer(probe2, past_key_values=empty_cache, use_cache=False)
-    out_pop.sum().backward()
-    assert probe2.grad is not None and torch.isfinite(probe2.grad).all()
+    with torch.no_grad():
+        out_pop, _, _ = layer(probe, past_key_values=empty_cache, use_cache=False)
+        # a cache in the legacy format reaches the layer as a tuple
+        out_legacy, _, _ = layer(probe, past_key_values=empty_cache.to_legacy_cache(), use_cache=False)
+        assert_close('use_cache_false_legacy', out_pop, out_legacy, 1e-6)
 
     state = empty_cache[0]
     assert empty_cache.get_seq_length() == saved_seen
@@ -281,6 +314,9 @@ def test_use_cache_false_preserves_cache(swa_window_size: int | None, T: int):
             assert torch.equal(a0, a1)
 
     with torch.no_grad():
+        o_pop_cached, _, _ = layer(probe, past_key_values=empty_cache, use_cache=True)
+        layer(probe, past_key_values=fresh_cache, use_cache=True)
+        assert_close('use_cache_false_continuation', o_pop_cached, out_pop, 1e-6)
         o_cont_after, _, _ = layer(tail, past_key_values=empty_cache, use_cache=True)
         o_cont_fresh, _, _ = layer(tail, past_key_values=fresh_cache, use_cache=True)
         assert_close('decode_after_use_cache_false', o_cont_fresh, o_cont_after, 1e-6)

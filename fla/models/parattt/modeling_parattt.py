@@ -24,6 +24,7 @@ from fla.modules import RMSNorm
 from fla.ops.attnres import fused_attnres
 
 if TYPE_CHECKING:
+    from transformers.modeling_outputs import BaseModelOutputWithPast
     from transformers.processing_utils import Unpack
 
     from fla.models.cache_utils import Cache
@@ -255,6 +256,36 @@ class ParaTTTModel(ParaTTTPreTrainedModel, FLAModel):
         self.gradient_checkpointing = False
 
         self.post_init()
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        past_key_values: Cache | list[torch.FloatTensor] | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        **kwargs: Unpack[dict],
+    ) -> tuple | BaseModelOutputWithPast:
+        if self.training and self.config.poisson_iters:
+            # activation checkpointing runs a block a second time for the backward pass,
+            # where a count drawn inside the block may differ from the first; the blocks take the counts drawn here
+            kwargs['_parattt_num_iters'] = {
+                module.layer_idx: module._sample_num_iters() for module in self.modules() if isinstance(module, ParaTTT)
+            }
+        return super().forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            **kwargs,
+        )
 
 
 class ParaTTTForCausalLM(ParaTTTPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGenerationMixin):

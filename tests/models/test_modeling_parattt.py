@@ -302,6 +302,43 @@ def test_poisson_iters():
     assert {layer._sample_num_iters() for _ in range(10)} == {layer.num_iters}
 
 
+def test_poisson_iters_gradient_checkpointing():
+    # a block that runs again for the backward pass uses the count of its forward pass,
+    # also when checkpointing does not restore the state of the random generator
+    torch.manual_seed(42)
+    model, config = create_model_and_config(
+        config_class=ParaTTTConfig,
+        L=2,
+        H=2,
+        D=64,
+        dtype=torch.float32,
+        head_dim=64,
+        poisson_iters=True,
+        poisson_iters_mean=2.0,
+        poisson_iters_max=5,
+    )
+    randomize_memory(model)
+    model.train()
+    input_ids = torch.randint(low=0, high=config.vocab_size, size=(2, 64), device=device)
+
+    def loss_and_grads(seed: int):
+        # the seed fixes the counts of the forward pass
+        torch.manual_seed(seed)
+        model.zero_grad()
+        loss = model(input_ids=input_ids, labels=input_ids).loss
+        loss.backward()
+        return loss.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    refs = [loss_and_grads(seed) for seed in range(4)]
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=dict(use_reentrant=False, preserve_rng_state=False))
+    for seed, (ref_loss, ref_grads) in enumerate(refs):
+        loss, grads = loss_and_grads(seed)
+        assert_close(f'loss (seed {seed})', ref_loss, loss, 1e-5)
+        assert grads.keys() == ref_grads.keys()
+        for name, grad in grads.items():
+            assert_close(f'{name} (seed {seed})', ref_grads[name], grad, 1e-5)
+
+
 @pytest.mark.parametrize(
     ['overrides', 'num_params'],
     [

@@ -40,7 +40,6 @@ def hidden_features_fwd_kernel(
     z0,
     b1,
     gain,
-    phi0_in,
     phi,
     z,
     h,
@@ -58,7 +57,6 @@ def hidden_features_fwd_kernel(
     SAVE_Z: tl.constexpr,
     SAVE_H: tl.constexpr,
     CENTERED_DIFF: tl.constexpr,
-    SUB_PHI0: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64)
     i_h = tl.program_id(1).to(tl.int64)
@@ -97,10 +95,6 @@ def hidden_features_fwd_kernel(
         b_h0 = b_z0 / (1.0 + tl.exp(-b_z0))
         b_r0 = tl.sqrt(tl.sum(b_h0 * b_h0, axis=1) + 1e-24)
         b_phi0 = b_h0 * tl.minimum(1.0 / b_r0, 1.0)[:, None]
-        b_c = (b_phi - b_phi0) * diff_scale
-        tl.store(c_out + off, b_c.to(c_out.dtype.element_ty), mask=m)
-    elif SUB_PHI0:
-        b_phi0 = tl.load(phi0_in + off, mask=m, other=0.0).to(tl.float32)
         b_c = (b_phi - b_phi0) * diff_scale
         tl.store(c_out + off, b_c.to(c_out.dtype.element_ty), mask=m)
 
@@ -188,7 +182,7 @@ def hidden_features_bwd_kernel(
         if USE_DZ:
             b_dz += tl.load(dz_saved + off, mask=m, other=0.0).to(tl.float32)
 
-        if USE_A and (USE_GAIN or CENTERED_DIFF or ACCUM_DZ0):
+        if USE_A and (USE_GAIN or (CENTERED_DIFF or ACCUM_DZ0)):
             if USE_GAIN:
                 tl.store(da + off, (b_dz * b_gain).to(da.dtype.element_ty), mask=m)
                 b_a = tl.load(a + off, mask=m, other=0.0).to(tl.float32)
@@ -375,7 +369,6 @@ def hidden_features_bwd(
     use_gain: bool = False,
     use_bias: bool = False,
     centered_diff: bool = False,
-    sub_phi0: bool = False,
     diff_scale: float = 1.0,
     a_dtype: torch.dtype | None = None,
     z0_dtype: torch.dtype | None = None,
@@ -446,10 +439,7 @@ def hidden_features_bwd(
         da_out = da if separate_da else (dz0.clone() if a_dt == z0_dt else dz0.to(a_dt))
     else:
         da_out = None
-    dphi0 = None
-    if sub_phi0 and dc is not None:
-        dphi0 = dc.neg() if diff_scale == 1.0 else dc * (-diff_scale)
-    return da_out, dz0, db1, dgain, dphi0
+    return da_out, dz0, db1, dgain
 
 
 class HiddenFeaturesFunction(torch.autograd.Function):
@@ -457,17 +447,16 @@ class HiddenFeaturesFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     @autocast_custom_fwd
-    def forward(ctx, a, z0, b1, gain, phi0_in, save_z, save_h, centered_diff, diff_scale, out_dtype):
+    def forward(ctx, a, z0, b1, gain, save_z, save_h, centered_diff, diff_scale, out_dtype):
         B, T, H, D = z0.shape
         NT_TOTAL = B * T
         z_dtype = z0.dtype if a is None else a.dtype
         phi_dtype = z_dtype if out_dtype is None else out_dtype
-        sub_phi0 = phi0_in is not None
 
         phi = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype)
         z = torch.empty(B, T, H, D, device=z0.device, dtype=z_dtype)
         h = torch.empty(B, T, H, D, device=z0.device, dtype=z_dtype) if save_h else None
-        c_out = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype) if (centered_diff or sub_phi0) else None
+        c_out = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype) if centered_diff else None
 
         def grid(meta):
             return (triton.cdiv(NT_TOTAL, meta['BT']), H)
@@ -477,11 +466,10 @@ class HiddenFeaturesFunction(torch.autograd.Function):
             z0=z0,
             b1=b1 if b1 is not None else z0,
             gain=gain if gain is not None else z0,
-            phi0_in=phi0_in if sub_phi0 else z0,
             phi=phi,
             z=z,
             h=h if save_h else phi,
-            c_out=c_out if (centered_diff or sub_phi0) else phi,
+            c_out=c_out if centered_diff else phi,
             diff_scale=diff_scale,
             NT_TOTAL=NT_TOTAL,
             H=H,
@@ -494,7 +482,6 @@ class HiddenFeaturesFunction(torch.autograd.Function):
             SAVE_Z=True,
             SAVE_H=save_h,
             CENTERED_DIFF=centered_diff,
-            SUB_PHI0=sub_phi0,
         )
         ctx.save_for_backward(
             z,
@@ -510,7 +497,6 @@ class HiddenFeaturesFunction(torch.autograd.Function):
         ctx.use_bias = b1 is not None
         ctx.save_h = save_h
         ctx.centered_diff = centered_diff
-        ctx.sub_phi0 = sub_phi0
         ctx.diff_scale = diff_scale
         ctx.a_dtype = a.dtype if a is not None else None
         ctx.z0_dtype = z0.dtype
@@ -523,7 +509,7 @@ class HiddenFeaturesFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, dphi, dz_saved, dh_saved, dc):
         z, h, a, gain, z0, b1 = ctx.saved_tensors
-        da_out, dz0, db1, dgain, dphi0 = hidden_features_bwd(
+        da_out, dz0, db1, dgain = hidden_features_bwd(
             z=z,
             dphi=dphi,
             h=h if ctx.save_h else None,
@@ -538,14 +524,13 @@ class HiddenFeaturesFunction(torch.autograd.Function):
             use_gain=ctx.use_gain,
             use_bias=ctx.use_bias,
             centered_diff=ctx.centered_diff,
-            sub_phi0=ctx.sub_phi0,
             diff_scale=ctx.diff_scale,
             a_dtype=ctx.a_dtype,
             z0_dtype=ctx.z0_dtype,
             b1_dtype=ctx.b1_dtype,
             gain_dtype=ctx.gain_dtype,
         )
-        return da_out, dz0, db1, dgain, dphi0, None, None, None, None, None
+        return da_out, dz0, db1, dgain, None, None, None, None, None
 
 
 @input_guard
@@ -555,7 +540,6 @@ def hidden_features_fwd(
     b1,
     save,
     gain=None,
-    phi0=None,
     centered_diff=False,
     diff_scale=1.0,
     out_dtype=None,
@@ -566,12 +550,11 @@ def hidden_features_fwd(
     phi_dtype = z_dtype if out_dtype is None else out_dtype
     save_z = save is True or save == 'z_only'
     save_h = save is True
-    sub_phi0 = phi0 is not None
 
     phi = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype)
     z = torch.empty(B, T, H, D, device=z0.device, dtype=z_dtype) if save_z else None
     h = torch.empty(B, T, H, D, device=z0.device, dtype=z_dtype) if save_h else None
-    c_out = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype) if (centered_diff or sub_phi0) else None
+    c_out = torch.empty(B, T, H, D, device=z0.device, dtype=phi_dtype) if centered_diff else None
 
     def grid(meta):
         return (triton.cdiv(NT_TOTAL, meta['BT']), H)
@@ -581,11 +564,10 @@ def hidden_features_fwd(
         z0=z0,
         b1=b1 if b1 is not None else z0,
         gain=gain if gain is not None else z0,
-        phi0_in=phi0 if sub_phi0 else z0,
         phi=phi,
         z=z if save_z else phi,
         h=h if save_h else phi,
-        c_out=c_out if (centered_diff or sub_phi0) else phi,
+        c_out=c_out if centered_diff else phi,
         diff_scale=diff_scale,
         NT_TOTAL=NT_TOTAL,
         H=H,
@@ -598,7 +580,6 @@ def hidden_features_fwd(
         SAVE_Z=save_z,
         SAVE_H=save_h,
         CENTERED_DIFF=centered_diff,
-        SUB_PHI0=sub_phi0,
     )
     return phi, z, h, c_out
 
@@ -610,7 +591,6 @@ def hidden_features(
     b1: torch.Tensor | None = None,
     save: bool | str = False,
     gain: torch.Tensor | None = None,
-    phi0: torch.Tensor | None = None,
     centered_diff: bool = False,
     diff_scale: float = 1.0,
     out_dtype: torch.dtype | None = None,
@@ -624,18 +604,18 @@ def hidden_features(
     save_h = save is True
     save_z = save is True or save == 'z_only'
     need_grad = torch.is_grad_enabled() and any(
-        x is not None and x.requires_grad for x in (a, z0, b1, gain, phi0)
+        x is not None and x.requires_grad for x in (a, z0, b1, gain)
     )
     if need_grad:
         phi, z, h, c_out = HiddenFeaturesFunction.apply(
-            a, z0, b1, gain, phi0, save_z, save_h, centered_diff, float(diff_scale), out_dtype,
+            a, z0, b1, gain, save_z, save_h, centered_diff, float(diff_scale), out_dtype,
         )
     else:
         phi, z, h, c_out = hidden_features_fwd(
-            a, z0, b1, save=save, gain=gain, phi0=phi0, centered_diff=centered_diff,
+            a, z0, b1, save=save, gain=gain, centered_diff=centered_diff,
             diff_scale=float(diff_scale), out_dtype=out_dtype,
         )
-    if centered_diff or phi0 is not None:
+    if centered_diff:
         if save == 'z_only':
             return phi, z, c_out
         if save is True:

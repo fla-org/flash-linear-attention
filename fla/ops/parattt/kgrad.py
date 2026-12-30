@@ -211,6 +211,9 @@ class ChunkGatedDeltaRuleKgradFunction(torch.autograd.Function):
             chunk_offsets=chunk_offsets,
             reverse_cumsum_g=not ctx.g_is_cumsum,
         )
+        if ctx.g_is_cumsum:
+            # the kernels differentiate with respect to the natural-log decay, and `g` was its cumsum in log2 units
+            dg = dg / RCP_LN2
         if doffset is not None:
             doffset = doffset.to(readout_offset)
         return dk.to(k), dv.to(v), dg.to(ctx.g_dtype), db.to(beta), None, doffset, None, None, None

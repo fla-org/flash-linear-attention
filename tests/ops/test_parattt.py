@@ -17,6 +17,7 @@ from fla.ops.parattt import (
 )
 from fla.ops.parattt.delta_rule import chunk_shared_gated_delta_rule, prepare_key_factor
 from fla.ops.parattt.epilogue import anchored_target, hidden_features, hidden_update
+from fla.ops.parattt.kernels import parattt_chunk_bwd_dqkwg
 from fla.ops.parattt.kgrad import chunk_gated_delta_rule_kgrad
 from fla.ops.parattt.naive import (
     hidden_grad,
@@ -25,6 +26,7 @@ from fla.ops.parattt.naive import (
     naive_recurrent_kgrad,
     unit_ball_proj,
 )
+from fla.ops.utils.constant import RCP_LN2
 from fla.utils import assert_close, device
 
 
@@ -218,6 +220,31 @@ def test_chunk_kgrad(B: int, T: int, H: int, D: int, use_offset: bool):
 
     assert_close('e', ref, tri, 0.005)
     for name, r, t in zip(names, ref_grads, tri_grads):
+        assert_close(name, r, t, 0.007)
+
+
+def test_chunk_kgrad_cumsum_gate():
+    # with `g_is_cumsum`, `g` is the chunk-local cumulative gate in log2 units
+    torch.manual_seed(42)
+    B, T, H, D = 2, 130, 2, 64
+    k = torch.nn.functional.normalize(torch.randn(B, T, H, D, device=device), dim=-1).requires_grad_(True)
+    v = torch.randn(B, T, H, D, device=device).requires_grad_(True)
+    beta = torch.sigmoid(torch.randn(B, T, H, device=device)).requires_grad_(True)
+    g = torch.nn.functional.logsigmoid(torch.randn(B, T, H, device=device) + 3)
+    g_cumsum = torch.cat([chunk.cumsum(1) for chunk in g.split(64, dim=1)], 1).mul(RCP_LN2).requires_grad_(True)
+    leaves = (k, v, g_cumsum, beta)
+    de = torch.randn_like(k)
+
+    tri = chunk_gated_delta_rule_kgrad(k=k, v=v, g=g_cumsum, beta=beta, g_is_cumsum=True)
+    tri_grads = torch.autograd.grad((tri * de).sum(), leaves)
+
+    # the gates of the reference are the differences of the cumulative gate within each chunk
+    ref_g = torch.cat([chunk.diff(dim=1, prepend=torch.zeros_like(chunk[:, :1])) for chunk in g_cumsum.split(64, dim=1)], 1)
+    ref = naive_recurrent_kgrad(k=k, v=v, g=ref_g / RCP_LN2, beta=beta)
+    ref_grads = torch.autograd.grad((ref * de).sum(), leaves)
+
+    assert_close('e', ref, tri, 0.005)
+    for name, r, t in zip(('dk', 'dv', 'dg', 'db'), ref_grads, tri_grads):
         assert_close(name, r, t, 0.007)
 
 
@@ -529,6 +556,22 @@ def test_chunk_varlen(H: int, D: int, readout: str, hidden_grad_damping: float |
         assert_close(f'd{name}', r, t, 0.1 if name == 'gain' else 0.015)
 
 
+def test_chunk_bwd_dqkwg_fp32_dh_h_reduction():
+    """`tl.sum(b_h * b_dh)` in `parattt_chunk_bwd_dqkwg` must reduce in fp32."""
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 64
+    zeros = torch.zeros(B, T, H, K, dtype=torch.bfloat16, device=device)
+    g = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+    h = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + 0.5).to(torch.bfloat16)
+    dh = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + 0.5).to(torch.bfloat16)
+
+    _, _, _, dg = parattt_chunk_bwd_dqkwg(q=zeros, k=zeros, v=zeros, w=zeros, g=g, h=h, dv=zeros, do=zeros, dh=dh)
+    dg_last_ref = (h.double() * dh.double()).sum(dim=(-2, -1))[:, 0, :].float()
+
+    assert torch.isfinite(dg).all(), 'dg contains non-finite values'
+    assert_close('dg_last', dg_last_ref, dg[:, -1, :], 1e-4)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'readout', 'update_hidden', 'dtype'),
     [
@@ -594,11 +637,49 @@ def test_fused_recurrent_step_unsupported():
         o.sum().backward()
     with pytest.raises(ValueError, match='The state holds 3 sequences'):
         fused_recurrent_step_parattt(**step, state=init_state_parattt(3, H, D, D, D, device=device))
+    state = init_state_parattt(B, H, D, D, D, device=device)
+    with pytest.raises(ValueError, match='W2 must be given'):
+        fused_recurrent_step_parattt(**{**step, 'W2': None}, state=state)
+    for name, shape in (('g', (B, H, 1)), ('b1', (1, H, D)), ('gain', (H, 1))):
+        with pytest.raises(ValueError, match=f'{name} must have shape'):
+            fused_recurrent_step_parattt(**{**step, name: step[name].reshape(shape)}, state=state)
 
 
-def test_chunk_autocast():
+@pytest.mark.parametrize('D', [24, 64], ids=['D24-fallback', 'D64-kernel'])
+def test_fused_recurrent_step_autocast(D: int):
+    # the recurrence computes in fp32 under autocast, in the kernel and in the PyTorch fallback
+    torch.manual_seed(42)
+    B, T, H = 2, 20, 2
+    inputs = normalized(make_inputs(B, T, H, D, D, D))
+    weights = {name: inputs[name] for name in ('W1', 'b1', 'W2', 'gain')}
+    per_token = {name: inputs[name] for name in ('q', 'k', 'v', 'g', 'lr_readout', 'lr_hidden')}
+    ref_state = tri_state = tuple(0.1 * torch.randn_like(x) for x in init_state_parattt(B, H, D, D, D, device=device))
+    for t in range(T):
+        step = {name: x[:, t] for name, x in per_token.items()}
+        ref, ref_state = recurrent_step_parattt(**step, **weights, state=ref_state)
+        with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16):
+            tri, tri_state = fused_recurrent_step_parattt(**step, **weights, state=tri_state)
+    assert tri.dtype == torch.float32
+    assert_close('o', ref, tri, 1e-4)
+    for name, r, s in zip(('S', 'M_k', 'M_q'), ref_state, tri_state):
+        assert s.dtype == torch.float32
+        assert_close(name, r, s, 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('v_scale', 'W2_scale'),
+    [
+        pytest.param(1.0, 1.0, id='generic'),
+        # as at the start of training: the hidden layer barely moves, so the readout learns from small feature differences
+        pytest.param(0.01, 0.0, id='small-update'),
+    ],
+)
+def test_chunk_autocast(v_scale: float, W2_scale: float):
     torch.manual_seed(42)
     inputs = make_inputs(2, 200, 2, 64, 64, 64, requires_grad=True)
+    with torch.no_grad():
+        inputs['v'].mul_(v_scale)
+        inputs['W2'].mul_(W2_scale)
     leaves = list(inputs.items())
     do = torch.randn(2, 200, 2, 64, device=device)
     ref, _ = naive_picard_parattt(**normalized(inputs))
@@ -697,6 +778,12 @@ def test_chunk_optional_args_and_states():
     # 4. B > 1 with cu_seqlens must raise ValueError
     with pytest.raises(ValueError, match='batch size is expected to be 1'):
         chunk_parattt(**normalized(inputs), cu_seqlens=torch.tensor([0, T], dtype=torch.long, device=device))
+
+    # 5. per-token and per-head arguments of another shape must raise ValueError
+    full = normalized(make_inputs(B, T, H, D, D, D, 'centered'))
+    for name, shape in (('lr_readout', (B, T, H, 1)), ('g', (B, T, H, 1)), ('b1', (1, H, D)), ('gain', (H, 1))):
+        with pytest.raises(ValueError, match=f'{name} must have shape'):
+            chunk_parattt(**{**full, name: full[name].reshape(shape)})
 
 
 def test_hidden_features_extended():

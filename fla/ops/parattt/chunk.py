@@ -162,7 +162,6 @@ def _chunk_parattt_fwd_impl(
 
     r_prev = None
     p = None
-    phi0_k = None
     iter_records = []
 
     for i in range(num_iters):
@@ -208,12 +207,11 @@ def _chunk_parattt_fwd_impl(
 
         if p is None:
             phi_k, z, _, _ = hidden_features_fwd(None, z_k, b1, save='z_only', out_dtype=v.dtype)
-            phi0_k = phi_k
             c_k = None
             v_t = _head_baddbmm(v, phi_k, W2_c, -1.0) if readout == 'uncentered' else v
         elif readout == 'centered':
             phi_k, z, _, c_k = hidden_features_fwd(
-                a, z_k, b1, save='z_only', gain=gain, phi0=phi0_k, out_dtype=v.dtype,
+                a, z_k, b1, save='z_only', gain=gain, centered_diff=True, out_dtype=v.dtype,
             )
             v_t = _head_baddbmm(v, c_k, W2_c, -1.0)
         else:
@@ -303,7 +301,7 @@ def _chunk_parattt_fwd_impl(
         )
         if readout == 'centered':
             phi_k, z_fk, _, c_k_f = hidden_features_fwd(
-                a_fk, z_k, b1, save=save_final, gain=gain, phi0=phi0_k, out_dtype=v.dtype,
+                a_fk, z_k, b1, save=save_final, gain=gain, centered_diff=True, out_dtype=v.dtype,
             )
             v_t_f = _head_baddbmm(v, c_k_f, W2_c, -1.0)
         else:
@@ -582,13 +580,13 @@ class ChunkParaTTTFunction(torch.autograd.Function):
         dgain_acc = None
 
         if num_iters == 0:
-            _, dz_q, db1_q, _, _ = hidden_features_bwd(
+            _, dz_q, db1_q, _ = hidden_features_bwd(
                 z=z_fq,
                 dphi=dphi_q,
                 use_bias=use_bias,
                 z0_dtype=z_q.dtype,
             )
-            _, dz_k, db1_k, _, _ = hidden_features_bwd(
+            _, dz_k, db1_k, _ = hidden_features_bwd(
                 z=z_fk,
                 dphi=dphi_k,
                 use_bias=use_bias,
@@ -623,7 +621,7 @@ class ChunkParaTTTFunction(torch.autograd.Function):
             )
 
         # 2. Final query features & final query hidden scan backward (starts shared dA_h, dw_h, dk_hat, db_h)
-        da_fq, dz_q, db1_i, dgain_i, _ = hidden_features_bwd(
+        da_fq, dz_q, db1_i, dgain_i = hidden_features_bwd(
             z=z_fq,
             dphi=dphi_q,
             a=a_fq if use_gain else None,
@@ -716,7 +714,7 @@ class ChunkParaTTTFunction(torch.autograd.Function):
 
         # 3. Final key features & final key hidden scan backward
         dz_k = torch.empty_like(z_k)
-        da_fk, dz_k, db1_i, dgain_i, _ = hidden_features_bwd(
+        da_fk, dz_k, db1_i, dgain_i = hidden_features_bwd(
             z=z_fk,
             dphi=dphi_k,
             a=a_fk if use_gain else None,
@@ -907,7 +905,7 @@ class ChunkParaTTTFunction(torch.autograd.Function):
             if i == 0:
                 if dphi0_k is not None:
                     dphi_k_i.add_(dphi0_k)
-                _, dz_k, db1_i, _, _ = hidden_features_bwd(
+                _, dz_k, db1_i, _ = hidden_features_bwd(
                     z=z_i,
                     dphi=dphi_k_i,
                     dz_saved=dz_upd,
@@ -921,7 +919,7 @@ class ChunkParaTTTFunction(torch.autograd.Function):
                 if use_bias:
                     db1_acc.add_(db1_i)
             else:
-                da_i, dz_k, db1_i, dgain_i, _ = hidden_features_bwd(
+                da_i, dz_k, db1_i, dgain_i = hidden_features_bwd(
                     z=z_i,
                     dphi=dphi_k_i,
                     a=a_i if use_gain else None,
@@ -1185,6 +1183,13 @@ def chunk_parattt(
             f"The batch size is expected to be 1 rather than {k.shape[0]} when using `cu_seqlens`."
             f"Please flatten variable-length inputs before processing.",
         )
+    for name, x in (('g', g), ('lr_readout', lr_readout), ('lr_hidden', lr_hidden)):
+        if x.shape != k.shape[:3]:
+            raise ValueError(f"{name} must have shape [B, T, H]={list(k.shape[:3])}, got {list(x.shape)}.")
+    if b1 is not None and b1.shape != W1.shape[:2]:
+        raise ValueError(f"b1 must have shape [H, D]={list(W1.shape[:2])}, got {list(b1.shape)}.")
+    if gain is not None and gain.shape != W1.shape[:1]:
+        raise ValueError(f"gain must have shape [H]={list(W1.shape[:1])}, got {list(gain.shape)}.")
 
     need_grad = torch.is_grad_enabled() and any(
         x is not None and x.requires_grad

@@ -37,10 +37,13 @@ from fla.utils import (
 DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
 
+# pipelining the loads of the key tiles exceeds the shared memory below Hopper's for wide keys,
+# e.g. fp32 keys wider than 128 on an A100 or 64 on an RTX 5090, where only a single-stage config fits
+_H_NUM_STAGES = [2, 3, 4] if check_shared_mem('hopper') else [1, 2, 3, 4]
 if IS_NVIDIA_BLACKWELL:
     _H_CONFIGS = [
         triton.Config({'BV': BV}, num_warps=2, num_stages=num_stages)
-        for num_stages in [2, 3, 4]
+        for num_stages in _H_NUM_STAGES
         for BV in [32, 64]
     ]
 elif IS_AMD:
@@ -63,7 +66,7 @@ else:
     _H_CONFIGS = [
         triton.Config({'BV': BV}, num_warps=nw, num_stages=ns)
         for nw in [2, 4]
-        for ns in ([2, 3, 4] if check_shared_mem('ampere') else [1, 2])
+        for ns in (_H_NUM_STAGES if check_shared_mem('ampere') else [1, 2])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ]
 
@@ -993,7 +996,7 @@ def parattt_chunk_bwd_dqkwg_kernel(
         b_v = tl.load(v + o_t[:, None] * (H * V) + o_v[None, :], mask=m_hv, other=0.0)
         b_h = tl.load(h + o_v[:, None] + o_k[None, :] * V, mask=m_h, other=0.0)
         b_dh = tl.load(dh + o_v[:, None] + o_k[None, :] * V, mask=m_h, other=0.0)
-        b_dg_last += tl.sum(b_h * b_dh)
+        b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
         if IS_KGRAD:
             # do = -v; negate b_ds and b_dq once after the loop
             b_ds = tl.dot(b_v, tl.trans(b_v), b_ds, input_precision=DOT_PRECISION)
