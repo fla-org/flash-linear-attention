@@ -90,13 +90,16 @@ def grpo_fwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
         diff = ref_logp - logp
-        kl = expm1(diff) - diff
-        loss = kl * beta - advantage
+        loss = -advantage
+        if save_kl or beta != 0:
+            kl = expm1(diff) - diff
+            if beta != 0:
+                loss = kl * beta - advantage
+            if save_kl:
+                tl.store(loss_ptr + M, kl.to(loss_ptr.dtype.element_ty))
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
         tl.store(lse_ptr, lse.to(lse_ptr.dtype.element_ty))
-        if save_kl:
-            tl.store(loss_ptr+M, kl.to(loss_ptr.dtype.element_ty))
     else:
         # store 0
         tl.store(loss_ptr, 0.0)
@@ -159,10 +162,14 @@ def grpo_bwd_kernel(
         tl.debug_barrier()
         logp = x - lse
 
-        dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
-        if save_kl:
-            dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += -expm1(ref_logp - logp) * dkl
+        dlogp = -advantage * dloss
+        dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32) if save_kl else 0.0
+        if beta != 0 or dkl != 0:
+            neg_expm1 = -expm1(ref_logp - logp)
+            if beta != 0:
+                dlogp = (beta * neg_expm1 - advantage) * dloss
+            if dkl != 0:
+                dlogp += neg_expm1 * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols
@@ -316,11 +323,14 @@ def grpo_loss_torch(logits, ref_logp, input_ids, advantages, beta=0.1, completio
 
     logits = logits[:, :-1]
     per_token_logps = get_log_probs(logits, input_ids)
-    ref_per_token_logps = ref_logp
-    per_token_kl = torch.expm1(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps)
+    use_kl = not isinstance(beta, (int, float)) or beta != 0
+    if use_kl or save_kl:
+        per_token_kl = torch.expm1(ref_logp - per_token_logps) - (ref_logp - per_token_logps)
 
     per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
-    per_token_loss = -(per_token_loss - beta * per_token_kl)
+    # Keep a zero reference gradient independent of the optional raw KL output.
+    penalty = beta * per_token_kl if use_kl else (ref_logp - per_token_logps).zero_()
+    per_token_loss = -(per_token_loss - penalty)
     if completion_mask is not None:
         per_token_loss *= completion_mask
         if save_kl:
