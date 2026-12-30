@@ -208,3 +208,17 @@ def test_beam_generation(monkeypatch):
         )
 
     assert output.shape == (1, 5)
+
+
+def test_inconsistent_num_heads():
+    # 2 heads of size 64 cannot cover `expand * hidden_size` = 256 channels
+    config = LogLinearMamba2Config(
+        num_hidden_layers=1,
+        hidden_size=128,
+        expand=2,
+        num_heads=2,
+        head_dim=64,
+        vocab_size=128,
+    )
+    with pytest.raises(ValueError, match='must equal'):
+        LogLinearMamba2ForCausalLM(config)
