@@ -53,6 +53,9 @@ class CombaBlock(GradientCheckpointingLayer):
                 use_output_gate=config.use_output_gate,
                 use_short_conv=config.use_short_conv,
                 conv_size=config.conv_size,
+                use_output_correction=config.use_output_correction,
+                use_inner_decay=config.use_inner_decay,
+                correction_factor=config.correction_factor,
                 norm_eps=config.norm_eps,
                 layer_idx=layer_idx,
             )
