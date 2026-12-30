@@ -99,3 +99,13 @@ def test_forward(config_class, varlen, L, B, T, H, D, use_l2warp, attnres_block_
 @pytest.mark.parametrize('config_class', MODEL_CONFIGS, ids=lambda cls: cls.model_type)
 def test_generation(config_class):
     check_generation(L=2, B=4, T=2000, H=8, D=64, config_class=config_class, dtype=torch.float16)
+
+
+def test_retnet_short_conv_from_config():
+    torch.manual_seed(42)
+    L, B, T, H, D, dtype = 2, 4, 512, 4, 64, torch.float16
+    model, config = create_model_and_config(RetNetConfig, L, H, D, dtype, use_short_conv=True, conv_size=3)
+    for layer in model.model.layers:
+        assert layer.attn.use_short_conv
+        assert layer.attn.q_conv1d.kernel_size == (3,)
+    check_generation(L, B, T, H, D, RetNetConfig, dtype, model=model, config=config)
