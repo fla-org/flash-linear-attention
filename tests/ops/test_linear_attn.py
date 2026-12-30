@@ -354,6 +354,46 @@ def test_normalize_zinit_grad(fn, B: int, T: int, split: int, H: int, D: int):
     assert_close('dv', full_dv, split_dv, 0.005)
 
 
+@pytest.mark.smoke
+@pytest.mark.skipif(device != 'cuda', reason='CUDA graph capture requires CUDA')
+def test_normalize_varlen_resume_cuda_graph():
+    torch.manual_seed(42)
+    T, H, D = 64, 2, 32
+    cu_seqlens = torch.tensor([0, 16, 32, 48, T], device=device, dtype=torch.int32)
+    N = len(cu_seqlens) - 1
+    q = torch.rand((1, T, H, D), device=device, requires_grad=True)
+    k = torch.rand_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+    h0 = torch.randn((N, H, D, D), device=device, requires_grad=True)
+    z0 = torch.rand((N, 1, H, D), device=device, requires_grad=True)
+    do, dht, dzt = torch.randn_like(v), torch.randn_like(h0), torch.randn_like(z0)
+
+    def step():
+        o, (ht, zt) = fused_recurrent_linear_attn(
+            q=q, k=k, v=v, initial_state=(h0, z0), output_final_state=True, normalize=True, cu_seqlens=cu_seqlens,
+        )
+        grads = torch.autograd.grad((o, ht, zt), (q, k, v, h0, z0), (do, dht, dzt))
+        return o, ht, zt, *grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = step()
+
+    # Move the empty sequence and keep the total number of tokens fixed across replays.
+    for boundaries in ([0, 0, 1, 17, T], [0, 31, 31, T, T]):
+        cu_seqlens.copy_(torch.tensor(boundaries, device=device, dtype=cu_seqlens.dtype))
+        expected = step()
+        graph.replay()
+        for name, ref, result in zip(('o', 'ht', 'zt', 'dq', 'dk', 'dv', 'dh0', 'dz0'), expected, actual, strict=True):
+            assert_close(name, ref, result, 1e-5)
+
+
 @pytest.mark.parametrize(
     ('fn', 'dtype'),
     [
