@@ -11,7 +11,6 @@ import triton.language as tl
 from fla.backends import TritonAscendBackend, register
 from fla.ops.gated_delta_product.chunk_fwd_h import _launch_fwd_h
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import autotune_cache_kwargs
 
 
 @triton.heuristics({
@@ -21,11 +20,6 @@ from fla.utils import autotune_cache_kwargs
     'SAVE_NEW_VALUE': lambda args: args['v_new'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
-@triton.autotune(
-    configs=[triton.Config({'BV': bv}) for bv in [32, 64]],
-    key=['H', 'K', 'V', 'BT', 'USE_G'],
-    **autotune_cache_kwargs,
-)
 @triton.jit(do_not_specialize=['T'])
 def chunk_gated_delta_product_fwd_kernel_h_blockdim64(
     k,
@@ -204,4 +198,4 @@ def chunk_gated_delta_product_fwd_kernel_h_blockdim64(
 
 @register(_launch_fwd_h, backend=TritonAscendBackend)
 def _launch_fwd_h_npu(grid, **kwargs):
-    chunk_gated_delta_product_fwd_kernel_h_blockdim64[grid](**kwargs)
+    chunk_gated_delta_product_fwd_kernel_h_blockdim64[grid](BV=64, **kwargs)
