@@ -112,13 +112,65 @@ def test_grpo_loss_with_old_logps(dtype: torch.dtype, case: str):
     torch.testing.assert_close(logps.grad, reference_logps.grad, atol=atol, rtol=0)
 
 
-def test_grpo_loss_with_old_logps_gradient_direction():
-    logps = torch.zeros(2, 1, device=device, dtype=torch.float32, requires_grad=True)
+@pytest.mark.parametrize(("dtype", "mask_dtype"), [(torch.float32, torch.bool), (torch.bfloat16, torch.int32)])
+def test_grpo_loss_with_old_logps_padding(dtype: torch.dtype, mask_dtype: torch.dtype):
+    # a suppressed PAD token can have -inf log probability in each policy, or a gap large enough to overflow exp
+    logps = torch.tensor([[-1., -torch.inf, -100.], [-2., -1., 0.]], device=device, dtype=dtype, requires_grad=True)
+    ref_logps = torch.tensor([[-0.5, -torch.inf, 0.], [-1.5, -1., 0.]], device=device, dtype=dtype)
+    old_logps = torch.tensor([[-1.1, -torch.inf, 0.], [-2., -1., -100.]], device=device, dtype=dtype)
+    pad_mask = torch.tensor([[1, 0, 0], [1, 1, 0]], device=device, dtype=mask_dtype)
+    rewards = torch.tensor([0., 1.], device=device)
+
+    padding = pad_mask == 0
+    reference_logps = logps.detach().masked_fill(padding, 0.).requires_grad_()
+    expected = grpo_loss_with_old_logps_torch(
+        logps=reference_logps,
+        ref_logps=ref_logps.masked_fill(padding, 0.),
+        old_logps=old_logps.masked_fill(padding, 0.),
+        pad_mask=pad_mask,
+        logits_to_keep=3,
+        rewards=rewards,
+        beta=0.2,
+        epsilon=0.2,
+    )
+    actual = grpo_loss_with_old_logps(logps, ref_logps, old_logps, pad_mask, logits_to_keep=3, rewards=rewards)
+    expected.backward()
+    actual.backward()
+
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=0)
+    torch.testing.assert_close(logps.grad, reference_logps.grad, atol=atol, rtol=0)
+    assert torch.count_nonzero(logps.grad[padding]) == 0
+
+
+def test_grpo_loss_with_old_logps_fully_masked():
+    logps = torch.full((2, 3), -torch.inf, device=device, requires_grad=True)
+    ref_logps = logps.detach().clone().requires_grad_()
+    old_logps = logps.detach().clone().requires_grad_()
+    pad_mask = torch.zeros_like(logps, dtype=torch.bool)
+    rewards = torch.tensor([0., 1.], device=device, requires_grad=True)
+
+    loss = grpo_loss_with_old_logps(logps, ref_logps, old_logps, pad_mask, logits_to_keep=3, rewards=rewards)
+    loss.backward()
+
+    assert loss.item() == 0
+    for tensor in (logps, ref_logps, old_logps, rewards):
+        assert torch.count_nonzero(tensor.grad) == 0
+
+
+@pytest.mark.parametrize(
+    ('logp', 'ref_logp'),
+    [(0., 0.), (-100., -1.)],
+    ids=['equal', 'overflowing-kl'],
+)
+def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: float):
+    logps = torch.full((2, 1), logp, device=device, dtype=torch.float32, requires_grad=True)
+    ref_logps = torch.full_like(logps, ref_logp, requires_grad=True)
     rewards = torch.tensor([1.0, -1.0], device=device)
     loss = grpo_loss_with_old_logps(
         logps=logps,
-        ref_logps=torch.zeros_like(logps),
-        old_logps=torch.zeros_like(logps),
+        ref_logps=ref_logps,
+        old_logps=torch.full_like(logps, logp),
         pad_mask=torch.ones_like(logps, dtype=torch.bool),
         logits_to_keep=1,
         rewards=rewards,
@@ -127,8 +179,12 @@ def test_grpo_loss_with_old_logps_gradient_direction():
     )
     loss.backward()
 
-    assert logps.grad[0, 0] < 0
-    assert logps.grad[1, 0] > 0
+    # The sample std of [1, -1] is sqrt(2). At unit importance weights the
+    # two advantages cancel and each gradient is -advantage / 2.
+    expected_grad = -rewards[:, None] / (2 * 2**0.5)
+    torch.testing.assert_close(loss, loss.new_zeros(()))
+    torch.testing.assert_close(logps.grad, expected_grad)
+    torch.testing.assert_close(ref_logps.grad, torch.zeros_like(ref_logps))
 
 
 @pytest.mark.parametrize("upstream", ["main", "kl", "combined"])

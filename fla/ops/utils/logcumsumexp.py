@@ -49,13 +49,15 @@ def logcumsumexp_fwd_kernel(
         p_z = z + i_bh * T*S + o_t[:, None] * S + o_d[None, :]
 
         # [BT, BS]
-        b_s = tl.load(p_s, mask=m_td, other=0.0).to(tl.float32)
+        b_s = tl.load(p_s, mask=m_td, other=float('-inf')).to(tl.float32)
         # [BS,]
-        b_mc = tl.max(tl.where(m_td, b_s, float('-inf')), 0)
+        b_mc = tl.max(b_s, 0)
         b_mc = tl.maximum(b_mp, b_mc)
-        b_zp = tl.where(b_mp > float('-inf'), b_zp * exp(b_mp - b_mc), 0.0)
+        # Avoid (-inf) - (-inf) = NaN when a chunk or padded slot has all -inf entries.
+        b_mc_safe = tl.where(b_mc > float('-inf'), b_mc, 0.0)
+        b_zp = b_zp * exp(b_mp - b_mc_safe)
         # [BT, BS]
-        b_s = tl.where(m_td & (b_mc[None, :] > float('-inf')), exp(b_s - b_mc[None, :]), 0.0)
+        b_s = exp(b_s - b_mc_safe[None, :])
         b_z = tl.dot(m_s, b_s, allow_tf32=False) + b_zp
         # [BS,]
         b_zc = tl.max(b_z, 0)

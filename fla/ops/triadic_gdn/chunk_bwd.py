@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size, triadic_intra_r
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp
@@ -463,6 +464,7 @@ def chunk_triadic_gdn_bwd_kernel_gate(
     tl.store(dg + p_e, b_dg.to(dg.dtype.element_ty), mask=m_t)
 
 
+@dispatch
 def chunk_triadic_gdn_bwd(
     q: torch.Tensor,
     k: torch.Tensor,

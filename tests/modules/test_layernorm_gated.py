@@ -20,6 +20,7 @@ from fla.modules import (
     FusedRMSNormSwishGateLinear,
 )
 from fla.modules.norm import fused_norm_gate
+from fla.modules.norm.fused_norm_gate import layer_norm_gated, layer_norm_gated_linear, rms_norm_gated, rms_norm_gated_linear
 from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
@@ -466,3 +467,38 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
     names = [name for name, t in zip(('dx', 'dw', 'db', 'dz'), (x, weight, bias, z)) if t is not None]
     for name, expected, actual in zip(names, ref_grads, tri_grads):
         assert_close(name, expected, actual, tolerance)
+
+
+@pytest.mark.parametrize(
+    ('shape', 'D', 'activation'),
+    [
+        pytest.param(*test, id="shape{}-D{}-{}".format(*test))
+        for test in [
+            ((0,), 64, 'swish'),
+            ((2, 0), 64, 'sigmoid'),
+            ((0,), 1024, 'sigmoid'),
+            ((2, 0), 1024, 'swish'),
+        ]
+    ],
+)
+def test_norm_gated_empty_input(shape: tuple[int, ...], D: int, activation: str):
+    # D=64 and D=1024 take the block and the row forward paths before the backward.
+    torch.manual_seed(42)
+    x, g, r = (torch.randn(*shape, D, device=device, requires_grad=True) for _ in range(3))
+    w, b = (torch.randn(D, device=device, requires_grad=True) for _ in range(2))
+    lw = torch.randn(32, D, device=device, requires_grad=True)
+    lb = torch.randn(32, device=device, requires_grad=True)
+    cases = [
+        (rms_norm_gated(x, g, w, None, activation=activation, eps=1e-6), (x, g, w)),
+        (layer_norm_gated(x, g, w, b, activation=activation, eps=1e-5), (x, g, w, b)),
+        (rms_norm_gated(x, g, w, None, activation=activation, residual=r, prenorm=True, residual_in_fp32=True), (x, g, r, w)),
+        (rms_norm_gated_linear(x, g, w, None, lw, lb, activation=activation), (x, g, w, lw, lb)),
+        (layer_norm_gated_linear(x, g, w, b, lw, lb, activation=activation), (x, g, w, b, lw, lb)),
+    ]
+    for outs, leaves in cases:
+        outs = outs if isinstance(outs, (tuple, list)) else (outs,)
+        grads = torch.autograd.grad(outs, leaves, [torch.randn_like(o) for o in outs], allow_unused=True)
+        for leaf, grad in zip(leaves, grads, strict=True):
+            assert grad is not None and grad.shape == leaf.shape
+            if leaf.numel() > 0:
+                assert grad.count_nonzero() == 0

@@ -72,7 +72,7 @@ def chunk_abc_fwd_kernel_h(
             b_r, b_zp = exp(b_zp - b_zc), b_zc
             # [BK, BV]
             b_h = b_h * b_r[:, None]
-            b_k = tl.where(m_kt, exp(b_k - b_zc[:, None]), 0.0).to(b_k.dtype)
+            b_k = tl.where(m_kt, exp(tl.where(m_kt, b_k - b_zc[:, None], 0.0)), 0.0).to(b_k.dtype)
         else:
             # the last row of the chunk, which is row T - 1 for a partial last chunk
             o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
@@ -82,7 +82,7 @@ def chunk_abc_fwd_kernel_h(
             b_r, b_zp = exp(b_zp - b_zc), b_zc
             # [BK, BV]
             b_h = b_h * b_r[None, :]
-            b_v = tl.where(m_tv, exp(b_v - b_zc[None, :]), 0.0).to(b_v.dtype)
+            b_v = tl.where(m_tv, exp(tl.where(m_tv, b_v - b_zc[None, :], 0.0)), 0.0).to(b_v.dtype)
         # [BK, BV]
         b_h = tl.dot(b_k, b_v, b_h, allow_tf32=False)
 
@@ -458,7 +458,7 @@ def chunk_abc_bwd_kernel_V(
     b_zc = tl.load(p_zc, mask=o_k < K, other=0.0)
     # [BT, BK]
     b_k = tl.load(p_k, mask=m_tk, other=0.0)
-    b_k = exp(b_k - b_zc[None, :]).to(b_k.dtype)
+    b_k = tl.where(m_tk, exp(tl.where(m_tk, b_k - b_zc[None, :], 0.0)), 0.0).to(b_k.dtype)
     # [BT, BT]
     b_A = tl.load(p_A, mask=m_AT, other=0.0)
 
@@ -770,7 +770,7 @@ def chunk_abc_bwd_kernel_K(
         b_zc = tl.load(p_zc, mask=o_v < V, other=0.0)
         # [BT, BV]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
-        b_v = exp(b_v - b_zc[None, :]).to(b_v.dtype)
+        b_v = tl.where(m_tv, exp(tl.where(m_tv, b_v - b_zc[None, :], 0.0)), 0.0).to(b_v.dtype)
         b_z = tl.load(p_z, mask=m_tv, other=float('inf'))
         b_z = exp(b_zp[None, :] - b_z)
         # [BV, BK]

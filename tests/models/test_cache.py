@@ -759,6 +759,18 @@ def test_layer_reset(window_size, initial_length, reused_length):
     torch.testing.assert_close(layer.state['attn_state'], tuple(tensor[:, :-1] for tensor in state))
 
 
+def test_reuse_fla_cache():
+    cache = FLACache()
+    cache.update(attn_state=make_attention_state(length=7), cache_kwargs={'window_size': 4})
+
+    restored = Cache.from_legacy_cache(cache)
+    assert restored is cache
+    restored.update(attn_state=make_attention_state(length=1, offset=7))
+    assert cache.get_seq_length() == 8
+    assert cache.get_mask_sizes(query_length=1, layer_idx=0) == (4, 5)
+    torch.testing.assert_close(cache[0]['attn_state'], make_attention_state(length=4, offset=4))
+
+
 @pytest.mark.parametrize('container', [list, tuple], ids=['list', 'tuple'])
 @pytest.mark.parametrize('seen_tokens', [0, 17], ids=['zero-tokens', 'seen-tokens'])
 def test_legacy_conversion(cache, container, seen_tokens):

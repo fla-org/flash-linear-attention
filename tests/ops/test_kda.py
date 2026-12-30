@@ -318,6 +318,30 @@ def test_fused_recurrent(
         assert tri_ht is None
 
 
+@pytest.mark.parametrize('dt_bias_shape', ['HV', 'H', 'HV*K+1'])
+def test_fused_recurrent_dt_bias_shape(dt_bias_shape: str):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V = 2, 16, 2, 4, 64, 32
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    v = torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
+    g = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    beta = torch.rand(B, T, HV, dtype=torch.float32, device=device)
+    A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16))
+    numel = {'HV': HV, 'H': H, 'HV*K+1': HV * K + 1}[dt_bias_shape]
+    # sizes other than [HV * K] are rejected
+    with pytest.raises(ValueError, match=r'`dt_bias` is expected to have shape `\[HV \* K\]`'):
+        fused_recurrent_kda(
+            q=q, k=k, v=v, g=g, beta=beta, A_log=A_log,
+            dt_bias=torch.randn(numel, dtype=torch.float32, device=device), use_gate_in_kernel=True,
+        )
+
+    dt_bias = torch.randn(HV * K, dtype=torch.float32, device=device)
+    ref, _ = naive_recurrent_kda(q=q, k=k, v=v, g=naive_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias), beta=beta)
+    tri, _ = fused_recurrent_kda(q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias, use_gate_in_kernel=True)
+    assert_close('o', ref, tri, 0.005)
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     ('H', 'HV', 'K', 'V', 'inplace_final_state', 'state_v_first', 'cu_seqlens', 'has_out', 'dtype'),
@@ -613,22 +637,21 @@ def test_chunk_invalid_args():
             chunk_kda(q=q, k=q, v=v, g=g, beta=beta, cu_seqlens=None, use_graph=True, max_num_seqs=2)
 
 
-@pytest.mark.skipif(IS_NPU, reason='Ascend intra backend supports only chunk sizes 32 and 64')
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'K', 'safe_gate'),
+    ('B', 'T', 'H', 'K', 'safe_gate', 'chunk_size'),
     [
-        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}'.format(*test))
+        pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}-chunk_size{}'.format(*test))
         for test in [
-            (1, 64, 1, 128, False),
-            (2, 40, 2, 48, False),
-            (1, 33, 2, 64, True),
-            (2, 40, 2, 48, True),
+            (1, 64, 1, 128, False, 64 if IS_NPU else 16),
+            (2, 40, 2, 48, False, 32 if IS_NPU else 16),
+            (1, 33, 2, 64, True, 64 if IS_NPU else 16),
+            (2, 40, 2, 48, True, 32 if IS_NPU else 16),
         ]
     ],
 )
-def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool):
+def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_gate: bool, chunk_size: int):
     torch.manual_seed(42)
-    BT = 16
+    BT = chunk_size
     q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1) for _ in range(2))
     beta = torch.rand(B, T, H, device=device)
     row = torch.arange(T, device=device) % BT
@@ -732,6 +755,11 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int, safe_ga
              True, True, True, False, False, False, False, 64, torch.bfloat16),
             (1, 130, 2, 2, 256, 256, 0.1, 1.0, 0.5, True, True, False, False,
              True, False, False, False, False, False, True, 32, torch.bfloat16),
+            # fp32 backward with a head dim narrower than 32, at both chunk sizes
+            (2, 130, 2, 2, 16, 64, 0.25, 1.0, 0.0, True, True, False, False,
+             False, False, False, False, False, False, False, 64, torch.float32),
+            (2, 130, 2, 2, 64, 16, 0.125, 1.0, 0.0, True, True, False, False,
+             False, False, False, False, False, False, True, 32, torch.float32),
         ]
     ],
 )

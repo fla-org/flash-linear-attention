@@ -473,11 +473,11 @@ class FLACache(_FLACacheBase):
     @torch.compiler.disable
     def from_legacy_cache(
         cls,
-        past_key_values: tuple[dict[str, Any], ...] | None = None,
+        past_key_values: FLACache | tuple[dict[str, Any], ...] | None = None,
         seen_tokens: int = 0,
         **kwargs,
     ) -> FLACache:
-        if isinstance(past_key_values, cls):
+        if isinstance(past_key_values, FLACache):
             return past_key_values
         if hasattr(past_key_values, "states"):
             seen_tokens = past_key_values.get_seq_length()
