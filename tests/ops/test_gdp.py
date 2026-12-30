@@ -76,7 +76,7 @@ def test_naive_recurrent(
         tri_dg, g.grad = g.grad, None
 
     ref, ref_ht = naive_recurrent_gated_delta_product(
-        q=q.clone(),
+        q=q.float(),
         k=k.clone(),
         v=v.clone(),
         g=g.clone() if g is not None else None,
@@ -156,8 +156,15 @@ def test_chunk(
     q.grad = k.grad = v.grad = beta.grad = g.grad = h0.grad = None
 
     ref, ref_ht = chunk_gated_delta_product_ref(
-        q=F.normalize(q.clone(), p=2, dim=-1),
-        k=F.normalize(k.clone(), p=2, dim=-1),
+        # Match in-kernel L2 normalization before rounding back to the input dtype.
+        q=(
+            (q.float() * torch.rsqrt(q.float().square().sum(-1, keepdim=True) + 1e-6)).to(q.dtype)
+            if use_qk_l2norm_in_kernel else F.normalize(q.clone(), p=2, dim=-1)
+        ),
+        k=(
+            (k.float() * torch.rsqrt(k.float().square().sum(-1, keepdim=True) + 1e-6)).to(k.dtype)
+            if use_qk_l2norm_in_kernel else F.normalize(k.clone(), p=2, dim=-1)
+        ),
         v=v.clone(),
         g=g.clone(),
         beta=beta.clone(),
