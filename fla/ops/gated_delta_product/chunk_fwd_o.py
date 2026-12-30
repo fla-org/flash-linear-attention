@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
@@ -129,6 +130,11 @@ def chunk_gated_delta_product_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 
 
+@dispatch
+def _launch_fwd_o(grid, **kwargs):
+    chunk_gated_delta_product_fwd_kernel_o[grid](**kwargs)
+
+
 def chunk_gated_delta_product_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -149,7 +155,8 @@ def chunk_gated_delta_product_fwd_o(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     o = v.new_empty(B, T, H, V).fill_(-float('inf'))
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
-    chunk_gated_delta_product_fwd_kernel_o[grid](
+    _launch_fwd_o(
+        grid,
         q=q,
         k=k,
         v=v,
