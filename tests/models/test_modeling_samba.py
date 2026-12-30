@@ -11,7 +11,7 @@ import torch
 from fla.models import SambaConfig
 from fla.utils import find_spec_cached
 
-from .utils import check_forward, check_generation
+from .utils import check_forward, check_generation, create_model_and_config
 
 # Mark (not importorskip): a fully skipped module reports "no tests collected" and exits
 # with code 5, which CI per-file loops treat as a failure.
@@ -56,6 +56,19 @@ def test_modeling(
         dtype=dtype,
         varlen=varlen,
     )
+
+
+@pytest.mark.parametrize('use_conv_bias', [False, True])
+def test_samba_conv_bias_from_config(use_conv_bias: bool):
+    L, B, T, H, D, dtype = 2, 2, 256, 4, 64, torch.bfloat16
+    # attn=None keeps every layer a Mamba mixer
+    kwargs = dict(attn=None, use_conv_bias=use_conv_bias)
+    model, _ = create_model_and_config(SambaConfig, L, H, D, dtype, **kwargs)
+    for layer in model.backbone.layers:
+        mixer = layer.mixer
+        assert mixer.use_conv_bias == use_conv_bias
+        assert (mixer.conv1d.bias is not None) == use_conv_bias
+    check_forward(L, B, T, H, D, SambaConfig, use_l2warp=False, dtype=dtype, varlen=False, **kwargs)
 
 
 @pytest.mark.parametrize(
