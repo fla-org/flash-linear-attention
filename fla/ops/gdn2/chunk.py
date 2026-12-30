@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd
 from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
@@ -203,7 +202,6 @@ class ChunkGDN2Function(torch.autograd.Function):
 
 
 @torch.compiler.disable
-@dispatch
 def chunk_gdn2(
     q: torch.Tensor,
     k: torch.Tensor,

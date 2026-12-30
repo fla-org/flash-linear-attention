@@ -1086,9 +1086,7 @@ def test_chunk_causality(
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
             (2, 128, 128, 0.0, True, True, True, -5.0, False, False, [0, 17, 146], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
-            # a small safe-gate batch and a V-first batch spanning multiple key and value tiles.
             (2, 32, 128, 0.0, True, False, True, -5.0, True, False, [0, 15, 80, 145], torch.bfloat16),
-            (4, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
         ]
     ],
 )
@@ -1398,9 +1396,6 @@ def test_triton_ascend_backend(monkeypatch):
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 
-    adapter = backends._function_registries[inspect.unwrap(chunk_gdn2)]._backends['triton_ascend']
-    assert inspect.signature(adapter.chunk_gdn2) == inspect.signature(chunk_gdn2)
-
     for op in (chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd, chunk_gdn2_bwd_state):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
@@ -1434,7 +1429,6 @@ def test_triton_ascend_backend(monkeypatch):
     if IS_NPU:
         calls = []
         for entry in (
-            chunk_gdn2,
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
             chunk_gdn2_bwd_state,
@@ -1446,7 +1440,7 @@ def test_triton_ascend_backend(monkeypatch):
         ):
             backend = backends._function_registries[inspect.unwrap(entry)]._backends['triton_ascend']
             op_name = entry.__name__
-            fn = backend.get_implementation(op_name)
+            fn = backend.implementation
             monkeypatch.setattr(backend, 'implementation', lambda *a, fn=fn,
                                 n=op_name, **kw: (calls.append(n), fn(*a, **kw))[1])
 
@@ -1486,7 +1480,6 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gate_cumsum_bwd',
             'chunk_gdn2_bwd_state',
         } <= set(calls)
-        assert ('chunk_gdn2' in calls) == is_ascend_950
         assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
 
 
@@ -1514,13 +1507,12 @@ def test_chunk_ascend_external_gate_gradient(monkeypatch):
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'safe_gate', 'disable_recompute', 'state_v_first'),
+    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'disable_recompute'),
     [
-        pytest.param(2, 256, 4, 32, 32, 1.0, False, False, False, id='narrow-state'),
-        pytest.param(2, 128, 8, 128, 128, 1.0, False, True, False, id='dense-saved-wy'),
-        pytest.param(2, 128, 8, 192, 64, 1.0, False, False, False, id='three-key-slabs'),
-        pytest.param(2, 128, 8, 256, 256, 0.1, False, False, False, id='strong-decay-fallback'),
-        pytest.param(1, 129, 2, 256, 256, 1.0, True, False, True, id='masked-VK-safe-gate'),
+        pytest.param(2, 256, 4, 32, 32, 1.0, False, id='narrow-state'),
+        pytest.param(2, 128, 8, 128, 128, 1.0, True, id='dense-saved-wy'),
+        pytest.param(2, 128, 8, 192, 64, 1.0, False, id='three-key-slabs'),
+        pytest.param(2, 128, 8, 256, 256, 0.1, False, id='strong-decay-fallback'),
     ],
 )
 def test_chunk_ascend_training(
@@ -1530,9 +1522,7 @@ def test_chunk_ascend_training(
     K: int,
     V: int,
     gate_logit_normalizer: float,
-    safe_gate: bool,
     disable_recompute: bool,
-    state_v_first: bool,
     monkeypatch,
 ):
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
@@ -1563,10 +1553,10 @@ def test_chunk_ascend_training(
         output_final_state=True,
         use_qk_l2norm_in_kernel=True,
         use_gate_in_kernel=False,
-        safe_gate=safe_gate,
-        lower_bound=-5.0 if safe_gate else None,
+        safe_gate=False,
+        lower_bound=None,
         disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
+        state_v_first=False,
         has_A_log=False,
         has_dt_bias=False,
         dtype=torch.bfloat16,
@@ -1579,7 +1569,7 @@ def test_chunk_ascend_training(
             and get_npu_properties()['num_aicore'] <= B * T * H // 64
         )
         # the 0.1 normalizer pushes cumulative log2 gates below -120 but still permits aligned WY tiles.
-        dense = aligned and gate_logit_normalizer == 1.0 and not safe_gate
+        dense = aligned and gate_logit_normalizer == 1.0
         assert (dense_fwd.called, grouped_fwd.called) == (dense, not dense)
         assert (dense_bwd.called, tiled_bwd.called) == (dense, not dense)
         assert (wy_state.called, wy_gate.called) == (aligned, aligned)
