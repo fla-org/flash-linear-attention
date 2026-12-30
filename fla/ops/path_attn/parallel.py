@@ -33,8 +33,8 @@ class ParallelPATHAttentionFunction(torch.autograd.Function):
     def forward(ctx, q, k, v, w, beta, g, scale, cu_seqlens, use_cache=False):
 
         g_cumsum = chunk_global_cumsum(g, cu_seqlens=cu_seqlens, output_dtype=torch.float32) if g is not None else None
-        BS = 64 if check_shared_mem('hopper') else 32
-        BT = 128 if check_shared_mem('ampere') else 64
+        BS = 32 if q.dtype == torch.float32 else (64 if check_shared_mem('hopper') else 32)
+        BT = 64 if q.dtype == torch.float32 else (128 if check_shared_mem('ampere') else 64)
 
         A = chunk_scaled_dot_kkt_fwd(
             k=w,
@@ -88,8 +88,8 @@ class ParallelPATHAttentionFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, do, dk_new):
         q, k, v, w, g_cumsum, o, beta, L, A = ctx.saved_tensors
-        BT = 128 if check_shared_mem('ampere') else 64
-        BS = 64 if check_shared_mem('hopper') else 32
+        BT = 64 if q.dtype == torch.float32 else (128 if check_shared_mem('ampere') else 64)
+        BS = A.shape[-1]
         S = 512
         cu_seqlens = ctx.cu_seqlens
         delta = parallel_attn_bwd_preprocess(o, do)
