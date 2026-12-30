@@ -15,6 +15,11 @@ from transformers.cache_utils import Cache as HFCacheBase
 from transformers.cache_utils import CacheLayerMixin
 
 
+def _copy_window(state: torch.Tensor, window_size: int) -> torch.Tensor:
+    # With batch size one, the suffix can already be contiguous and keep the entire input storage alive.
+    return state[:, -window_size:].clone(memory_format=torch.contiguous_format)
+
+
 def update_attention_cache(
     cached_state: tuple[torch.Tensor, ...] | list[torch.Tensor],
     new_state: tuple[torch.Tensor, ...] | list[torch.Tensor],
@@ -24,11 +29,14 @@ def update_attention_cache(
     updated_state = []
     for cached, new in zip(cached_state, new_state, strict=False):
         if window_size is None or cached_state[0].shape[1] < window_size:
-            updated = torch.cat([cached, new], dim=1)
-            if window_size is not None and updated.shape[1] > window_size:
-                updated = updated[:, -window_size:].contiguous()
+            if window_size is not None and cached.shape[1] + new.shape[1] > window_size:
+                # Keep both inputs to cat for dtype promotion and gradients even if the prefix is empty.
+                start = cached.shape[1] + new.shape[1] - window_size
+                updated = torch.cat([cached[:, start:], new[:, -window_size:]], dim=1).contiguous()
+            else:
+                updated = torch.cat([cached, new], dim=1)
         elif new.shape[1] >= window_size:
-            updated = new[:, -window_size:].contiguous()
+            updated = new.contiguous() if new.shape[1] == window_size else _copy_window(new, window_size)
         else:
             if cached.shape[1] > window_size:
                 cached = cached[:, -window_size:].contiguous()
@@ -115,7 +123,7 @@ class FLALayer(CacheLayerMixin):
             cached_attn_state = self.state["attn_state"]
             if cached_attn_state is None:
                 if window_size is not None and input_length > window_size:
-                    attn_state = tuple(state[:, -window_size:].contiguous() for state in attn_state)
+                    attn_state = tuple(_copy_window(state, window_size) for state in attn_state)
                 self.state["attn_state"] = tuple(attn_state)
             elif window_size is None or input_length > 0:
                 updated_attn_state = update_attention_cache(
@@ -308,7 +316,7 @@ class LegacyFLACache(_FLACacheBase):
                 self._seen_tokens += offset
             if attn_state is not None:
                 if window_size is not None and input_length > window_size:
-                    attn_state = [state[:, -window_size:].contiguous() for state in attn_state]
+                    attn_state = [_copy_window(state, window_size) for state in attn_state]
             state = dict(
                 recurrent_state=recurrent_state,
                 attn_state=attn_state,
@@ -333,7 +341,7 @@ class LegacyFLACache(_FLACacheBase):
                 cached_attn_state = state['attn_state']
                 if cached_attn_state is None:
                     state['attn_state'] = [
-                        new_state[:, -window_size:].contiguous()
+                        _copy_window(new_state, window_size)
                         if window_size is not None and new_state.shape[1] > window_size
                         else new_state
                         for new_state in attn_state

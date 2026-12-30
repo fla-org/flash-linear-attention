@@ -185,6 +185,48 @@ def test_update_attention(cache, with_recurrent_state, prefill_length, update_le
             torch.testing.assert_close(grad, expected.expand_as(state), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('length', [3, 6], ids=['keep-prefix', 'evict-prefix'])
+@pytest.mark.parametrize('layout', [torch.contiguous_format, torch.channels_last], ids=['dense', 'channels-last'])
+def test_update_attention_window_overflow(cache, length, layout):
+    prefill = tuple(
+        state[:1].contiguous(memory_format=layout).requires_grad_() for state in make_attention_state(length=2)
+    )
+    update = tuple(
+        state[:1].half().contiguous(memory_format=layout).requires_grad_()
+        for state in make_attention_state(length=length, offset=2)
+    )
+    cache.update(attn_state=prefill, offset=2, cache_kwargs={'window_size': 4})
+    cache.update(attn_state=update, offset=length, cache_kwargs={'window_size': 4})
+
+    for cached, new, result in zip(prefill, update, cache[0]['attn_state'], strict=True):
+        expected = torch.cat([cached, new], dim=1)[:, -4:]
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert result.is_contiguous()
+        assert result.untyped_storage().nbytes() == result.nbytes
+        actual_grads = torch.autograd.grad(result.sum(), (cached, new))
+        expected_grads = torch.autograd.grad(expected.sum(), (cached, new))
+        torch.testing.assert_close(actual_grads, expected_grads, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ('with_recurrent_state', 'update_window'),
+    [pytest.param(False, 4, id='replace'), pytest.param(True, 8, id='widen')],
+)
+def test_update_attention_window_storage(cache, with_recurrent_state, update_window):
+    if with_recurrent_state:
+        cache.update(recurrent_state=torch.ones(1, 2, 3, device=device_name), offset=0)
+
+    positions = torch.arange(13, dtype=torch.float32, device=device_name).view(1, 13, 1, 1)
+    for start, end, window in ((0, 7, 4), (7, 13, update_window)):
+        keys = positions[:, start:end].clone()
+        cache.update(attn_state=(keys, keys + 1000), offset=end - start, cache_kwargs={'window_size': window})
+        expected = positions[:, end - window:end]
+        torch.testing.assert_close(cache[0]['attn_state'], (expected, expected + 1000))
+        assert cache.get_seq_length() == end
+        for state in cache[0]['attn_state']:
+            assert state.untyped_storage().nbytes() == state.nbytes
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     'layer_class',
