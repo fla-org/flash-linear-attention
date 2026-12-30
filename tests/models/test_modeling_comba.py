@@ -13,9 +13,17 @@ from fla.models import CombaConfig
 from .utils import check_forward, create_model_and_config
 
 
-@pytest.mark.parametrize('use_output_correction', [False, True])
-@pytest.mark.parametrize('use_inner_decay', [False, True])
+@pytest.mark.parametrize(
+    ('use_output_correction', 'use_inner_decay'),
+    [
+        pytest.param(False, False, id='no_correction-no_decay'),
+        pytest.param(False, True, id='no_correction-decay'),
+        pytest.param(True, False, id='correction-no_decay'),
+        pytest.param(True, True, id='correction-decay'),
+    ],
+)
 def test_comba_options_from_config(use_output_correction: bool, use_inner_decay: bool):
+    torch.manual_seed(42)
     L, B, T, H, D, dtype = 2, 2, 256, 4, 64, torch.bfloat16
     kwargs = dict(
         head_dim=D,
