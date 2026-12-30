@@ -11,10 +11,9 @@ import torch
 
 from fla.backends import TritonAscendBackend, register
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu
-from fla.ops.common.gate import chunk_gate_cumsum_bwd
 from fla.ops.gdn2.backends.triton_ascend.chunk_dense import bwd_state_k32, can_use_state_k32
 from fla.ops.gdn2.chunk import chunk_gdn2_supports_v_first
-from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_gate, chunk_gdn2_bwd_state
+from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_state
 from fla.utils import get_device_arch, is_ascend_950
 
 
@@ -83,21 +82,3 @@ def chunk_gdn2_bwd_state_npu(
         if dh0 is not None:
             dh0 = dh0.transpose(-1, -2).contiguous()
     return dh, dh0, dv
-
-
-@register(chunk_gdn2_bwd_gate, backend=TritonAscendBackend)
-def chunk_gdn2_bwd_gate_npu(
-    k: torch.Tensor,
-    gate_dtype: torch.dtype,
-    use_gate: bool,
-    cu_seqlens: torch.LongTensor | None,
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    # the dense reverse scan accumulates in FP32 and can fuse the final cast to the external gate dtype.
-    store_bf16 = (
-        not use_gate and cu_seqlens is None and k.device.type == 'npu' and k.dtype == gate_dtype == torch.bfloat16
-        and get_device_arch().lower().startswith('ascend910_93')
-    )
-    return chunk_gate_cumsum_bwd(
-        use_gate=use_gate, cu_seqlens=cu_seqlens, output_dtype=gate_dtype if store_bf16 else None, **kwargs,
-    )

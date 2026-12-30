@@ -53,21 +53,6 @@ def chunk_gdn2_bwd_state(
     )
 
 
-@dispatch
-def chunk_gdn2_bwd_gate(
-    k: torch.Tensor,
-    gate_dtype: torch.dtype,
-    use_gate: bool,
-    cu_seqlens: torch.LongTensor | None,
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Finish the gate gradient with chunk_gate_cumsum_bwd and return (dg, dA, dbias).
-
-    External gates are saved only as FP32 cumulative sums. Their input dtype can differ from k.dtype.
-    """
-    return chunk_gate_cumsum_bwd(use_gate=use_gate, cu_seqlens=cu_seqlens, **kwargs)
-
-
 def chunk_gdn2_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -100,9 +85,9 @@ def chunk_gdn2_bwd(
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
 ):
-    """GDN-2 backward through the cumulative gate.
+    """End-to-end GDN-2 backward.
 
-    Returns (dq, dk, dv, db, dw, dg, dh0) with dg for the cumulative gate. ``db`` has
+    Returns (dq, dk, dv, db, dw, dg, dh0, dA, dbias). ``db`` has
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
@@ -239,4 +224,16 @@ def chunk_gdn2_bwd(
     )
     del dAqk, dAkk, g
 
-    return dq, dk, dv, db, dw, dg, dh0
+    dg, dA, dbias = chunk_gate_cumsum_bwd(
+        dg=dg,
+        g=g_org,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        chunk_size=chunk_size,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        use_gate=use_gate_in_kernel,
+    )
+
+    return dq, dk, dv, db, dw, dg, dh0, dA, dbias

@@ -7,6 +7,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,7 +26,7 @@ from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
+from fla.utils import IS_NPU, assert_close, device, get_device_arch, is_ascend_950, testing
 
 
 @pytest.mark.parametrize(
@@ -1393,14 +1394,14 @@ def test_triton_ascend_backend(monkeypatch):
         fused_recurrent_gdn2_fwd_verifier,
     )
     from fla.ops.gdn2.chunk import chunk_gdn2_supports_v_first
-    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_gate, chunk_gdn2_bwd_state
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_state
     from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 
     for op in (
         chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd,
-        chunk_gdn2_supports_v_first, chunk_gdn2_bwd_gate, chunk_gdn2_bwd_state,
+        chunk_gdn2_supports_v_first, chunk_gdn2_bwd_state,
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
@@ -1436,7 +1437,6 @@ def test_triton_ascend_backend(monkeypatch):
         for entry in (
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
-            chunk_gdn2_bwd_gate,
             chunk_gdn2_bwd_state,
             fused_recurrent_gdn2_fwd,
             chunk_gdn2_fwd_intra,
@@ -1484,7 +1484,6 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_fwd_wy',
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
-            'chunk_gdn2_bwd_gate',
             'chunk_gdn2_bwd_state',
         } <= set(calls)
         assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
@@ -1492,23 +1491,24 @@ def test_triton_ascend_backend(monkeypatch):
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 def test_chunk_ascend_external_gate_gradient(monkeypatch):
-    # autograd casts returned gradients to the input dtype, hiding premature rounding of FP32 gates.
-    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_gate
-    from fla.utils import get_device_arch
-
+    # the external gate can be FP32 even when all other inputs are BF16.
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
     torch.manual_seed(42)
-    k = torch.empty(1, 128, 2, 64, device=device, dtype=torch.bfloat16)
-    dg = torch.randn_like(k, dtype=torch.float32)
-    chunks = dg.view(1, 2, 64, 2, 64)
-    ref = chunks.flip(2).cumsum(2).flip(2).view_as(dg)
+    shape = (1, 128, 2, 64)
+    q, k = (F.normalize(torch.randn(shape, device=device), dim=-1).bfloat16() for _ in range(2))
+    v, do = torch.randn_like(k), torch.randn_like(k)
+    b, w = torch.rand_like(k), torch.rand_like(k)
+    gate = F.logsigmoid(torch.randn(shape, device=device)).bfloat16()
     for dtype in (torch.bfloat16, torch.float32):
-        grad, _, _ = chunk_gdn2_bwd_gate(
-            k=k, gate_dtype=dtype, dg=dg, chunk_size=64, use_gate=False, cu_seqlens=None,
-        )
-        expected = dtype if get_device_arch().lower().startswith('ascend910_93') else torch.float32
-        assert grad.dtype == expected
-        assert_close('dg', ref.to(expected), grad, 0.02)
+        g = gate.to(dtype).detach().requires_grad_(True)
+        ref, _ = naive_recurrent_gdn2(q=q, k=k, v=v, g=g, b=b, w=w)
+        tri, _ = chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w)
+        ref_dg, = torch.autograd.grad(ref, g, do)
+        tri_dg, = torch.autograd.grad(tri, g, do)
+        assert tri_dg.dtype == dtype
+        assert_close('dg', ref_dg, tri_dg, 0.02)
+        if dtype == torch.float32:
+            assert not torch.equal(tri_dg, tri_dg.bfloat16().float())
 
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
@@ -1535,6 +1535,24 @@ def test_chunk_ascend_training(
     monkeypatch,
 ):
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    is_a3 = get_device_arch().lower().startswith('ascend910_93')
+    if is_a3:
+        from fla.ops.gdn2.backends.triton_ascend import chunk, chunk_bwd_intra, chunk_bwd_wy, chunk_fwd_intra
+        from fla.utils.ascend_ub_manager import get_npu_properties, get_ub_manager
+
+        def watch(obj, attr='run'):
+            spy = Mock(wraps=getattr(obj, attr))
+            monkeypatch.setattr(obj, attr, spy)
+            return spy
+
+        k32 = watch(chunk, 'bwd_state_k32')
+        dense_fwd = watch(chunk_fwd_intra.chunk_gdn2_fwd_kernel_dense_npu)
+        grouped_fwd = watch(chunk_fwd_intra.chunk_gdn2_fwd_kernel_intra_grouped_npu)
+        dense_bwd = watch(chunk_bwd_intra.chunk_gdn2_bwd_kernel_dense_npu)
+        tiled_bwd = watch(chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu)
+        wy_state = watch(chunk_bwd_wy.chunk_gdn2_bwd_kernel_dense_state_npu)
+        wy_gate = watch(chunk_bwd_wy.chunk_gdn2_bwd_kernel_dense_gate_npu)
+
     _assert_chunk_matches_reference(
         B, T, H, K, V,
         scale=0.1,
@@ -1552,3 +1570,15 @@ def test_chunk_ascend_training(
         has_dt_bias=False,
         dtype=torch.bfloat16,
     )
+
+    if is_a3:
+        assert k32.called == (K == V == 32)
+        aligned = (
+            T % 64 == 0 and get_ub_manager().ub_capacity_bytes >= 192 * 1024
+            and get_npu_properties()['num_aicore'] <= B * T * H // 64
+        )
+        # the 0.1 normalizer pushes cumulative log2 gates below -120 but still permits aligned WY tiles.
+        dense = aligned and gate_logit_normalizer == 1.0 and not safe_gate
+        assert (dense_fwd.called, grouped_fwd.called) == (dense, not dense)
+        assert (dense_bwd.called, tiled_bwd.called) == (dense, not dense)
+        assert (wy_state.called, wy_gate.called) == (aligned, aligned)

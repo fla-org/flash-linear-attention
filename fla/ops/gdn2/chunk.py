@@ -32,7 +32,7 @@ import torch
 
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd, chunk_gdn2_bwd_gate
+from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd
 from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
@@ -150,7 +150,7 @@ class ChunkGDN2Function(torch.autograd.Function):
          Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h,
          initial_state, cu_seqlens, chunk_indices) = ctx.saved_tensors
 
-        dq, dk, dv, db, dw, dg, dh0 = chunk_gdn2_bwd(
+        dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad = chunk_gdn2_bwd(
             q=q,
             k=k,
             v=v,
@@ -181,20 +181,6 @@ class ChunkGDN2Function(torch.autograd.Function):
             h=h,
             disable_recompute=ctx.disable_recompute,
             cp_context=ctx.cp_context,
-        )
-
-        dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_gate(
-            k=k,
-            gate_dtype=ctx.g_dtype,
-            dg=dg,
-            g=g_input,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            chunk_size=ctx.chunk_size,
-            lower_bound=ctx.lower_bound,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            use_gate=ctx.use_gate_in_kernel,
         )
 
         if ctx.use_qk_l2norm_in_kernel:
