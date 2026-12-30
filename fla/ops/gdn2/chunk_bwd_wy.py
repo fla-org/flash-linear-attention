@@ -15,15 +15,15 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
 
-BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
-BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
-NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+_BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
+_BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
+NUM_WARPS_WY = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
 
 
 def _prune_wy_bwd_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    max_bk = max(min(BK_LIST), triton.next_power_of_2(args['K']))
-    max_bv = max(min(BV_LIST), triton.next_power_of_2(args['V']))
+    max_bk = max(min(_BK_LIST), triton.next_power_of_2(args['K']))
+    max_bv = max(min(_BV_LIST), triton.next_power_of_2(args['V']))
     return [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
@@ -36,9 +36,9 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in BK_LIST
-        for BV in BV_LIST
-        for num_warps in NUM_WARPS
+        for BK in _BK_LIST
+        for BV in _BV_LIST
+        for num_warps in NUM_WARPS_WY
         for num_stages in [2, 3, 4]
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         if not (IS_NVIDIA_SM100 and BK == 32 and num_warps != 2)
