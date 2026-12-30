@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from fla.layers.mom import MomAttention
+from fla.models.cache_utils import Cache
 from fla.utils import assert_close, device
 
 
@@ -75,3 +76,43 @@ def test_causal(T: int, topk: int):
     # the prefix can use fused_recurrent while the full sequence uses chunk
     prefix = layer(hidden_states[:, :T // 2])[0]
     assert_close('prefix', reference[:, :T // 2], prefix, 1e-3, err_atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ('T', 'active'),
+    [
+        pytest.param(2, 2, id='recurrent'),
+        pytest.param(65, 1, id='chunk-one'),
+        pytest.param(65, 2, id='chunk-two'),
+    ],
+)
+@torch.no_grad()
+def test_cached_sparse_continuation(T: int, active: int):
+    torch.manual_seed(42)
+    layer = MomAttention(
+        hidden_size=64,
+        head_dim=32,
+        num_heads=2,
+        expand_v=1,
+        num_memories=4,
+        topk=1,
+        layer_idx=0,
+    ).to(device=device, dtype=torch.float32).eval()
+
+    # Fill all four memories, then visit a subset per sequence in the continuation.
+    layer.gate.weight.copy_(torch.eye(4, 64, device=device))
+    x = torch.randn(2, 16 + T, 64, device=device)
+    x[:, :16, :4] = torch.eye(4, device=device).repeat(4, 1)
+    routes = torch.tensor([[1, 3], [0, 2]], device=device)
+    x[:, 16:, :4] = torch.eye(4, device=device)[routes[:, torch.arange(T, device=device) % active]]
+
+    full = Cache()
+    reference = layer(x, past_key_values=full, use_cache=True)[0]
+    cache = Cache()
+    layer(x[:, :16], past_key_values=cache, use_cache=True)
+    actual = layer(x[:, 16:], past_key_values=cache, use_cache=True)[0]
+
+    assert_close('continuation', reference[:, 16:], actual, 1e-3, err_atol=1e-3)
+    assert_close('state', full[0]['recurrent_state'][0], cache[0]['recurrent_state'][0], 1e-3, err_atol=1e-3)
+    for expected, state in zip(full[0]['conv_state'], cache[0]['conv_state'], strict=True):
+        assert_close('conv_state', expected[0], state[0], 1e-3, err_atol=1e-3)
