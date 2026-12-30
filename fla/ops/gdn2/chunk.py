@@ -41,17 +41,6 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-@dispatch
-def chunk_gdn2_supports_v_first(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens: torch.LongTensor | None,
-    chunk_size: int,
-) -> bool:
-    """Whether the forward and backward state kernels can both use the requested V-first layout."""
-    return True
-
-
 class ChunkGDN2Function(torch.autograd.Function):
     """Autograd-compatible wrapper around GDN-2 forward / backward."""
 
@@ -214,6 +203,7 @@ class ChunkGDN2Function(torch.autograd.Function):
 
 
 @torch.compiler.disable
+@dispatch
 def chunk_gdn2(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -388,12 +378,7 @@ def chunk_gdn2(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    # autograd reverses layout conversions for dht and dh0 when they surround the custom function.
-    transpose_state = state_v_first and not chunk_gdn2_supports_v_first(k, v, cu_seqlens, chunk_size)
-    if transpose_state and initial_state is not None:
-        initial_state = initial_state.transpose(-1, -2).contiguous()
-
-    outputs = ChunkGDN2Function.apply(
+    return ChunkGDN2Function.apply(
         q,
         k,
         v,
@@ -414,10 +399,6 @@ def chunk_gdn2(
         chunk_size,
         disable_recompute,
         return_intermediate_states,
-        state_v_first and not transpose_state,
+        state_v_first,
         cp_context,
     )
-    if transpose_state:
-        o, *states = outputs
-        return (o, *(x.transpose(-1, -2).contiguous() if x is not None else None for x in states))
-    return outputs

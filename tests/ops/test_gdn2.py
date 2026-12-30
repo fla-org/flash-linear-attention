@@ -1393,16 +1393,15 @@ def test_triton_ascend_backend(monkeypatch):
         fused_recurrent_gdn2_fwd_npu,
         fused_recurrent_gdn2_fwd_verifier,
     )
-    from fla.ops.gdn2.chunk import chunk_gdn2_supports_v_first
     from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_state
     from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 
-    for op in (
-        chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd,
-        chunk_gdn2_supports_v_first, chunk_gdn2_bwd_state,
-    ):
+    adapter = backends._function_registries[inspect.unwrap(chunk_gdn2)]._backends['triton_ascend']
+    assert inspect.signature(adapter.chunk_gdn2) == inspect.signature(chunk_gdn2)
+
+    for op in (chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd, chunk_gdn2_bwd_state):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
     for op, npu_fn, verifier in (
@@ -1435,6 +1434,7 @@ def test_triton_ascend_backend(monkeypatch):
     if IS_NPU:
         calls = []
         for entry in (
+            chunk_gdn2,
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
             chunk_gdn2_bwd_state,
@@ -1446,7 +1446,7 @@ def test_triton_ascend_backend(monkeypatch):
         ):
             backend = backends._function_registries[inspect.unwrap(entry)]._backends['triton_ascend']
             op_name = entry.__name__
-            fn = backend.implementation
+            fn = backend.get_implementation(op_name)
             monkeypatch.setattr(backend, 'implementation', lambda *a, fn=fn,
                                 n=op_name, **kw: (calls.append(n), fn(*a, **kw))[1])
 
@@ -1486,6 +1486,7 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gate_cumsum_bwd',
             'chunk_gdn2_bwd_state',
         } <= set(calls)
+        assert ('chunk_gdn2' in calls) == is_ascend_950
         assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
 
 
