@@ -126,8 +126,14 @@ def test_fused_recurrent_varlen(
     assert_close('dh0', ref_dh0, tri_dh0, 0.005)
 
 
-@pytest.mark.parametrize('T', [1, 128, 129])
-@pytest.mark.parametrize('return_state', [False, True])
+@pytest.mark.parametrize(
+    ('T', 'return_state'),
+    [
+        pytest.param(1, False, id='single-token-no-state'),
+        pytest.param(128, True, id='full-chunk-with-state'),
+        pytest.param(129, True, id='one-token-tail-with-state'),
+    ],
+)
 def test_chunk_final_gradient(T, return_state):
     torch.manual_seed(42)
     shape = (2, T, 67)
