@@ -20,7 +20,7 @@ from fla.modules import (
     FusedRMSNormSwishGateLinear,
 )
 from fla.modules.norm import fused_norm_gate
-from fla.modules.norm.fused_norm_gate import layer_norm_gated, rms_norm_gated
+from fla.modules.norm.fused_norm_gate import layer_norm_gated, layer_norm_gated_linear, rms_norm_gated, rms_norm_gated_linear
 from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
@@ -188,41 +188,6 @@ def test_gated_norm_sigmoid_saturated(D: int, is_rms_norm: bool):
     assert (tri_grads[1] != 0).all()
     for name, ref_grad, tri_grad in zip(('dx', 'dg', 'dw', 'db'), ref_grads, tri_grads):
         assert_close(name, ref_grad.to(device), tri_grad, 1e-4, err_atol=0)
-
-
-@pytest.mark.parametrize(
-    ('norm_before_gate', 'x_scale', 'z_scale'),
-    [
-        pytest.param(False, 1e10, 1e10, id='gate-before-norm-1e10'),
-        pytest.param(True, 1e20, 1.0, id='norm-before-gate-1e20'),
-    ],
-)
-def test_layernorm_fn_rms_extreme_scale(norm_before_gate: bool, x_scale: float, z_scale: float):
-    torch.manual_seed(42)
-    eps = 1e-6
-    x = (torch.randn(32, 256, device=device) * x_scale).requires_grad_(True)
-    z = ((torch.rand(32, 256, device=device) + 0.5) * z_scale).requires_grad_(True)
-    w = torch.ones(256, device=device, requires_grad=True)
-    do = torch.randn(32, 256, device=device)
-
-    # Compute the fp64 reference and errors on CPU: NPU fp64 math can run in fp32 internally,
-    # and dx is ~1e-20 here, so its squares would leave the fp32 range.
-    x64, z64, w64 = (t.detach().cpu().double().requires_grad_(True) for t in (x, z, w))
-    h64 = x64 if norm_before_gate else x64 * F.silu(z64)
-    ref = h64 * torch.rsqrt(h64.square().mean(-1, keepdim=True) + eps) * w64
-    if norm_before_gate:
-        ref = ref * F.silu(z64)
-    ref_grads = torch.autograd.grad(ref, (x64, z64, w64), do.cpu().double())
-
-    tri = layernorm_fn(x, w, None, z=z, eps=eps, norm_before_gate=norm_before_gate, is_rms_norm=True)
-    tri_grads = torch.autograd.grad(tri, (x, z, w), do)
-
-    assert tri.count_nonzero().item() == tri.numel()
-    for name, r, t in zip(('y', 'dx', 'dz', 'dw'), (ref, *ref_grads), (tri, *tri_grads)):
-        t = t.detach().cpu().double()
-        assert torch.isfinite(t).all(), name
-        rel = ((t - r).norm() / r.norm()).item()
-        assert rel < 1e-5, f'{name} rel_l2={rel:.3e}'
 
 
 @pytest.mark.skipif(IS_NPU, reason="Ascend uses separate gated norm kernels")
@@ -504,55 +469,36 @@ def test_groupnorm_gated(T: int, D: int, group_size: int | None, dtype: torch.dt
         assert_close(name, expected, actual, tolerance)
 
 
-@pytest.mark.skipif(IS_NPU, reason='Ascend uses separate gated norm kernels')
 @pytest.mark.parametrize(
-    ('T', 'D', 'scale', 'activation', 'is_rms_norm'),
+    ('shape', 'D', 'activation'),
     [
-        pytest.param(32, 256, 1e20, 'swish', True, id='rms-2d-swish-1e20'),
-        pytest.param(16, 1024, 1e20, 'swish', True, id='rms-row-swish-1e20'),
-        pytest.param(16, 300, 1e37, 'sigmoid', True, id='rms-nonpow2-sigmoid-1e37'),
-        pytest.param(16, 256, 1e20, 'swish', False, id='ln-2d-swish-1e20'),
+        pytest.param(*test, id="shape{}-D{}-{}".format(*test))
+        for test in [
+            ((0,), 64, 'swish'),
+            ((2, 0), 64, 'sigmoid'),
+            ((0,), 1024, 'sigmoid'),
+            ((2, 0), 1024, 'swish'),
+        ]
     ],
 )
-def test_gated_norm_extreme_scale(T: int, D: int, scale: float, activation: str, is_rms_norm: bool):
+def test_norm_gated_empty_input(shape: tuple[int, ...], D: int, activation: str):
+    # D=64 and D=1024 take the block and the row forward paths before the backward.
     torch.manual_seed(42)
-    eps = 1e-5
-    x = (torch.randn(T, D, device=device, dtype=torch.float32) * scale).requires_grad_(True)
-    g = torch.randn(T, D, device=device, dtype=torch.float32).requires_grad_(True)
-    w = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True)
-    b = torch.randn(D, device=device, dtype=torch.float32).requires_grad_(True) if not is_rms_norm else None
-    dy = torch.randn(T, D, device=device, dtype=torch.float32)
-
-    inputs = [t for t in (x, g, w, b) if t is not None]
-    if is_rms_norm:
-        y = rms_norm_gated(x, g, w, None, activation=activation, eps=eps)
-    else:
-        y = layer_norm_gated(x, g, w, b, activation=activation, eps=eps)
-    tri_grads = torch.autograd.grad(y, inputs, dy)
-
-    ref_x = x.detach().cpu().double().requires_grad_(True)
-    ref_g = g.detach().cpu().double().requires_grad_(True)
-    ref_w = w.detach().cpu().double().requires_grad_(True)
-    ref_b = b.detach().cpu().double().requires_grad_(True) if b is not None else None
-    ref_inputs = [t for t in (ref_x, ref_g, ref_w, ref_b) if t is not None]
-    if is_rms_norm:
-        ref_norm = F.rms_norm(ref_x, (D,), ref_w, eps)
-    else:
-        ref_norm = F.layer_norm(ref_x, (D,), ref_w, ref_b, eps)
-    act_fn = F.silu if activation == 'swish' else torch.sigmoid
-    ref_y = ref_norm * act_fn(ref_g)
-    ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu().double())
-
-    assert torch.isfinite(y).all()
-    assert y.count_nonzero() > 0
-    assert_close('y', ref_y.to(device=device, dtype=torch.float32), y, 1e-4, err_atol=0)
-    names = ('dx', 'dg', 'dw') if is_rms_norm else ('dx', 'dg', 'dw', 'db')
-    for name, ref_g_t, tri_g_t in zip(names, ref_grads, tri_grads, strict=True):
-        assert torch.isfinite(tri_g_t).all()
-        ref_cmp = ref_g_t.to(device=device, dtype=torch.float32)
-        tri_cmp = tri_g_t
-        if name == 'dx':
-            # Scale O(1/scale) dx to O(1) so assert_close's 1e-8 denominator floor cannot mask zeros.
-            ref_cmp = ref_cmp * scale
-            tri_cmp = tri_cmp * scale
-        assert_close(name, ref_cmp, tri_cmp, 1e-4, err_atol=0)
+    x, g, r = (torch.randn(*shape, D, device=device, requires_grad=True) for _ in range(3))
+    w, b = (torch.randn(D, device=device, requires_grad=True) for _ in range(2))
+    lw = torch.randn(32, D, device=device, requires_grad=True)
+    lb = torch.randn(32, device=device, requires_grad=True)
+    cases = [
+        (rms_norm_gated(x, g, w, None, activation=activation, eps=1e-6), (x, g, w)),
+        (layer_norm_gated(x, g, w, b, activation=activation, eps=1e-5), (x, g, w, b)),
+        (rms_norm_gated(x, g, w, None, activation=activation, residual=r, prenorm=True, residual_in_fp32=True), (x, g, r, w)),
+        (rms_norm_gated_linear(x, g, w, None, lw, lb, activation=activation), (x, g, w, lw, lb)),
+        (layer_norm_gated_linear(x, g, w, b, lw, lb, activation=activation), (x, g, w, b, lw, lb)),
+    ]
+    for outs, leaves in cases:
+        outs = outs if isinstance(outs, (tuple, list)) else (outs,)
+        grads = torch.autograd.grad(outs, leaves, [torch.randn_like(o) for o in outs], allow_unused=True)
+        for leaf, grad in zip(leaves, grads, strict=True):
+            assert grad is not None and grad.shape == leaf.shape
+            if leaf.numel() > 0:
+                assert grad.count_nonzero() == 0

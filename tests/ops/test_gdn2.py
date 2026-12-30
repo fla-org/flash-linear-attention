@@ -539,6 +539,7 @@ def test_chunk_invalid_args():
             # asymmetric K != V, K=V=128/256, state_v_first, disable_recompute, mixed [-5, 0] gates, and saturated lower_bound
             (2, 160, 2, 128, 64, 0.1, 1.0, 0.0, True, True, True, False, False, None, True, True, False, False, torch.bfloat16),
             (1, 64, 1, 128, 128, 1.0, 1.0, 0.0, True, True, True, False, False, None, False, False, False, False, torch.bfloat16),
+            (1, 129, 2, 128, 128, 0.1, 64.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (1, 128, 2, 256, 256, 0.1, 1.0, 0.0, True, True, True, False, False, None, False, True, False, False, torch.bfloat16),
             (2, 256, 2, 64, 128, 0.5, 1.0, 0.0, True, True, False, False, False, None, True, True, False, False, torch.float32),
             (2, 256, 2, 64, 64, 1.0, 1.0, 0.0, True, True, True, True, False, None, False, False, True, True, torch.float32),
@@ -1082,6 +1083,7 @@ def test_chunk_causality(
             # the packed length is chunk-aligned, but the two sequences have only subchunk alignment.
             (2, 64, 64, 0.0, True, False, False, None, False, False, [0, 64, 128], torch.float32),
             (2, 128, 256, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16),
+            (2, 128, 128, 0.0, True, True, True, -5.0, False, False, [0, 17, 146], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             # a small safe-gate batch and a V-first batch spanning multiple key and value tiles.
             (2, 32, 128, 0.0, True, False, True, -5.0, True, False, [0, 15, 80, 145], torch.bfloat16),
