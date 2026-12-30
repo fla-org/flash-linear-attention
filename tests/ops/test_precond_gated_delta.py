@@ -280,6 +280,8 @@ def test_chunk(
         pytest.param(4, 128, 0, cu_seqlens, dtype, id=f"packed-{layout}-{dtype}")
         for layout, cu_seqlens in [('aligned', [0, 64, 128]), ('segment-tails', [0, 63, 128])]
         for dtype in (torch.bfloat16,)
+    ] + [
+        pytest.param(4, 32, 0, [0, 256, 500, 1000], torch.bfloat16, id="small-head-dim"),
     ],
 )
 @pytest.mark.smoke
