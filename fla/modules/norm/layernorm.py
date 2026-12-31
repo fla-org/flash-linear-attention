@@ -224,7 +224,7 @@ def layer_norm_bwd_kernel(
     o_d = tl.arange(0, BD)
     m_d = o_d < D
     if HAS_WEIGHT:
-        b_w = tl.load(w + i_g * D + o_d, mask=m_d).to(tl.float32)
+        b_w = tl.load(w + i_g * D + o_d, mask=m_d, other=0.0).to(tl.float32)
         b_dw = tl.zeros((BT, BD), dtype=tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + i_g * D + o_d, mask=m_d, other=0.0).to(tl.float32)
@@ -335,7 +335,7 @@ def layer_norm_bwd_kernel_row(
     mask = o_d < D
 
     if HAS_WEIGHT:
-        b_w = tl.load(w + i_g * D + o_d, mask=mask).to(tl.float32)
+        b_w = tl.load(w + i_g * D + o_d, mask=mask, other=0.0).to(tl.float32)
         b_dw = tl.zeros((BD,), dtype=tl.float32)
     if RECOMPUTE_OUTPUT and HAS_BIAS:
         b_b = tl.load(b + i_g * D + o_d, mask=mask, other=0.0).to(tl.float32)
