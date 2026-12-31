@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.distributed.distributed_c10d import _get_default_store
 
 from fla.ops.cp import build_cp_context
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -100,6 +101,14 @@ def _run_chunk(
         ref_dg = g_ref.grad.detach()
         ref_db = beta_ref.grad.detach()
 
+    # Cold reference compilation on rank 0 can outlast HCCL's barrier connection timeout.
+    if IS_NPU:
+        store = _get_default_store()
+        key = 'gdn_cp_reference_done'
+        if rank == 0:
+            store.set(key, '1')
+        else:
+            store.get(key)
     dist.barrier()
 
     context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD, head_exchange=head_exchange)

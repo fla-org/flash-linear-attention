@@ -13,6 +13,12 @@ from fla.ops.cp.context import _check_cp_device
 from fla.utils import IS_NPU, autotune_cache_kwargs
 
 CP_DOT_PRECISION = tl.constexpr('ieee' if IS_NPU else 'tf32x3')
+_MERGE_CONFIGS = [
+    triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+    for num_warps in [2, 4]
+    for num_stages in [1, 2, 3, 4]
+    for BV in [32, 64]
+]
 
 
 @triton.jit
@@ -73,12 +79,7 @@ def _prune_cp_configs(configs, nargs, **kwargs):
     'USE_H_SEQ_IDX': lambda args: args['h_seq_idx'] is not None,
 })
 @triton.autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [1, 2, 3, 4]
-        for BV in [32, 64]
-    ],
+    configs=_MERGE_CONFIGS,
     key=['HV', 'K', 'V', 'STATE_V_FIRST', 'IS_INTRACARD'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
@@ -259,12 +260,7 @@ def chunk_cp_merge(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [1, 2, 3, 4]
-        for BV in [32, 64]
-    ],
+    configs=_MERGE_CONFIGS,
     key=['HV', 'K', 'V', 'STATE_V_FIRST'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
