@@ -936,6 +936,7 @@ def test_chunk_state_v_first(
             (2, 4, 64, 64, 0.0, True, True, True, True, False, False, False, [0, 1], 64, torch.bfloat16),
             (2, 4, 64, 64, 0.0, True, False, False, False, False, False, True, [0, 256, 500, 1000], 64, torch.bfloat16),
             (4, 4, 256, 256, 0.5, False, False, False, False, False, False, False, [0, 100, 260], 64, torch.bfloat16),
+            (2, 4, 128, 128, 0.0, True, True, True, True, False, False, False, [0, 65, 193, 256], 64, torch.bfloat16),
         ]
     ],
 )
