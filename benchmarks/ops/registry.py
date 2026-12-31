@@ -420,6 +420,26 @@ register_op(OpConfig(
     test_file='tests/ops/test_gdn.py',
 ))
 
+register_op(OpConfig(
+    name='fused_recurrent_gdn',
+    import_path='fla.ops.gated_delta_rule',
+    inputs={
+        **_simple_qkv,
+        'g': TensorSpec(shape_BTH, transform=logsigmoid),
+        'beta': TensorSpec(shape_BTH, transform=sigmoid_transform),
+        'initial_state': TensorSpec(shape_BHDD, requires_grad=False, dtype='float32'),
+    },
+    func_name='fused_recurrent_gated_delta_rule',
+    extra_kwargs={'use_qk_l2norm_in_kernel': True, 'output_final_state': True},
+    skip_backward=True,
+    category='gate_beta',
+    test_file='tests/ops/test_gdn.py',
+    default_shapes={
+        f'B{B}_T1_H16_D128': {'B': B, 'T': 1, 'H': 16, 'D': 128}
+        for B in (1, 32, 256)
+    },
+))
+
 _gdn2_default_shapes = {
     **SHAPE_CONFIGS,
     'B1_T32768_H1_D32': {'B': 1, 'T': 32768, 'H': 1, 'D': 32},
