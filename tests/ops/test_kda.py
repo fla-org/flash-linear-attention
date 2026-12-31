@@ -1026,6 +1026,7 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (2, 2, 60, 60, 0.0, True, True, False, False, True, False, [0, 17, 50, 115, 115], 64, torch.bfloat16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
             (2, 2, 128, 128, 0.0, True, True, True, False, True, True, [0, 65, 193, 256], 64, torch.bfloat16),
+            (2, 2, 128, 128, 0.0, True, False, False, False, False, False, [0, 37, 101, 197], 64, torch.bfloat16),
         ]
     ],
 )
