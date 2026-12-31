@@ -420,6 +420,33 @@ register_op(OpConfig(
     test_file='tests/ops/test_gdn.py',
 ))
 
+_GDP_NUM_HOUSEHOLDER = 2
+
+
+def _shape_gdp_kv(B, T, H, D, **kw):
+    return shape_BTHD(B, T * _GDP_NUM_HOUSEHOLDER, H, D, **kw)
+
+
+def _shape_gdp_beta(B, T, H, D, **kw):
+    return shape_BTH(B, T * _GDP_NUM_HOUSEHOLDER, H, D, **kw)
+
+
+register_op(OpConfig(
+    name='chunk_gdp',
+    import_path='fla.ops.gated_delta_product',
+    func_name='chunk_gated_delta_product',
+    inputs={
+        'q': TensorSpec(shape_BTHD),
+        'k': TensorSpec(_shape_gdp_kv),
+        'v': TensorSpec(_shape_gdp_kv),
+        'g': TensorSpec(shape_BTH, transform=logsigmoid),
+        'beta': TensorSpec(_shape_gdp_beta, transform=sigmoid_transform),
+    },
+    extra_kwargs={'num_householder': _GDP_NUM_HOUSEHOLDER, 'use_qk_l2norm_in_kernel': True},
+    category='gate_beta',
+    test_file='tests/ops/test_gdp.py',
+))
+
 _gdn2_default_shapes = {
     **SHAPE_CONFIGS,
     'B1_T32768_H1_D32': {'B': 1, 'T': 32768, 'H': 1, 'D': 32},

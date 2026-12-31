@@ -5,9 +5,13 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from fla.backends import TritonAscendBackend
 from fla.ops.gated_delta_product.chunk import chunk_gated_delta_product
 from fla.ops.gated_delta_product.chunk_ref import chunk_gated_delta_product_ref
 from fla.ops.gated_delta_product.naive import naive_recurrent_gated_delta_product
+
+if TritonAscendBackend.is_available():
+    from fla.ops.gated_delta_product.backends import triton_ascend  # noqa: F401
 
 __all__ = [
     'chunk_gated_delta_product',
