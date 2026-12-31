@@ -1491,7 +1491,18 @@ def chunk_gated_delta_rule_fwd_h_npu(
             state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
         )
     dense_tail = tail_tiles is not None
-    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
+    if dense_tail:
+        BK, BV = tail_tiles
+    elif (
+        masked and cu_seqlens is not None and not state_v_first and not is_ascend_950
+        and BT == 64 and K == V == 128 and gk is not None and g is None
+        and k.dtype == w.dtype == u.dtype == torch.bfloat16
+        and get_ub_manager().ub_capacity_bytes >= 192 * 1024
+    ):
+        # A single K slab fits masked key-gated chunks at BV=64. BV=128 overflows a 192 KiB UB.
+        BK, BV = 128, 64
+    else:
+        BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
