@@ -749,9 +749,11 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             **core_base,
         ),
     )
+    # Fused gate backward reuses dA_mid, leaving room for double buffering.
+    dot_options = ascend_compile_kwargs(workspace_multibuffer=2 if fuse_g else 1)
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu,
-        compile_kwargs=ascend_compile_kwargs(),
+        compile_kwargs=dot_options,
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -765,7 +767,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     )
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu,
-        compile_kwargs=ascend_compile_kwargs(),
+        compile_kwargs=dot_options,
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
