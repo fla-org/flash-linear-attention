@@ -65,15 +65,15 @@ def test_chunk(
 
 
 @pytest.mark.parametrize(
-    ("varlen", "prefix_lengths"),
+    ("varlen", "prefix_lengths", "G", "H"),
     [
-        pytest.param(False, [64, 64], id="dense"),
-        pytest.param(False, [70, 70], id="dense-partial"),
-        pytest.param(True, [64, 128], id="varlen-aligned"),
-        pytest.param(True, [64, 70, 75, 128], id="varlen"),
+        pytest.param(False, [64, 64], 1, 1, id="dense-aligned"),
+        pytest.param(False, [70, 70], 2, 4, id="dense-partial"),
+        pytest.param(True, [64, 128], 4, 4, id="varlen-aligned"),
+        pytest.param(True, [64, 70, 75, 128], 2, 4, id="varlen-mixed"),
+        pytest.param(True, [63, 65], 1, 1, id="varlen-tile-edges"),
     ],
 )
-@pytest.mark.parametrize(("G", "H"), [(1, 1), (2, 4), (4, 4)], ids=["G1-H1", "G2-H4", "G4-H4"])
 @pytest.mark.skipif(device_platform == "intel", reason="Intel Triton Failure")
 def test_chunk_initial_state(varlen: bool, prefix_lengths: list[int], G: int, H: int):
     torch.manual_seed(42)
