@@ -1182,15 +1182,33 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         original_cu_seqlens = cu_seqlens
         original_T = T
 
+        # Only a partial tile has to be replayed. Read its size together with
+        # the length needed to select the number of hierarchy levels.
+        replay_tokens = 0
+        input_tokens = T
         if cu_seqlens is None:
-            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
+            offset = 0
+            if offsets is not None:
+                if offsets.numel() == 1:
+                    offset = offsets.item()
+                else:
+                    min_offset, offset = torch.stack(torch.aminmax(offsets)).tolist()
+                    assert min_offset == offset
+                replay_tokens = offset % BT
+            max_sequence_length = T + offset
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
             sequence_lengths = torch.diff(cu_seqlens)
-            if offsets is not None:
-                sequence_lengths = sequence_lengths + offsets
-            max_sequence_length = sequence_lengths.max().item()
+            if offsets is None:
+                max_sequence_length = sequence_lengths.max().item()
+            else:
+                extra = torch.cumsum(offsets % BT, dim=0)
+                max_sequence_length, replay_tokens, input_tokens = torch.stack(
+                    ((sequence_lengths + offsets).max(), extra[-1], cu_seqlens[-1]),
+                ).tolist()
+                if replay_tokens:
+                    cu_seqlens = cu_seqlens + F.pad(extra, (1, 0))
             B = len(cu_seqlens) - 1
         NT = ceil_div(max_sequence_length, BT)
         MAX_LEVEL = ceil_log(NT, 2) - 1
@@ -1211,18 +1229,16 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             device=v.device,
         )
 
-        if initial_state is not None:
-            if cu_seqlens is not None:
-                cu_seqlens = cu_seqlens + F.pad(torch.cumsum(offsets % BT, dim=0), (1, 0))
-            else:
-                assert (offsets == offsets[0]).all()
-                T += offsets[0].item() % BT
-            S1 = cu_seqlens[-1] if cu_seqlens is not None else T
-            q_new = torch.zeros((S0, S1, G, K), dtype=q.dtype, device=q.device)
-            k_new = torch.zeros((S0, S1, G, K), dtype=k.dtype, device=k.device)
-            v_new = torch.zeros((S0, S1, H, V), dtype=v.dtype, device=v.device)
-            g_new = torch.zeros((S0, S1, H), dtype=g.dtype, device=g.device)
-            level_scales_new = torch.zeros((S0, S1, H, L), dtype=level_scales.dtype, device=level_scales.device)
+        if replay_tokens:
+            S1 = input_tokens + replay_tokens
+            if cu_seqlens is None:
+                T = S1
+            # copy_input_kernel writes both the replayed prefix and every new row.
+            q_new = q.new_empty((S0, S1, G, K))
+            k_new = k.new_empty((S0, S1, G, K))
+            v_new = v.new_empty((S0, S1, H, V))
+            g_new = g.new_empty((S0, S1, H))
+            level_scales_new = level_scales.new_empty((S0, S1, H, L))
 
             copy_input_kernel[(B * H,)](
                 q=q,
@@ -1312,11 +1328,12 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         ctx.scale = scale
 
         if output_final_state:
-            q_prev = torch.zeros((B, BT, G, K), dtype=q.dtype, device=q.device)
-            k_prev = torch.zeros((B, BT, G, K), dtype=k.dtype, device=k.device)
-            v_prev = torch.zeros((B, BT, H, V), dtype=v.dtype, device=v.device)
-            g_prev = torch.zeros((B, BT, H), dtype=g.dtype, device=g.device)
-            level_scales_prev = torch.zeros((B, BT, H, L), dtype=level_scales.dtype, device=level_scales.device)
+            # The copy writes all BT rows, including zeros past the last token.
+            q_prev = q.new_empty((B, BT, G, K))
+            k_prev = k.new_empty((B, BT, G, K))
+            v_prev = v.new_empty((B, BT, H, V))
+            g_prev = g.new_empty((B, BT, H))
+            level_scales_prev = level_scales.new_empty((B, BT, H, L))
 
             copy_last_chunk_kernel[(B * H,)](
                 q=q,
