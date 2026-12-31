@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,12 +16,55 @@ import torch.distributed as dist
 from fla.backends import dispatch
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
-from fla.ops.cp.chunk_merge import chunk_cp_merge
+from fla.ops.cp.chunk_merge import chunk_cp_merge, chunk_cp_merge_heads
 from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.cp.context import _check_cp_device
 
 if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
+
+
+@lru_cache
+def _head_splits(heads: int, size: int) -> list[int]:
+    # Interleave extra heads across nodes instead of concentrating them on the first ranks.
+    return [(r + 1) * heads // size - r * heads // size for r in range(size)]
+
+
+def _exchange_by_head(
+    summary: torch.Tensor,
+    state: torch.Tensor,
+    context: FLACPContext,
+    rank: int,
+    forward: bool,
+    state_v_first: bool,
+) -> None:
+    """Send head ranges to their owners, merge in group rank order, then return states in head order."""
+    counts = context._head_exchange_counts
+    size = context.group.size()
+    if counts.shape != (2, size) or counts.device != summary.device:
+        raise ValueError("Head exchange requires a context built for the current CP group and device.")
+    HV, K, VK = summary.shape
+    local_heads, remainder = divmod(HV, size)
+    splits = None
+    if remainder:
+        splits = _head_splits(HV, size)
+        local_heads = splits[rank]
+
+    # Every source sends this owner the same number of heads. Reverse the split on the way back.
+    rows = size * local_heads
+    received = summary.new_empty((rows, K, VK))
+    dist.all_to_all_single(received, summary, input_split_sizes=splits, group=context.group)
+    merged = state.new_empty((rows, *state.shape[1:]))
+    # Empty owners still send their summaries and receive their own boundary states.
+    if local_heads:
+        chunk_cp_merge_heads(
+            h=merged,
+            hm=received.view(size, local_heads, K, VK),
+            counts=counts[0 if forward else 1],
+            state_v_first=state_v_first,
+            forward=forward,
+        )
+    dist.all_to_all_single(state, merged, output_split_sizes=splits, group=context.group)
 
 
 @dispatch('cp')
@@ -122,6 +166,17 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             cu_seqlens=cu_seqlens_last,
             chunk_size=chunk_size,
         )
+    if not use_graph and context._head_exchange_counts is not None:
+        _exchange_by_head(
+            summary=hm,
+            state=initial_state[0],
+            context=context,
+            rank=rank,
+            forward=True,
+            state_v_first=state_v_first,
+        )
+        return initial_state
+
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
     # a zero-rank merge would only re-store the existing zeros
     if use_graph or not context.is_first_rank:
@@ -239,6 +294,17 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             cu_seqlens=cu_seqlens[:2],
             chunk_size=chunk_size,
         )
+
+    if not use_graph and context._head_exchange_counts is not None:
+        _exchange_by_head(
+            summary=dhm,
+            state=dht[-1],
+            context=context,
+            rank=rank,
+            forward=False,
+            state_v_first=state_v_first,
+        )
+        return dht, None
 
     ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
 

@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from fla.ops.cp import build_cp_context
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import gather_global, run_head_exchange, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -30,6 +30,7 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    head_exchange: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +102,7 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD, head_exchange=head_exchange)
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -187,4 +188,17 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+def test_head_exchange_gva(run_distributed):
+    run_distributed(
+        worker=run_head_exchange,
+        run_chunk=_run_chunk,
+        world_size=4,
+        H=6,
+        Hq=2,
+        D=64,
+        lengths=[17, 1500, 531],
+        dtype=torch.bfloat16,
     )

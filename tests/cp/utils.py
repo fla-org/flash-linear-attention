@@ -12,7 +12,7 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
-from fla.utils import device_torch_lib
+from fla.utils import IS_NVIDIA, device_torch_lib
 
 
 def shard_tensor(tensor: torch.Tensor, rank: int, world_size: int, layout: str = 'contiguous') -> torch.Tensor:
@@ -36,6 +36,18 @@ def gather_global(tensor: torch.Tensor, world_size: int, layout: str = 'contiguo
         # undo the zigzag permutation: fronts in rank order, then backs reversed
         gathered = [part[:, :part_len] for part in gathered] + [part[:, part_len:] for part in reversed(gathered)]
     return torch.cat(gathered, dim=1)
+
+
+def run_head_exchange(rank, world_size, run_chunk, **kwargs):
+    """Check the real collectives as well as the reference outputs and gradients."""
+    from torch.distributed.tensor.debug import CommDebugMode
+
+    with CommDebugMode() as comm:
+        run_chunk(rank=rank, world_size=world_size, head_exchange=True, **kwargs)
+    counts = comm.get_comm_counts()
+    exchange = IS_NVIDIA and kwargs.get('layout', 'contiguous') == 'contiguous'
+    assert counts.get(torch.ops.c10d.alltoall_base_, 0) == (4 if exchange else 0)
+    assert counts.get(torch.ops.c10d._allgather_base_, 0) == (0 if exchange else 2)
 
 
 def _run_worker(rank, world_size, init_method, backend, worker, kwargs, destroy_process_group):
