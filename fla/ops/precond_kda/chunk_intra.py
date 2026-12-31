@@ -609,6 +609,7 @@ def chunk_precond_kda_fwd_intra(
         SOLVE_TRIL_DOT_PRECISION=solve_tril_precision,
         USE_SAFE_GATE=safe_gate,
     )
+    del Akk_diag
 
     # Step 3: WY representation
     # w uses original k (for read/correction), kg uses k_precond (for write/h update)

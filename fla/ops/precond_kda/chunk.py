@@ -47,6 +47,7 @@ def chunk_precond_kda_fwd(
     eps: float = 1e-6,
     log_atk_scale: torch.Tensor = None,
     transpose_state_layout: bool = False,
+    disable_recompute: bool = False,
 ):
     """
     Forward pass for preconditioned KDA.
@@ -103,6 +104,7 @@ def chunk_precond_kda_fwd(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
     )
+    del k_precond
 
     # Step 3: Hidden state update (uses kg which is k_precond gated)
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
@@ -116,6 +118,9 @@ def chunk_precond_kda_fwd(
         chunk_indices=chunk_indices,
         state_v_first=transpose_state_layout,
     )
+    u = None
+    if not disable_recompute:
+        w, kg = None, None
 
     # Step 4: Output computation
     o = chunk_gla_fwd_o_gk(
@@ -214,6 +219,7 @@ def chunk_precond_kda_bwd(
             chunk_indices=chunk_indices,
             state_v_first=transpose_state_layout,
         )
+        del u
     else:
         # Intermediates (w, u, kg, v_new, h) saved from forward; only need qg
         _, _, qg, _ = recompute_w_u_fwd(
@@ -260,6 +266,7 @@ def chunk_precond_kda_bwd(
         chunk_indices=chunk_indices,
         state_v_first=transpose_state_layout,
     )
+    del w, qg, kg
 
     # Step 5+6: Inter-chunk + WY backward (matching KDA's chunk_kda_bwd_wy_dqkg)
     dq, dk, dkg, dv, dbeta, dg, dAkk = chunk_precond_kda_bwd_wy_dqkg(
@@ -281,6 +288,7 @@ def chunk_precond_kda_bwd(
         chunk_indices=chunk_indices,
         transpose_state_layout=transpose_state_layout,
     )
+    del v_new, h, dh
 
     # Step 7: Asymmetric intra backward
     dq2, dk_intra, dk_precond2, dbeta2, dg3 = chunk_precond_kda_bwd_intra(
@@ -302,6 +310,7 @@ def chunk_precond_kda_bwd(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
     )
+    del dAqk, dAkk, dq, dk, dkg, dbeta, dg, k_precond
 
     dk_precond_total = dk_precond2
     dk = dk_intra
@@ -321,6 +330,7 @@ def chunk_precond_kda_bwd(
         log_atk_scale=log_atk_scale,
         dat=dat,
     )
+    del ac, a_atk, sa_atk, dk_precond_total, dk_precond2
 
     # Combine dk gradients
     dk_total = dk + dk_atk
@@ -376,9 +386,10 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
             k, k_rstd = l2norm_fwd(k)
 
         # Compute gate + cumsum
-        g_org = g
+        g_org = g if use_gate_in_kernel else None
+        g_dtype = g.dtype
         g = chunk_gate_cumsum_fwd(
-            g=g_org,
+            g=g,
             A_log=A_log,
             dt_bias=dt_bias,
             chunk_size=chunk_size,
@@ -412,6 +423,7 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
             eps=eps,
             log_atk_scale=log_atk_scale,
             transpose_state_layout=transpose_state_layout,
+            disable_recompute=disable_recompute,
         )
 
         if return_intermediate_states:
@@ -445,6 +457,7 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
         ctx.eps = eps
         ctx.lower_bound = lower_bound
         ctx.disable_recompute = disable_recompute
+        ctx.g_dtype = g_dtype
 
         return o.to(q.dtype), final_state, at
 
@@ -504,6 +517,7 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
             h=h,
             dat=dat,
         )
+        del g
 
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
@@ -531,7 +545,7 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
             dq.to(q),
             dk.to(k),
             dv.to(v),
-            dg.to(g_org),
+            dg.to(ctx.g_dtype),
             dg_atk.to(g_atk),
             dbeta_atk.to(beta_atk),
             dbeta.to(beta),
