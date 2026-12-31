@@ -19,6 +19,18 @@ from fla.utils import IS_INTEL, autotune_cache_kwargs
 FWD_WY_NUM_WARPS = [2, 4, 8, 16] if IS_INTEL else [2, 4, 8]
 
 
+@triton.jit
+def _wy_value_dot(b_A, b_v, b_beta, acc=None):
+    b_scaled = b_v * b_beta[:, None]
+    b_hi = b_scaled.to(b_v.dtype)
+    b_u = tl.dot(b_A, b_hi, acc, allow_tf32=False)
+    if b_v.dtype == tl.bfloat16 and b_beta.dtype == tl.float32:
+        # Preserve small updates when adjacent rows of scaled values cancel.
+        b_lo = (b_scaled - b_hi.to(tl.float32)).to(tl.bfloat16)
+        b_u = tl.dot(b_A, b_lo, b_u)
+    return b_u
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
@@ -82,8 +94,7 @@ def chunk_gated_delta_rule_fwd_kernel_wy(
         p_v = v + (bos * HV + i_h) * V + o_t[:, None] * (HV * V) + o_v[None, :]
         p_u = u + (bos * HV + i_h) * V + o_t[:, None] * (HV * V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
-        b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
-        b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+        b_u = _wy_value_dot(b_A, b_v, b_b)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
 
     if USE_G:
