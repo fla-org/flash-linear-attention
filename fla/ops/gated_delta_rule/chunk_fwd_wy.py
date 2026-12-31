@@ -13,7 +13,7 @@ from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
-from fla.utils import IS_INTEL, autotune_cache_kwargs
+from fla.utils import IS_AMD_RDNA4, IS_INTEL, autotune_cache_kwargs
 
 # Intel keeps scaling past the warp counts NVIDIA prefers: 16 warps is ~1.3x faster than 8.
 FWD_WY_NUM_WARPS = [2, 4, 8, 16] if IS_INTEL else [2, 4, 8]
@@ -27,7 +27,8 @@ FWD_WY_NUM_WARPS = [2, 4, 8, 16] if IS_INTEL else [2, 4, 8]
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in FWD_WY_NUM_WARPS
-        for num_stages in [2, 3, 4]
+        # RDNA4 (64 KiB LDS) spills VGPRs/LDS at num_stages > 2 with heavy cold-JIT cost
+        for num_stages in ([2] if IS_AMD_RDNA4 else [2, 3, 4])
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
     **autotune_cache_kwargs,
