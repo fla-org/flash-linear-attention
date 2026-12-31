@@ -132,6 +132,7 @@
 | 2026 | Gated Slot Attention 2        | [Gated Slot Attention-2: Two-Sided Associative Memory Correction in Linear Attention](https://arxiv.org/abs/2610.02816)                       | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/models/gsa2)                    |
 | 2026 | IsoKDN                        | [Kalman Delta Networks: Uncertainty-aware Associative Memory](https://arxiv.org/abs/2609.07816)                                               | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/iso_kdn)                    |
 | 2026 | MemoryAttention               | [Memory Attention](https://arxiv.org/abs/2609.28399)                                                                                         | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/models/memory_attn)             |
+| 2026 | SwiLA (plain recurrent)       | [Switching Linear Attention](https://arxiv.org/abs/2609.39034)                                                                                | [code](fla/models/swila)                                                                              |
 
 ## Installation
 
