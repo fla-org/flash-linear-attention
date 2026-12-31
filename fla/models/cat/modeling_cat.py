@@ -673,6 +673,8 @@ class CATForCausalLM(CATPreTrainedModel, FLAForCausalLM, FLAGenerationMixin):
             'attention_mask': attention_mask,
             'chunk_size': chunk_size,
         }
+        if 'output_hidden_states' in kwargs:
+            model_inputs['output_hidden_states'] = kwargs['output_hidden_states']
         if logits_to_keep is not None:
             model_inputs['logits_to_keep'] = logits_to_keep
         return model_inputs

@@ -303,14 +303,21 @@ def test_cat_full_prefix_generation():
     input_ids = torch.randint(0, config.vocab_size, (1, 8), device=device)
 
     with torch.no_grad():
-        output_ids = model.generate(
+        output = model.generate(
             input_ids,
             max_new_tokens=2,
             do_sample=False,
             use_cache=False,
             chunk_size=4,
             pad_token_id=0,
+            output_hidden_states=True,
+            return_dict_in_generate=True,
         )
 
-    assert output_ids.shape == (1, 10)
-    assert torch.equal(output_ids[:, :8], input_ids)
+        assert output.sequences.shape == (1, 10)
+        assert torch.equal(output.sequences[:, :8], input_ids)
+        assert len(output.hidden_states) == 2
+        for step, states in enumerate(output.hidden_states):
+            prefix = output.sequences[:, :input_ids.shape[1] + step]
+            reference = model(prefix, chunk_size=4, output_hidden_states=True)
+            torch.testing.assert_close(states, reference.hidden_states)
