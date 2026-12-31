@@ -65,6 +65,48 @@ o_local, _ = chunk_kda(
 > - CP expects `B == 1` for varlen and uses rank-local `cu_seqlens` from context.
 > - `initial_state` and `output_final_state=True` are not supported in CP mode.
 
+### Reuse CP entry states during activation checkpointing on Ascend
+
+When a non-reentrant PyTorch checkpoint wraps KDA or GDN, its replay normally
+repeats the forward summary kernels, AllGather and merge. To reuse the merged
+entry state instead, build the context outside the checkpoint and pass the same
+factory on every CP rank.
+
+```python
+from torch.utils.checkpoint import checkpoint
+
+from fla.ops.cp import cp_recompute_context_fn
+from fla.ops.kda import chunk_kda
+
+
+def core(q, k, v, g, beta):
+    return chunk_kda(q=q, k=k, v=v, g=g, beta=beta, cp_context=cp_context)[0]
+
+
+o_local = checkpoint(
+    core, q_local, k_local, v_local, g_local, beta_local,
+    use_reentrant=False, context_fn=cp_recompute_context_fn,
+)
+```
+
+Local preparation and attention still run on replay. The original forward and
+the backward exchange of state gradients are unchanged. This is independent
+of the operator's internal recomputation policy. The usual state saved for
+backward passes through PyTorch's saved-tensor hooks. The checkpoint context
+holds a separate detached copy so that replay can use it immediately.
+
+For contiguous CP, only the first local document can have an incoming state.
+Each live checkpoint retains one FP32 matrix per value head per such call
+(`4 * HV * K * V` bytes), or just metadata if that document starts here.
+The memory cost adds up across outstanding layers and microbatches.
+Replay restores the other rows as zeros. Snapshots are released on replay
+exit, including early stop, or when an unused graph is discarded.
+
+Use eager Triton-Ascend with the same inputs, CP contexts and call order on
+replay. Metadata checks cannot detect a swap of identical-shaped calls using
+the same context. Nested cache scopes, repeated replay of a retained graph,
+zigzag layouts, graph capture and `torch.compile` are unsupported.
+
 ---
 
 ## Conventions

@@ -12,6 +12,7 @@ Each component keeps its inputs, reference, CP call, and assertions in one test 
 | File                                  | Coverage                                                                                |
 | ------------------------------------- | --------------------------------------------------------------------------------------- |
 | `test_context.py`                     | Sequence partitions, precision keywords, and hardware requirements.                     |
+| `test_checkpoint.py`                 | Entry cache lifetime, replay guards and Ascend forward exchange counts.                 |
 | `test_state.py`                       | Per-head vector-gate addressing in backward summaries.                                  |
 | `test_intracard.py`                   | Backend selection, index caching, and grouped heads.                                    |
 | `test_graph.py`                       | KDA graph replay with one or multiple ranks and changing sequence cuts.                 |

@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from fla.backends import dispatch
+from fla.ops.cp.checkpoint_state_cache import _ACTIVE_REPLAY
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_merge
@@ -41,6 +42,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
 ) -> torch.Tensor | None:
     if context is None or context.group is None:
         return initial_state
+    if _ACTIVE_REPLAY.get() is not None:
+        raise NotImplementedError("CP entry caching requires the Triton-Ascend CP backend.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
