@@ -86,7 +86,11 @@ def launch_dav_kernel(kernel, *, nt: int, bh_total: int, kernel_kwargs: dict) ->
         for bh_off in range(0, bh_total, max_bh):
             bh_len = min(max_bh, bh_total - bh_off)
             kernel_kwargs['BH_OFFSET'] = bh_off
-            kernel[(nt_len, bh_len)](num_warps=DAV_NUM_WARPS, **kernel_kwargs, **ascend_compile_kwargs())
+            kernel[(nt_len, bh_len)](
+                num_warps=DAV_NUM_WARPS,
+                **kernel_kwargs,
+                **ascend_compile_kwargs(workspace_multibuffer=2),
+            )
 
 
 def get_bwd_bk(K: int) -> int:
@@ -1388,7 +1392,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
 
         del dw_kwargs
 
-    # Release the temporary input copies before allocating the final gradients.
+    # release the temporary input copies before allocating the final gradients.
     del v_arg, dv_arg
     if not use_graph:
         db = torch.empty_like(beta, dtype=torch.float)
