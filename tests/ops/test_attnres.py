@@ -96,6 +96,33 @@ def test_attnres(
     not IS_NPU or backends._DISPATCH_DISABLED,
     reason='requires Ascend NPU backend dispatch',
 )
+@pytest.mark.parametrize('column', [False, True], ids=['linear-weight', 'column'])
+@pytest.mark.smoke
+def test_attnres_ascend_query_shape(column: bool):
+    torch.manual_seed(42)
+    D = 128
+    query = torch.nn.Linear(D, 1, bias=False, device=device, dtype=torch.bfloat16).weight
+    if column:
+        query = query.t()
+    residuals = [torch.randn(1, 15, D, device=device, dtype=query.dtype, requires_grad=True) for _ in range(3)]
+    w, ow = [torch.randn(D, device=device, dtype=query.dtype, requires_grad=True) for _ in range(2)]
+    inputs = (query, w, ow, *residuals)
+    ref, ref_p = naive_attnres(query, residuals, w, ow, return_weights=True)
+    tri, tri_p = fused_attnres(query, residuals, w, ow, return_weights=True)
+    assert_close('o', ref, tri, 0.005)
+    assert_close('p', ref_p, tri_p, 0.005)
+    do = torch.randn_like(tri)
+    ref_grads = torch.autograd.grad(ref, inputs, do)
+    tri_grads = torch.autograd.grad(tri, inputs, do)
+    for name, x, expected, actual in zip(('dq', 'dw', 'dow', 'dv0', 'dv1', 'dv2'), inputs, ref_grads, tri_grads):
+        assert actual.shape == x.shape
+        assert_close(name, expected, actual, 0.005)
+
+
+@pytest.mark.skipif(
+    not IS_NPU or backends._DISPATCH_DISABLED,
+    reason='requires Ascend NPU backend dispatch',
+)
 @pytest.mark.parametrize('D', [4096, 7186])
 @pytest.mark.smoke
 def test_attnres_ascend_regression(D: int):
