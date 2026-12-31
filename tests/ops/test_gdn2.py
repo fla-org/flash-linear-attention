@@ -28,6 +28,10 @@ from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.utils import IS_NPU, assert_close, device, get_device_arch, is_ascend_950, testing
 
+ASCEND_910_DISPATCH = (
+    IS_NPU and not backends._DISPATCH_DISABLED and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
+)
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'scale', 'gate_logit_normalizer', 'chunk_size', 'dtype'),
@@ -1060,6 +1064,25 @@ def test_chunk_causality(
         assert torch.equal(ref_grad, tri_grad), f'future gates changed {name} from a prefix-only loss'
 
 
+def _watch_ascend_910_backward(monkeypatch):
+    from fla.ops.gdn2.backends.triton_ascend import chunk
+
+    state = Mock(wraps=chunk.chunk_gated_delta_rule_bwd_dhu)
+    monkeypatch.setattr(chunk, 'chunk_gated_delta_rule_bwd_dhu', state)
+    backend = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
+    intra = Mock(wraps=backend.implementation)
+    monkeypatch.setattr(backend, 'implementation', intra)
+
+    def check(*, safe_gate, packed):
+        state.assert_called_once()
+        assert not state.call_args.kwargs['state_v_first']
+        intra.assert_called_once()
+        assert intra.call_args.kwargs['safe_gate'] == safe_gate
+        assert (intra.call_args.kwargs['cu_seqlens'] is not None) == packed
+
+    return check
+
+
 @pytest.mark.parametrize(
     (
         'H',
@@ -1076,6 +1099,12 @@ def test_chunk_causality(
         'dtype',
     ),
     [
+        pytest.param(
+            4, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16,
+            id='ascend-910-packed-v-first',
+            marks=pytest.mark.skipif(not ASCEND_910_DISPATCH, reason='Ascend 910B or 910_93 dispatch required'),
+        ),
+    ] + [
         pytest.param(
             *test,
             id=(
@@ -1115,7 +1144,10 @@ def test_chunk_varlen(
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
 
-    if IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128]):
+    check_backward = None
+    if ASCEND_910_DISPATCH and not use_gate_in_kernel and (safe_gate or (state_v_first and K == 256)):
+        check_backward = _watch_ascend_910_backward(monkeypatch)
+    if check_backward is not None or (IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128])):
         monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
 
     torch.manual_seed(42)
@@ -1190,6 +1222,8 @@ def test_chunk_varlen(
     if state_v_first:
         tri_ht = tri_ht.transpose(-1, -2)
     ((tri * do).sum() + (tri_ht * dht).sum()).backward(retain_graph=True)
+    if check_backward is not None:
+        check_backward(safe_gate=safe_gate, packed=True)
     tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dw, tri_dh0 = q.grad, k.grad, v.grad, g.grad, b.grad, w.grad, h0.grad
     q.grad = k.grad = v.grad = g.grad = b.grad = w.grad = h0.grad = None
     if use_gate_in_kernel:
@@ -1513,12 +1547,16 @@ def test_chunk_ascend_external_gate_gradient(monkeypatch):
 
 @pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'disable_recompute'),
+    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'disable_recompute', 'safe_gate', 'state_v_first'),
     [
-        pytest.param(2, 256, 4, 32, 32, 1.0, False, id='narrow-state'),
-        pytest.param(2, 128, 8, 128, 128, 1.0, True, id='dense-saved-wy'),
-        pytest.param(2, 128, 8, 192, 64, 1.0, False, id='three-key-slabs'),
-        pytest.param(2, 128, 8, 256, 256, 0.1, False, id='strong-decay-fallback'),
+        pytest.param(2, 256, 4, 32, 32, 1.0, False, False, False, id='narrow-state'),
+        pytest.param(2, 128, 8, 128, 128, 1.0, True, False, False, id='dense-saved-wy'),
+        pytest.param(2, 128, 8, 192, 64, 1.0, False, False, False, id='three-key-slabs'),
+        pytest.param(2, 128, 8, 256, 256, 0.1, False, False, False, id='strong-decay-fallback'),
+        pytest.param(
+            1, 129, 2, 256, 256, 1.0, False, True, True, id='ascend-910-v-first-safe-tail',
+            marks=pytest.mark.skipif(not ASCEND_910_DISPATCH, reason='Ascend 910B or 910_93 dispatch required'),
+        ),
     ],
 )
 def test_chunk_ascend_training(
@@ -1529,9 +1567,13 @@ def test_chunk_ascend_training(
     V: int,
     gate_logit_normalizer: float,
     disable_recompute: bool,
+    safe_gate: bool,
+    state_v_first: bool,
     monkeypatch,
 ):
     monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    if state_v_first:
+        check_backward = _watch_ascend_910_backward(monkeypatch)
     is_a3 = get_device_arch().lower().startswith('ascend910_93')
     if is_a3:
         from fla.ops.gdn2.backends.triton_ascend import chunk, chunk_bwd_intra, chunk_bwd_wy, chunk_fwd_intra
@@ -1559,14 +1601,17 @@ def test_chunk_ascend_training(
         output_final_state=True,
         use_qk_l2norm_in_kernel=True,
         use_gate_in_kernel=False,
-        safe_gate=False,
-        lower_bound=None,
+        safe_gate=safe_gate,
+        lower_bound=-5.0 if safe_gate else None,
         disable_recompute=disable_recompute,
-        state_v_first=False,
+        state_v_first=state_v_first,
         has_A_log=False,
         has_dt_bias=False,
         dtype=torch.bfloat16,
     )
+
+    if state_v_first:
+        check_backward(safe_gate=safe_gate, packed=False)
 
     if is_a3:
         assert k32.called == (K == V == 32)
@@ -1575,7 +1620,7 @@ def test_chunk_ascend_training(
             and get_npu_properties()['num_aicore'] <= B * T * H // 64
         )
         # the 0.1 normalizer pushes cumulative log2 gates below -120 but still permits aligned WY tiles.
-        dense = aligned and gate_logit_normalizer == 1.0
+        dense = aligned and not safe_gate and gate_logit_normalizer == 1.0
         assert (dense_fwd.called, grouped_fwd.called) == (dense, not dense)
         assert (dense_bwd.called, tiled_bwd.called) == (dense, not dense)
         assert (wy_state.called, wy_gate.called) == (aligned, aligned)
