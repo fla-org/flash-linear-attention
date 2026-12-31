@@ -75,3 +75,29 @@ def test_causal(T: int, topk: int):
     # the prefix can use fused_recurrent while the full sequence uses chunk
     prefix = layer(hidden_states[:, :T // 2])[0]
     assert_close('prefix', reference[:, :T // 2], prefix, 1e-3, err_atol=1e-3)
+
+
+def test_packed_router_logits():
+    from fla.models.mom.modeling_mom import load_balancing_loss_func
+
+    torch.manual_seed(42)
+    layer = MomAttention(
+        hidden_size=64,
+        head_dim=32,
+        num_heads=2,
+        expand_v=1,
+        num_memories=4,
+        topk=2,
+    ).to(device=device, dtype=torch.float32).train()
+    x = torch.randn(2, 5, 64, device=device)
+    mask = torch.tensor([[0, 0, 0, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.bool, device=device)
+    cu_seqlens = torch.tensor([0, 2, 7], dtype=torch.int32, device=device)
+    padded_logits = layer(x, attention_mask=mask)[-1]
+    packed_logits = layer(x[mask].unsqueeze(0), cu_seqlens=cu_seqlens)[-1]
+    torch.testing.assert_close(packed_logits, padded_logits[mask.flatten()])
+    expected = load_balancing_loss_func((padded_logits,), 4, 2, mask)
+    actual = load_balancing_loss_func((packed_logits,), 4, 2)
+    torch.testing.assert_close(actual, expected)
+    actual_grad, = torch.autograd.grad(actual, layer.gate.weight)
+    expected_grad, = torch.autograd.grad(expected, layer.gate.weight)
+    torch.testing.assert_close(actual_grad, expected_grad)
