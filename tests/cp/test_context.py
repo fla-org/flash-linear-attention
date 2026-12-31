@@ -98,3 +98,37 @@ def test_device_requirement(is_nvidia, is_npu, device_name, capability, supporte
         with pytest.raises(RuntimeError, match='compute capability >= 8.0'):
             context._check_cp_device(device)
     assert checked_devices == ([1] if is_nvidia else [])
+
+
+def test_recursive_doubling_context_copy():
+    ctx = get_cp_cu_seqlens(torch.tensor([0, 5, 12]), world_size=3, rank=1,
+                            state_method='recursive_doubling')
+    copied = ctx.copy_for_backward()
+    assert copied.state_method == 'recursive_doubling'
+    assert copied.cu_seqlens_cpu.tolist() == [0, 1, 4]
+    with pytest.raises(NotImplementedError, match='contiguous'):
+        get_cp_cu_seqlens(torch.tensor([0, 12]), world_size=3, rank=1,
+                          state_method='recursive_doubling', layout='zigzag')
+
+
+@pytest.mark.parametrize(('size', 'offsets'), [(1, [0, 8]), (3, [0, 5, 16, 24]), (8, [0, 19, 32, 33, 64])])
+def test_segmented_scan_edges(size, offsets):
+    from fla.ops.cp.recursive_doubling import scan_edges
+
+    contexts = [get_cp_cu_seqlens(torch.tensor(offsets), world_size=size, rank=r) for r in range(size)]
+    for forward in (True, False):
+        plans = [list(scan_edges(ctx, rank, size, forward)) for rank, ctx in enumerate(contexts)]
+        maps = [[rank] for rank in range(size)]
+        for step in range(len(plans[0])):
+            sends = {(rank, p[step][1]) for rank, p in enumerate(plans) if p[step][1] is not None}
+            receives = {(p[step][0], rank) for rank, p in enumerate(plans) if p[step][0] is not None}
+            assert sends == receives
+            if step < len(plans[0]) - 1:
+                maps = [(maps[p[step][0]] if p[step][0] is not None else []) + maps[rank]
+                        for rank, p in enumerate(plans)]
+        for rank, (ctx, plan) in enumerate(zip(contexts, plans)):
+            source = plan[-1][0]
+            actual = [] if source is None else maps[source]
+            expected = (list(range(rank - ctx.pre_num_ranks, rank)) if forward else
+                        list(range(rank + ctx.post_num_ranks, rank, -1)))
+            assert actual == expected

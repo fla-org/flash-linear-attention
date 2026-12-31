@@ -30,6 +30,7 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    state_method: str = 'summary',
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +102,7 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD, state_method=state_method)
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -187,4 +188,13 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="recursive doubling currently requires Ascend")
+@pytest.mark.parametrize(('world_size', 'lengths'), [(3, [1536]), (4, [700, 324, 1024])])
+def test_recursive_doubling(run_distributed, world_size, lengths):
+    run_distributed(
+        _run_chunk, world_size, H=6, D=64, lengths=lengths, dtype=torch.bfloat16,
+        state_method='recursive_doubling', Hq=2, state_v_first=True,
     )

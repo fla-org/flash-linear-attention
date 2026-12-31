@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -379,3 +380,22 @@ def send_recv_zigzag(
             `(x_view, front_recv, back_recv)` corresponding to `x` and the received front and back boundary slices.
     """
     return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)
+
+
+# Weak keys do not keep destroyed process groups alive. No per-invocation tensor is cached.
+_p2p_initialized = WeakKeyDictionary()
+
+
+def initialize_p2p_group(group: ProcessGroup, device: torch.device) -> None:
+    """Initialize the group before any rank can skip a pruned batch-P2P call.
+
+    First use is collective, once per group/device. HCCL's first batch P2P cannot
+    safely create a communicator with only the ranks selected by a document edge.
+    """
+    if device.type != 'npu' or dist.get_backend(group) != 'hccl':
+        raise NotImplementedError("Recursive doubling currently requires the Ascend HCCL backend.")
+    devices = _p2p_initialized.setdefault(group, set())
+    if device not in devices:
+        token = torch.zeros(1, device=device)
+        dist.all_reduce(token, group=group)
+        devices.add(device)

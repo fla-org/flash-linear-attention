@@ -26,6 +26,42 @@ cp_context = build_cp_context(
 )
 ```
 
+### Segmented recursive doubling on Ascend
+
+```python
+cp_context = build_cp_context(
+    cu_seqlens_global,
+    group=cp_group,
+    state_method="recursive_doubling",
+)
+```
+
+This opt-in path supports eager contiguous KDA/GDN partitions on Triton Ascend/HCCL.
+All ranks must use the same method. The default remains the AllGather summary scan.
+Convolution continues to use its existing halo path.
+
+For an affine map `F(H) = S + M @ H`, combining an earlier map `(S0, M0)` with
+a later map `(S1, M1)` gives `(S1 + M1 @ S0, M1 @ M0)`. Ordered doubling at
+distances 1, 2, 4, ... composes these maps in IEEE FP32. One final neighbor shift
+converts the inclusive result into each rank's actual entry state. Non-power-of-two
+group sizes and group-relative peers are supported.
+
+Packed document metadata restricts each send and receive to the relevant document.
+A rank ending that document consumes its entry without exporting an unnecessary exit.
+A rank containing a reset may receive for its first document while exporting its last
+one independently. Planning uses O(log P) CPU work from the existing boundary counts,
+without constructing a dense P-by-P graph. Empty edges and rounds issue no communication.
+
+Backward performs the same ordered scan in reverse using FLA's G/N summaries; it does
+not assume a finite-precision backward map equals a transposed forward map. This initial
+implementation recomputes those summaries and retains no per-round transition cache.
+Communication depth is at most ceil(log2 P) + 1 per direction, with fixed-size summaries;
+small groups can still favor a single collective because startup/compose costs matter.
+
+The first device invocation collectively initializes the group before any pruned P2P call.
+All work buffers belong to the current invocation. CUDA/ROCm, zigzag partitions, and
+graph capture are not implemented for this option.
+
 ### Causal Conv1d
 
 ```python
