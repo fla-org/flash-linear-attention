@@ -30,8 +30,8 @@ def chunk_kda_bwd(
     k: torch.Tensor,
     v: torch.Tensor,
     beta: torch.Tensor,
-    Aqk: torch.Tensor,
-    Akk: torch.Tensor,
+    Aqk: torch.Tensor | None,
+    Akk: torch.Tensor | None,
     scale: float,
     initial_state: torch.Tensor,
     do: torch.Tensor,
@@ -106,7 +106,7 @@ def chunk_kda_bwd(
         initial_state = expand_h0(initial_state, context=cp_context)
 
     if not disable_recompute:
-        if use_gate_in_kernel:
+        if use_gate_in_kernel or g is None:
             g = chunk_gate_cumsum_fwd(
                 g=g_org,
                 A_log=A_log,
@@ -116,8 +116,24 @@ def chunk_kda_bwd(
                 lower_bound=lower_bound,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
-                use_gate=True,
+                use_gate=use_gate_in_kernel,
                 use_graph=use_graph,
+            )
+            if not use_gate_in_kernel:
+                g_org = None
+        if Akk is None:
+            from fla.ops.kda.backends.triton_ascend.chunk_intra import _chunk_kda_fwd_matrices
+
+            Aqk, Akk = _chunk_kda_fwd_matrices(
+                q=q,
+                k=k,
+                gk=g,
+                beta=beta,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                chunk_indices=chunk_indices,
+                safe_gate=safe_gate,
             )
         w, u, qg, kg = chunk_kda_fwd_wy(
             k=k,

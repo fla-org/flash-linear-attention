@@ -639,10 +639,9 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
 
 
 @input_guard
-def _chunk_kda_fwd_intra_tail(
+def _chunk_kda_fwd_matrices(
     q: torch.Tensor,
     k: torch.Tensor,
-    v: torch.Tensor,
     gk: torch.Tensor | None = None,
     beta: torch.Tensor | None = None,
     scale: float | None = None,
@@ -651,7 +650,6 @@ def _chunk_kda_fwd_intra_tail(
     chunk_indices: torch.LongTensor | None = None,
     safe_gate: bool = False,
     lower_bound: float | None = None,
-    disable_recompute: bool = False,
     use_graph: bool = False,
 ):
     B, T, H, K, HV = *k.shape, gk.shape[2]
@@ -793,18 +791,7 @@ def _chunk_kda_fwd_intra_tail(
             BH_OFFSET=0,
         ),
     )
-    w, u, qg, kg = _chunk_kda_fwd_wy(
-        k=k,
-        v=v,
-        beta=beta,
-        A=Akk,
-        q=q if disable_recompute else None,
-        gk=gk,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        use_graph=use_graph,
-    )
-    return w, u, qg, kg, Aqk, Akk
+    return Aqk, Akk
 
 
 @triton.jit(do_not_specialize=['B', 'T', 'NT_TOTAL', 'UB_CAPACITY'])
@@ -1124,12 +1111,31 @@ def chunk_kda_fwd_intra_npu(
     B, T, H, K, HV = *k.shape, gk.shape[2]
     BT = chunk_size
     if cu_seqlens is not None or T % BT != 0:
-        return _chunk_kda_fwd_intra_tail(
-            q=q, k=k, v=v, gk=gk, beta=beta, scale=scale,
-            cu_seqlens=cu_seqlens, chunk_size=BT, chunk_indices=chunk_indices,
-            safe_gate=safe_gate, lower_bound=lower_bound,
-            disable_recompute=disable_recompute, use_graph=use_graph,
+        Aqk, Akk = _chunk_kda_fwd_matrices(
+            q=q,
+            k=k,
+            gk=gk,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+            chunk_indices=chunk_indices,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            use_graph=use_graph,
         )
+        w, u, qg, kg = _chunk_kda_fwd_wy(
+            k=k,
+            v=v,
+            beta=beta,
+            A=Akk,
+            q=q if disable_recompute else None,
+            gk=gk,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_graph=use_graph,
+        )
+        return w, u, qg, kg, Aqk, Akk
     if BT not in (32, 64):
         raise ValueError(f"KDA intra chunk kernel only supports chunk_size 32 or 64, got {BT}.")
     # BC=32 tiles need NC>=2 (chunk_size 32 keeps BC=16).

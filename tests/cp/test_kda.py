@@ -250,6 +250,7 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    activation_policy: str | None = None,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -320,6 +321,7 @@ def _run_chunk(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
         disable_recompute=disable_recompute,
+        activation_policy=activation_policy,
         state_v_first=state_v_first,
         cp_context=context,
         A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
@@ -398,4 +400,21 @@ def test_chunk(
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP")
+@pytest.mark.parametrize(('activation_policy', 'raw_gate'), [('inputs', True), ('matrices', False)])
+def test_cp_activation_policy(run_distributed, activation_policy, raw_gate):
+    run_distributed(
+        worker=_run_chunk,
+        world_size=2,
+        H=12,
+        D=128,
+        lengths=[3000, 4000, 3240],
+        dtype=torch.bfloat16,
+        use_gate_in_kernel=raw_gate,
+        safe_gate=raw_gate,
+        lower_bound=-5.0 if raw_gate else None,
+        activation_policy=activation_policy,
     )

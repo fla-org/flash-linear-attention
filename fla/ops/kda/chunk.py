@@ -11,7 +11,7 @@ import warnings
 
 import torch
 
-from fla.backends import dispatch
+from fla.backends import _DISPATCH_DISABLED, dispatch
 from fla.modules.norm.l2norm import l2norm_fwd
 from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
@@ -52,7 +52,9 @@ class ChunkKDAFunction(torch.autograd.Function):
         cp_context: FLACPContext | None = None,
         use_graph: bool = False,
         max_num_seqs: int | None = None,
+        activation_policy: str | None = None,
     ):
+        original_q, original_k = q, k
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
             q, q_rstd = l2norm_fwd(q)
@@ -116,6 +118,14 @@ class ChunkKDAFunction(torch.autograd.Function):
         if return_intermediate_states:
             return o.type_as(q), final_state, h
 
+        ctx.activation_policy = activation_policy
+        if activation_policy is not None:
+            # The CP entry belongs to this invocation. Rebuild per-token activations locally.
+            q, k = original_q, original_k
+            q_rstd = k_rstd = beta = g_cumsum = None
+            g_input = g
+            if activation_policy == 'inputs':
+                Aqk = Akk = None
         ctx.save_for_backward(
             q,
             q_rstd,
@@ -166,6 +176,13 @@ class ChunkKDAFunction(torch.autograd.Function):
             ctx.saved_tensors
         )
 
+        if ctx.activation_policy is not None:
+            if ctx.use_qk_l2norm_in_kernel:
+                q, q_rstd = l2norm_fwd(q)
+                k, k_rstd = l2norm_fwd(k)
+            beta = beta_raw
+            if ctx.use_beta_sigmoid_in_kernel:
+                beta = fused_beta_sigmoid(x=beta_raw, scale=2.0 if ctx.allow_neg_eigval else 1.0)
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
@@ -178,7 +195,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             do=do,
             dht=dht,
             g=g_cumsum,
-            g_org=g_input if ctx.use_gate_in_kernel else None,
+            g_org=g_input,
             A_log=A_log,
             dt_bias=dt_bias,
             q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
@@ -211,7 +228,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         return (dq.to(q, copy=ctx.use_graph), dk.to(k, copy=ctx.use_graph), dv.to(v, copy=ctx.use_graph),
                 dg.to(ctx.g_dtype), db.to(beta_raw), dA, dbias, None, dh0,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None)
+                None, None, None)
 
 
 @torch.compiler.disable
@@ -239,6 +256,7 @@ def chunk_kda(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     max_num_seqs: int | None = None,
+    activation_policy: str | None = None,
     **kwargs,
 ):
     r"""
@@ -302,6 +320,14 @@ def chunk_kda(
             Whether to disable gradient recomputation in the kernel. When ``True``,
             the kernel will save all intermediate activations for backward pass,
             which is beneficial for training small models at the cost of increased memory usage. Default: ``False``.
+        activation_policy (str, Optional):
+            Controls saved activations for contiguous Ascend CP training with BF16,
+            equal query and value heads, 128-wide states and 64-token chunks.
+            ``None`` preserves normal behavior. ``'inputs'`` keeps the original operands,
+            the compressed CP entry and indexing metadata. ``'matrices'`` additionally
+            saves Aqk and Akk. Both policies reuse the ordinary backward reconstruction
+            of WY and local states, and require ``disable_recompute=False``.
+            Region-level checkpoint replay is controlled independently.
         return_intermediate_states (bool, Optional):
             Return the recurrent state entering each chunk as a third output.
             Requires ``torch.no_grad()`` or ``torch.inference_mode()``, and ``disable_recompute=False``;
@@ -504,6 +530,17 @@ def chunk_kda(
 
     if scale is None:
         scale = K ** -0.5
+    if activation_policy is not None:
+        if activation_policy not in ('inputs', 'matrices'):
+            raise ValueError("activation_policy must be 'inputs', 'matrices', or None.")
+        if _DISPATCH_DISABLED:
+            raise ValueError("The activation policy requires Triton-Ascend backend dispatch.")
+        if disable_recompute or return_intermediate_states:
+            raise ValueError("activation_policy requires operator recomputation without intermediate outputs.")
+        if not (IS_NPU and q.device.type == 'npu' and cp_context is not None and cp_context.group is not None
+                and cp_context.layout == 'contiguous' and not use_graph and chunk_size == 64
+                and H == HV and K == v.shape[-1] == 128 and q.dtype == k.dtype == v.dtype == torch.bfloat16):
+            raise ValueError("The activation policy requires contiguous Ascend CP with BF16 Hq=Hv, K=V=128 and BT=64.")
     return ChunkKDAFunction.apply(
         q,
         k,
@@ -530,4 +567,5 @@ def chunk_kda(
         cp_context,
         use_graph,
         max_num_seqs,
+        activation_policy,
     )
