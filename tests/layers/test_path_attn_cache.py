@@ -173,3 +173,50 @@ def test_read_only_call_keeps_cache(cache_class: type, q_len: int, use_forget_ga
         assert torch.equal(saved, current)
     assert torch.equal(conv_state, cache[0]['conv_state'])
     assert_close('read-only', expected, actual, 0.005)
+
+
+@pytest.mark.parametrize('use_qk_norm', [False, True])
+@pytest.mark.parametrize('use_mask', [False, True])
+@pytest.mark.parametrize('use_forget_gate', [False, True])
+@torch.no_grad()
+def test_qk_norm_prefill_and_decode(use_qk_norm: bool, use_mask: bool, use_forget_gate: bool):
+    B, T, H, D = 2, 8, 2, 64
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    layer = PaTHAttention(
+        hidden_size=H * D,
+        num_heads=H,
+        use_qk_norm=use_qk_norm,
+        use_w_shortconv=False,
+        use_forget_gate=use_forget_gate,
+        layer_idx=0,
+    ).to(device=device, dtype=dtype).eval()
+    if use_qk_norm:
+        layer.maybe_q_norm.weight.fill_(0.75)
+        layer.maybe_k_norm.weight.fill_(1.5)
+    hidden_states = torch.randn(B, T + 2, H * D, device=device, dtype=dtype)
+    cache = Cache()
+    mask = torch.ones(B, T, device=device, dtype=torch.long)
+
+    expected, _, _ = layer(hidden_states[:, :T])
+    actual, _, _ = layer(
+        hidden_states[:, :T], attention_mask=mask if use_mask else None,
+        past_key_values=cache, use_cache=True,
+    )
+    assert_close('prefill qk norm', expected, actual, 0.02)
+    if use_mask:
+        masked, _, _ = layer(hidden_states[:, :T], attention_mask=mask)
+        assert_close('masked no-cache prefill', expected, masked, 0.02)
+
+    for step in range(T, T + 2):
+        expected, _, _ = layer(hidden_states[:, :step + 1])
+        mask = torch.ones(B, step + 1, device=device, dtype=torch.long)
+        actual, _, _ = layer(
+            hidden_states[:, step:step + 1], attention_mask=mask if use_mask else None,
+            past_key_values=cache, use_cache=True,
+        )
+        assert_close('decode qk norm', expected[:, -1:], actual, 0.02)
+        projected_k = layer.k_proj(hidden_states[:, step:step + 1]).reshape(B, 1, H, D)
+        expected_k = layer.maybe_k_norm(projected_k).reshape(B, 1, H * D)
+        assert_close('cached new key', expected_k, cache[0]['attn_state'][0][:, -1:], 0.02)
+        assert cache.get_seq_length(0) == step + 1
