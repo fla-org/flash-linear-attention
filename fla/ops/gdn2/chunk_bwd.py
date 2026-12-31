@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
@@ -22,6 +23,34 @@ from fla.ops.utils.constant import RCP_LN2
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
+
+
+@dispatch
+def chunk_gdn2_bwd_state(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qg: torch.Tensor,
+    kg: torch.Tensor,
+    w: torch.Tensor,
+    do: torch.Tensor,
+    dv: torch.Tensor,
+    gk: torch.Tensor,
+    h0: torch.Tensor | None,
+    dht: torch.Tensor | None,
+    scale: float,
+    state_v_first: bool,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_size: int,
+    chunk_indices: torch.LongTensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Return (dh, dh0, dv) using the transformed qg, kg and w for the state recurrence.
+
+    k and v are the original inputs. Both state gradients retain the requested layout.
+    """
+    return chunk_gated_delta_rule_bwd_dhu(
+        q=qg, k=kg, w=w, do=do, dv=dv, gk=gk, h0=h0, dht=dht, scale=scale,
+        state_v_first=state_v_first, cu_seqlens=cu_seqlens, chunk_size=chunk_size, chunk_indices=chunk_indices,
+    )
 
 
 def chunk_gdn2_bwd(
@@ -137,9 +166,11 @@ def chunk_gdn2_bwd(
             state_v_first=state_v_first,
         )
 
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
-        q=qg,
-        k=kg,
+    dh, dh0, dv = chunk_gdn2_bwd_state(
+        k=k,
+        v=v,
+        qg=qg,
+        kg=kg,
         w=w_wy,
         do=do,
         dv=dv,

@@ -7,6 +7,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,7 +26,11 @@ from fla.ops.gdn2.chunk_bwd_intra import chunk_gdn2_bwd_intra
 from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
 from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 from fla.ops.kda import naive_kda_gate, naive_kda_lowerbound_gate
-from fla.utils import IS_NPU, assert_close, device, is_ascend_950, testing
+from fla.utils import IS_NPU, assert_close, device, get_device_arch, is_ascend_950, testing
+
+ASCEND_910_DISPATCH = (
+    IS_NPU and not backends._DISPATCH_DISABLED and get_device_arch().lower().startswith(('ascend910b', 'ascend910_93'))
+)
 
 
 @pytest.mark.parametrize(
@@ -700,6 +705,7 @@ def _assert_chunk_matches_reference(
     if dt_bias is not None:
         tri_dbias, dt_bias.grad = dt_bias.grad, None
 
+    assert tri_dg.dtype == g.dtype
     assert torch.isfinite(tri).all()
     assert_close('o', ref, tri, 0.005)
     if output_final_state:
@@ -814,6 +820,48 @@ def test_chunk_bwd_intra_strong_decay_dg(B: int, T: int, H: int, K: int):
     for name, ref, tri in zip(('dq', 'dk', 'db'), refs, (tri_dq, tri_dk, tri_db)):
         assert_close(name, ref, tri.cpu().double(), 1e-5)
     assert testing.get_err_ratio(refs[3], tri_dg.cpu().double()) < 1e-6
+
+
+@pytest.mark.skipif(
+    not IS_NPU or is_ascend_950 or backends._DISPATCH_DISABLED,
+    reason='requires Ascend intra backward dispatch',
+)
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'decay', 'safe_gate'),
+    [
+        pytest.param(2, 128, 8, 128, 5., False, id='strong-decay'),
+        pytest.param(1, 129, 2, 48, 5., True, id='safe-tail'),
+        pytest.param(2, 128, 8, 128, 1., False, id='dense-eligible'),
+    ],
+)
+def test_chunk_bwd_intra_ascend_dg(B: int, T: int, H: int, K: int, decay: float, safe_gate: bool):
+    torch.manual_seed(42)
+    BT = 64
+    q, k = (F.normalize(torch.randn(B, T, H, K, device=device), dim=-1).bfloat16() for _ in range(2))
+    b = torch.rand_like(k)
+    row = torch.arange(T, device=device) % BT
+    g = (row + 1).float().mul(-decay / math.log(2))[None, :, None, None].expand_as(q).contiguous()
+    # for a diagonal score the two gate terms cancel exactly, even under strong decay.
+    diag = torch.randn(B, T, H, 1, device=device)
+    dAqk = diag * (row[:, None] == torch.arange(BT, device=device))[None, :, None]
+    dq, dk, db, dg = chunk_gdn2_bwd_intra(
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=torch.zeros_like(dAqk),
+        dq=torch.zeros_like(g),
+        dk=torch.zeros_like(g),
+        db=torch.zeros_like(g),
+        dg=torch.zeros_like(g),
+        chunk_size=BT,
+        safe_gate=safe_gate,
+    )
+    assert torch.equal(dg, torch.zeros_like(dg))
+    assert torch.equal(db, torch.zeros_like(db))
+    assert torch.equal(dq, (diag * k.float()).to(q.dtype))
+    assert torch.equal(dk, (diag * q.float()).to(k.dtype))
 
 
 @pytest.mark.parametrize(
@@ -1016,6 +1064,25 @@ def test_chunk_causality(
         assert torch.equal(ref_grad, tri_grad), f'future gates changed {name} from a prefix-only loss'
 
 
+def _watch_ascend_910_backward(monkeypatch):
+    from fla.ops.gdn2.backends.triton_ascend import chunk
+
+    state = Mock(wraps=chunk.chunk_gated_delta_rule_bwd_dhu)
+    monkeypatch.setattr(chunk, 'chunk_gated_delta_rule_bwd_dhu', state)
+    backend = backends._function_registries[inspect.unwrap(chunk_gdn2_bwd_intra)]._backends['triton_ascend']
+    intra = Mock(wraps=backend.implementation)
+    monkeypatch.setattr(backend, 'implementation', intra)
+
+    def check(*, safe_gate, packed):
+        state.assert_called_once()
+        assert not state.call_args.kwargs['state_v_first']
+        intra.assert_called_once()
+        assert intra.call_args.kwargs['safe_gate'] == safe_gate
+        assert (intra.call_args.kwargs['cu_seqlens'] is not None) == packed
+
+    return check
+
+
 @pytest.mark.parametrize(
     (
         'H',
@@ -1033,6 +1100,12 @@ def test_chunk_causality(
     ),
     [
         pytest.param(
+            4, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16,
+            id='ascend-910-packed-v-first',
+            marks=pytest.mark.skipif(not ASCEND_910_DISPATCH, reason='Ascend 910B or 910_93 dispatch required'),
+        ),
+    ] + [
+        pytest.param(
             *test,
             id=(
                 'H{}-K{}-V{}-mask_p{}-use_qk_l2norm{}-use_gate{}-safe_gate{}-lower_bound{}'
@@ -1048,6 +1121,7 @@ def test_chunk_causality(
             (2, 128, 128, 0.0, True, True, True, -5.0, False, False, [0, 17, 146], torch.bfloat16),
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             (2, 96, 112, 0.0, True, True, False, None, False, False, [0, 1, 2, 65, 66, 131], torch.bfloat16),
+            (2, 32, 128, 0.0, True, False, True, -5.0, True, False, [0, 15, 80, 145], torch.bfloat16),
         ]
     ],
 )
@@ -1070,7 +1144,10 @@ def test_chunk_varlen(
     if safe_gate and IS_NPU and lower_bound not in (None, -5.0):
         pytest.skip('Non-default safe_gate lower_bound coverage targets GPU Triton intra kernels')
 
-    if IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128]):
+    check_backward = None
+    if ASCEND_910_DISPATCH and not use_gate_in_kernel and (safe_gate or (state_v_first and K == 256)):
+        check_backward = _watch_ascend_910_backward(monkeypatch)
+    if check_backward is not None or (IS_NPU and cu_seqlens in ([0, 16, 64], [0, 64, 128])):
         monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
 
     torch.manual_seed(42)
@@ -1145,6 +1222,8 @@ def test_chunk_varlen(
     if state_v_first:
         tri_ht = tri_ht.transpose(-1, -2)
     ((tri * do).sum() + (tri_ht * dht).sum()).backward(retain_graph=True)
+    if check_backward is not None:
+        check_backward(safe_gate=safe_gate, packed=True)
     tri_dq, tri_dk, tri_dv, tri_dg, tri_db, tri_dw, tri_dh0 = q.grad, k.grad, v.grad, g.grad, b.grad, w.grad, h0.grad
     q.grad = k.grad = v.grad = g.grad = b.grad = w.grad = h0.grad = None
     if use_gate_in_kernel:
@@ -1332,6 +1411,10 @@ def test_triton_ascend_backend(monkeypatch):
     from fla.ops.common.backends.triton_ascend import gate as common_ascend_gate  # noqa: F401
     from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
     from fla.ops.gdn2.backends import triton_ascend  # noqa: F401
+    from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_intra import (
+        chunk_gdn2_bwd_intra_npu,
+        chunk_gdn2_bwd_intra_verifier,
+    )
     from fla.ops.gdn2.backends.triton_ascend.chunk_bwd_wy import (
         chunk_gdn2_bwd_wy_dqkg_npu,
         chunk_gdn2_bwd_wy_dqkg_verifier,
@@ -1348,17 +1431,19 @@ def test_triton_ascend_backend(monkeypatch):
         fused_recurrent_gdn2_fwd_npu,
         fused_recurrent_gdn2_fwd_verifier,
     )
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_state
     from fla.ops.gdn2.chunk_bwd_wy import chunk_gdn2_bwd_wy_dqkg
     from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
     from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
 
-    for op in (chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd):
+    for op in (chunk_gate_cumsum_fwd, chunk_gate_cumsum_bwd, chunk_gdn2_bwd_state):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
 
     for op, npu_fn, verifier in (
         (chunk_gdn2_fwd_intra, chunk_gdn2_fwd_intra_npu, chunk_gdn2_fwd_intra_verifier),
         (chunk_gdn2_fwd_wy, chunk_gdn2_fwd_wy_npu, chunk_gdn2_fwd_wy_verifier),
         (chunk_gdn2_bwd_wy_dqkg, chunk_gdn2_bwd_wy_dqkg_npu, chunk_gdn2_bwd_wy_dqkg_verifier),
+        (chunk_gdn2_bwd_intra, chunk_gdn2_bwd_intra_npu, chunk_gdn2_bwd_intra_verifier),
         (fused_recurrent_gdn2_fwd, fused_recurrent_gdn2_fwd_npu, fused_recurrent_gdn2_fwd_verifier),
     ):
         assert 'triton_ascend' in backends._function_registries[inspect.unwrap(op)]._backends, op.__name__
@@ -1376,6 +1461,9 @@ def test_triton_ascend_backend(monkeypatch):
     assert not chunk_gdn2_bwd_wy_dqkg_verifier(
         q=x, k=x, v=x, v_new=x, g=x, b=x, w_gate=x, A=A, h=x, do=x, dh=x, dv=x, chunk_size=32,
     )[0]
+    assert not chunk_gdn2_bwd_intra_verifier(
+        q=x, k=x, g=x, b=x, dAqk=A, dAkk=A, dq=x, dk=x, db=x, dg=x, chunk_size=32,
+    )[0]
     assert not fused_recurrent_gdn2_fwd_verifier(q=x, k=x, v=x, g=x, b=x, w=x)[0]
 
     if IS_NPU:
@@ -1383,10 +1471,12 @@ def test_triton_ascend_backend(monkeypatch):
         for entry in (
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
+            chunk_gdn2_bwd_state,
             fused_recurrent_gdn2_fwd,
             chunk_gdn2_fwd_intra,
             chunk_gdn2_fwd_wy,
             chunk_gdn2_bwd_wy_dqkg,
+            chunk_gdn2_bwd_intra,
         ):
             backend = backends._function_registries[inspect.unwrap(entry)]._backends['triton_ascend']
             op_name = entry.__name__
@@ -1428,4 +1518,109 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_fwd_wy',
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
+            'chunk_gdn2_bwd_state',
         } <= set(calls)
+        assert ('chunk_gdn2_bwd_intra' in calls) == (not is_ascend_950)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
+def test_chunk_ascend_external_gate_gradient(monkeypatch):
+    # the external gate can be FP32 even when all other inputs are BF16.
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    torch.manual_seed(42)
+    shape = (1, 128, 2, 64)
+    q, k = (F.normalize(torch.randn(shape, device=device), dim=-1).bfloat16() for _ in range(2))
+    v, do = torch.randn_like(k), torch.randn_like(k)
+    b, w = torch.rand_like(k), torch.rand_like(k)
+    gate = F.logsigmoid(torch.randn(shape, device=device)).bfloat16()
+    for dtype in (torch.bfloat16, torch.float32):
+        g = gate.to(dtype).detach().requires_grad_(True)
+        ref, _ = naive_recurrent_gdn2(q=q, k=k, v=v, g=g, b=b, w=w)
+        tri, _ = chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w)
+        ref_dg, = torch.autograd.grad(ref, g, do)
+        tri_dg, = torch.autograd.grad(tri, g, do)
+        assert tri_dg.dtype == dtype
+        assert_close('dg', ref_dg, tri_dg, 0.02)
+        if dtype == torch.float32:
+            assert not torch.equal(tri_dg, tri_dg.bfloat16().float())
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='Ascend dispatch required')
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'gate_logit_normalizer', 'disable_recompute', 'safe_gate', 'state_v_first'),
+    [
+        pytest.param(2, 256, 4, 32, 32, 1.0, False, False, False, id='narrow-state'),
+        pytest.param(2, 128, 8, 128, 128, 1.0, True, False, False, id='dense-saved-wy'),
+        pytest.param(2, 128, 8, 192, 64, 1.0, False, False, False, id='three-key-slabs'),
+        pytest.param(2, 128, 8, 256, 256, 0.1, False, False, False, id='strong-decay-fallback'),
+        pytest.param(
+            1, 129, 2, 256, 256, 1.0, False, True, True, id='ascend-910-v-first-safe-tail',
+            marks=pytest.mark.skipif(not ASCEND_910_DISPATCH, reason='Ascend 910B or 910_93 dispatch required'),
+        ),
+    ],
+)
+def test_chunk_ascend_training(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    gate_logit_normalizer: float,
+    disable_recompute: bool,
+    safe_gate: bool,
+    state_v_first: bool,
+    monkeypatch,
+):
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    if state_v_first:
+        check_backward = _watch_ascend_910_backward(monkeypatch)
+    is_a3 = get_device_arch().lower().startswith('ascend910_93')
+    if is_a3:
+        from fla.ops.gdn2.backends.triton_ascend import chunk, chunk_bwd_intra, chunk_bwd_wy, chunk_fwd_intra
+        from fla.utils.ascend_ub_manager import get_npu_properties, get_ub_manager
+
+        def watch(obj, attr='run'):
+            spy = Mock(wraps=getattr(obj, attr))
+            monkeypatch.setattr(obj, attr, spy)
+            return spy
+
+        k32 = watch(chunk, 'bwd_state_k32')
+        dense_fwd = watch(chunk_fwd_intra.chunk_gdn2_fwd_kernel_dense_npu)
+        grouped_fwd = watch(chunk_fwd_intra.chunk_gdn2_fwd_kernel_intra_grouped_npu)
+        dense_bwd = watch(chunk_bwd_intra.chunk_gdn2_bwd_kernel_dense_npu)
+        tiled_bwd = watch(chunk_bwd_intra.chunk_gdn2_bwd_kernel_intra_npu)
+        wy_state = watch(chunk_bwd_wy.chunk_gdn2_bwd_kernel_dense_state_npu)
+        wy_gate = watch(chunk_bwd_wy.chunk_gdn2_bwd_kernel_dense_gate_npu)
+
+    _assert_chunk_matches_reference(
+        B, T, H, K, V,
+        scale=0.1,
+        gate_logit_normalizer=gate_logit_normalizer,
+        mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        safe_gate=safe_gate,
+        lower_bound=-5.0 if safe_gate else None,
+        disable_recompute=disable_recompute,
+        state_v_first=state_v_first,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.bfloat16,
+    )
+
+    if state_v_first:
+        check_backward(safe_gate=safe_gate, packed=False)
+
+    if is_a3:
+        assert k32.called == (K == V == 32)
+        aligned = (
+            T % 64 == 0 and get_ub_manager().ub_capacity_bytes >= 192 * 1024
+            and get_npu_properties()['num_aicore'] <= B * T * H // 64
+        )
+        # the 0.1 normalizer pushes cumulative log2 gates below -120 but still permits aligned WY tiles.
+        dense = aligned and not safe_gate and gate_logit_normalizer == 1.0
+        assert (dense_fwd.called, grouped_fwd.called) == (dense, not dense)
+        assert (dense_bwd.called, tiled_bwd.called) == (dense, not dense)
+        assert (wy_state.called, wy_gate.called) == (aligned, aligned)

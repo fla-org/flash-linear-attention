@@ -19,22 +19,23 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_dma_mask,
     time_axis_needs_mask,
 )
+from fla.ops.gdn2.backends.triton_ascend.chunk_dense import DENSE_GATE_SHIFT, can_factor_dense
 from fla.ops.gdn2.chunk_fwd_intra import chunk_gdn2_fwd_intra
 from fla.ops.gdn2.chunk_fwd_wy import chunk_gdn2_fwd_wy
-from fla.ops.utils import prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices, solve_tril
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import mload, mstore, token_rows
-from fla.utils import ascend_compile_kwargs, input_guard
-from fla.utils.ascend_ub_manager import compute_row_tile_block_size, iter_axis_launch_chunks
+from fla.utils import ascend_compile_kwargs, input_guard, is_ascend_950
+from fla.utils.ascend_ub_manager import compute_row_tile_block_size, get_npu_properties, iter_axis_launch_chunks
 
 # the grouped diagonal kernel keeps the padded K dimension in one UB slab.
 MAX_FWD_INTRA_BK = 256
 SUB_CHUNK_SIZE = 16
 TOKEN_GROUP_SIZE = 8
-INTER_MEM_MULT = 18.0
+INTER_MEM_MULT = 18.0 if is_ascend_950 else 8.0
 SAFETY_MARGIN = 0.80
 FALLBACK_BK = 16
-MAX_INTER_BK = 64
+MAX_INTER_BK = 64 if is_ascend_950 else 256
 LAUNCH_BLOCK_BUDGET = 4096
 INTER_COMPILE_KWARGS = ascend_compile_kwargs(blacklist_auto_blockify=True)
 
@@ -584,6 +585,34 @@ def chunk_gdn2_fwd_intra_verifier(
     return True, None
 
 
+@triton.jit(do_not_specialize=['tasks'])
+def chunk_gdn2_fwd_kernel_dense_npu(
+    q, k, g, b, Aqk, Akk, scale, tasks, H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+):
+    o_t = tl.arange(0, BT)
+    o_k = tl.arange(0, BK)
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        i = tl.cast(task, tl.int64)
+        i_base = (i // H) * BT * H + i % H
+        b_aq = tl.zeros((BT, BT), dtype=tl.float32)
+        b_ak = tl.zeros((BT, BT), dtype=tl.float32)
+        for j in tl.range(0, K // BK, loop_unroll_factor=1):
+            i_start = i_base * K + j * BK
+            o_x = o_t[:, None] * (H * K) + o_k[None, :]
+            b_g = tl.load(g + i_start + o_x).to(tl.float32)
+            b_k = tl.load(k + i_start + o_x).to(tl.float32)
+            b_q = tl.load(q + i_start + o_x).to(tl.float32)
+            b_b = tl.load(b + i_start + o_x).to(tl.float32)
+            # scale after exponentiation to retain small differences between gates near zero.
+            b_pos = exp2(b_g) * (2.0 ** DENSE_GATE_SHIFT)
+            b_kg = tl.trans(b_k * (exp2(-b_g) * (2.0 ** -DENSE_GATE_SHIFT)))
+            b_aq = tl.dot(b_q * b_pos, b_kg, b_aq, allow_tf32=False)
+            b_ak = tl.dot((b_b * b_k) * b_pos, b_kg, b_ak, allow_tf32=False)
+        o_a = o_t[:, None] * (H * BT) + o_t[None, :]
+        tl.store(Aqk + i_base * BT + o_a, tl.where(o_t[:, None] >= o_t[None, :], b_aq * scale, 0.0))
+        tl.store(Akk + i_base * BT + o_a, tl.where(o_t[:, None] > o_t[None, :], b_ak, 0.0))
+
+
 @register(chunk_gdn2_fwd_intra, backend=TritonAscendBackend, verifier=chunk_gdn2_fwd_intra_verifier)
 @input_guard
 def chunk_gdn2_fwd_intra_npu(
@@ -634,6 +663,21 @@ def chunk_gdn2_fwd_intra_npu(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = triton.cdiv(BT, BC)
     is_varlen = cu_seqlens is not None
+
+    if can_factor_dense(q, k, gk, b, cu_seqlens, safe_gate):
+        Aqk = torch.empty(B, T, H, BT, device=k.device, dtype=torch.float32)
+        scores = torch.empty_like(Aqk)
+        cores = get_npu_properties()['num_aicore']
+        chunk_gdn2_fwd_kernel_dense_npu[(cores,)](
+            q, k, gk, b, Aqk, scores, scale, B * NT * H, H, K, BT, min(64, K),
+            **ascend_compile_kwargs(workspace_multibuffer=2),
+        )
+        Akk = solve_tril(A=scores, output_dtype=torch.float32)
+        w, u, qg, kg = chunk_gdn2_fwd_wy(
+            k=k, v=v, b=b, w_gate=w_gate, A=Akk, q=q if disable_recompute else None, gk=gk,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
+        )
+        return w, u, qg, kg, Aqk, Akk
 
     # Keep the WY factors in fp32. Rounding A and u to bf16 before A @ u
     # costs about 1.1% RMS on the gated bf16 inputs this op is tested with.
@@ -712,6 +756,8 @@ def chunk_gdn2_fwd_intra_npu(
         ),
     )
     inter_bk = get_inter_bk(K)
+    if is_varlen or T % BT or K % inter_bk:
+        inter_bk = min(inter_bk, 64)
     # The inter-product grid includes absent sub-blocks in a partial chunk.
     mask_inter = need_dma_mask(T, BT, K, inter_bk, K, inter_bk, is_varlen, cu_seqlens)
     product_kwargs = dict(
