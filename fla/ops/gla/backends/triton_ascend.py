@@ -202,12 +202,8 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_npu(
         b_k = tl.load(p_k_base + (i_t * BT + i_j * BC + j) * H * K + o_k, mask=m_k & active, other=0).to(tl.float32)
         b_gk = tl.load(p_g_base + (i_t * BT + i_j * BC + j) * H * K + o_k, mask=m_k & active, other=0).to(tl.float32)
         b_Aj = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
+        b_Aj = tl.where(o_i >= j, b_Aj, 0.0)
         tl.store(p_A_base + o_A + j, b_Aj, mask=m_A & active)
-
-    tl.debug_barrier()
-    # zero entries above the causal diagonal in the BC×BC block
-    b_zero = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(p_A_base + o_A[:, None] + o_i, b_zero, mask=m_A[:, None] & (o_i[:, None] < o_i))
 
 
 @triton.heuristics({'IS_VARLEN': lambda args: args['cu_seqlens'] is not None})
@@ -259,11 +255,8 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split_npu(
         b_k = tl.load(p_k_base + (i_t * BT + i_j * BC + j) * H * K + o_k, mask=m_k & active, other=0).to(tl.float32)
         b_gk = tl.load(p_g_base + (i_t * BT + i_j * BC + j) * H * K + o_k, mask=m_k & active, other=0).to(tl.float32)
         b_Aj = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
+        b_Aj = tl.where(o_i >= j, b_Aj, 0.0)
         tl.store(p_A_base + o_A + j, b_Aj, mask=m_A & active)
-
-    tl.debug_barrier()
-    b_zero = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(p_A_base + o_A[:, None] + o_i, b_zero, mask=m_A[:, None] & (o_i[:, None] < o_i))
 
 
 @triton.heuristics({'IS_VARLEN': lambda args: args['cu_seqlens'] is not None})
@@ -746,6 +739,7 @@ def chunk_gla_fwd_intra_gk_npu(
     NC = triton.cdiv(BT, BC)
     BK_inter = get_fwd_bk(K=K)
 
+    # Inactive tail columns rely on zero initialization of A and A_intra.
     A = q.new_zeros(B, T, H, BT, dtype=torch.float)
     kernel_kwargs = dict(
         q=q,
