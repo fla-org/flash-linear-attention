@@ -739,6 +739,7 @@ def chunk_gla_fwd_intra_gk_npu(
     NC = triton.cdiv(BT, BC)
     BK_inter = get_fwd_bk(K=K)
 
+    # Inactive tail columns rely on zero initialization of A and A_intra.
     A = q.new_zeros(B, T, H, BT, dtype=torch.float)
     kernel_kwargs = dict(
         q=q,
