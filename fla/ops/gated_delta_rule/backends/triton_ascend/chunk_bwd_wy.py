@@ -702,8 +702,8 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
     dA_mid = torch.empty_like(A, dtype=torch.float32)
-    # dot2 is the last reader of each independent full dA_mid tile.
-    dA_out = dA_mid if fuse_g else torch.empty_like(A, dtype=torch.float32)
+    # Dot1 finishes reading dA_scr before dot2. Fused dot2 also supports in-place tiles.
+    dA_out = dA_mid if fuse_g else dA_scr
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
     mask_time = time_axis_needs_mask(T, BT, cu_seqlens)
@@ -750,6 +750,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     )
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu,
+        compile_kwargs=ascend_compile_kwargs(),
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -763,6 +764,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     )
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu,
+        compile_kwargs=ascend_compile_kwargs(),
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -777,9 +779,11 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             **base,
         ),
     )
+    del dA_scr, dA_mid
     if use_g and not fuse_g:
         launch_wy_kernel(
             chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu,
+            compile_kwargs=ascend_compile_kwargs(),
             NT=NT,
             bh_total=B * HV,
             kernel_kwargs=dict(
