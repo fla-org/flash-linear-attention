@@ -934,7 +934,7 @@ def fused_attnres_npu(
     D = output_shape[-1]
     flat = tuple(_flat_residual(r, D) for r in residuals)
     o, p = FusedAttnresNpuFunction.apply(
-        query, rms_weight, output_rms_weight, rms_eps, scale,
+        query.flatten(), rms_weight, output_rms_weight, rms_eps, scale,
         return_weights, checkpoint_level, *flat,
     )
     o = o.view(output_shape)
