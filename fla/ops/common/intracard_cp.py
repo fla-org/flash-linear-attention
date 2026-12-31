@@ -47,9 +47,10 @@ class SplitSeqInfo(NamedTuple):
 
 
 class _CacheEntry(NamedTuple):
-    """Cached partition metadata and device tensors for one sequence-boundary object."""
+    """Cached partition metadata and device tensors for one sequence-boundary snapshot."""
     # a weak reference prevents stale cache hits when Python reuses an object id
     cu_seqlens_ref: weakref.ReferenceType[torch.Tensor]
+    cu_seqlens_values: tuple[int, ...]
     cu_seqlens_subseq_values: list[int]
     split_info: SplitSeqInfo
     total_subseqs: int
@@ -66,7 +67,7 @@ class _CacheEntry(NamedTuple):
     cu_seqlens_split_flat: torch.Tensor
 
 
-# cache indices and device tensors by cu_seqlens identity
+# cache indices and device tensors by cu_seqlens identity and boundaries
 _intracard_cache: OrderedDict[tuple, _CacheEntry] = OrderedDict()
 _INTRACARD_CACHE_MAXSIZE = 32
 
@@ -421,7 +422,7 @@ def intracard_fwd_h(
     """Run independent subsequences after reconstructing their incoming recurrent states.
 
     The original initial state belongs to each sequence's first subsequence; later ones use affine-merge results.
-    Reusing a cu_seqlens object assumes its boundaries are unchanged while its cache entry is retained.
+    Cached split plans are invalidated when cu_seqlens is mutated in place.
     """
     _validate_cp_kwargs(**kwargs)
     _check_cp_device(k.device)
@@ -450,7 +451,8 @@ def intracard_fwd_h(
     cache_key = None
 
     if not early_return:
-        # identity avoids copying device boundaries to form a content key; the weakref guards against id reuse
+        # validate host boundaries alongside tensor identity
+        cu_seqlens_values = tuple(int(x) for x in cu_seqlens_cpu.tolist())
         cache_key = (
             id(cu_seqlens),
             subseq_len,
@@ -460,8 +462,11 @@ def intracard_fwd_h(
         )
         cached = _intracard_cache.get(cache_key)
         if cached is not None:
-            # an id can be reused after the original tensor is collected
-            if cached.cu_seqlens_ref() is cu_seqlens:
+            # an id can be reused after collection, or boundaries can change in place
+            if (
+                cached.cu_seqlens_ref() is cu_seqlens
+                and cached.cu_seqlens_values == cu_seqlens_values
+            ):
                 _intracard_cache.move_to_end(cache_key)
             else:
                 _intracard_cache.pop(cache_key, None)
@@ -529,6 +534,7 @@ def intracard_fwd_h(
 
         _intracard_cache[cache_key] = _CacheEntry(
             cu_seqlens_ref=weakref.ref(cu_seqlens),
+            cu_seqlens_values=cu_seqlens_values,
             cu_seqlens_subseq_values=cu_seqlens_subseq_values,
             split_info=split_info,
             total_subseqs=total_subseqs,
