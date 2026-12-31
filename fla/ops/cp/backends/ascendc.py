@@ -31,7 +31,25 @@ def _to_bnsd(tensor: torch.Tensor | None) -> torch.Tensor | None:
     return tensor.permute(0, 2, 1, 3).contiguous()
 
 
-def _host_cu_seqlens(cu_seqlens: torch.LongTensor) -> list[int]:
+def _host_cu_seqlens(
+    cu_seqlens: torch.LongTensor,
+    context: FLACPContext | None = None,
+) -> list[int]:
+    if (
+        context is not None
+        and context.cu_seqlens_cpu is not None
+        and context.cu_seqlens_cpu.device.type == 'cpu'
+        and (
+            context.cu_seqlens is cu_seqlens
+            or (
+                context.cu_seqlens is not None
+                and context.cu_seqlens.data_ptr() == cu_seqlens.data_ptr()
+                and tuple(context.cu_seqlens.shape) == tuple(cu_seqlens.shape)
+                and context.cu_seqlens.dtype == cu_seqlens.dtype
+            )
+        )
+    ):
+        return [int(x) for x in context.cu_seqlens_cpu.tolist()]
     return [int(x) for x in cu_seqlens.detach().cpu().tolist()]
 
 
@@ -197,13 +215,12 @@ class AscendCCPBackend(AscendCBackend):
         from fla_npu.ops.ascendc import pre_process_fwd_kernel_merged
 
         assert initial_state is None, 'When enable CP, the provided initial_state must be None.'
-        cu_host = _host_cu_seqlens(cu_seqlens)
+        cu_host = _host_cu_seqlens(cu_seqlens, context)
         n_seqs = len(cu_host) - 1
         _, _, _, K = k.shape
         HV, V = u.shape[2:]
 
-        k_bnsd, w_bnsd, u_bnsd = _to_bnsd(k), _to_bnsd(w), _to_bnsd(u)
-        gk_bnsd = _to_bnsd(gk)
+        k_bnsd = w_bnsd = u_bnsd = gk_bnsd = None
         state_shape = (n_seqs, HV, V, K) if state_v_first else (n_seqs, HV, K, V)
         out_state = k.new_zeros(state_shape, dtype=torch.float32)
 
@@ -215,6 +232,9 @@ class AscendCCPBackend(AscendCBackend):
                 context.is_last_by_part,
             )):
                 if not is_last and cu_win[1] > cu_win[0]:
+                    if k_bnsd is None:
+                        k_bnsd, w_bnsd, u_bnsd = _to_bnsd(k), _to_bnsd(w), _to_bnsd(u)
+                        gk_bnsd = _to_bnsd(gk)
                     hm[i_part] = pre_process_fwd_kernel_merged(
                         k=k_bnsd,
                         w=w_bnsd,
@@ -228,6 +248,8 @@ class AscendCCPBackend(AscendCBackend):
             hm = k.new_zeros(HV, K, V + K, dtype=torch.float32)
             cu_last = cu_host[-2:]
             if not context.is_last_rank and cu_last[1] > cu_last[0]:
+                k_bnsd, w_bnsd, u_bnsd = _to_bnsd(k), _to_bnsd(w), _to_bnsd(u)
+                gk_bnsd = _to_bnsd(gk)
                 hm = pre_process_fwd_kernel_merged(
                     k=k_bnsd,
                     w=w_bnsd,
@@ -305,15 +327,13 @@ class AscendCCPBackend(AscendCBackend):
         from fla_npu.ops.ascendc import pre_process_bwd_kernel_merged
 
         assert dht is None, 'When enable CP, the provided dht must be None.'
-        cu_host = _host_cu_seqlens(cu_seqlens)
+        cu_host = _host_cu_seqlens(cu_seqlens, context)
         n_seqs = len(cu_host) - 1
         _, _, _, K = q.shape
         HV, V = do.shape[2:]
         scale_val = K ** -0.5 if scale is None else float(scale)
 
-        q_bnsd, k_bnsd, w_bnsd = _to_bnsd(q), _to_bnsd(k), _to_bnsd(w)
-        do_bnsd, dv_bnsd = _to_bnsd(do), _to_bnsd(dv)
-        gk_bnsd = _to_bnsd(gk.float())
+        q_bnsd = k_bnsd = w_bnsd = do_bnsd = dv_bnsd = gk_bnsd = None
         state_shape = (n_seqs, HV, V, K) if state_v_first else (n_seqs, HV, K, V)
         out_dht = q.new_zeros(state_shape, dtype=torch.float32)
 
@@ -325,6 +345,10 @@ class AscendCCPBackend(AscendCBackend):
                 context.is_first_by_part,
             )):
                 if not is_first and cu_win[1] > cu_win[0]:
+                    if q_bnsd is None:
+                        q_bnsd, k_bnsd, w_bnsd = _to_bnsd(q), _to_bnsd(k), _to_bnsd(w)
+                        do_bnsd, dv_bnsd = _to_bnsd(do), _to_bnsd(dv)
+                        gk_bnsd = _to_bnsd(gk.float())
                     dhm[i_part] = pre_process_bwd_kernel_merged(
                         q=q_bnsd,
                         k=k_bnsd,
@@ -341,6 +365,9 @@ class AscendCCPBackend(AscendCBackend):
             dhm = q.new_zeros(HV, K, V + K, dtype=torch.float32)
             cu_first = cu_host[:2]
             if not context.is_first_rank and cu_first[1] > cu_first[0]:
+                q_bnsd, k_bnsd, w_bnsd = _to_bnsd(q), _to_bnsd(k), _to_bnsd(w)
+                do_bnsd, dv_bnsd = _to_bnsd(do), _to_bnsd(dv)
+                gk_bnsd = _to_bnsd(gk.float())
                 dhm = pre_process_bwd_kernel_merged(
                     q=q_bnsd,
                     k=k_bnsd,

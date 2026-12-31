@@ -233,7 +233,32 @@ def partition_chunk_indices_full_tail(
     return full_t, tail_t
 
 
+def _prepare_chunk_indices_static_default(
+    cu_seqlens: torch.LongTensor,
+    chunk_size: int,
+    nt_max: int,
+) -> tuple[torch.LongTensor, torch.LongTensor]:
+    lens = cu_seqlens[1:] - cu_seqlens[:-1]
+    chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
+    chunk_offsets = F.pad(chunks.cumsum(0), (1, 0))
+    slots = torch.arange(nt_max, device=cu_seqlens.device, dtype=chunk_offsets.dtype)
+    i_n = torch.searchsorted(chunk_offsets, slots, right=True) - 1
+    i_t = slots - chunk_offsets[i_n]
+    valid = slots < chunk_offsets[-1]
+    i_n = torch.where(valid, i_n, torch.full_like(i_n, -1))
+    i_t = torch.where(valid, i_t, torch.zeros_like(i_t))
+    return torch.stack([i_n, i_t], 1).to(cu_seqlens), chunk_offsets.to(cu_seqlens)
+
+
 @dispatch
+def _prepare_chunk_indices_static_npu(
+    cu_seqlens: torch.LongTensor,
+    chunk_size: int,
+    nt_max: int,
+) -> tuple[torch.LongTensor, torch.LongTensor]:
+    return _prepare_chunk_indices_static_default(cu_seqlens, chunk_size, nt_max)
+
+
 def prepare_chunk_indices_static(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
@@ -250,13 +275,6 @@ def prepare_chunk_indices_static(
 
     Returns both tensors with the same dtype as ``cu_seqlens``.
     """
-    lens = cu_seqlens[1:] - cu_seqlens[:-1]
-    chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
-    chunk_offsets = F.pad(chunks.cumsum(0), (1, 0))
-    slots = torch.arange(nt_max, device=cu_seqlens.device, dtype=chunk_offsets.dtype)
-    i_n = torch.searchsorted(chunk_offsets, slots, right=True) - 1
-    i_t = slots - chunk_offsets[i_n]
-    valid = slots < chunk_offsets[-1]
-    i_n = torch.where(valid, i_n, torch.full_like(i_n, -1))
-    i_t = torch.where(valid, i_t, torch.zeros_like(i_t))
-    return torch.stack([i_n, i_t], 1).to(cu_seqlens), chunk_offsets.to(cu_seqlens)
+    if cu_seqlens.device.type == 'npu':
+        return _prepare_chunk_indices_static_npu(cu_seqlens, chunk_size, nt_max)
+    return _prepare_chunk_indices_static_default(cu_seqlens, chunk_size, nt_max)

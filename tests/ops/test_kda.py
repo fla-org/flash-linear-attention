@@ -1948,26 +1948,241 @@ def test_ascendc_kda_live_npu_parity(monkeypatch):
     check_case(64, 32, torch.float32, expect_ascendc=False)
     check_case(64, 64, torch.bfloat16, use_gate=True, safe_gate=False, lower_bound=-2.0, expect_ascendc=False)
 
-    # recurrent 3D beta (AscendC on A2/A3) and 4D headwise beta (fallback) both match naive_recurrent_kda
+    # recurrent 3D beta (AscendC on A2/A3), 4D headwise beta (fallback), and unsupported arch (fallback)
+    import fla_npu.ops.ascendc as fla_npu_ascendc
+    import fla_npu.ops.triton as fla_npu_triton
+
+    rec_hits = []
+    orig_rec = fla_npu_ascendc.recurrent_kda
+
+    def spy_rec(*args, **kwargs):
+        rec_hits.append('recurrent_kda')
+        return orig_rec(*args, **kwargs)
+
+    monkeypatch.setattr(fla_npu_ascendc, 'recurrent_kda', spy_rec)
+
     q = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
     k = F.normalize(torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device), dim=-1)
     v = torch.randn(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
     g = F.logsigmoid(torch.randn(1, 64, 2, 64, dtype=torch.float32, device=device))
     beta = torch.rand(1, 64, 2, dtype=torch.bfloat16, device=device)
     ref_o, _ = naive_recurrent_kda(q, k, v, g, beta)
+    rec_hits.clear()
     rec_o, _ = fused_recurrent_kda(q, k, v, g, beta, inplace_final_state=False)
     assert_close('recurrent_3d_beta', ref_o, rec_o, 0.005)
+    assert rec_hits == (['recurrent_kda'] if is_arch22 else [])
 
     beta_4d = torch.rand(1, 64, 2, 64, dtype=torch.bfloat16, device=device)
     with monkeypatch.context() as mp:
         mp.setenv('FLA_ASCENDC', '0')
         mp.setenv('FLA_KDA_ASCENDC', '0')
         ref_o_4d, _ = fused_recurrent_kda(q, k, v, g, beta_4d, inplace_final_state=False)
+    rec_hits.clear()
     rec_o_4d, _ = fused_recurrent_kda(q, k, v, g, beta_4d, inplace_final_state=False)
     assert_close('recurrent_4d_beta', ref_o_4d, rec_o_4d, 0.005)
+    assert rec_hits == []
 
-    # static graph index builder matches CPU reference element-for-element
-    cu_cpu = torch.tensor([0, 32, 64], dtype=torch.int64)
-    ref_idx, ref_off = prepare_chunk_indices_static(cu_cpu, 64, 2)
-    idx, off = prepare_chunk_indices_static(cu_cpu.to(device), 64, 2)
+    with monkeypatch.context() as mp:
+        mp.setattr(ascendc_utils, 'get_npu_arch', lambda _dev: 'arch35')
+        rec_hits.clear()
+        rec_o_a5, _ = fused_recurrent_kda(q, k, v, g, beta, inplace_final_state=False)
+    assert_close('recurrent_3d_beta_a5_fallback', ref_o, rec_o_a5, 0.005)
+    assert rec_hits == []
+
+    # static graph index builder matches CPU reference element-for-element including trailing (-1, 0) padding
+    idx_hits = []
+    orig_static_idx = fla_npu_triton.prepare_chunk_indices_static
+
+    def spy_static_idx(*args, **kwargs):
+        idx_hits.append('prepare_chunk_indices_static')
+        return orig_static_idx(*args, **kwargs)
+
+    monkeypatch.setattr(fla_npu_triton, 'prepare_chunk_indices_static', spy_static_idx)
+    cu_cpu = torch.tensor([0, 32, 64, 64], dtype=torch.int64)
+    ref_idx, ref_off = prepare_chunk_indices_static(cu_cpu, 64, 3)
+    idx_hits.clear()
+    idx, off = prepare_chunk_indices_static(cu_cpu.to(device), 64, 3)
     assert torch.equal(idx.cpu(), ref_idx) and torch.equal(off.cpu(), ref_off)
+    assert idx[-1].cpu().tolist() == [-1, 0]
+    assert idx_hits == (['prepare_chunk_indices_static'] if is_arch22 else [])
+
+
+def test_ascendc_varlen_graph_routing(monkeypatch):
+    """With FLA_ASCENDC=1, eager hits AscendC chunk_kda while graph capture falls back and calls NPU static index."""
+    from fla import backends
+    from fla.utils import ascendc as ascendc_utils
+
+    if not IS_NPU or backends._DISPATCH_DISABLED or not backends.AscendCBackend.is_available():
+        pytest.skip('Requires enabled dispatch on Ascend NPU with fla_npu installed')
+    if ascendc_utils.get_npu_arch(torch.device(device)) != 'arch22':
+        pytest.skip('Requires Ascend A2/A3 (arch22)')
+
+    import fla_npu.ops.triton as fla_npu_triton
+
+    from fla.ops.kda.backends.ascendc import AscendCKDABackend
+
+    monkeypatch.setenv('FLA_TILELANG', '0')
+    monkeypatch.setenv('FLA_ASCENDC', '1')
+    monkeypatch.delenv('FLA_KDA_ASCENDC', raising=False)
+    monkeypatch.delenv('FLA_GRAPH_ASCENDC', raising=False)
+
+    chunk_hits = []
+    orig_chunk = AscendCKDABackend.chunk_kda
+
+    def spy_chunk(self, *args, **kwargs):
+        chunk_hits.append('chunk_kda')
+        return orig_chunk(self, *args, **kwargs)
+
+    idx_hits = []
+    orig_static_idx = fla_npu_triton.prepare_chunk_indices_static
+
+    def spy_static_idx(*args, **kwargs):
+        idx_hits.append('prepare_chunk_indices_static')
+        return orig_static_idx(*args, **kwargs)
+
+    monkeypatch.setattr(AscendCKDABackend, 'chunk_kda', spy_chunk)
+    monkeypatch.setattr(fla_npu_triton, 'prepare_chunk_indices_static', spy_static_idx)
+
+    T, N, H, K, V, dtype = 256, 4, 2, 64, 64, torch.bfloat16
+
+    def make_inputs(seed: int):
+        gen = torch.Generator(device).manual_seed(seed)
+        q = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen).requires_grad_(True)
+        k = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen).requires_grad_(True)
+        v = torch.randn(1, T, H, V, dtype=dtype, device=device, generator=gen).requires_grad_(True)
+        g = torch.randn(1, T, H, K, dtype=dtype, device=device, generator=gen).requires_grad_(True)
+        beta = torch.rand(1, T, H, dtype=dtype, device=device, generator=gen).sigmoid().requires_grad_(True)
+        h0 = torch.randn(N, H, K, V, dtype=torch.float32, device=device, generator=gen).requires_grad_(True)
+        A_log = torch.log(
+            torch.empty(H, dtype=torch.float32, device=device).uniform_(1, 16, generator=gen)
+        ).requires_grad_(True)
+        dt_bias = torch.randn(H * K, dtype=torch.float32, device=device, generator=gen).requires_grad_(True)
+        return (q, k, v, g, beta, h0, A_log, dt_bias)
+
+    def run(tensors, cu: torch.Tensor, use_graph: bool):
+        q, k, v, g, beta, h0, A_log, dt_bias = tensors
+        return chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            cu_seqlens=cu,
+            use_graph=use_graph,
+            max_num_seqs=N if use_graph else None,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=64,
+        )
+
+    cu_static = torch.tensor([0, 64, 128, 192, 256], dtype=torch.long, device=device)
+    sample = make_inputs(seed=0)
+    chunk_hits.clear()
+    idx_hits.clear()
+    graphed = torch.npu.make_graphed_callables(
+        lambda *args: run(args[:-1], args[-1], use_graph=True),
+        sample + (cu_static,),
+        allow_unused_input=True,
+    )
+    assert chunk_hits == [], f'Expected graph capture to fall back from AscendC chunk_kda, got {chunk_hits}'
+    assert len(idx_hits) >= 1, 'Expected graph capture to call fla_npu.ops.triton.prepare_chunk_indices_static'
+
+    cu_ref = torch.tensor([0, 75, 150, 210, 256], dtype=torch.long, device=device)
+    fresh = make_inputs(seed=17)
+    do = torch.randn(1, T, H, V, dtype=dtype, device=device)
+    dht = torch.randn(N, H, K, V, dtype=torch.float32, device=device)
+
+    chunk_hits.clear()
+    out_graph = graphed(*fresh, cu_ref)
+    ((out_graph[0] * do).sum() + (out_graph[1] * dht).sum()).backward()
+    torch.npu.synchronize()
+    assert chunk_hits == []
+
+    ref_in = tuple(t.detach().clone().requires_grad_(True) for t in fresh)
+    chunk_hits.clear()
+    idx_hits.clear()
+    out_eager = run(ref_in, cu_ref, use_graph=False)
+    ((out_eager[0] * do).sum() + (out_eager[1] * dht).sum()).backward()
+    torch.npu.synchronize()
+    assert chunk_hits == ['chunk_kda']
+    assert idx_hits == []
+    assert_close('o', out_eager[0], out_graph[0], 0.005)
+    assert_close('ht', out_eager[1], out_graph[1], 0.005)
+    for name, ref_t, got_t in zip(('dq', 'dk', 'dv', 'dg', 'db', 'dh0', 'dA', 'dbias'), ref_in, fresh):
+        assert_close(name, ref_t.grad, got_t.grad, 0.01)
+
+
+def test_ascendc_kda_large_shape_parity(monkeypatch):
+    """Opt-in A2/A3 large-shape regression for #1531: (B,T,H,D)=(1,8192,96,128) with all 6 combined flags."""
+    from fla import backends
+    from fla.utils import ascendc as ascendc_utils
+
+    if os.environ.get('FLA_ASCENDC_LARGE_TEST', '0') != '1':
+        pytest.skip('Set FLA_ASCENDC_LARGE_TEST=1 to run the (1, 8192, 96, 128) AscendC parity test')
+    if not IS_NPU or backends._DISPATCH_DISABLED or not backends.AscendCBackend.is_available():
+        pytest.skip('Requires enabled dispatch on Ascend NPU with fla_npu installed')
+    if ascendc_utils.get_npu_arch(torch.device(device)) != 'arch22':
+        pytest.skip('Requires Ascend A2/A3 (arch22)')
+
+    from fla.ops.kda.backends.ascendc import AscendCKDABackend
+
+    B, T, H, D = 1, 8192, 96, 128
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    g = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    beta = torch.randn(B, T, H, dtype=torch.float32, device=device)
+    A_log = torch.log(torch.empty(H, dtype=torch.float32, device=device).uniform_(1, 16))
+    dt_bias = torch.randn(H * D, dtype=torch.float32, device=device)
+    do = torch.randn_like(v)
+    dht = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        disable_recompute=True,
+        lower_bound=-5.0,
+        chunk_size=64,
+    )
+
+    ref_in = [t.detach().clone().requires_grad_(True) for t in (q, k, v, g, beta, A_log, dt_bias)]
+    with monkeypatch.context() as mp:
+        mp.setenv('FLA_ASCENDC', '0')
+        mp.setenv('FLA_KDA_ASCENDC', '0')
+        ref_o, ref_ht = chunk_kda(
+            ref_in[0], ref_in[1], ref_in[2], ref_in[3], ref_in[4],
+            A_log=ref_in[5], dt_bias=ref_in[6], **kwargs,
+        )
+        ((ref_o * do).sum() + (ref_ht * dht).sum()).backward()
+
+    hits = []
+    orig_chunk = AscendCKDABackend.chunk_kda
+
+    def spy_chunk(self, *args, **kw):
+        hits.append('chunk_kda')
+        return orig_chunk(self, *args, **kw)
+
+    monkeypatch.setattr(AscendCKDABackend, 'chunk_kda', spy_chunk)
+    monkeypatch.setenv('FLA_KDA_ASCENDC', '1')
+    asc_in = [t.detach().clone().requires_grad_(True) for t in (q, k, v, g, beta, A_log, dt_bias)]
+    asc_o, asc_ht = chunk_kda(
+        asc_in[0], asc_in[1], asc_in[2], asc_in[3], asc_in[4],
+        A_log=asc_in[5], dt_bias=asc_in[6], **kwargs,
+    )
+    ((asc_o * do).sum() + (asc_ht * dht).sum()).backward()
+
+    assert hits == ['chunk_kda']
+    assert_close('o', ref_o, asc_o, 0.005)
+    assert_close('ht', ref_ht, asc_ht, 0.005)
+    for name, rt, at in zip(('dq', 'dk', 'dv', 'dg', 'db', 'dA', 'dbias'), ref_in, asc_in):
+        assert_close(name, rt.grad, at.grad, 0.01)

@@ -83,6 +83,17 @@ def _verify_commit(repo_root: Path, submodule_dir: Path, *, allow_mismatch: bool
             f'{SUBMODULE_REL} is at {actual}, expected pinned commit {expected}. '
             f'Run `git submodule update --checkout {SUBMODULE_REL}` or pass --allow-commit-mismatch.'
         )
+    dirty_check = subprocess.run(
+        ['git', '-C', str(submodule_dir), 'diff', '--quiet', 'HEAD', '--'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if dirty_check.returncode != 0:
+        raise RuntimeError(
+            f'{SUBMODULE_REL} has local modifications to tracked files relative to pinned commit {expected}. '
+            f'Revert/clean the submodule or pass --allow-commit-mismatch for local development.'
+        )
 
 
 def build_and_install(
@@ -143,7 +154,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--ops', default=None, help='Optional operator filter passed via FLA_NPU_OPS.')
     parser.add_argument('--opp-run', default=None, help='Optional prebuilt OPP .run package to embed.')
     parser.add_argument('--no-init', action='store_true', help='Fail instead of running git submodule update --init.')
-    parser.add_argument('--allow-commit-mismatch', action='store_true', help='Skip pinned commit SHA verification.')
+    parser.add_argument(
+        '--allow-commit-mismatch',
+        action='store_true',
+        help='Skip pinned commit SHA and tracked-file cleanliness verification (for local development).',
+    )
     parser.add_argument('--dry-run', action='store_true', help='Print build/install commands without executing them.')
     args = parser.parse_args(argv)
 

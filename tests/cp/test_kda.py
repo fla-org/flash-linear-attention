@@ -250,6 +250,7 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    expect_ascendc_cp_hits: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -309,24 +310,60 @@ def _run_chunk(
 
     dist.barrier()
 
-    o_local, _ = chunk_kda(
-        q=q_local,
-        k=k_local,
-        v=v_local,
-        g=g_local,
-        beta=beta_local,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=use_gate_in_kernel,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
-        cp_context=context,
-        A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
-        dt_bias=dt_bias_global if use_gate_in_kernel else None,
-    )
+    ascendc_counts = [0, 0]
+    orig_fwd_kernel = None
+    orig_bwd_kernel = None
+    fla_npu_ascendc = None
+    if expect_ascendc_cp_hits:
+        import fla_npu.ops.ascendc as _fla_npu_ascendc
 
-    o_local.backward(do_local)
+        fla_npu_ascendc = _fla_npu_ascendc
+        orig_fwd_kernel = fla_npu_ascendc.pre_process_fwd_kernel_merged
+        orig_bwd_kernel = fla_npu_ascendc.pre_process_bwd_kernel_merged
+
+        def _spy_fwd(*args, **kwargs):
+            ascendc_counts[0] += 1
+            return orig_fwd_kernel(*args, **kwargs)
+
+        def _spy_bwd(*args, **kwargs):
+            ascendc_counts[1] += 1
+            return orig_bwd_kernel(*args, **kwargs)
+
+        fla_npu_ascendc.pre_process_fwd_kernel_merged = _spy_fwd
+        fla_npu_ascendc.pre_process_bwd_kernel_merged = _spy_bwd
+
+    try:
+        o_local, _ = chunk_kda(
+            q=q_local,
+            k=k_local,
+            v=v_local,
+            g=g_local,
+            beta=beta_local,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=use_gate_in_kernel,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            state_v_first=state_v_first,
+            cp_context=context,
+            A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
+            dt_bias=dt_bias_global if use_gate_in_kernel else None,
+        )
+
+        o_local.backward(do_local)
+    finally:
+        if fla_npu_ascendc is not None:
+            fla_npu_ascendc.pre_process_fwd_kernel_merged = orig_fwd_kernel
+            fla_npu_ascendc.pre_process_bwd_kernel_merged = orig_bwd_kernel
+
+    if expect_ascendc_cp_hits:
+        from fla.utils.ascendc import get_npu_arch
+
+        totals = torch.tensor(ascendc_counts, dtype=torch.int64, device=device)
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        if get_npu_arch(torch.device(device)) == 'arch22':
+            assert totals[0].item() >= 1, f'Expected AscendC CP forward kernel hit across ranks, got {totals.tolist()}'
+            assert totals[1].item() >= 1, f'Expected AscendC CP backward kernel hit across ranks, got {totals.tolist()}'
 
     o_cp_global = gather_global(o_local, world_size=world_size, layout=layout)
     dq_cp_global = gather_global(q_local.grad, world_size=world_size, layout=layout)
@@ -474,8 +511,15 @@ def test_ascendc_cp_kda_dispatch(monkeypatch, route: str):
         assert calls == []
 
 
-@pytest.mark.parametrize('layout', ['contiguous', 'zigzag'])
-def test_ascendc_cp_chunk(monkeypatch, run_distributed, layout: str):
+@pytest.mark.parametrize(
+    ('layout', 'lengths', 'expect_hits'),
+    [
+        pytest.param('contiguous', [384, 128], True, id='contiguous-cross-rank'),
+        pytest.param('zigzag', [384, 128], True, id='zigzag-cross-rank'),
+        pytest.param('contiguous', [256, 256], False, id='contiguous-boundary-aligned'),
+    ],
+)
+def test_ascendc_cp_chunk(monkeypatch, run_distributed, layout: str, lengths: list[int], expect_hits: bool):
     from fla import backends
 
     if not IS_NPU or backends._DISPATCH_DISABLED or not backends.AscendCBackend.is_available():
@@ -486,7 +530,7 @@ def test_ascendc_cp_chunk(monkeypatch, run_distributed, layout: str):
         world_size=2,
         H=4,
         D=128,
-        lengths=[256, 256],
+        lengths=lengths,
         dtype=torch.bfloat16,
         disable_recompute=False,
         use_gate_in_kernel=True,
@@ -495,4 +539,5 @@ def test_ascendc_cp_chunk(monkeypatch, run_distributed, layout: str):
         state_v_first=False,
         use_tf32x3_affine_chain=None,
         layout=layout,
+        expect_ascendc_cp_hits=expect_hits,
     )

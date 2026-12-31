@@ -86,7 +86,8 @@ The Ascend C source build and runtime tests are currently verified on the **CANN
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 pip install torch==2.9.0 torch_npu==2.9.0.post9
 pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
-pip install --no-deps -e .
+# omit [npu] so base runtime dependencies (einops, transformers, ...) install without changing Torch/Triton
+pip install -e .
 
 # 2. initialize the opt-in submodule and build fla_npu from source
 # (because .gitmodules sets update = none, pass --checkout on init and after pulling gitlink updates)

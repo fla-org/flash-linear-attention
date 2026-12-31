@@ -12,7 +12,7 @@ from __future__ import annotations
 import torch
 
 from fla.backends import AscendCBackend, register
-from fla.ops.utils.index import prepare_chunk_indices_static
+from fla.ops.utils.index import _prepare_chunk_indices_static_npu
 from fla.utils import ascendc as ascendc_utils
 
 
@@ -33,7 +33,7 @@ def _prepare_chunk_indices_static_verifier(
 
 
 @register(
-    prepare_chunk_indices_static,
+    _prepare_chunk_indices_static_npu,
     backend=AscendCBackend,
     verifier=_prepare_chunk_indices_static_verifier,
     env_var='FLA_GRAPH_ASCENDC',

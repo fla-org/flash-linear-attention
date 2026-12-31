@@ -19,6 +19,8 @@ import torch
 logger = logging.getLogger(__name__)
 
 _LOGGED_VERSION = False
+_CACHED_VERSION_MODULE: object | None = None
+_CACHED_VERSION_VALUE: str | None = None
 
 
 def get_npu_arch(device: torch.device) -> str | None:
@@ -44,6 +46,8 @@ def get_npu_arch(device: torch.device) -> str | None:
 
 def get_fla_npu_version() -> str:
     """Return the loaded or installed ``fla_npu`` distribution version string."""
+    global _CACHED_VERSION_MODULE, _CACHED_VERSION_VALUE
+    module = None
     try:
         module = importlib.import_module('fla_npu')
         version = getattr(module, '__version__', None)
@@ -51,18 +55,30 @@ def get_fla_npu_version() -> str:
             return str(version)
     except Exception:
         pass
+    if module is not None and module is _CACHED_VERSION_MODULE and _CACHED_VERSION_VALUE is not None:
+        return _CACHED_VERSION_VALUE
+    resolved = 'unknown'
     try:
         for dist_name in importlib.metadata.packages_distributions().get('fla_npu', ()):
             try:
-                return importlib.metadata.version(dist_name)
+                resolved = importlib.metadata.version(dist_name)
+                break
             except importlib.metadata.PackageNotFoundError:
                 continue
+        else:
+            try:
+                resolved = importlib.metadata.version('fla_npu')
+            except importlib.metadata.PackageNotFoundError:
+                resolved = 'unknown'
     except Exception:
-        pass
-    try:
-        return importlib.metadata.version('fla_npu')
-    except importlib.metadata.PackageNotFoundError:
-        return 'unknown'
+        try:
+            resolved = importlib.metadata.version('fla_npu')
+        except importlib.metadata.PackageNotFoundError:
+            resolved = 'unknown'
+    if module is not None:
+        _CACHED_VERSION_MODULE = module
+        _CACHED_VERSION_VALUE = resolved
+    return resolved
 
 
 def _log_loaded_version_once() -> None:
