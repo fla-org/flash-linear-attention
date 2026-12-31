@@ -12,6 +12,7 @@ For kernel work, define the contract and establish baseline coverage before opti
 | [Backend dispatch](fla-dispatch-backends/SKILL.md)        | Registration, verifiers, and fallback behavior             |
 | [Optimization loop](fla-optimization-loop/SKILL.md)       | A fixed correctness gate and measured candidate iterations |
 | [NVIDIA performance](fla-nvidia-performance/SKILL.md)     | GPU profiling and bottleneck diagnosis                     |
+| [Ascend 950DT hardware](fla-ascend-hardware/SKILL.md)     | Tile footprints, memory spaces and pipeline dependencies   |
 | [Ascend performance](fla-ascend-performance/SKILL.md)     | NPU profiling and compiler constraints                     |
 | [Triton to Gluon](fla-triton-to-gluon/SKILL.md)           | Layouts, synchronization, and incremental kernel ports     |
 | [PR readiness](fla-pr-readiness/SKILL.md)                 | Scope, validation evidence, and submission                 |
