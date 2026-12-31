@@ -16,7 +16,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from fla.ops.cp.backends.triton_ascend.grouped import grouped_scan
+from fla.ops.cp.backends.triton_ascend.grouped_summary_scan import grouped_scan
 from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard

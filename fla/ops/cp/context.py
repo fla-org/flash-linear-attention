@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from fla.ops.cp.grouped import GroupedScan, plan_grouped_scan
+from fla.ops.cp.grouped_summary_plan import GroupedScan, plan_grouped_scan
 from fla.utils import IS_NPU, IS_NVIDIA, get_device_capability, tensor_cache
 
 if TYPE_CHECKING:

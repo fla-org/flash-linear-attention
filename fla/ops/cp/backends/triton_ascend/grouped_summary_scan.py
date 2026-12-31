@@ -18,7 +18,7 @@ from fla.ops.cp.comm import all_gather_into_tensor
 from fla.utils import ascend_compile_kwargs
 
 if TYPE_CHECKING:
-    from fla.ops.cp.grouped import GroupedScan
+    from fla.ops.cp.grouped_summary_plan import GroupedScan
 
 
 @triton.jit(do_not_specialize=['n'])
