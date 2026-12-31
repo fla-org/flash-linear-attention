@@ -26,7 +26,7 @@ from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.kda.naive import naive_recurrent_kda
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device, device_torch_lib
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import gather_global, grouped_cp_kwargs, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -250,6 +250,7 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    inter_group_method: str | None = None,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -292,6 +293,7 @@ def _run_chunk(
         cu_seqlens=cu_seqlens_global,
         group=dist.group.WORLD,
         layout=layout,
+        **grouped_cp_kwargs(world_size, inter_group_method),
         **({'use_tf32x3_affine_chain': use_tf32x3_affine_chain} if use_tf32x3_affine_chain is not None else {}),
     )
 
@@ -398,4 +400,22 @@ def test_chunk(
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="requires Ascend")
+@pytest.mark.parametrize('method', ['all_gather', 'recursive_doubling'])
+def test_grouped_chunk(run_distributed, method):
+    # Four rows exercise the second doubling round in both directions.
+    run_distributed(
+        worker=_run_chunk,
+        world_size=8 if method == 'recursive_doubling' else 4,
+        H=4,
+        D=128,
+        lengths=[385, 2930, 781],
+        dtype=torch.bfloat16,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        inter_group_method=method,
     )

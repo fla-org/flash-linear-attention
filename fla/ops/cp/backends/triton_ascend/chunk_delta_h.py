@@ -16,6 +16,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+from fla.ops.cp.backends.triton_ascend.grouped import grouped_scan
 from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
@@ -817,6 +818,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
+    if context.summary_plan is not None and (use_graph or bg is not None):
+        raise NotImplementedError("Grouped summary exchange supports KDA and GDN without graph capture")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(group=context.group)
@@ -952,6 +955,9 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
+    if context.summary_plan is not None:
+        grouped_scan(context, hm, initial_state[0], block_size, reverse=False, state_v_first=state_v_first)
+        return initial_state
     ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
     # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
     if use_graph or not context.is_first_rank:
@@ -988,6 +994,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."
+    if context.summary_plan is not None and (use_graph or bg is not None):
+        raise NotImplementedError("Grouped summary exchange supports KDA and GDN without graph capture")
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(context.group)
@@ -1104,6 +1112,9 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if use_graph or not context.is_first_rank:
         launch_bwd(dhm, cu_seqlens[:2])
 
+    if context.summary_plan is not None:
+        grouped_scan(context, dhm, dht[-1], block_size, reverse=True, state_v_first=state_v_first)
+        return dht, None
     ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
 
     # a zero num_ranks merge just re-stores the zeros dht already holds

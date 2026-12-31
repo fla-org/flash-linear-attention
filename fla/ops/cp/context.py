@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from fla.ops.cp.grouped import GroupedScan, plan_grouped_scan
 from fla.utils import IS_NPU, IS_NVIDIA, get_device_capability, tensor_cache
 
 if TYPE_CHECKING:
@@ -67,6 +68,7 @@ class FLACPContext:
     is_first_by_part: tuple[bool, bool] | None = None
     is_last_by_part: tuple[bool, bool] | None = None
     pre_num_conv_tokens_by_part: tuple[int, int] | None = None
+    summary_plan: GroupedScan | None = None
 
     def __init__(
         self,
@@ -90,6 +92,7 @@ class FLACPContext:
         is_first_by_part: tuple[bool, bool] | None = None,
         is_last_by_part: tuple[bool, bool] | None = None,
         pre_num_conv_tokens_by_part: tuple[int, int] | None = None,
+        summary_plan: GroupedScan | None = None,
         **kwargs,
     ):
         _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -104,6 +107,7 @@ class FLACPContext:
         self.pre_num_conv_tokens = pre_num_conv_tokens
         self.pre_num_ranks_dev = pre_num_ranks_dev
         self.post_num_ranks_dev = post_num_ranks_dev
+        self.summary_plan = summary_plan
         self.layout = layout
         self.part_len = part_len
         self.front_num_seqs = front_num_seqs
@@ -181,9 +185,22 @@ def get_cp_cu_seqlens(
     conv1d_kernel_size: int | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    summary_groups: tuple[ProcessGroup, ProcessGroup] | None = None,
+    inter_group_method: str = 'all_gather',
     **kwargs,
 ) -> FLACPContext:
     _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
+    if inter_group_method not in ('all_gather', 'recursive_doubling'):
+        raise ValueError("inter_group_method must be 'all_gather' or 'recursive_doubling'")
+    if summary_groups is None and inter_group_method != 'all_gather':
+        raise ValueError("inter_group_method='recursive_doubling' requires summary_groups")
+    if summary_groups is not None:
+        if layout != 'contiguous':
+            raise ValueError("summary_groups requires contiguous CP")
+        if group is None or world_size is not None or len(summary_groups) != 2:
+            raise ValueError("summary_groups requires a CP group and two subgroups")
+        if not IS_NPU:
+            raise NotImplementedError("Grouped summary exchange requires Triton Ascend")
     if world_size is None:
         assert group is not None
         world_size = dist.get_world_size(group=group)
@@ -215,8 +232,12 @@ def get_cp_cu_seqlens(
             chain_pos=rank,
             part_len=part_len,
         )
+        summary_plan = None
+        if summary_groups is not None:
+            summary_plan = plan_grouped_scan(group, summary_groups, inter_group_method, cu_seqlens_cpu, part_len)
         return FLACPContext(
             group=group,
+            summary_plan=summary_plan,
             cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
             cu_seqlens_cpu=cu_seqlens_local,
             is_last_rank=is_last_rank,
@@ -281,6 +302,8 @@ def build_cp_context(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    summary_groups: tuple[ProcessGroup, ProcessGroup] | None = None,
+    inter_group_method: str = 'all_gather',
     **kwargs,
 ) -> FLACPContext:
     """Build sequence partitions and rank metadata for a CP process group.
@@ -300,6 +323,10 @@ def build_cp_context(
             Partition layout. Default: 'contiguous'. Each rank receives one interval in contiguous mode.
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
+        summary_groups (tuple[ProcessGroup, ProcessGroup], Optional):
+            Local and cross-group process groups for head-sharded Ascend summaries. Default: `None`.
+        inter_group_method (str, Optional):
+            Exchange group exits with `'all_gather'` or `'recursive_doubling'`. Default: `'all_gather'`.
 
     Returns:
         FLACPContext:
@@ -312,5 +339,7 @@ def build_cp_context(
         conv1d_kernel_size=conv1d_kernel_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+        summary_groups=summary_groups,
+        inter_group_method=inter_group_method,
         **kwargs,
     )

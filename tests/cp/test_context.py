@@ -98,3 +98,27 @@ def test_device_requirement(is_nvidia, is_npu, device_name, capability, supporte
         with pytest.raises(RuntimeError, match='compute capability >= 8.0'):
             context._check_cp_device(device)
     assert checked_devices == ([1] if is_nvidia else [])
+
+
+def test_grouped_document_edges(monkeypatch):
+    # Five groups of two ranks. The middle group finishes A and starts B.
+    monkeypatch.setattr(context, 'IS_NPU', True)
+    monkeypatch.setattr(context.dist, 'get_world_size', lambda group: len(group))
+    monkeypatch.setattr(context.dist, 'get_rank', lambda group: 4)
+    monkeypatch.setattr(context.dist, 'get_process_group_ranks', list)
+    ranks = tuple(range(10))
+    groups = ((4, 5), ranks[::2])
+    cu = torch.tensor([0, 51, 100])
+    ctx = build_cp_context(cu, ranks, summary_groups=groups, inter_group_method='recursive_doubling')
+    assert ctx.copy_for_backward().summary_plan is ctx.summary_plan
+    plan = ctx.summary_plan
+    assert (plan.before, plan.after, plan.through) == (2, 2, False)
+    assert [(src, dst) for src, dst, *_ in plan.rounds(False)] == [(2, 6), (0, 8)]
+    assert [(src, dst) for src, dst, *_ in plan.rounds(True)] == [(6, 2), (8, 0)]
+    assert all(send_state and not extend for _, _, _, send_state, extend in plan.rounds(False))
+    aligned = build_cp_context(torch.arange(0, 101, 20), ranks, summary_groups=groups)
+    assert aligned.summary_plan.method == 'local'
+    with pytest.raises(ValueError, match="rank order"):
+        build_cp_context(cu, ranks, summary_groups=(groups[0], ranks[1::2]))
+    with pytest.raises(ValueError, match="contiguous"):
+        build_cp_context(cu, ranks, summary_groups=groups, layout='zigzag')
