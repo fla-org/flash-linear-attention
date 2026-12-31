@@ -12,6 +12,7 @@ from .bitattn import BitAttention
 from .comba import Comba
 from .cyfa import CyclicFlowAttention
 from .delta_net import DeltaNet
+from .delta_softmax import DeltaSoftmaxAttention
 from .deltaformer import DeltaFormerAttention
 from .forgetting_attn import ForgettingAttention
 from .gated_deltanet import GatedDeltaNet
@@ -61,6 +62,7 @@ __all__ = [
     'CyclicFlowAttention',
     'DeltaFormerAttention',
     'DeltaNet',
+    'DeltaSoftmaxAttention',
     'ForgettingAttention',
     'GatedDeltaNet',
     'GatedDeltaNet2',

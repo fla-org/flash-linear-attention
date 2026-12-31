@@ -12,6 +12,7 @@ from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.comba import chunk_comba, fused_recurrent_comba
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.delta_rule import chunk_delta_rule, fused_chunk_delta_rule, fused_recurrent_delta_rule
+from fla.ops.delta_softmax import parallel_delta_softmax_attn
 from fla.ops.forgetting_attn import parallel_forgetting_attn
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, chunk_gdn, fused_recurrent_gated_delta_rule, fused_recurrent_gdn
 from fla.ops.gated_oja_rule2 import chunk_gated_oja_rule2, fused_recurrent_gated_oja_rule2
@@ -111,6 +112,7 @@ __all__ = [
     'fused_recurrent_triadic_gdn',
     'parallel_attn',
     'parallel_based',
+    'parallel_delta_softmax_attn',
     'parallel_forgetting_attn',
     'parallel_nsa',
     'parallel_parallax',
