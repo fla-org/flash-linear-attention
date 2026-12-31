@@ -26,11 +26,16 @@ from fla.utils import assert_close, device
             (2, 130, 8, 64, None, True, True, None, False, torch.bfloat16),
             (2, 130, 8, 64, None, True, False, -5.0, False, torch.float16),
             (2, 95, 6, 32, None, False, True, None, True, torch.float32),
+            # single head, non-power-of-two heads, and multi-tile head counts on 192 KiB Ascend UB
+            (2, 130, 1, 64, None, True, True, None, False, torch.bfloat16),
+            (2, 130, 48, 64, None, True, True, None, False, torch.bfloat16),
+            (2, 130, 96, 64, None, True, True, -5.0, False, torch.bfloat16),
             # exceed the 65535-block limit on B * H
             (2050, 64, 32, 64, None, True, True, None, False, torch.bfloat16),
             (2, 130, 4, 64, 128, True, True, None, False, torch.bfloat16),
             (2, 130, 4, 64, 100, True, True, -5.0, False, torch.bfloat16),
             (1, 75, 4, 64, 256, False, True, -5.0, True, torch.float32),
+            (2, 130, 4, 64, 256, True, True, None, False, torch.bfloat16),
         ]
     ],
 )
@@ -241,3 +246,70 @@ def test_chunk_gate_cumsum_softplus_tail(D: int | None):
     torch.testing.assert_close(tri, ref.float().to(device), rtol=1e-5, atol=1e-12)
     torch.testing.assert_close(tri_dg, g_cpu.grad.float().to(device), rtol=1e-4, atol=1e-12)
     torch.testing.assert_close(tri_dA, A_cpu.grad.float().to(device), rtol=1e-4, atol=1e-12)
+
+
+@pytest.mark.parametrize('D', [None, 128], ids=['scalar', 'vector'])
+@pytest.mark.skipif(
+    os.getenv('SKIP_TEST_CHUNK_VARLEN') == '1',
+    reason='Skipping test_chunk_varlen because SKIP_TEST_CHUNK_VARLEN is set',
+)
+def test_chunk_gate_cumsum_varlen_unused_capacity_nan_safe(D: int | None):
+    """Unused trailing capacity rows beyond cu_seqlens[-1] must not poison valid outputs or gradients."""
+    torch.manual_seed(42)
+    H, C = 6, 64
+    offsets = [0, 15, 100]
+    T_valid = offsets[-1]
+    T_cap = T_valid + C
+    cu_seqlens = torch.tensor(offsets, dtype=torch.long, device=device)
+    valid_shape = (1, T_valid, H) if D is None else (1, T_valid, H, D)
+    cap_shape = (1, T_cap, H) if D is None else (1, T_cap, H, D)
+
+    g_valid = torch.randn(valid_shape, dtype=torch.bfloat16, device=device).requires_grad_(True)
+    A_log = torch.randn(H, dtype=torch.float32, device=device).requires_grad_(True)
+    dt_bias = torch.randn(H if D is None else H * D, dtype=torch.float32, device=device).requires_grad_(True)
+    dy_valid = torch.randn(valid_shape, dtype=torch.float32, device=device)
+
+    g_cap = torch.empty(cap_shape, dtype=torch.bfloat16, device=device)
+    g_cap[:, :T_valid] = g_valid.detach()
+    g_cap[:, T_valid:] = float('nan')
+    dy_cap = torch.empty(cap_shape, dtype=torch.float32, device=device)
+    dy_cap[:, :T_valid] = dy_valid
+    dy_cap[:, T_valid:] = float('inf')
+
+    tri = chunk_gate_cumsum_fwd(
+        g=g_cap,
+        A_log=A_log.detach(),
+        dt_bias=dt_bias.detach(),
+        chunk_size=C,
+        scale=RCP_LN2,
+        cu_seqlens=cu_seqlens,
+        use_graph=False,
+    )
+    tri_dg, tri_dA, tri_dbias = chunk_gate_cumsum_bwd(
+        dg=dy_cap,
+        g=g_cap,
+        A_log=A_log.detach(),
+        dt_bias=dt_bias.detach(),
+        chunk_size=C,
+        scale=RCP_LN2,
+        cu_seqlens=cu_seqlens,
+        use_graph=False,
+    )
+
+    g_ref = g_valid.unsqueeze(-1) if D is None else g_valid
+    gate = naive_kda_gate(g_ref, A_log, dt_bias)
+    if D is None:
+        gate = gate.squeeze(-1)
+    ref = torch.cat([
+        gate[:, i:min(end, i + C)].cumsum(1)
+        for start, end in zip(offsets[:-1], offsets[1:], strict=False)
+        for i in range(start, end, C)
+    ], 1) * RCP_LN2
+    (ref * dy_valid).sum().backward()
+
+    assert torch.isfinite(tri[:, :T_valid]).all()
+    assert_close('o', ref, tri[:, :T_valid], 5e-3)
+    assert torch.isfinite(tri_dg[:, :T_valid]).all()
+    assert_close('dg', g_valid.grad, tri_dg[:, :T_valid], 5e-3)
+    assert_close('dA', A_log.grad, tri_dA, 5e-3)
+    assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
