@@ -58,6 +58,13 @@ def test_get_cp_cu_seqlens_varlen():
     assert not context.is_last_rank
 
 
+@pytest.mark.skipif(not context.IS_NVIDIA, reason='head exchange requires NVIDIA')
+@pytest.mark.parametrize('cuts', [pytest.param([1, 8, 16], id='offset'), pytest.param([0, 9, 8, 16], id='unsorted')])
+def test_head_exchange_invalid_boundaries(cuts):
+    with pytest.raises(ValueError, match='nondecreasing'):
+        get_cp_cu_seqlens(torch.tensor(cuts, device='cuda'), world_size=2, rank=0, head_exchange=True)
+
+
 @pytest.mark.parametrize('use_tf32x3', [False, True])
 def test_precision_keyword(use_tf32x3: bool, monkeypatch):
     monkeypatch.setattr(context.dist, 'get_world_size', lambda group: 2)

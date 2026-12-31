@@ -26,6 +26,27 @@ cp_context = build_cp_context(
 )
 ```
 
+### Distribute boundary merges by head
+
+For large CP groups, pass `head_exchange=True` to `build_cp_context` **on every rank**.
+This option applies to contiguous, eager delta-rule CP with CUDA sequence boundaries on NVIDIA.
+All ranks must use the same global sequence boundaries, layout, boundary device type and graph mode.
+Build a new context when the sequence boundaries or group change.
+The default, zigzag, graph replay and Ascend paths continue to use all-gather.
+
+Instead of replicating every rank's affine summaries for all value heads, an all-to-all sends
+a contiguous slice of heads to each owner. Each owner evaluates the original ordered recurrence
+for each destination, then a second all-to-all returns boundary states in head order.
+Owner `r` handles heads from `floor(r * HV / P)` up to `floor((r + 1) * HV / P)` (exclusive),
+where `P` is the CP group size. No padding is needed. When `HV < P`, ranks without heads
+participate in both collectives and skip the local merge. The token count per rank must still be equal.
+
+The extra collective can cost more than all-gather for small groups. Use the following command to compare both paths on your topology.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m benchmarks.cp.benchmark_head_exchange --case 4,6,8192,128
+```
+
 ### Causal Conv1d
 
 ```python
@@ -173,7 +194,7 @@ This design means CP pre-processing must use the **same** tensors as the main ke
 
 ### Data Flow
 
-The core challenge of CP is that each rank only sees a local chunk, but the recurrent state depends on all previous tokens. We solve this with an **all-gather + merge** pattern:
+The core challenge of CP is that each rank only sees a local chunk, but the recurrent state depends on all previous tokens. By default, CP uses **all-gather + merge**. [Head exchange](#distribute-boundary-merges-by-head) distributes the same recurrence across owners.
 
 1. **Local computation**: Each rank computes $(\mathbf{S}_\text{ext}, \mathbf{M})$ from its chunk
    - $\mathbf{S}_\text{ext} \in \mathbb{R}^{d_k \times d_v}$: accumulated state assuming $\mathbf{S}_0 = \mathbf{0}$

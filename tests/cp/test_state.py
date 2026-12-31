@@ -13,6 +13,7 @@ import triton
 
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
+from fla.ops.cp.chunk_merge import chunk_cp_merge_heads
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
@@ -153,3 +154,39 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+@pytest.mark.skipif(IS_NPU, reason='head exchange requires NVIDIA')
+@pytest.mark.parametrize(
+    ('forward', 'state_v_first', 'K', 'V'),
+    [
+        pytest.param(True, False, 128, 64, id='forward'),
+        pytest.param(False, True, 64, 128, id='backward-v-first'),
+        pytest.param(True, True, 192, 32, id='wide-v-first'),
+        pytest.param(False, False, 256, 64, id='wide-backward'),
+    ],
+)
+def test_head_exchange_merge(forward: bool, state_v_first: bool, K: int, V: int):
+    # Two documents span ranks [0, 3) and [3, 5). Weak decay keeps distant ranks observable.
+    torch.manual_seed(42)
+    counts = [0, 1, 2, 0, 1] if forward else [2, 1, 0, 1, 0]
+    hm = torch.randn(5, 2, K, V + K, device=device, dtype=torch.float32)
+    hm[..., V:].mul_(0.005).add_(torch.eye(K, device=device) * 0.99)
+    shape = (V, K) if state_v_first else (K, V)
+    states = torch.empty(5, 2, *shape, device=device)
+    chunk_cp_merge_heads(
+        h=states,
+        hm=hm,
+        counts=torch.tensor(counts, dtype=torch.int32, device=device),
+        state_v_first=state_v_first,
+        forward=forward,
+    )
+
+    ref = torch.zeros(5, 2, K, V, device=device, dtype=torch.float64)
+    step = 1 if forward else -1
+    for doc in (range(3), range(3, 5)):
+        for src in (doc if forward else reversed(doc)):
+            if src + step in doc:
+                update, matrix = hm[src].double().split([V, K], dim=-1)
+                ref[src + step] = matrix @ ref[src] + update
+    assert_close('boundary', ref, states.mT if state_v_first else states, 1e-5)

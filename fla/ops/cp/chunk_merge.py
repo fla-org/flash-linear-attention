@@ -13,6 +13,12 @@ from fla.ops.cp.context import _check_cp_device
 from fla.utils import IS_NPU, autotune_cache_kwargs
 
 CP_DOT_PRECISION = tl.constexpr('ieee' if IS_NPU else 'tf32x3')
+_MERGE_CONFIGS = [
+    triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
+    for num_warps in [2, 4]
+    for num_stages in [1, 2, 3, 4]
+    for BV in [32, 64]
+]
 
 
 @triton.jit
@@ -73,12 +79,7 @@ def _prune_cp_configs(configs, nargs, **kwargs):
     'USE_H_SEQ_IDX': lambda args: args['h_seq_idx'] is not None,
 })
 @triton.autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [1, 2, 3, 4]
-        for BV in [32, 64]
-    ],
+    configs=_MERGE_CONFIGS,
     key=['HV', 'K', 'V', 'STATE_V_FIRST', 'IS_INTRACARD'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
@@ -255,4 +256,65 @@ def chunk_cp_merge(
         N=0,
         STATE_V_FIRST=state_v_first,
         NUM_RANKS_ON_DEVICE=use_graph,
+    )
+
+
+@triton.autotune(
+    configs=_MERGE_CONFIGS,
+    key=['HV', 'K', 'V', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_cp_configs},
+    **autotune_cache_kwargs,
+)
+@triton.jit
+def chunk_cp_head_merge_kernel(
+    h,
+    hm,
+    counts,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    FORWARD: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+):
+    """Merge a head owner's summaries in the original recurrence order for every destination."""
+    i_v = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+    rank = tl.program_id(2).to(tl.int64)
+    nr = tl.load(counts + rank).to(tl.int64)
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    b_h = tl.zeros([BV, BK] if STATE_V_FIRST else [BK, BV], dtype=tl.float32)
+    for i in range(nr):
+        src = rank - nr + i if FORWARD else rank + nr - i
+        b_h = chunk_cp_merge_state(
+            hm + (src * HV + i_h) * K * (K + V), b_h, o_k, o_v, K, V, BK, BV, STATE_V_FIRST,
+        )
+
+    # The return buffer is uninitialized, including destinations with no boundary dependency.
+    h += (rank * HV + i_h) * K * V
+    if STATE_V_FIRST:
+        tl.store(h + o_v[:, None] * K + o_k[None, :], b_h, mask=(o_v < V)[:, None] & (o_k < K)[None, :])
+    else:
+        tl.store(h + o_k[:, None] * V + o_v[None, :], b_h, mask=(o_k < K)[:, None] & (o_v < V)[None, :])
+
+
+def chunk_cp_merge_heads(
+    h: torch.Tensor,
+    hm: torch.Tensor,
+    counts: torch.Tensor,
+    state_v_first: bool = False,
+    forward: bool = True,
+) -> None:
+    """Merge [rank, local_head, K, V + K] summaries into rank-major boundary states."""
+    size, HV, K, VK = hm.shape
+    V = VK - K
+
+    def grid(meta):
+        return (triton.cdiv(V, meta['BV']), HV, size)
+
+    chunk_cp_head_merge_kernel[grid](
+        h=h, hm=hm, counts=counts, HV=HV, K=K, V=V, BK=triton.next_power_of_2(K),
+        FORWARD=forward, STATE_V_FIRST=state_v_first,
     )

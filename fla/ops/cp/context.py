@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -68,6 +68,9 @@ class FLACPContext:
     is_last_by_part: tuple[bool, bool] | None = None
     pre_num_conv_tokens_by_part: tuple[int, int] | None = None
 
+    # Only the builder can derive the two rows of rank distances from global boundaries.
+    _head_exchange_counts: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
+
     def __init__(
         self,
         group: ProcessGroup | None = None,
@@ -115,11 +118,13 @@ class FLACPContext:
 
     def copy_for_backward(self) -> FLACPContext:
         """Create a copy for backward pass (useful when PP_SIZE > 1)."""
-        return replace(
+        ctx = replace(
             self,
             cu_seqlens=self.cu_seqlens.clone() if self.cu_seqlens is not None else None,
             cu_seqlens_cpu=self.cu_seqlens_cpu.clone() if self.cu_seqlens_cpu is not None else None,
         )
+        ctx._head_exchange_counts = self._head_exchange_counts
+        return ctx
 
     @property
     def num_seqs(self) -> int:
@@ -181,6 +186,8 @@ def get_cp_cu_seqlens(
     conv1d_kernel_size: int | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    *,
+    head_exchange: bool = False,
     **kwargs,
 ) -> FLACPContext:
     _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -215,7 +222,7 @@ def get_cp_cu_seqlens(
             chain_pos=rank,
             part_len=part_len,
         )
-        return FLACPContext(
+        ctx = FLACPContext(
             group=group,
             cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
             cu_seqlens_cpu=cu_seqlens_local,
@@ -226,6 +233,19 @@ def get_cp_cu_seqlens(
             conv1d_kernel_size=conv1d_kernel_size,
             pre_num_conv_tokens=pre_num_conv_tokens,
         )
+        if head_exchange and world_size > 1 and IS_NVIDIA and cu_seqlens.device.type == 'cuda':
+            if cu_seqlens_cpu[0] != 0 or (cu_seqlens_cpu[1:] < cu_seqlens_cpu[:-1]).any():
+                raise ValueError("Head exchange requires nondecreasing cu_seqlens starting at zero.")
+            ranks = torch.arange(world_size, device='cpu')
+            # At an exact cut, the first token belongs to the new document and the last to the previous one.
+            first = torch.searchsorted(cu_seqlens_cpu[1:], ranks * part_len, right=True)
+            last = torch.searchsorted(cu_seqlens_cpu[:-1], (ranks + 1) * part_len)
+            preceding = ranks - cu_seqlens_cpu[first] // part_len
+            following = (cu_seqlens_cpu[last] - 1) // part_len - ranks
+            ctx._head_exchange_counts = torch.stack((preceding, following)).to(
+                device=cu_seqlens.device, dtype=torch.int32, non_blocking=True,
+            )
+        return ctx
 
     # zigzag: local buffer = [front part; back part], each part_len tokens
     (
@@ -281,6 +301,8 @@ def build_cp_context(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    *,
+    head_exchange: bool = False,
     **kwargs,
 ) -> FLACPContext:
     """Build sequence partitions and rank metadata for a CP process group.
@@ -300,6 +322,10 @@ def build_cp_context(
             Partition layout. Default: 'contiguous'. Each rank receives one interval in contiguous mode.
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
+        head_exchange (bool, Optional):
+            Distribute boundary state merges by value head with two all-to-alls. Set identically on all ranks.
+            Requires contiguous eager CP and CUDA sequence boundaries on NVIDIA. Other paths retain all-gather.
+            Default: `False`.
 
     Returns:
         FLACPContext:
@@ -312,5 +338,6 @@ def build_cp_context(
         conv1d_kernel_size=conv1d_kernel_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+        head_exchange=head_exchange,
         **kwargs,
     )

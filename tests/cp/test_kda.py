@@ -26,7 +26,7 @@ from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.kda.naive import naive_recurrent_kda
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device, device_torch_lib
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import gather_global, run_head_exchange, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -250,6 +250,7 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    head_exchange: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -292,6 +293,7 @@ def _run_chunk(
         cu_seqlens=cu_seqlens_global,
         group=dist.group.WORLD,
         layout=layout,
+        head_exchange=head_exchange,
         **({'use_tf32x3_affine_chain': use_tf32x3_affine_chain} if use_tf32x3_affine_chain is not None else {}),
     )
 
@@ -397,5 +399,32 @@ def test_chunk(
         lower_bound=-5.0 if safe_gate else None,
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
+        layout=layout,
+    )
+
+
+@pytest.mark.parametrize(
+    ('world_size', 'heads', 'lengths', 'state_v_first', 'layout'),
+    [
+        pytest.param(2, 4, [1024], False, 'contiguous', id='equal'),
+        pytest.param(3, 5, [513, 511, 512], False, 'contiguous', id='non-power-of-two'),
+        pytest.param(4, 6, [641, 209, 686, 512], True, 'contiguous', id='uneven-v-first'),
+        pytest.param(4, 3, [711, 1337], False, 'contiguous', id='empty-owner'),
+        pytest.param(2, 3, [333, 691], False, 'zigzag', id='zigzag-fallback'),
+    ],
+)
+def test_head_exchange(run_distributed, world_size, heads, lengths, state_v_first, layout):
+    run_distributed(
+        worker=run_head_exchange,
+        run_chunk=_run_chunk,
+        world_size=world_size,
+        H=heads,
+        D=128,
+        lengths=lengths,
+        dtype=torch.bfloat16,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        state_v_first=state_v_first,
         layout=layout,
     )
