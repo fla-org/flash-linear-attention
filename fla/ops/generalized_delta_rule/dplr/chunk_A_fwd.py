@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, gather
 from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs
@@ -314,6 +315,7 @@ def chunk_dplr_fwd_A_kernel_intra_tensorcore(
     tl.store(p_Aab, b_A_ab.to(p_Aab.dtype.element_ty), mask=m_AO)
 
 
+@dispatch
 def chunk_dplr_fwd_intra(
     q: torch.Tensor,
     k: torch.Tensor,

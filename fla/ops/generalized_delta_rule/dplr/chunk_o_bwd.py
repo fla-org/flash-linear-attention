@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import IS_AMD, autotune_cache_kwargs, check_shared_mem
@@ -316,6 +317,7 @@ def chunk_dplr_bwd_kernel_dv(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
 
+@dispatch
 def chunk_dplr_bwd_dv(
     A_qk: torch.Tensor,
     kg: torch.Tensor,
@@ -352,6 +354,7 @@ def chunk_dplr_bwd_dv(
     return dv
 
 
+@dispatch
 def chunk_dplr_bwd_o(
     k: torch.Tensor,
     b: torch.Tensor,

@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import (
     IS_INTEL_ALCHEMIST,
@@ -132,6 +133,7 @@ def prepare_wy_repr_bwd_kernel(
     tl.store(p_dAab, b_dA_ab_inv, mask=m_dA)
 
 
+@dispatch
 def chunk_dplr_bwd_wy(
     A_ab_inv: torch.Tensor,
     A_ak: torch.Tensor,

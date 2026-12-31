@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import IS_AMD, autotune_cache_kwargs, check_shared_mem
@@ -115,6 +116,7 @@ def chunk_dplr_fwd_kernel_h(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty, fp_downcast_rounding="rtne"), mask=m_h)
 
 
+@dispatch
 def chunk_dplr_fwd_h(
     kg: torch.Tensor,
     v: torch.Tensor,
