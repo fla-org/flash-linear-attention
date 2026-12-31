@@ -24,6 +24,7 @@ from torch.nn import functional as F
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, ShortConvolution
+from fla.modules.gate_quant import quantize_forget_gate, quantize_write_gate, validate_gate_quant
 from fla.ops.gdn2 import chunk_gdn2, fused_recurrent_gdn2
 
 if TYPE_CHECKING:
@@ -83,6 +84,9 @@ class GatedDeltaNet2(nn.Module):
             The index of the layer. Default: None.
         norm_eps (float, Optional):
             The epsilon value for the normalization layer. Default: 1e-5.
+        gate_quant (str, Optional):
+            Set to ``"shift"`` to round linear decay to 23 shift-friendly values with a clipped straight-through gradient.
+            This also rounds the erase and write gates to multiples of 1/16. Default: `None`.
     """
 
     def __init__(
@@ -99,10 +103,13 @@ class GatedDeltaNet2(nn.Module):
         conv_bias: bool = False,
         layer_idx: int | None = None,
         norm_eps: float = 1e-5,
+        gate_quant: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
 
+        validate_gate_quant(gate_quant)
+        self.gate_quant = gate_quant
         self.mode = mode
         self.allow_neg_eigval = allow_neg_eigval
         self.hidden_size = hidden_size
@@ -278,7 +285,11 @@ class GatedDeltaNet2(nn.Module):
                 for x in (q, k, g, b)
             )
 
-        if self.allow_neg_eigval:
+        if self.gate_quant == "shift":
+            g = quantize_forget_gate(g.exp()).log()
+            b = quantize_write_gate(b, allow_neg_eigval=self.allow_neg_eigval)
+            w = quantize_write_gate(w)
+        elif self.allow_neg_eigval:
             b = b * 2.0
 
         recurrent_state = last_state["recurrent_state"] if last_state is not None else None

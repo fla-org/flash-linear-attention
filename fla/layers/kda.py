@@ -17,7 +17,8 @@ from torch.nn import functional as F
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, ShortConvolution
-from fla.ops.kda import chunk_kda, fused_recurrent_kda
+from fla.modules.gate_quant import quantize_forget_gate, quantize_write_gate, validate_gate_quant
+from fla.ops.kda import chunk_kda, fused_recurrent_kda, naive_kda_gate, naive_kda_lowerbound_gate
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
@@ -31,10 +32,10 @@ class KimiDeltaAttention(nn.Module):
 
     Reference: `Kimi Linear: An Expressive, Efficient Attention Architecture <https://arxiv.org/abs/2510.26692>`_
 
-    KDA extends the delta rule with per-key-dim gating: the forget gate ``g`` has shape ``[B, T, H, K]``
+    KDA extends the delta rule with per-key-dim gating: the forget gate ``g`` has shape ``[B, T, HV, K]``
     (vector per head), compared to GDN's scalar per-head gate ``[B, T, H]``.
-    The gate is computed as ``g = -exp(A_log) * softplus(f_proj(x) + dt_bias)`` where
-    ``A_log`` has shape ``[H]`` and ``dt_bias`` has shape ``[H * K]``.
+    By default, ``g = -exp(A_log) * softplus(f_proj(x) + dt_bias)`` where
+    ``A_log`` has shape ``[HV]`` and ``dt_bias`` has shape ``[HV * K]`` for ``HV`` value heads.
 
     Each layer contains around ``hidden_size * key_dim * 2 + hidden_size * value_dim * 3`` parameters
     (q/k projections + v/g/o projections), plus the low-rank f_proj bottleneck.
@@ -71,13 +72,16 @@ class KimiDeltaAttention(nn.Module):
             and use M=16 TensorCore acceleration. Requires ``lower_bound`` to be set.
             See :func:`chunk_kda` for details. Default: ``False``.
         lower_bound (float, Optional):
-            Lower bound for the forget gate in log space. Clamps the gate output to ``[lower_bound, 0)``.
+            Lower bound for the forget gate in log space before optional rounding.
             With ``-5``, the per-step decay ``exp(g) ≈ 0.0067`` at minimum — negligible impact on quality.
             See :func:`chunk_kda` for details. Default: ``None``.
         layer_idx (int, Optional):
             The index of the layer. Default: None.
         norm_eps (float, Optional):
             The epsilon value for the normalization layer. Default: 1e-5.
+        gate_quant (str, Optional):
+            Set to ``"shift"`` to round linear decay to 23 shift-friendly values with a clipped straight-through gradient.
+            This also rounds beta to multiples of 1/16. Default: `None`.
     """
 
     def __init__(
@@ -96,10 +100,15 @@ class KimiDeltaAttention(nn.Module):
         conv_bias: bool = False,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        gate_quant: str | None = None,
         **kwargs,
     ) -> KimiDeltaAttention:
         super().__init__()
 
+        validate_gate_quant(gate_quant)
+        if gate_quant == "shift" and safe_gate and (lower_bound is None or not -5 <= lower_bound < 0):
+            raise ValueError("safe_gate=True requires lower_bound in [-5, 0) for shift rounding.")
+        self.gate_quant = gate_quant
         self.mode = mode
         self.allow_neg_eigval = allow_neg_eigval
         self.safe_gate = safe_gate
@@ -257,6 +266,15 @@ class KimiDeltaAttention(nn.Module):
         g = rearrange(g, "... (h d) -> ... h d", d=self.head_k_dim)
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_v_dim)
 
+        use_gate_in_kernel = self.gate_quant is None
+        if not use_gate_in_kernel:
+            if self.lower_bound is None:
+                g = naive_kda_gate(g=g, A_log=self.A_log, dt_bias=self.dt_bias)
+            else:
+                g = naive_kda_lowerbound_gate(g=g, A_log=self.A_log, dt_bias=self.dt_bias, lower_bound=self.lower_bound)
+            g = quantize_forget_gate(g.exp()).log()
+            beta = quantize_write_gate(beta.float().sigmoid(), allow_neg_eigval=self.allow_neg_eigval)
+
         recurrent_state = last_state["recurrent_state"] if last_state is not None else None
         if mode == "chunk":
             o, recurrent_state = chunk_kda(
@@ -270,9 +288,9 @@ class KimiDeltaAttention(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                use_beta_sigmoid_in_kernel=True,
-                allow_neg_eigval=self.allow_neg_eigval,
+                use_gate_in_kernel=use_gate_in_kernel,
+                use_beta_sigmoid_in_kernel=use_gate_in_kernel,
+                allow_neg_eigval=use_gate_in_kernel and self.allow_neg_eigval,
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound,
                 state_v_first=True,
@@ -290,9 +308,9 @@ class KimiDeltaAttention(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                use_beta_sigmoid_in_kernel=True,
-                allow_neg_eigval=self.allow_neg_eigval,
+                use_gate_in_kernel=use_gate_in_kernel,
+                use_beta_sigmoid_in_kernel=use_gate_in_kernel,
+                allow_neg_eigval=use_gate_in_kernel and self.allow_neg_eigval,
                 lower_bound=self.lower_bound,
                 state_v_first=True,
                 cu_seqlens=cu_seqlens,
