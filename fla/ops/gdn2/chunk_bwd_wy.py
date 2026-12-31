@@ -15,19 +15,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
 
-_BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
-_BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 NUM_WARPS_WY = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
-
-
-def _prune_wy_bwd_configs(configs, nargs, **kwargs):
-    args = {**(nargs or {}), **kwargs}
-    max_bk = max(min(_BK_LIST), triton.next_power_of_2(args['K']))
-    max_bv = max(min(_BV_LIST), triton.next_power_of_2(args['V']))
-    return [
-        c for c in configs
-        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
-    ]
 
 
 @triton.heuristics({
@@ -36,8 +24,8 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in _BK_LIST
-        for BV in _BV_LIST
+        for BK in ([32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32]))
+        for BV in ([64, 128] if check_shared_mem('ampere') else [16, 32])
         for num_warps in NUM_WARPS_WY
         for num_stages in [2, 3, 4]
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
@@ -47,7 +35,19 @@ def _prune_wy_bwd_configs(configs, nargs, **kwargs):
     # NOTE: H is excluded on purpose -- it only scales the grid (NT, B * H) and
     # strides addressing, so it does not shape the work the BK/BV sweep tunes.
     key=['BT', 'K', 'V', 'STATE_V_FIRST'],
-    prune_configs_by={'early_config_prune': _prune_wy_bwd_configs},
+    prune_configs_by={
+        'early_config_prune': lambda configs, nargs, **kwargs: [
+            c for c in configs
+            if c.kwargs['BK'] <= max(
+                min(cfg.kwargs['BK'] for cfg in configs),
+                triton.next_power_of_2({**(nargs or {}), **kwargs}['K']),
+            )
+            and c.kwargs['BV'] <= max(
+                min(cfg.kwargs['BV'] for cfg in configs),
+                triton.next_power_of_2({**(nargs or {}), **kwargs}['V']),
+            )
+        ],
+    },
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
