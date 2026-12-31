@@ -48,6 +48,8 @@ class RetNetBlock(GradientCheckpointingLayer):
                 num_heads=config.num_heads,
                 num_kv_heads=config.num_kv_heads,
                 feature_map=config.feature_map,
+                use_short_conv=config.use_short_conv,
+                conv_size=config.conv_size,
                 use_output_gate=config.use_output_gate,
                 gate_fn=config.hidden_act,
                 elementwise_affine=config.elementwise_affine,
