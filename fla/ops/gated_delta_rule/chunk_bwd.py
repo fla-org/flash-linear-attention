@@ -5,8 +5,11 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from collections.abc import Callable
+
 import torch
 
+from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dv_local
 from fla.ops.common.gate import chunk_gate_cumsum_bwd
@@ -14,6 +17,12 @@ from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_dqkg
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
+
+
+@dispatch
+def _split_wy_backward() -> tuple[Callable, Callable] | None:
+    """Return separate state and WY gradient stages for backends that implement both."""
+    return None
 
 
 def chunk_gated_delta_rule_bwd(
@@ -113,24 +122,59 @@ def chunk_gated_delta_rule_bwd(
         chunk_indices=chunk_indices,
     )
     del w
-    dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
-        q=q,
-        k=k,
-        v=v,
-        v_new=v_new,
-        g=g,
-        beta=beta,
-        A=A,
-        h=h,
-        do=do,
-        dh=dh,
-        dv=dv,
-        scale=scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
+    stages = _split_wy_backward()
+    if stages is None:
+        dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
+            q=q,
+            k=k,
+            v=v,
+            v_new=v_new,
+            g=g,
+            beta=beta,
+            A=A,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+    else:
+        state_grads, wy_grads = stages
+        dq, dk, dw, dg = state_grads(
+            q=q,
+            k=k,
+            v_new=v_new,
+            g=g,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=scale,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        # release the state history before allocating the WY workspace
+        del h, dh, v_new
+        dk, dv, db, dg = wy_grads(
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A=A,
+            dw=dw,
+            dv=dv,
+            dk=dk,
+            dg=dg,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        del dw
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_input,

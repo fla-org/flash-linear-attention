@@ -1662,6 +1662,7 @@ def test_backend_verifier_and_registration():
     from fla.ops.common.backends.triton_ascend import gate as common_ascend_gate  # noqa: F401
     from fla.ops.common.gate import chunk_gate_cumsum_bwd, chunk_gate_cumsum_fwd
     from fla.ops.gated_delta_rule.backends import triton_ascend  # noqa: F401
+    from fla.ops.gated_delta_rule.chunk_bwd import _split_wy_backward
     from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_dqkg
     from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
     from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_fwd
@@ -1707,7 +1708,9 @@ def test_backend_verifier_and_registration():
         actual = [(p.name, p.kind, p.default) for p in inspect.signature(chunk_bwd_dqkwg_tilelang).parameters.values()]
         assert actual == expected
 
+    assert (_split_wy_backward() is not None) == IS_NPU
     for op in (
+        _split_wy_backward,
         chunk_gate_cumsum_fwd,
         chunk_gate_cumsum_bwd,
         gdn_gate_fwd,
