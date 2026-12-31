@@ -603,8 +603,8 @@ class Mamba2(nn.Module):
             hidden_states = hidden_states.reshape(batch_size, seq_len, -1, self.head_dim).float()
             B = B.reshape(batch_size, seq_len, -1, self.ssm_state_size).float()
             C = C.reshape(batch_size, seq_len, -1, self.ssm_state_size).float()
-            B = B.repeat(1, 1, self.num_heads // self.n_groups, 1)
-            C = C.repeat(1, 1, self.num_heads // self.n_groups, 1)
+            B = B.repeat_interleave(self.num_heads // self.n_groups, dim=2)
+            C = C.repeat_interleave(self.num_heads // self.n_groups, dim=2)
             pad_size = (self.chunk_size - seq_len % self.chunk_size) % self.chunk_size
 
             D = self._get_D(expand_to_head_dim=True)
