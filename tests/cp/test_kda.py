@@ -21,6 +21,7 @@ from torch.distributed.distributed_c10d import _get_default_store
 with contextlib.suppress(ImportError):
     import torch_npu  # noqa: F401
 
+from fla import backends
 from fla.ops.cp import build_cp_context
 from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
@@ -250,7 +251,6 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
-    activation_policy: str | None = None,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -321,7 +321,6 @@ def _run_chunk(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
         disable_recompute=disable_recompute,
-        activation_policy=activation_policy,
         state_v_first=state_v_first,
         cp_context=context,
         A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
@@ -403,18 +402,34 @@ def test_chunk(
     )
 
 
-@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP")
-@pytest.mark.parametrize(('activation_policy', 'raw_gate'), [('inputs', True), ('matrices', False)])
-def test_cp_activation_policy(run_distributed, activation_policy, raw_gate):
-    run_distributed(
-        worker=_run_chunk,
-        world_size=2,
-        H=12,
-        D=128,
-        lengths=[3000, 4000, 3240],
-        dtype=torch.bfloat16,
-        use_gate_in_kernel=raw_gate,
-        safe_gate=raw_gate,
-        lower_bound=-5.0 if raw_gate else None,
-        activation_policy=activation_policy,
-    )
+def _run_activation_policy(rank, world_size, raw_gate):
+    # Reuse the same shard, entry context and upstream gradient for every policy.
+    h = 12
+    floor = -5.0 if raw_gate else None
+    *tensors, do, a_log, bias = _make_inputs(rank, 10240, h, 128, torch.bfloat16, raw_gate, raw_gate, floor)
+    q, k, v, g, beta, do = [x.chunk(world_size, dim=1)[rank].contiguous() for x in (*tensors, do)]
+    offsets = torch.tensor([0, 3000, 7000, 10240], device=device)
+    context = build_cp_context(cu_seqlens=offsets, group=dist.group.WORLD)
+    operands = (q, k, v, g, beta)
+    gate = {'A_log': a_log[:h], 'dt_bias': bias} if raw_gate else {}
+    leaves = (*operands, *gate.values())
+    for x in leaves:
+        x.requires_grad_()
+
+    def run(policy):
+        out, _ = chunk_kda(
+            *operands, cp_context=context, activation_policy=policy, use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=raw_gate, use_beta_sigmoid_in_kernel=raw_gate,
+            safe_gate=raw_gate, lower_bound=floor, **gate,
+        )
+        return (out.detach(), *torch.autograd.grad(out, leaves, do))
+
+    expected = run(None)
+    for policy in ('inputs', 'matrices'):
+        torch.testing.assert_close(run(policy), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason="requires Triton-Ascend CP dispatch")
+@pytest.mark.parametrize('raw_gate', [True, False])
+def test_cp_activation_policy(run_distributed, raw_gate):
+    run_distributed(worker=_run_activation_policy, world_size=2, raw_gate=raw_gate)

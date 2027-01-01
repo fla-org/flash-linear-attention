@@ -233,6 +233,9 @@ def chunk_kda_bwd(
             use_graph=use_graph,
         )
 
+        # An input-only backward owns the reconstructed matrix until dAv consumes it.
+        del Aqk
+
         if cp_context is not None:
             # initial_state is None in the CP mode
             # We only need to compute dht of current rank and pass it to the backward kernel
@@ -293,7 +296,7 @@ def chunk_kda_bwd(
         chunk_offsets=chunk_offsets,
         use_graph=use_graph,
     )
-    del v_new, h, dh
+    del v_new, h, dh, Akk
 
     dq, dk, db, dg = chunk_kda_bwd_intra(
         q=q,
