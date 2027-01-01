@@ -722,12 +722,19 @@ def test_linear_attn_launch_windows(monkeypatch, entry, packed):
         assert_close(name, ref, grad, 0.001)
 
 
+@pytest.mark.parametrize(
+    ('lengths', 'K', 'V'),
+    [
+        ((0, 65, 1, 0, 192, 63, 0), 32, 16),
+        ((31, 1025, 0, 1087, 2), 32, 16),
+        ((31, 1026, 0, 1087, 2), 64, 64),
+    ],
+)
 @pytest.mark.parametrize('stateful', [False, True])
-def test_linear_attn_packed_states(stateful: bool):
+def test_linear_attn_packed_states(stateful: bool, lengths: tuple[int, ...], K: int, V: int):
     """Compare uneven, empty and partial segments against independent causal attention."""
     torch.manual_seed(42)
-    lengths = (0, 65, 1, 0, 192, 63, 0)
-    H, K, V = 2, 32, 16
+    H = 2
     q, k = [torch.randn(1, sum(lengths), H, K, device=device, requires_grad=True) for _ in range(2)]
     v = torch.randn(1, sum(lengths), H, V, device=device, requires_grad=True)
     h0 = torch.randn(len(lengths), H, K, V, device=device, requires_grad=True) if stateful else None

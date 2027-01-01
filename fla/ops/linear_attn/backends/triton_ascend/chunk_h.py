@@ -62,6 +62,7 @@ def chunk_fwd_kernel_h_contrib(
     BK: tl.constexpr,
     BV: tl.constexpr,
     EVEN_T: tl.constexpr,
+    SHIFT_TAIL: tl.constexpr,
 ):
     i_k = tl.program_id(0).to(tl.int64) + K_OFFSET
     i_v = tl.program_id(1).to(tl.int64) + V_OFFSET
@@ -83,9 +84,15 @@ def chunk_fwd_kernel_h_contrib(
     o_k_s = o_k if K % BK == 0 else tl.minimum(o_k, K - 1)
     o_v_s = o_v if V % BV == 0 else tl.minimum(o_v, V - 1)
 
-    o_t = i_t * BT + tl.arange(0, BT)
-    m_t = o_t < T
-    o_t_s = o_t if EVEN_T else tl.minimum(o_t, T - 1)
+    if SHIFT_TAIL:
+        # keep the last transfer in bounds without clamping individual row addresses
+        start = i_t * BT
+        o_t_s = tl.minimum(start, T - BT) + tl.arange(0, BT)
+        m_t = o_t_s < T
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
+        m_t = o_t < T
+        o_t_s = o_t if EVEN_T else tl.minimum(o_t, T - 1)
     p_k = (
         k
         + (bos * H + i_h) * K
@@ -105,6 +112,11 @@ def chunk_fwd_kernel_h_contrib(
         mask=m_t[:, None] & (o_v[None, :] < V),
         other=0.0,
     ).to(tl.float32)
+    if SHIFT_TAIL:
+        # Triton-Ascend 3.2 can drop valid FP32 rows when a prefix is masked in tl.load
+        valid = o_t_s >= start
+        b_k = tl.where(valid[None, :], b_k, 0.)
+        b_v = tl.where(valid[:, None], b_v, 0.)
     b_h = zero_acc(BK, BV)
     b_h = tl.dot(b_k, b_v, b_h)
 
@@ -248,6 +260,7 @@ def chunk_fwd_h(
             BK=BK,
             BV=BV,
             EVEN_T=T % BT == 0,
+            SHIFT_TAIL=not TRITON_ABOVE_3_4_0 and T >= BT and T % BT != 0,
         ),
         compile_kwargs=dict(multibuffer=False, enable_auto_bind_sub_block=False),
     )
