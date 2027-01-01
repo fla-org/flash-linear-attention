@@ -63,6 +63,7 @@ def fused_recurrent_rwkv4_forward_kernel(
     chans,
     tsz,
     BLOCK_SIZE_C: tl.constexpr,
+    SAVE_HISTORY: tl.constexpr,
 ):
     # Parallelize over the batch dimension.
     b_idx = tl.program_id(0).to(tl.int64)
@@ -108,9 +109,15 @@ def fused_recurrent_rwkv4_forward_kernel(
         e2b = exp(kt - eps)
         alpha = e1b * alpha + e2b * vt
         beta = e1b * beta + e2b
-        tl.store(alpha_out_ptr + t * state_out_s_t + cs * state_out_s_c, alpha, mask=cmask)
-        tl.store(beta_out_ptr + t * state_out_s_t + cs * state_out_s_c, beta, mask=cmask)
-        tl.store(eps_out_ptr + t * state_out_s_t + cs * state_out_s_c, eps, mask=cmask)
+        if SAVE_HISTORY:
+            tl.store(alpha_out_ptr + t * state_out_s_t + cs * state_out_s_c, alpha, mask=cmask)
+            tl.store(beta_out_ptr + t * state_out_s_t + cs * state_out_s_c, beta, mask=cmask)
+            tl.store(eps_out_ptr + t * state_out_s_t + cs * state_out_s_c, eps, mask=cmask)
+
+    if not SAVE_HISTORY:
+        tl.store(alpha_out_ptr + cs * state_out_s_c, alpha, mask=cmask)
+        tl.store(beta_out_ptr + cs * state_out_s_c, beta, mask=cmask)
+        tl.store(eps_out_ptr + cs * state_out_s_c, eps, mask=cmask)
 
 
 def fused_recurrent_rwkv4_forward(
@@ -119,12 +126,13 @@ def fused_recurrent_rwkv4_forward(
     k: Tensor,
     v: Tensor,
     state: Tensor,
+    save_history: bool = True,
 ) -> tuple[Tensor, Tensor]:
     (bsz, tsz, chans) = k.shape
 
     # New tensors to output.
     wkvs = k.new_empty(bsz, tsz, chans)
-    state_out = k.new_empty(bsz, 3, tsz, chans)
+    state_out = k.new_empty(bsz, 3, tsz if save_history else 1, chans)
 
     # Constants.
     block_size_c = get_block_size_c(chans)
@@ -169,9 +177,14 @@ def fused_recurrent_rwkv4_forward(
         chans,
         tsz,
         BLOCK_SIZE_C=block_size_c,
+        SAVE_HISTORY=save_history,
     )
 
-    state_out = torch.cat((state, state_out), dim=2)
+    if save_history:
+        state_out = torch.cat((state, state_out), dim=2)
+    else:
+        # Match the history concatenation when the incoming state is wider than k.
+        state_out = state_out.to(torch.promote_types(state.dtype, k.dtype))
 
     return wkvs, state_out
 
@@ -472,5 +485,12 @@ class FusedRecurrentRWKV4Function(Function):
         return gw.to(ctx.w_dtype), gu.to(u), gk.to(k), gv.to(v), gstate.to(state)
 
 
+@input_guard
+def _fused_recurrent_rwkv4_inference(w: Tensor, u: Tensor, k: Tensor, v: Tensor, state: Tensor):
+    return fused_recurrent_rwkv4_forward(-torch.exp(w.float()), u, k, v, state, save_history=False)
+
+
 def fused_recurrent_rwkv4(w: Tensor, u: Tensor, k: Tensor, v: Tensor, state: Tensor) -> tuple[Tensor, Tensor]:
+    if k.shape[1] > 0 and (not torch.is_grad_enabled() or not any(t.requires_grad for t in (w, u, k, v, state))):
+        return _fused_recurrent_rwkv4_inference(w, u, k, v, state)
     return FusedRecurrentRWKV4Function.apply(w, u, k, v, state)
