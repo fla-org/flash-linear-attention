@@ -548,6 +548,10 @@ def test_naive_parallel_sink(T, window_size):
         pytest.param(8, 64, [0, 128, 73], True, False, False, 0.1, id='empty-kv'),
         pytest.param(8, 64, [128, 128, 128], True, True, False, 0.1, id='gate'),
         pytest.param(8, 64, [128, 128, 128], True, True, True, 0.1, id='gate-scale'),
+        pytest.param(8, 128, [0, 17, 513, 1025], True, True, False, 0.1, id='gqa-short-skew-gate-sink'),
+        pytest.param(8, 128, [0, 17, 513, 3073], True, True, False, 0.1, id='gqa-split-skew-gate-sink'),
+        pytest.param(16, 128, [1024, 2048], False, False, False, None, id='gqa-split-g8'),
+        pytest.param(2, 128, [1024, 2048], True, True, False, 0.1, id='mha-split-gate-sink'),
     ],
 )
 def test_attn_decoding_one_step(HQ, V, lengths, use_sink, use_g, do_gate_scale, scale, monkeypatch):
@@ -673,3 +677,34 @@ def test_parallel_attn_invalid_inputs():
         parallel_attn(q, k, v_bad_t)
     with pytest.raises(ValueError, match='window_size must be positive'):
         parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
+
+
+@pytest.mark.parametrize(
+    ('H', 'HQ', 'K', 'V', 'lengths', 'W', 'dtype'),
+    [
+        pytest.param(4, 16, 128, 128, [0, 512, 1537], 600, torch.bfloat16, id='gqa-short-window'),
+        pytest.param(4, 16, 128, 128, [0, 1024, 2049], 1024, torch.bfloat16, id='gqa-split-window'),
+        pytest.param(4, 16, 100, 100, [512, 1025], None, torch.bfloat16, id='gqa-split-partial-k-v'),
+        pytest.param(4, 16, 8, 128, [512, 1025], None, torch.bfloat16, id='small-k'),
+        pytest.param(4, 16, 128, 8, [512, 1025], None, torch.bfloat16, id='small-v'),
+        pytest.param(4, 16, 128, 128, [512, 1025], None, torch.float32, id='fp32'),
+        pytest.param(4, 16, 100, 100, [512, 1025], 0, torch.bfloat16, id='empty-window'),
+    ],
+)
+def test_attn_decoding_split_kv(H, HQ, K, V, lengths, W, dtype):
+    torch.manual_seed(42)
+    B, T = len(lengths), sum(lengths)
+    q = torch.randn((1, B, HQ, K), dtype=dtype, device=device)
+    k = torch.randn((1, T, H, K), dtype=dtype, device=device)
+    v = torch.randn((1, T, H, V), dtype=dtype, device=device)
+    sink_bias = torch.randn((HQ,), dtype=torch.float32, device=device)
+    cu_seqlens = torch.tensor([0, *lengths], dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+
+    ref = naive_attn_decoding(
+        q=q.float(), k=k.float(), v=v.float(), cu_seqlens=cu_seqlens, window_size=W, sink_bias=sink_bias,
+    ).to(dtype)
+    tri = attn_decoding_one_step(
+        q=q, k=k, v=v, cu_seqlens=cu_seqlens, window_size=W, sink_bias=sink_bias,
+    )
+    assert torch.isfinite(tri).all()
+    assert_close('o', ref, tri, 0.01)
