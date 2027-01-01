@@ -972,6 +972,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         b_dAkk_j = mload(p_dAkk + o_dA_c + j, m_row, MASK_DMA)
                         b_kj = mload(p_k + i_ti * (H * K) + j * (H * K) + o_k, m_k, MASK_DMA).to(tl.float32)
                         b_gkj = mload(p_g + i_ti * (HV * K) + j * (HV * K) + o_k, m_k, MASK_DMA).to(tl.float32)
+                        # Keep both strict triangles in this form so Triton-Ascend can lower them to range slices.
                         m_i = o_i[:, None] >= (j + 1)
                         b_gqk = exp2(b_g - b_gkj[None, :])
                         b_dq2 += tl.where(m_i, b_dAqk_j[:, None] * b_kj[None, :] * b_gqk, 0.)
