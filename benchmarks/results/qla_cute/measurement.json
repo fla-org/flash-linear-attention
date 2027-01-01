@@ -1,0 +1,34 @@
+{
+  "baseline": "FLA chunk_gated_delta_rule -> FlashQLABackend -> flash_qla.chunk_gated_delta_rule(auto_cp=True)",
+  "baseline_commit": "717820ac71225d4518a024d075875de68f791ebd",
+  "flashqla_commit": "be1dd8e6862cfd6b9a3b86a8de3d4fe380eaacb9",
+  "flashqla_version": "0.1.4",
+  "tilelang": "0.1.12",
+  "tvm_ffi": "0.1.11",
+  "candidate_commit": "7b831f9d8701aeb5f2c8ab38b845e91b39b6f5b1",
+  "candidate_dirty": false,
+  "command": [
+    "python",
+    "-u",
+    "-m",
+    "benchmarks.ops.benchmark_qla_cute",
+    "--baseline-ref",
+    "717820ac71225d4518a024d075875de68f791ebd",
+    "--flashqla-ref",
+    "be1dd8e6862cfd6b9a3b86a8de3d4fe380eaacb9",
+    "--output",
+    "benchmarks/results/qla_cute/benchmark_results.json"
+  ],
+  "gpu": "NVIDIA B300 SXM6 AC",
+  "compute_capability": [
+    10,
+    3
+  ],
+  "sm_count": 148,
+  "torch": "2.14.1+cu130",
+  "triton": "3.9.0",
+  "cutlass_dsl": "4.8.0",
+  "cuda_bindings": "13.5.0",
+  "protocol": "Cold L2 (512 MiB flush outside measured span), CUPTI full GPU activity span, one complete call per CUDA graph, five eager warmups and three dry-run graph replays per sample; median of seven paired rounds, alternating baseline/candidate order. Compilation, inputs, reference and CPU dispatch excluded.",
+  "workloads": "171 checked-in configurations; seed=42+case index; normalized BF16 Q/K, normal V and initial state, FP32 logsigmoid gates divided by 16 with 25% zero-decay heads, sigmoid beta; single-sequence cases use the dense API, others packed int32 offsets."
+}

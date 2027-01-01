@@ -1,0 +1,18 @@
+{
+  "source_sha256": {
+    "fla/ops/gated_delta_rule/backends/qla_cute/kernel.py": "3c6f7e3c383f9ab61654b9be62d166663423f1ca7dc40fbbd49b7675be908379",
+    "fla/ops/gated_delta_rule/backends/qla_cute/gdn.py": "50fe589e21e75620fcde64e4ce9f2db1a902dcdafb19033594d0394cde19ffca",
+    "fla/ops/gated_delta_rule/backends/qla_cute/gdn_prep.py": "626cbcae3733a83e77dfafdee8590b18e6faea8d5bdada3a2a1834a15889c6cf",
+    "fla/ops/gated_delta_rule/backends/qla_cute/gdn_recur.py": "22c865ff3682f5b13cecf201165e6baa997ed4524a7869027ffd581de664e0c0",
+    "fla/ops/gated_delta_rule/backends/qla_cute/gdn_tc.py": "5921a5e0de10eeb4748c202d49c34878f9cdd44622d2a306013a14a1f093d565",
+    "fla/ops/gated_delta_rule/backends/qla_cute/__init__.py": "7a45616ae454e5ab0e2e04dbb93bd892fe8d42f6e58df78cc1cb6efdf321ee72",
+    "benchmarks/ops/benchmark_qla_cute.py": "489c79d5481fd615ae29ed6e9ddd2618f7c56d8408b0785c88b8ad1e1adb2dcf",
+    "benchmarks/ops/qla_cute_timing.py": "27ab22c3cd185bac40447f41e6a7d38f6b608b3e9a24dca99edc2b0180745d2f",
+    "benchmarks/ops/qla_cute_workloads.json": "56c89eb379de2ef60f3039f6bef0a4e75061e3f5a190c3d1886ac0b016782c49"
+  },
+  "baseline_files_sha256": {
+    "fla/ops/gated_delta_rule/chunk.py": "560652415dd1a4d7c6176c1a4634b0bec25fb0ea1450eed930e8482ee7a4ab2e",
+    "fla/ops/gated_delta_rule/backends/flash_qla.py": "4c8de4a768daa5ceae30cd0e3b6be5801a47de66daa47e0e8cffc04bb0fd0768"
+  },
+  "results_sha256": "7a3c75c5126bf8654f034a325449b8fb72384d43cea6bdc830ed4b680ef33c19"
+}
