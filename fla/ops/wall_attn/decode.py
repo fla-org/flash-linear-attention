@@ -345,22 +345,18 @@ def build_wall_kv_cache(
     if HQ % H != 0:
         raise ValueError(f"HQ ({HQ}) must be divisible by H ({H})")
     G = HQ // H
-    NC = triton.cdiv(T, chunk_size)
     out_dtype = out_dtype if out_dtype is not None else k.dtype
 
-    # Per-Q-head broadcast of k along the HQ axis (GQA: each KV head feeds G query heads).
-    k_q = k.repeat_interleave(G, dim=2)  # [B, T, HQ, K]
+    # A one-chunk slice can already be contiguous and still pin the full prefix.
+    r_cache = g_cumsum[:, ::chunk_size].clone(memory_format=torch.contiguous_format)
+    token_chunk = torch.arange(T, device=k.device) // chunk_size
+    # Advanced indexing produces a private copy, so it can hold the scale as well.
+    scale = r_cache[:, token_chunk].float()
+    scale.sub_(g_cumsum.float()).exp2_()
 
-    # Per-chunk reference R_c = P[chunk_start, :] for each batch / head.
-    # Pad T up to NC*chunk_size with the last row (rescaler will be exp2(0)=1 for tail).
-    chunk_starts = torch.arange(NC, device=k.device) * chunk_size
-    chunk_starts = chunk_starts.clamp(max=T - 1)
-    r_cache = g_cumsum[:, chunk_starts, :, :].contiguous()  # [B, NC, HQ, K]
-
-    # Per-token R(j) = R_{c(j)}
-    token_chunk = torch.arange(T, device=k.device) // chunk_size  # [T]
-    r_per_token = r_cache[:, token_chunk, :, :]  # [B, T, HQ, K]
-
-    k_tilde = (k_q.to(torch.float32) * torch.exp2(r_per_token.to(torch.float32) - g_cumsum.to(torch.float32)))
-
-    return k_tilde.to(out_dtype).contiguous(), r_cache
+    # Preserve the original cast before summing key gradients across query groups.
+    grouped = k.unsqueeze(3)
+    if k.requires_grad:
+        grouped = grouped.expand(B, T, H, G, K)
+    k_tilde = scale.unflatten(2, (H, G)) * grouped.float()
+    return k_tilde.flatten(2, 3).to(out_dtype).contiguous(), r_cache
