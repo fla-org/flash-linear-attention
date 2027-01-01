@@ -5,17 +5,18 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from fla import backends
 from fla.layers.linear_attn import LinearAttention
 from fla.models.cache_utils import Cache
 from fla.ops.linear_attn import chunk_linear_attn, fused_chunk_linear_attn, fused_recurrent_linear_attn
+from fla.ops.linear_attn.backends import TritonAscendLinearAttentionBackend
 from fla.ops.linear_attn.naive import naive_chunk_linear_attn, naive_recurrent_linear_attn
-from fla.utils import assert_close, device
+from fla.utils import IS_NPU, assert_close, device
 
 
 @pytest.mark.parametrize(
@@ -489,30 +490,37 @@ def _fake_attn_inputs(*, device_type: str = 'npu', dtype: torch.dtype = torch.fl
     ],
 )
 def test_linear_attn_ascend_verifier(inputs, expected):
-    backend = backends._operation_registries['linear_attn']._backends['triton_ascend']
+    backend = TritonAscendLinearAttentionBackend()
     assert backend.chunk_linear_attn_verifier(**inputs) == expected
 
 
 def test_linear_attn_ascend_verifier_requires_all_inputs():
-    backend = backends._operation_registries['linear_attn']._backends['triton_ascend']
+    backend = TritonAscendLinearAttentionBackend()
     assert backend.fused_chunk_linear_attn_verifier(q=None, k=None, v=None) == (False, 'q, k, and v are required')
 
 
-def test_linear_attn_ascend_verifier_rejects_unpacked_varlen():
-    backend = backends._operation_registries['linear_attn']._backends['triton_ascend']
+@pytest.mark.parametrize('entry', [chunk_linear_attn, fused_chunk_linear_attn, fused_recurrent_linear_attn])
+def test_linear_attn_ascend_verifier_rejects_unpacked_varlen(entry):
+    backend = TritonAscendLinearAttentionBackend()
     inputs = _fake_attn_inputs(shape=(2, 64, 2, 64))
     inputs['cu_seqlens'] = torch.tensor([0, 32, 64])
-    assert backend.fused_recurrent_linear_attn_verifier(**inputs) == (
-        False, 'packed variable-length input requires B=1',
-    )
+    expected = (False, 'packed variable-length input requires B=1')
+    assert backend.verify(entry.__name__, **inputs) == expected
+    args = (inputs['q'], inputs['k'], inputs['v'], None, None, False)
+    if entry is fused_recurrent_linear_attn:
+        args += (False,)
+    assert backend.verify(entry.__name__, *args, True, inputs['cu_seqlens']) == expected
 
 
 def test_linear_attn_ascend_registration(run_python):
     run_python(
         """
         import inspect
+        from types import SimpleNamespace
+        from unittest.mock import patch
 
-        from fla import backends
+        import torch
+
         from fla.ops.linear_attn import (
             chunk_linear_attn,
             fused_chunk_linear_attn,
@@ -526,10 +534,9 @@ def test_linear_attn_ascend_registration(run_python):
         )
         from fla.ops.linear_attn.naive import naive_chunk_linear_attn
 
-        registry = backends._operation_registries['linear_attn']
-        assert len(registry._backends) == 1
-        backend = registry._backends['triton_ascend']
-        assert isinstance(backend, triton_ascend.TritonAscendLinearAttentionBackend)
+        backend = triton_ascend.TritonAscendLinearAttentionBackend()
+        tensor = SimpleNamespace(device=SimpleNamespace(type='npu'), dtype=torch.float16, ndim=4, shape=(1, 64, 1, 16))
+        cpu = torch.ones(1, 64, 1, 16)
 
         entries = {
             'chunk_linear_attn': chunk_linear_attn,
@@ -543,8 +550,29 @@ def test_linear_attn_ascend_registration(run_python):
             'fused_recurrent_linear_attn': fused_linear_attn.fused_recurrent_linear_attn,
             'naive_chunk_linear_attn': naive_chunk.naive_chunk_linear_attn,
         }
+        fallbacks = {
+            'chunk_linear_attn': 'fla.ops.linear_attn.chunk.chunk_simple_gla',
+            'fused_chunk_linear_attn': 'fla.ops.linear_attn.fused_chunk.fused_chunk_simple_gla',
+            'fused_recurrent_linear_attn': 'fla.ops.linear_attn.fused_recurrent.fused_recurrent_simple_gla',
+            'naive_chunk_linear_attn': 'fla.ops.linear_attn.naive._naive_chunk_linear_attn',
+        }
         for name, entry in entries.items():
             assert backend.get_implementation(name) is not None
+            with (
+                patch.object(type(backend), 'is_available', return_value=True) as available,
+                patch.object(type(backend), name) as selected,
+                patch(fallbacks[name], return_value=(cpu, None)) as default,
+            ):
+                assert entry(tensor, tensor, tensor) is selected.return_value
+                selected.assert_called_once_with(tensor, tensor, tensor)
+                default.assert_not_called()
+                entry(cpu, cpu, cpu, normalize=False)
+                default.assert_called_once()
+                available.return_value = False
+                entry(tensor, tensor, tensor, normalize=False)
+                assert default.call_count == 2
+                assert selected.call_count == 1
+
             expected = inspect.signature(entry).parameters
             actual = inspect.signature(implementations[name]).parameters
             assert expected.keys() == actual.keys(), name
@@ -554,3 +582,82 @@ def test_linear_attn_ascend_registration(run_python):
         """,
         FLA_DISABLE_BACKEND_DISPATCH='0',
     )
+
+
+@pytest.mark.parametrize(
+    ('entry', 'packed'),
+    [
+        pytest.param(chunk_linear_attn, False, id='dense-chunk'),
+        pytest.param(chunk_linear_attn, True, id='packed-chunk'),
+        pytest.param(fused_chunk_linear_attn, True, id='packed-fused-chunk'),
+        pytest.param(fused_recurrent_linear_attn, False, id='dense-recurrent'),
+    ],
+)
+def test_linear_attn_launch_windows(monkeypatch, entry, packed):
+    """Compare state and gradients across launch boundaries with an independent recurrent reference."""
+    if IS_NPU:
+        from fla.ops.linear_attn.backends.triton_ascend import (
+            chunk_h,
+            chunk_h_ascend,
+            chunk_o,
+            chunk_o_ascend_bwd,
+            fused_linear_attn,
+            global_cumsum,
+        )
+        from fla.utils.ascend_ub_manager import launch_grid_chunked
+
+        # force multiple launches with small tensors, including a partial last window
+        for module in (chunk_h, chunk_h_ascend, chunk_o, chunk_o_ascend_bwd, fused_linear_attn, global_cumsum):
+            monkeypatch.setattr(module, 'launch_grid_chunked', partial(launch_grid_chunked, budget=3))
+
+    torch.manual_seed(42)
+    lengths = (65, 17, 2) if packed else (65, 65)
+    B, T = (1, sum(lengths)) if packed else (len(lengths), lengths[0])
+    H, D = 2, 32
+    cu_seqlens = torch.tensor((0, *lengths), device=device).cumsum(0) if packed else None
+    q = torch.rand(B, T, H, D, device=device, requires_grad=True)
+    k = torch.rand_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+    h0 = torch.randn(len(lengths), H, D, D, device=device, requires_grad=True)
+    z0 = torch.rand(len(lengths), 1, H, D, device=device, requires_grad=True)
+
+    def segments(tensor):
+        return tensor.split(lengths, dim=1) if packed else tensor.split(1, dim=0)
+
+    refs, states, sums = [], [], []
+    for i, (qi, ki, vi) in enumerate(zip(segments(q), segments(k), segments(v))):
+        ref, (state, z) = naive_recurrent_linear_attn(
+            qi, ki, vi, initial_state=(h0[i:i + 1], z0[i:i + 1]), output_final_state=True, normalize=True,
+        )
+        refs.append(ref)
+        states.append(state)
+        sums.append(z)
+    expected = (torch.cat(refs, dim=1 if packed else 0), torch.cat(states), torch.cat(sums))
+    out, (ht, zt) = entry(q, k, v, initial_state=(h0, z0), output_final_state=True, normalize=True, cu_seqlens=cu_seqlens)
+    actual = (out, ht, zt)
+    for name, ref, result in zip(('o', 'ht', 'zt'), expected, actual):
+        assert_close(name, ref, result, 0.001)
+    grad_outputs = tuple(torch.randn_like(x) for x in expected)
+    inputs = (q, k, v, h0, z0)
+    ref_grads = torch.autograd.grad(expected, inputs, grad_outputs)
+    grads = torch.autograd.grad(actual, inputs, grad_outputs)
+    for name, ref, grad in zip(('dq', 'dk', 'dv', 'dh0', 'dz0'), ref_grads, grads):
+        assert_close(name, ref, grad, 0.001)
+
+
+@pytest.mark.skipif(not IS_NPU, reason='Requires the NPU autocast context')
+@pytest.mark.parametrize('name', ['chunk_linear_attn', 'fused_chunk_linear_attn', 'fused_recurrent_linear_attn'])
+def test_linear_attn_ascend_autocast(name):
+    """Autocast the activation tensors while retaining FP32 state and leaf gradients."""
+    torch.manual_seed(42)
+    entry = TritonAscendLinearAttentionBackend().get_implementation(name)
+    q, k, v = [torch.rand(1, 2, 65, 32, device=device).transpose(1, 2).requires_grad_() for _ in range(3)]
+    h0 = torch.randn(1, 2, 32, 32, device=device, requires_grad=True)
+    with torch.autocast('npu', dtype=torch.float16):
+        out, ht = entry(q, k, v, initial_state=h0, output_final_state=True, normalize=False)
+    assert out.dtype == torch.float16
+    assert ht.dtype == torch.float32
+    grads = torch.autograd.grad((out, ht), (q, k, v, h0), (torch.ones_like(out), torch.ones_like(ht)))
+    for grad in grads:
+        assert grad.dtype == torch.float32
+        assert torch.isfinite(grad).all()

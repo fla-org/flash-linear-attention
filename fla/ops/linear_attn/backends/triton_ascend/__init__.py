@@ -16,18 +16,11 @@ from fla.backends import TritonAscendBackend, register
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 
-def _get_tensor(args: tuple, kwargs: dict, name: str, index: int):
-    return kwargs.get(name, args[index] if len(args) > index else None)
-
-
 @register('linear_attn')
 class TritonAscendLinearAttentionBackend(TritonAscendBackend):
     """Ascend NPU implementations for the linear-attention public entries."""
 
-    def _verify_common(self, *args, **kwargs) -> tuple[bool, str | None]:
-        q = _get_tensor(args, kwargs, 'q', 0)
-        k = _get_tensor(args, kwargs, 'k', 1)
-        v = _get_tensor(args, kwargs, 'v', 2)
+    def _verify_common(self, q, k, v, cu_seqlens=None) -> tuple[bool, str | None]:
         tensors = (q, k, v)
         if any(tensor is None for tensor in tensors):
             return False, 'q, k, and v are required'
@@ -37,16 +30,25 @@ class TritonAscendLinearAttentionBackend(TritonAscendBackend):
             return False, 'only fp16, bf16, and fp32 are supported'
         if any(tensor.ndim != 4 for tensor in tensors):
             return False, 'q, k, and v must be rank-4 tensors'
-        cu_seqlens = kwargs.get('cu_seqlens')
         if cu_seqlens is not None and q.shape[0] != 1:
             return False, 'packed variable-length input requires B=1'
         return True, None
 
-    def chunk_linear_attn_verifier(self, *args, **kwargs):
-        return self._verify_common(*args, **kwargs)
+    def chunk_linear_attn_verifier(
+        self, q=None, k=None, v=None, scale=None, initial_state=None, output_final_state=False, normalize=True, cu_seqlens=None,
+    ):
+        return self._verify_common(q, k, v, cu_seqlens)
 
-    def naive_chunk_linear_attn_verifier(self, *args, **kwargs):
-        return self._verify_common(*args, **kwargs)
+    fused_chunk_linear_attn_verifier = chunk_linear_attn_verifier
+
+    def fused_recurrent_linear_attn_verifier(
+        self, q=None, k=None, v=None, scale=None, initial_state=None, output_final_state=False, reverse=False,
+        normalize=False, cu_seqlens=None,
+    ):
+        return self._verify_common(q, k, v, cu_seqlens)
+
+    def naive_chunk_linear_attn_verifier(self, q=None, k=None, v=None, scale=None, normalize=False):
+        return self._verify_common(q, k, v)
 
     def naive_chunk_linear_attn(self, *args, **kwargs):
         from fla.ops.linear_attn.backends.triton_ascend.naive_chunk import (
@@ -60,17 +62,11 @@ class TritonAscendLinearAttentionBackend(TritonAscendBackend):
         )
         return chunk_linear_attn_npu(*args, **kwargs)
 
-    def fused_chunk_linear_attn_verifier(self, *args, **kwargs):
-        return self._verify_common(*args, **kwargs)
-
     def fused_chunk_linear_attn(self, *args, **kwargs):
         from fla.ops.linear_attn.backends.triton_ascend.fused_linear_attn import (
             fused_chunk_linear_attn as fused_chunk_linear_attn_npu,
         )
         return fused_chunk_linear_attn_npu(*args, **kwargs)
-
-    def fused_recurrent_linear_attn_verifier(self, *args, **kwargs):
-        return self._verify_common(*args, **kwargs)
 
     def fused_recurrent_linear_attn(self, *args, **kwargs):
         from fla.ops.linear_attn.backends.triton_ascend.fused_linear_attn import (

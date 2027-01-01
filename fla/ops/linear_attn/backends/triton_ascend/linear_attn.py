@@ -15,26 +15,21 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
-# ruff: noqa: E501
 
-"""Public entry points for un-gated linear attention on Ascend NPU.
-
-M7-2 implemented the dense ``chunk_linear_attn`` forward path.  M7-6 adds the
-un-gated dense backward family (``chunk_bwd_dh`` / ``chunk_bwd_dqkwg`` /
-``chunk_bwd_dv_local`` + ``chunk_bwd_dv_state``) behind a custom autograd
-``Function`` so the public entry participates in ``torch.autograd``.
-"""
+"""Un-gated chunk attention and stateful normalization on Ascend."""
 
 from __future__ import annotations
 
 import torch
 
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+
 from .chunk_h import chunk_fwd_h
 from .chunk_h_ascend import chunk_bwd_dh_npu
 from .chunk_o import chunk_fwd_o
-from .chunk_o_ascend_bwd import chunk_bwd_dqkwg_npu, chunk_bwd_dv_npu
+from .chunk_o_ascend_bwd import chunk_bwd_dqk_npu, chunk_bwd_dv_npu
 from .global_cumsum import chunk_global_cumsum
-from .utils import empty_attn_outputs, normalize_chunk_size
+from .utils import autocast_qkv, empty_attn_outputs, normalize_chunk_size
 
 
 class StatefulNormalizeFunction(torch.autograd.Function):
@@ -45,9 +40,11 @@ class StatefulNormalizeFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @input_guard
+    @autocast_custom_fwd
     def forward(ctx, o_buf, q, k, scale, z_init, reverse, cu_seqlens):
         if q.shape[1] == 0:
-            num_seqs = 1 if cu_seqlens is None else len(cu_seqlens) - 1
+            num_seqs = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
             if z_init is None:
                 z_state_out = q.new_zeros(num_seqs, 1, q.shape[2], q.shape[3])
             else:
@@ -109,6 +106,8 @@ class StatefulNormalizeFunction(torch.autograd.Function):
         return o_out, z_state_out
 
     @staticmethod
+    @input_guard
+    @autocast_custom_bwd
     def backward(ctx, do, dz_state):
         if ctx.is_empty:
             _, q, k = ctx.saved_tensors
@@ -235,14 +234,11 @@ def _chunk_linear_attn_forward(
 
 
 class ChunkLinearAttnFunction(torch.autograd.Function):
-    """Autograd wrapper for the un-gated chunk linear-attention family.
-
-    The normalize=False path is fully differentiable in M7-6.  Normalize=True
-    still uses the forward-only path until the denominator-chain backward is
-    added in M7-8.
-    """
+    """Compute the attention numerator and recurrent state before normalization."""
 
     @staticmethod
+    @input_guard
+    @autocast_custom_fwd
     def forward(
         ctx,
         q,
@@ -272,10 +268,9 @@ class ChunkLinearAttnFunction(torch.autograd.Function):
         return o_buf, final_state
 
     @staticmethod
+    @input_guard
+    @autocast_custom_bwd
     def backward(ctx, do, dht):
-        do = do.contiguous()
-        if dht is not None:
-            dht = dht.contiguous()
         q, k, v = ctx.saved_tensors
         initial_state = ctx.initial_state
         cu_seqlens = ctx.cu_seqlens
@@ -308,17 +303,13 @@ class ChunkLinearAttnFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             states_in_fp32=True,
         )
-        dq, dk, _, _ = chunk_bwd_dqkwg_npu(
+        dq, dk = chunk_bwd_dqk_npu(
             q=q,
             k=k,
             v=v,
             do=do,
             h=h,
             dh=dh,
-            w=None,
-            g=None,
-            g_gamma=None,
-            dv=None,
             scale=ctx.scale,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
@@ -365,11 +356,8 @@ def chunk_linear_attn(
     else:
         kv_init, z_init = initial_state, None
 
-    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    if isinstance(kv_init, torch.Tensor):
-        kv_init = kv_init.contiguous()
-    if z_init is not None:
-        z_init = z_init.contiguous()
+    if not normalize:
+        q, k, v = autocast_qkv(q, k, v)
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:
@@ -394,7 +382,7 @@ def chunk_linear_attn(
     chunk_size = normalize_chunk_size(chunk_size)
 
     if q.shape[1] == 0:
-        num_seqs = 1 if cu_seqlens is None else len(cu_seqlens) - 1
+        num_seqs = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
         o, final_state, z_state = empty_attn_outputs(
             q, k, v, kv_init, z_init, output_final_state, num_seqs
         )

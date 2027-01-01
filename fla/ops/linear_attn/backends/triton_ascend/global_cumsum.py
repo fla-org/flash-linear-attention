@@ -15,15 +15,8 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
-# ruff: noqa: E501
 
-"""Global cumulative sums used by the normalized linear-attention path.
-
-The kernels are a compact trajectory-A port of FLA's Ascend global-cumsum
-implementation.  Packed varlen inputs are handled on the host by slicing each
-sequence and reusing the dense kernel, which keeps the device kernel simple and
-avoids a second varlen-specific launch path in this first milestone.
-"""
+"""Cumulative key sums for normalized linear attention on Ascend."""
 
 from __future__ import annotations
 
@@ -31,24 +24,27 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.utils.ascend_ub_manager import launch_grid_chunked
+
 from .ascend_limits import MAX_VECTOR_TILE_ELEMS
 from .utils import zero_acc_1d
 
 
 @triton.heuristics({"HAS_SCALE": lambda args: args["scale"] is not None})
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=['T', 'NH_OFFSET'])
 def chunk_global_cumsum_scalar_kernel(
     s,
     o_buf,
     scale,
     T,
+    NH_OFFSET,
     H: tl.constexpr,
     BT: tl.constexpr,
     NT: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     REVERSE: tl.constexpr,
 ):
-    i_nh = tl.program_id(0)
+    i_nh = tl.program_id(0).to(tl.int64) + NH_OFFSET
     i_n = i_nh // H
     i_h = i_nh % H
     bos = tl.cast(i_n, tl.int64) * T
@@ -56,7 +52,7 @@ def chunk_global_cumsum_scalar_kernel(
 
     for i_c in tl.range(NT):
         i_t = NT - 1 - i_c if REVERSE else i_c
-        o_t = i_t * BT + tl.arange(0, BT)
+        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_t = o_t < T
         p_s = s + bos * H + i_h + o_t * H
         p_o = o_buf + bos * H + i_h + o_t * H
@@ -72,12 +68,14 @@ def chunk_global_cumsum_scalar_kernel(
 
 
 @triton.heuristics({"HAS_SCALE": lambda args: args["scale"] is not None})
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=['T', 'S_OFFSET', 'NH_OFFSET'])
 def chunk_global_cumsum_vector_kernel(
     s,
     o_buf,
     scale,
     T,
+    S_OFFSET,
+    NH_OFFSET,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
@@ -86,7 +84,8 @@ def chunk_global_cumsum_vector_kernel(
     HAS_SCALE: tl.constexpr,
     REVERSE: tl.constexpr,
 ):
-    i_s, i_nh = tl.program_id(0), tl.program_id(1)
+    i_s = tl.program_id(0).to(tl.int64) + S_OFFSET
+    i_nh = tl.program_id(1).to(tl.int64) + NH_OFFSET
     i_n = i_nh // H
     i_h = i_nh % H
     bos = tl.cast(i_n, tl.int64) * T
@@ -94,7 +93,7 @@ def chunk_global_cumsum_vector_kernel(
 
     for i_c in tl.range(NT):
         i_t = NT - 1 - i_c if REVERSE else i_c
-        o_t = i_t * BT + tl.arange(0, BT)
+        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         o_s = i_s * BS + tl.arange(0, BS)
         m_ts = (o_t < T)[:, None] & (o_s < S)[None, :]
         p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H * S) + o_s[None, :]
@@ -116,7 +115,7 @@ def chunk_global_cumsum_vector_kernel(
 # or [64, 32] tile (~198 KiB) still overflows, and [32, 32] (~96 KiB) fits.  That
 # is ~96 bytes per element and is independent of the input dtype (the scan runs
 # in fp32 either way), so cap the tile product instead of trusting the UB size.
-# The cap itself lives in kernel/ascend_limits.py with the other UB budgets.
+# The cap itself lives in ascend_limits.py with the other UB budgets.
 _MAX_VECTOR_TILE_ELEMS = MAX_VECTOR_TILE_ELEMS
 
 
@@ -157,35 +156,41 @@ def _dense_global_cumsum(
         BT = max(1, min(64, triton.next_power_of_2(T)))
         NT = triton.cdiv(T, BT)
         grid = (B * H,)
-        chunk_global_cumsum_scalar_kernel[grid](
-            s=s,
-            o_buf=out,
-            scale=scale,
-            T=T,
-            H=H,
-            BT=BT,
-            NT=NT,
-            REVERSE=reverse,
-            num_warps=4,
-            num_stages=2,
+        launch_grid_chunked(
+            chunk_global_cumsum_scalar_kernel,
+            grid,
+            offset_keys=('NH_OFFSET',),
+            kernel_kwargs=dict(
+                s=s,
+                o_buf=out,
+                scale=scale,
+                T=T,
+                H=H,
+                BT=BT,
+                NT=NT,
+                REVERSE=reverse,
+            ),
         )
     else:
         BT, BS = _vector_tile_sizes(T, S)
         NT = triton.cdiv(T, BT)
         grid = (triton.cdiv(S, BS), B * H)
-        chunk_global_cumsum_vector_kernel[grid](
-            s=s,
-            o_buf=out,
-            scale=scale,
-            T=T,
-            H=H,
-            S=S,
-            BT=BT,
-            BS=BS,
-            NT=NT,
-            REVERSE=reverse,
-            num_warps=4,
-            num_stages=2,
+        launch_grid_chunked(
+            chunk_global_cumsum_vector_kernel,
+            grid,
+            offset_keys=('S_OFFSET', 'NH_OFFSET'),
+            kernel_kwargs=dict(
+                s=s,
+                o_buf=out,
+                scale=scale,
+                T=T,
+                H=H,
+                S=S,
+                BT=BT,
+                BS=BS,
+                NT=NT,
+                REVERSE=reverse,
+            ),
         )
     return out
 

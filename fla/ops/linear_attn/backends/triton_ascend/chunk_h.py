@@ -15,15 +15,10 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
-# ruff: noqa: E501
 
 """Un-gated linear-attention chunk state scan for Ascend NPU.
 
-This is the trajectory-A counterpart of FLA's ``chunk_fwd_h`` with the
-gating-related inputs removed.  The host wrapper handles packed varlen inputs
-by splitting per sequence and reusing the equal-length kernel, so the kernel
-itself only has to understand a dense ``[N, T, H, K]`` key and ``[N, T, H, V]``
-value layout.
+Packed sequences reuse the dense state scan with independent initial states.
 """
 
 from __future__ import annotations
@@ -32,7 +27,11 @@ import torch
 import triton
 import triton.language as tl
 
-from .utils import normalize_chunk_size, prepare_chunk_offsets, zero_acc
+from fla.ops.common.backends.triton_ascend.chunk_h import chunk_fwd_h_npu, chunk_fwd_h_verifier
+from fla.ops.utils import prepare_chunk_offsets
+from fla.utils.ascend_ub_manager import launch_grid_chunked
+
+from .utils import normalize_chunk_size, zero_acc
 
 # Keep the same conservative tile sizes as the validated FLA Ascend backend.
 _BK = 64
@@ -45,12 +44,15 @@ def _chunk_h_tile_size(K: int, V: int) -> tuple[int, int]:
     return _BK, _BV
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=['T', 'K_OFFSET', 'V_OFFSET', 'NHT_OFFSET'])
 def chunk_fwd_kernel_h_contrib(
     k,
     v,
     contribution,
     T,
+    K_OFFSET,
+    V_OFFSET,
+    NHT_OFFSET,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -58,10 +60,10 @@ def chunk_fwd_kernel_h_contrib(
     BK: tl.constexpr,
     BV: tl.constexpr,
 ):
-    i_k = tl.program_id(0)
-    i_v = tl.program_id(1)
+    i_k = tl.program_id(0).to(tl.int64) + K_OFFSET
+    i_v = tl.program_id(1).to(tl.int64) + V_OFFSET
     NT = tl.cdiv(T, BT)
-    i_nt = tl.program_id(2).to(tl.int64)
+    i_nt = tl.program_id(2).to(tl.int64) + NHT_OFFSET
     i_t = i_nt % NT
     i_nh = i_nt // NT
     i_n = i_nh // H
@@ -145,11 +147,25 @@ def chunk_fwd_h(
     B, T, H, K = k.shape
     BT = normalize_chunk_size(chunk_size)
 
+    # limit static unrolling in the shared kernel to bound on-chip memory use
+    if 0 < T <= 16 * BT and chunk_fwd_h_verifier(k, v)[0]:
+        return chunk_fwd_h_npu(
+            k=k,
+            v=v,
+            h0=h0,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+            states_in_fp32=states_in_fp32,
+        )
+
     if cu_seqlens is not None:
         assert B == 1, "packed varlen chunk_fwd_h expects B=1"
-        offsets = prepare_chunk_offsets(cu_seqlens, BT)
+        bounds = cu_seqlens.cpu()
+        offsets = prepare_chunk_offsets(bounds, BT).tolist()
+        boundaries = bounds.tolist()
         N = len(cu_seqlens) - 1
-        NS = int(offsets[-1].item())
+        NS = offsets[-1]
         state_dtype = torch.float32 if states_in_fp32 else k.dtype
         h = k.new_zeros(B, NS, H, K, v.shape[-1], dtype=state_dtype)
         ht = (
@@ -158,10 +174,9 @@ def chunk_fwd_h(
             else None
         )
         for i_n in range(N):
-            bos = int(cu_seqlens[i_n].item())
-            eos = int(cu_seqlens[i_n + 1].item())
-            boh = int(offsets[i_n].item())
-            n_i = int(offsets[i_n + 1].item()) - boh
+            bos, eos = boundaries[i_n:i_n + 2]
+            boh = offsets[i_n]
+            n_i = offsets[i_n + 1] - boh
             if eos <= bos or n_i <= 0:
                 if ht is not None and h0 is not None:
                     ht[i_n].copy_(h0[i_n])
@@ -205,19 +220,23 @@ def chunk_fwd_h(
 
     BK, BV = _chunk_h_tile_size(K, v.shape[-1])
     grid = (triton.cdiv(K, BK), triton.cdiv(v.shape[-1], BV), N * H * NT)
-    chunk_fwd_kernel_h_contrib[grid](
-        k=k,
-        v=v,
-        contribution=contribution,
-        T=T,
-        H=H,
-        K=K,
-        V=v.shape[-1],
-        BT=BT,
-        BK=BK,
-        BV=BV,
-        multibuffer=False,
-        enable_auto_bind_sub_block=False,
+    launch_grid_chunked(
+        chunk_fwd_kernel_h_contrib,
+        grid,
+        offset_keys=('K_OFFSET', 'V_OFFSET', 'NHT_OFFSET'),
+        kernel_kwargs=dict(
+            k=k,
+            v=v,
+            contribution=contribution,
+            T=T,
+            H=H,
+            K=K,
+            V=v.shape[-1],
+            BT=BT,
+            BK=BK,
+            BV=BV,
+        ),
+        compile_kwargs=dict(multibuffer=False, enable_auto_bind_sub_block=False),
     )
 
     cumulative = torch.cumsum(contribution, dim=1)

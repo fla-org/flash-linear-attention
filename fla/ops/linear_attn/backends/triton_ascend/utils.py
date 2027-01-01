@@ -18,36 +18,20 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-# ruff: noqa: E501
 
 from __future__ import annotations
-
-import functools
 
 import torch
 import triton
 import triton.language as tl
 
 
-def input_guard(fn):
-    """Make tensor arguments contiguous before entering pointer-based kernels."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        args = tuple(
-            arg.contiguous() if isinstance(arg, torch.Tensor) else arg for arg in args
-        )
-        kwargs = {
-            key: value.contiguous() if isinstance(value, torch.Tensor) else value
-            for key, value in kwargs.items()
-        }
-        return fn(*args, **kwargs)
-
-    return wrapper
-
-
-def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
-    return cu_seqlens[1:] - cu_seqlens[:-1]
+def autocast_qkv(q, k, v):
+    # custom_fwd tracks the autocast context but Triton does not cast its inputs.
+    if torch.is_autocast_enabled("npu") and q.dtype == k.dtype == v.dtype == torch.float32:
+        dtype = torch.get_autocast_dtype("npu")
+        return q.to(dtype), k.to(dtype), v.to(dtype)
+    return q, k, v
 
 
 def normalize_chunk_size(chunk_size: int) -> int:
@@ -109,38 +93,6 @@ def empty_attn_outputs(
     return o, final_state, z_state
 
 
-def prepare_chunk_indices(
-    cu_seqlens: torch.LongTensor, chunk_size: int
-) -> torch.LongTensor:
-    """``[chunk, (sequence index, chunk index inside the sequence)]`` pairs.
-
-    The sequence index is derived from the per-sequence chunk counts rather
-    than from ``indices.eq(0)``: an empty sequence contributes no chunk, so the
-    run-detection trick that upstream uses would see two consecutive zeros and
-    shift every following sequence by one, silently attributing the first chunk
-    of a real sequence to the empty one (which produced all-zero gradients).
-    """
-    counts = triton.cdiv(prepare_lens(cu_seqlens), chunk_size)
-    total = int(counts.sum().item())
-    if total == 0:
-        return torch.zeros((0, 2), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
-    seq = torch.arange(counts.numel(), device=cu_seqlens.device)
-    i_n = torch.repeat_interleave(seq, counts)
-    starts = torch.cumsum(counts, 0) - counts
-    i_t = torch.arange(total, device=cu_seqlens.device) - torch.repeat_interleave(
-        starts, counts
-    )
-    return torch.stack([i_n, i_t], 1).to(cu_seqlens)
-
-
-def prepare_chunk_offsets(
-    cu_seqlens: torch.LongTensor, chunk_size: int
-) -> torch.LongTensor:
-    return torch.cat(
-        [cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]
-    ).cumsum(-1)
-
-
 @triton.jit
 def zero_acc(BK: tl.constexpr, BV: tl.constexpr):
     """Exact zero for a loop-carried fp32 accumulator on Ascend.
@@ -160,11 +112,6 @@ def zero_acc_1d(BS: tl.constexpr):
     return tl.zeros([BS], dtype=tl.float32) + tl.where(
         tl.program_id(0) < 0, 1.0, 0.0
     ).to(tl.float32)
-
-
-@triton.jit
-def exp(x):
-    return tl.exp(x)
 
 
 @triton.jit

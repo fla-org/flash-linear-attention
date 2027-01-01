@@ -5,23 +5,25 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""chunk_fwd_o, chunk_bwd_dv/local, and chunk_bwd_dqkwg adapted for triton-ascend on Ascend NPU."""
+"""Ascend output gradients for un-gated chunk attention."""
 
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
-import triton.runtime.driver as driver
+
+from fla.ops.utils import prepare_chunk_indices
+from fla.utils import input_guard
+from fla.utils.ascend_ub_manager import (
+    compute_row_tile_block_size,
+    get_npu_properties,
+    launch_grid_chunked,
+)
 
 from .ascend_limits import SAFETY_MARGIN as _SAFETY_MARGIN
 from .ascend_limits import ub_budget_bytes
-from .ascend_ub_manager import (
-    ASCEND_MAX_GRID_DIM,
-    compute_row_tile_block_size,
-    max_grid_axis_chunks,
-)
-from .utils import exp2, input_guard, prepare_chunk_indices
+from .utils import exp2
 
 _BC_CANDIDATES = (32, 16)
 _O_MEM_MULT = 6.0
@@ -33,7 +35,7 @@ _FULL_BT_BK_CANDIDATES = (64, 32, 16)
 _FULL_BT_BV_CANDIDATES = (64, 32, 16)
 _DV_FULL_BK_CANDIDATES = (128, 64, 32, 16)
 _DV_FULL_BV_CANDIDATES = (128, 64, 32, 16)
-# Peak UB estimate for the bwd_dv_local n_sub==2 path; see kernel/ascend_limits.py
+# Peak UB estimate for the bwd_dv_local n_sub==2 path; see ascend_limits.py
 # for the per-SoC budget and its environment overrides.
 _UB_BYTES = ub_budget_bytes()
 
@@ -145,19 +147,13 @@ def _get_dv_state_tiles(BT: int, K: int, V: int) -> tuple[int, int]:
     return 16, 16
 
 
-def _dqkwg_full_peak_bytes(BT: int, BK: int, BV: int, use_dw: bool) -> int:
-    """Phased peak UB for full-BT dqkwg with ds hoisted out of the K loop.
-
-    ds-pass: ds fp32 + do/v + trans(v) + one tl.dot workspace.
-    per-K V-loop: ds_keep bf16 + dq/dk[/dw] fp32 + do/v[/dv]/h/dh + workspace.
-    Frobenius <h,dh> is a separate Vector kernel (see dg_hdh).
-    Epilogue: ds_keep + lhs copy, q, k, dq, dk.
-    """
+def _dqk_full_peak_bytes(BT: int, BK: int, BV: int) -> int:
+    """Peak storage across the score, state and gradient phases."""
     ds_pass = BT * BT * 4 + BT * BV * 2 * 2 + BT * BV * 2 + BT * max(BT, BV) * 4
     k_vloop = (
         BT * BT * 2
-        + BT * BK * 4 * (3 if use_dw else 2)
-        + BT * BV * 2 * (3 if use_dw else 2)
+        + BT * BK * 4 * 2
+        + BT * BV * 2 * 2
         + BV * BK * 2 * 2
         + BT * max(BK, BV) * 4
     )
@@ -165,10 +161,10 @@ def _dqkwg_full_peak_bytes(BT: int, BK: int, BV: int, use_dw: bool) -> int:
     return max(ds_pass, k_vloop, epilogue)
 
 
-def _get_dqkwg_full_tiles(
-    BT: int, K: int, V: int, use_dw: bool
+def _get_dqk_full_tiles(
+    BT: int, K: int, V: int
 ) -> tuple[int, int] | None:
-    """Return (BK, BV) for the full-BT dqkwg path, or None if it cannot fit UB."""
+    """Return (BK, BV) for the full-BT dqk path, or None if it cannot fit UB."""
     ub_budget = _UB_BYTES
     k_cap = min(_MAX_BK, triton.next_power_of_2(K))
     v_cap = min(_MAX_BV, triton.next_power_of_2(V))
@@ -178,30 +174,9 @@ def _get_dqkwg_full_tiles(
         for BV in _FULL_BT_BV_CANDIDATES:
             if v_cap < BV:
                 continue
-            if _dqkwg_full_peak_bytes(BT, BK, BV, use_dw) <= ub_budget:
+            if _dqk_full_peak_bytes(BT, BK, BV) <= ub_budget:
                 return BK, BV
     return None
-
-
-_HDH_BK_CANDIDATES = (256, 128, 64, 32, 16)
-_HDH_BV_CANDIDATES = (256, 128, 64, 32, 16)
-
-
-def _get_hdh_tiles(K: int, V: int) -> tuple[int, int]:
-    """Tiles for the Vector-only Frobenius <h, dh> kernel."""
-    ub_budget = _UB_BYTES
-    k_cap = min(256, triton.next_power_of_2(K))
-    v_cap = min(256, triton.next_power_of_2(V))
-    for BK in _HDH_BK_CANDIDATES:
-        if k_cap < BK:
-            continue
-        for BV in _HDH_BV_CANDIDATES:
-            if v_cap < BV:
-                continue
-            peak = 2 * BK * BV * 2 + BK * BV * 4 + BK * 4
-            if peak <= ub_budget:
-                return BK, BV
-    return 16, 16
 
 
 def _g_npu_arg(g: torch.Tensor | None, HV: int) -> tuple[torch.Tensor | None, bool]:
@@ -224,66 +199,6 @@ def _g_block_ptr(g_base, T, offset, BC, G_T_CONTIG: tl.constexpr, HV: tl.constex
     if G_T_CONTIG:
         return g_base + o_t, o_t < T
     return g_base + o_t * HV, o_t < T
-
-
-def get_npu_properties():
-    device = torch.npu.current_device()
-    return driver.active.utils.get_device_properties(device)
-
-
-def _launch_bwd_2d_kernel(
-    kernel,
-    *,
-    nt: int,
-    bh_total: int,
-    kernel_kwargs: dict,
-) -> None:
-    max_nt = max_grid_axis_chunks(nt, bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, nt, max_nt):
-        nt_len = min(max_nt, nt - nt_off)
-        chunk_indices = kernel_kwargs.get("chunk_indices")
-        cu_seqlens = kernel_kwargs.get("cu_seqlens")
-        nt_end = nt_off + nt_len
-        if cu_seqlens is not None and chunk_indices is not None:
-            kernel_kwargs["chunk_indices"] = chunk_indices[nt_off:nt_end]
-            kernel_kwargs["NT_OFFSET"] = 0
-        else:
-            kernel_kwargs["NT_OFFSET"] = nt_off
-        max_bh = max_grid_axis_chunks(bh_total, nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for bh_off in range(0, bh_total, max_bh):
-            bh_len = min(max_bh, bh_total - bh_off)
-            kernel_kwargs["BH_OFFSET"] = bh_off
-            kernel[(nt_len, bh_len)](**kernel_kwargs)
-
-
-def _launch_bwd_3d_kernel(
-    kernel,
-    *,
-    nk: int,
-    nt: int,
-    bh_total: int,
-    kernel_kwargs: dict,
-) -> None:
-    max_nt = max_grid_axis_chunks(nt, bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for k_idx in range(nk):
-        kernel_kwargs["K_OFFSET"] = k_idx
-        for nt_off in range(0, nt, max_nt):
-            nt_len = min(max_nt, nt - nt_off)
-            chunk_indices = kernel_kwargs.get("chunk_indices")
-            cu_seqlens = kernel_kwargs.get("cu_seqlens")
-            nt_end = nt_off + nt_len
-            if cu_seqlens is not None and chunk_indices is not None:
-                kernel_kwargs["chunk_indices"] = chunk_indices[nt_off:nt_end]
-                kernel_kwargs["NT_OFFSET"] = 0
-            else:
-                kernel_kwargs["NT_OFFSET"] = nt_off
-            max_bh = max_grid_axis_chunks(
-                bh_total, nt_len, max_grid=ASCEND_MAX_GRID_DIM
-            )
-            for bh_off in range(0, bh_total, max_bh):
-                bh_len = min(max_bh, bh_total - bh_off)
-                kernel_kwargs["BH_OFFSET"] = bh_off
-                kernel[(1, nt_len, bh_len)](**kernel_kwargs)
 
 
 @triton.jit(do_not_specialize=["T", "task_num", "num_core"])
@@ -384,7 +299,7 @@ def chunk_bwd_kernel_dv_local_full_npu(
             tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def chunk_bwd_kernel_dv_local_npu(
     q,
     k,
@@ -408,11 +323,11 @@ def chunk_bwd_kernel_dv_local_npu(
     USE_G_GAMMA: tl.constexpr,
     G_T_CONTIG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
+    NT_OFFSET,
+    BH_OFFSET,
 ):
-    i_t = tl.program_id(0) + NT_OFFSET
-    i_bh = tl.program_id(1) + BH_OFFSET
+    i_t = tl.program_id(0).to(tl.int64) + NT_OFFSET
+    i_bh = tl.program_id(1).to(tl.int64) + BH_OFFSET
     i_b, i_h = i_bh // HV, i_bh % HV
     T_seq = T
 
@@ -683,22 +598,17 @@ def chunk_bwd_kernel_dv_state_npu(
             tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
 
-@triton.jit(do_not_specialize=["T"])
-def chunk_bwd_kernel_dqkwg_npu(
+@triton.jit(do_not_specialize=['T', 'K_OFFSET', 'NT_OFFSET', 'BH_OFFSET'])
+def chunk_bwd_kernel_dqk_npu(
     q,
     k,
     v,
-    g,
-    g_gamma,
     h,
     do,
     dh,
     dq,
     dk,
-    dq_f32,
     dk_f32,
-    dw,
-    dv,
     cu_seqlens,
     chunk_indices,
     scale,
@@ -711,22 +621,16 @@ def chunk_bwd_kernel_dqkwg_npu(
     BC: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    USE_G: tl.constexpr,
-    USE_G_GAMMA: tl.constexpr,
-    USE_DW: tl.constexpr,
-    G_T_CONTIG: tl.constexpr,
-    STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    K_OFFSET: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
+    K_OFFSET,
+    NT_OFFSET,
+    BH_OFFSET,
 ):
-    """BC-tiled dq/dk/dw with fused ds: each (r,c) block computes do@v.T once for both grads."""
-    i_k = tl.program_id(0) + K_OFFSET
-    i_t = tl.program_id(1) + NT_OFFSET
-    i_bh = tl.program_id(2) + BH_OFFSET
+    """Share the score gradient between the query and key updates for each causal sub-block."""
+    i_k = tl.program_id(0).to(tl.int64) + K_OFFSET
+    i_t = tl.program_id(1).to(tl.int64) + NT_OFFSET
+    i_bh = tl.program_id(2).to(tl.int64) + BH_OFFSET
     i_b, i_h = i_bh // HV, i_bh % HV
-    T_seq = T
 
     if IS_VARLEN:
         i_tg = i_t
@@ -750,57 +654,16 @@ def chunk_bwd_kernel_dqkwg_npu(
     k += (bos * H + i_h // (HV // H)) * K
     dq += (bos * HV + i_h) * K
     dk += (bos * HV + i_h) * K
-    dq_f32 += (bos * HV + i_h) * K
     dk_f32 += (bos * HV + i_h) * K
-
-    if USE_DW:
-        dw += (bos * HV + i_h) * K
-        dv += (bos * HV + i_h) * V
-
-    if USE_G:
-        if G_T_CONTIG:
-            g_base = _g_contig_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
-        else:
-            g += bos * HV + i_h
-            g_base = g
 
     o_i = tl.arange(0, BC)
     n_sub = BT // BC
-    o_t = i_t * BT + tl.arange(0, BT)
-    m_t = o_t < T
     o_k = i_k * BK + tl.arange(0, BK)
     m_k = o_k < K
 
-    if USE_G:
-        last_idx = min(i_t * BT + BT, T) - 1
-        if G_T_CONTIG:
-            b_g_last = tl.load(g_base + last_idx).to(tl.float32)
-        else:
-            b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
-    if USE_G_GAMMA:
-        b_gamma = tl.load(g_gamma + i_h)
-        b_g_last = b_gamma * min(BT, T - i_t * BT)
-
-    # dw = -dv @ h  (independent of ds)
-    if USE_DW:
-        b_dw = tl.zeros([BT, BK], dtype=tl.float32)
-        for i_v in range(tl.cdiv(V, BV)):
-            o_v = i_v * BV + tl.arange(0, BV)
-            m_v = o_v < V
-            if STATE_V_FIRST:
-                p_h = h + o_v[:, None] * K + o_k[None, :]
-            else:
-                p_h = h + o_v[:, None] + o_k[None, :] * V
-            p_dv = dv + o_t[:, None] * (HV * V) + o_v[None, :]
-            b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0)
-            b_dv = tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0)
-            b_dw = tl.dot(b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False)
-        p_dw = dw + o_t[:, None] * (HV * K) + o_k[None, :]
-        tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_t[:, None] & m_k[None, :])
-
     tl.debug_barrier()
 
-    # Zero dk scratch; fused intra path accumulates ds.T@q into it.
+    # accumulate ds.T @ q across causal sub-blocks
     for c0 in range(n_sub):
         i_tc = i_t * BT + c0 * BC
         r_c = i_tc + o_i
@@ -808,7 +671,6 @@ def chunk_bwd_kernel_dqkwg_npu(
         p_zk = dk_f32 + r_c[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_zk, tl.zeros([BC, BK], dtype=tl.float32), mask=m_c[:, None] & m_k[None, :])
 
-    # Fused dq path + ds contribution to dk (ds computed once per (r,c)).
     for r in range(n_sub):
         i_tc_r = i_t * BT + r * BC
         r_r = i_tc_r + o_i
@@ -818,21 +680,10 @@ def chunk_bwd_kernel_dqkwg_npu(
             o_v = i_v * BV + tl.arange(0, BV)
             m_v = o_v < V
             p_do_r = do + r_r[:, None] * (HV * V) + o_v[None, :]
-            if STATE_V_FIRST:
-                p_h = h + o_v[:, None] * K + o_k[None, :]
-            else:
-                p_h = h + o_v[:, None] + o_k[None, :] * V
+            p_h = h + o_v[:, None] + o_k[None, :] * V
             b_do_r = tl.load(p_do_r, mask=m_r[:, None] & m_v[None, :], other=0)
             b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0)
             b_dq_r = tl.dot(b_do_r, b_h.to(b_do_r.dtype), b_dq_r, allow_tf32=False)
-
-        if USE_G:
-            p_gr, m_gr = _g_block_ptr(g_base, T, i_tc_r, BC, G_T_CONTIG, HV)
-            b_gr = tl.load(p_gr, mask=m_gr, other=0).to(tl.float32)
-            b_dq_r = b_dq_r * exp2(b_gr)[:, None] * scale
-        elif USE_G_GAMMA:
-            b_gr = b_gamma * (r * BC + o_i + 1).to(tl.float32)
-            b_dq_r = b_dq_r * exp2(b_gr)[:, None] * scale
 
         p_q_r = q + r_r[:, None] * (H * K) + o_k[None, :]
         b_q_r = tl.load(p_q_r, mask=m_r[:, None] & m_k[None, :], other=0)
@@ -851,14 +702,6 @@ def chunk_bwd_kernel_dqkwg_npu(
                 b_v_c = tl.load(p_v_c, mask=m_c[:, None] & m_v[None, :], other=0)
                 b_ds = tl.dot(b_do_r2, tl.trans(b_v_c), b_ds, allow_tf32=False)
 
-            if USE_G:
-                p_gc, m_gc = _g_block_ptr(g_base, T, i_tc_c, BC, G_T_CONTIG, HV)
-                b_gc = tl.load(p_gc, mask=m_gc, other=0).to(tl.float32)
-                b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
-            elif USE_G_GAMMA:
-                b_gc = b_gamma * (c * BC + o_i + 1).to(tl.float32)
-                b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
-
             if r == c:
                 m_blk = (o_i[:, None] >= o_i[None, :]) & (m_r[:, None] & m_c)
             else:
@@ -872,20 +715,16 @@ def chunk_bwd_kernel_dqkwg_npu(
             p_dk_acc = dk_f32 + r_c[:, None] * (HV * K) + o_k[None, :]
             b_dk_acc = tl.load(p_dk_acc, mask=m_c[:, None] & m_k[None, :], other=0)
             b_ds_dk = tl.dot(tl.trans(b_ds_c), b_q_r, allow_tf32=False)
-            if not USE_G and not USE_G_GAMMA:
-                b_ds_dk = b_ds_dk * scale
+            b_ds_dk = b_ds_dk * scale
             b_dk_acc += b_ds_dk
             tl.store(p_dk_acc, b_dk_acc, mask=m_c[:, None] & m_k[None, :])
 
-        if not USE_G and not USE_G_GAMMA:
-            b_dq_r *= scale
+        b_dq_r *= scale
 
         p_dq_r = dq + r_r[:, None] * (HV * K) + o_k[None, :]
-        p_dq_f32_r = dq_f32 + r_r[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq_r, b_dq_r.to(p_dq_r.dtype.element_ty), mask=m_r[:, None] & m_k[None, :])
-        tl.store(p_dq_f32_r, b_dq_r, mask=m_r[:, None] & m_k[None, :])
 
-    # Finalize dk: gated inter (v@dh) + fused intra from scratch.
+    # add the state contribution to the accumulated intra-chunk gradient
     for c in range(n_sub):
         i_tc_c = i_t * BT + c * BC
         r_c = i_tc_c + o_i
@@ -895,46 +734,29 @@ def chunk_bwd_kernel_dqkwg_npu(
             o_v = i_v * BV + tl.arange(0, BV)
             m_v = o_v < V
             p_v = v + r_c[:, None] * (HV * V) + o_v[None, :]
-            if STATE_V_FIRST:
-                p_dh = dh + o_v[:, None] * K + o_k[None, :]
-            else:
-                p_dh = dh + o_v[:, None] + o_k[None, :] * V
+            p_dh = dh + o_v[:, None] + o_k[None, :] * V
             b_v = tl.load(p_v, mask=m_c[:, None] & m_v[None, :], other=0)
             b_dh = tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0)
             b_dk_c = tl.dot(
                 b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_c, allow_tf32=False
             )
 
-        if USE_G:
-            p_gc, m_gc = _g_block_ptr(g_base, T, i_tc_c, BC, G_T_CONTIG, HV)
-            b_gc = tl.load(p_gc, mask=m_gc, other=0).to(tl.float32)
-            b_dk_c = b_dk_c * tl.where(m_c, exp2(-b_gc + b_g_last), 0)[:, None]
-        elif USE_G_GAMMA:
-            b_gc = b_gamma * (c * BC + o_i + 1).to(tl.float32)
-            b_dk_c = b_dk_c * tl.where(m_c, exp2(-b_gc + b_g_last), 0)[:, None]
-
         p_dk_acc = dk_f32 + r_c[:, None] * (HV * K) + o_k[None, :]
         b_dk_c += tl.load(p_dk_acc, mask=m_c[:, None] & m_k[None, :], other=0)
         p_dk_c = dk + r_c[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dk_c, b_dk_c.to(p_dk_c.dtype.element_ty), mask=m_c[:, None] & m_k[None, :])
-        tl.store(p_dk_acc, b_dk_c, mask=m_c[:, None] & m_k[None, :])
 
 
 @triton.jit(do_not_specialize=["T", "task_num", "num_core"])
-def chunk_bwd_kernel_dqkwg_full_npu(
+def chunk_bwd_kernel_dqk_full_npu(
     q,
     k,
     v,
-    g,
-    g_gamma,
     h,
     do,
     dh,
     dq,
     dk,
-    dw,
-    dv,
-    dg,
     cu_seqlens,
     chunk_indices,
     scale,
@@ -949,20 +771,9 @@ def chunk_bwd_kernel_dqkwg_full_npu(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    USE_G: tl.constexpr,
-    USE_G_GAMMA: tl.constexpr,
-    USE_DW: tl.constexpr,
-    G_T_CONTIG: tl.constexpr,
-    STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """CUDA-style full-BT dq/dk/dw[/dg row-sums], 1D Cube core-grid.
-
-    Flatten (chunk, head) into task_id; each Cube core walks the list.
-    Avoids 2D grid mapping onto 24 AIC and host-splits at 65535.
-    Rebind local pointers every task — do not in-place += kernel args.
-    Frobenius <h, dh> for last-token dg is `chunk_bwd_kernel_dg_hdh_npu`.
-    """
+    """Each Cube core walks a subset of the flattened chunk and head pairs."""
     core_id = tl.program_id(0)
     bh = B * HV
     for task_id in tl.range(core_id, task_num, num_core):
@@ -994,25 +805,6 @@ def chunk_bwd_kernel_dqkwg_full_npu(
         k_ptr = k + (bos * H + i_h // (HV // H)) * K
         dq_ptr = dq + (bos * HV + i_h) * K
         dk_ptr = dk + (bos * HV + i_h) * K
-        if USE_DW:
-            dw_ptr = dw + (bos * HV + i_h) * K
-            dv_ptr = dv + (bos * HV + i_h) * V
-
-        if USE_G:
-            dg_head = dg + bos * HV + i_h
-            last_idx = min(i_t * BT + BT, T_cur) - 1
-            if G_T_CONTIG:
-                g_base = _g_contig_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
-                b_g_last = tl.load(g_base + last_idx).to(tl.float32)
-            else:
-                g_base = g + bos * HV + i_h
-                b_g_last = tl.load(g_base + last_idx * HV).to(tl.float32)
-            p_g, m_g = _g_block_ptr(g_base, T_cur, i_t * BT, BT, G_T_CONTIG, HV)
-            b_g = tl.load(p_g, mask=m_g, other=0).to(tl.float32)
-        if USE_G_GAMMA:
-            b_gamma = tl.load(g_gamma + i_h)
-            b_g = b_gamma * (tl.arange(0, BT) + 1).to(tl.float32)
-            b_g_last = b_gamma * min(BT, T_cur - i_t * BT)
 
         o_t = i_t * BT + tl.arange(0, BT)
         m_t = o_t < T_cur
@@ -1028,17 +820,12 @@ def chunk_bwd_kernel_dqkwg_full_npu(
             b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0)
             b_ds = tl.dot(b_do, tl.trans(b_v), b_ds, allow_tf32=False)
 
-        if USE_G or USE_G_GAMMA:
-            b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
-        else:
-            b_ds = b_ds * m_A.to(tl.float32) * scale
+        b_ds = b_ds * m_A.to(tl.float32) * scale
         b_ds_keep = b_ds.to(q.dtype.element_ty)
 
         for i_k in range(tl.cdiv(K, BK)):
             b_dq = tl.zeros([BT, BK], dtype=tl.float32)
             b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-            if USE_DW:
-                b_dw = tl.zeros([BT, BK], dtype=tl.float32)
 
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = o_k < K
@@ -1047,28 +834,14 @@ def chunk_bwd_kernel_dqkwg_full_npu(
                 m_v = o_v < V
                 p_v = v_ptr + o_t[:, None] * (HV * V) + o_v[None, :]
                 p_do = do_ptr + o_t[:, None] * (HV * V) + o_v[None, :]
-                if STATE_V_FIRST:
-                    p_h = h_ptr + o_v[:, None] * K + o_k[None, :]
-                    p_dh = dh_ptr + o_v[:, None] * K + o_k[None, :]
-                else:
-                    p_h = h_ptr + o_v[:, None] + o_k[None, :] * V
-                    p_dh = dh_ptr + o_v[:, None] + o_k[None, :] * V
+                p_h = h_ptr + o_v[:, None] + o_k[None, :] * V
+                p_dh = dh_ptr + o_v[:, None] + o_k[None, :] * V
                 b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0)
                 b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0)
                 b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0)
                 b_dh = tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0)
                 b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq, allow_tf32=False)
                 b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk, allow_tf32=False)
-                if USE_DW:
-                    p_dv = dv_ptr + o_t[:, None] * (HV * V) + o_v[None, :]
-                    b_dv = tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0)
-                    b_dw = tl.dot(
-                        b_dv.to(b_h.dtype), b_h.to(b_h.dtype), b_dw, allow_tf32=False
-                    )
-
-            if USE_DW:
-                p_dw = dw_ptr + o_t[:, None] * (HV * K) + o_k[None, :]
-                tl.store(p_dw, -b_dw.to(p_dw.dtype.element_ty), mask=m_t[:, None] & m_k[None, :])
 
             p_q = q_ptr + o_t[:, None] * (H * K) + o_k[None, :]
             p_k = k_ptr + o_t[:, None] * (H * K) + o_k[None, :]
@@ -1077,254 +850,13 @@ def chunk_bwd_kernel_dqkwg_full_npu(
 
             b_ds_lhs = b_ds_keep + 0.0
             b_ds_rhs = b_ds_keep + 0.0
-            if USE_G or USE_G_GAMMA:
-                b_dq = b_dq * exp2(b_g)[:, None] * scale
-                b_dk = b_dk * tl.where(m_t, exp2(-b_g + b_g_last), 0)[:, None]
-                if USE_G:
-                    b_dg_last = tl.sum(b_dk * b_k.to(tl.float32))
-                b_dq = tl.dot(b_ds_lhs, b_k, b_dq, allow_tf32=False)
-                b_dk = tl.dot(tl.trans(b_ds_rhs), b_q, b_dk, allow_tf32=False)
-            else:
-                b_dq = b_dq * scale + tl.dot(b_ds_lhs, b_k, allow_tf32=False)
-                b_dk = tl.dot(tl.trans(b_ds_rhs), b_q, b_dk, allow_tf32=False)
+            b_dq = b_dq * scale + tl.dot(b_ds_lhs, b_k, allow_tf32=False)
+            b_dk = tl.dot(tl.trans(b_ds_rhs), b_q, b_dk, allow_tf32=False)
 
             p_dq = dq_ptr + o_t[:, None] * (HV * K) + o_k[None, :]
             p_dk = dk_ptr + o_t[:, None] * (HV * K) + o_k[None, :]
             tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_t[:, None] & m_k[None, :])
             tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_t[:, None] & m_k[None, :])
-            if USE_G:
-                b_dg = tl.sum(b_dq * b_q.to(tl.float32), axis=1) - tl.sum(
-                    b_dk * b_k.to(tl.float32), axis=1
-                )
-                b_dg = tl.where(o_t < last_idx, b_dg, b_dg + b_dg_last)
-                dg_k = (
-                    dg_head
-                    + tl.cast(i_k, tl.int64)
-                    * tl.cast(B, tl.int64)
-                    * tl.cast(T_seq, tl.int64)
-                    * HV
-                )
-                p_dg = dg_k + o_t * HV
-                tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
-
-
-@triton.jit(do_not_specialize=["T", "task_num", "num_core"])
-def chunk_bwd_kernel_dg_hdh_npu(
-    h,
-    dh,
-    g,
-    dg,
-    cu_seqlens,
-    chunk_indices,
-    T,
-    task_num,
-    num_core,
-    B: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    G_T_CONTIG: tl.constexpr,
-    STATE_V_FIRST: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    """Vector-core Frobenius <h, dh> * exp2(g_last) added to the last token of dg.
-
-    MIX Cube cannot vectorize the 64x64 fp32 mul-sum (~22 ms). This kernel has
-    no Cube tiles so the same reduction can run on all vector cores.
-    """
-    core_id = tl.program_id(0)
-    bh = B * HV
-    for task_id in tl.range(core_id, task_num, num_core):
-        i_t = task_id // bh
-        i_bh = task_id % bh
-        i_b, i_h = i_bh // HV, i_bh % HV
-        T_seq = T
-        T_cur = T
-
-        if IS_VARLEN:
-            i_tg = i_t
-            i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-                chunk_indices + i_t * 2 + 1
-            ).to(tl.int32)
-            bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-                cu_seqlens + i_n + 1
-            ).to(tl.int64)
-            T_cur = (eos - bos).to(tl.int32)
-        else:
-            NT = tl.cdiv(T_seq, BT)
-            i_tg = tl.cast(i_b, tl.int64) * NT + i_t
-            bos = tl.cast(i_b, tl.int64) * T_seq
-
-        h_ptr = h + (tl.cast(i_tg, tl.int64) * HV + i_h) * K * V
-        dh_ptr = dh + (tl.cast(i_tg, tl.int64) * HV + i_h) * K * V
-        last_idx = min(i_t * BT + BT, T_cur) - 1
-        if G_T_CONTIG:
-            g_base = _g_contig_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
-            b_g_last = tl.load(g_base + last_idx).to(tl.float32)
-        else:
-            g_base = g + bos * HV + i_h
-            b_g_last = tl.load(g_base + last_idx * HV).to(tl.float32)
-
-        acc = 0.0
-        for i_k in range(tl.cdiv(K, BK)):
-            for i_v in range(tl.cdiv(V, BV)):
-                o_k = i_k * BK + tl.arange(0, BK)
-                m_k = o_k < K
-                o_v = i_v * BV + tl.arange(0, BV)
-                m_v = o_v < V
-                if STATE_V_FIRST:
-                    p_h = h_ptr + o_v[:, None] * K + o_k[None, :]
-                    p_dh = dh_ptr + o_v[:, None] * K + o_k[None, :]
-                else:
-                    p_h = h_ptr + o_v[:, None] + o_k[None, :] * V
-                    p_dh = dh_ptr + o_v[:, None] + o_k[None, :] * V
-                b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0).to(tl.float32)
-                b_dh = tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0).to(tl.float32)
-                acc += tl.sum(tl.sum(b_h * b_dh, axis=1))
-
-        dg_ptr = dg + bos * HV + i_h
-        p_last = dg_ptr + tl.cast(last_idx, tl.int64) * HV
-        tl.store(p_last, tl.load(p_last) + acc * exp2(b_g_last))
-
-
-@triton.jit(do_not_specialize=["T"])
-def chunk_bwd_kernel_dg_npu(
-    q,
-    k,
-    v,
-    g,
-    h,
-    dh,
-    dq_f32,
-    dk_f32,
-    dg,
-    cu_seqlens,
-    chunk_indices,
-    B: tl.constexpr,
-    T,
-    H: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BC: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    G_T_CONTIG: tl.constexpr,
-    STATE_V_FIRST: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    K_OFFSET: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
-):
-    """dg kernel: b_dg_last + sum(dq*q) - sum(dk*k) from fp32 scratch."""
-    i_k = tl.program_id(0) + K_OFFSET
-    i_t = tl.program_id(1) + NT_OFFSET
-    i_bh = tl.program_id(2) + BH_OFFSET
-    i_b, i_h = i_bh // HV, i_bh % HV
-    T_seq = T
-
-    n_tokens = B * T
-    if IS_VARLEN:
-        i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
-    else:
-        NT = tl.cdiv(T, BT)
-        i_tg = tl.cast(i_b, tl.int64) * NT + i_t
-        bos = tl.cast(i_b, tl.int64) * T
-
-    v += (bos * HV + i_h) * V
-    h += (tl.cast(i_tg, tl.int64) * HV + i_h) * K * V
-    dh += (tl.cast(i_tg, tl.int64) * HV + i_h) * K * V
-    q += (bos * H + i_h // (HV // H)) * K
-    k += (bos * H + i_h // (HV // H)) * K
-    dq_f32 += (bos * HV + i_h) * K
-    dk_f32 += (bos * HV + i_h) * K
-    dg += i_k * n_tokens * HV
-    dg += bos * HV + i_h
-    if G_T_CONTIG:
-        g_base = _g_contig_base(g, bos, i_b, i_h, T_seq, HV, IS_VARLEN)
-    else:
-        g += bos * HV + i_h
-        g_base = g
-
-    o_i = tl.arange(0, BC)
-    n_sub = BT // BC
-    o_k = i_k * BK + tl.arange(0, BK)
-    m_k = o_k < K
-    last_idx = min(i_t * BT + BT, T) - 1
-    if G_T_CONTIG:
-        b_g_last = tl.load(g_base + last_idx).to(tl.float32)
-    else:
-        b_g_last = tl.load(g + last_idx * HV).to(tl.float32)
-
-    b_dg_last = 0.0
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_v = o_v < V
-        if STATE_V_FIRST:
-            p_h = h + o_v[:, None] * K + o_k[None, :]
-            p_dh = dh + o_v[:, None] * K + o_k[None, :]
-        else:
-            p_h = h + o_v[:, None] + o_k[None, :] * V
-            p_dh = dh + o_v[:, None] + o_k[None, :] * V
-        b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0)
-        b_dh = tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0)
-        b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
-
-    b_dg_last *= exp2(b_g_last)
-
-    for c in range(n_sub):
-        i_tc_c = i_t * BT + c * BC
-        r_c = i_tc_c + o_i
-        m_c = r_c < T
-        b_dk_pre = tl.zeros([BC, BK], dtype=tl.float32)
-        for i_v in range(tl.cdiv(V, BV)):
-            o_v = i_v * BV + tl.arange(0, BV)
-            m_v = o_v < V
-            p_v = v + r_c[:, None] * (HV * V) + o_v[None, :]
-            if STATE_V_FIRST:
-                p_dh = dh + o_v[:, None] * K + o_k[None, :]
-            else:
-                p_dh = dh + o_v[:, None] + o_k[None, :] * V
-            b_v = tl.load(p_v, mask=m_c[:, None] & m_v[None, :], other=0)
-            b_dh = tl.load(p_dh, mask=m_v[:, None] & m_k[None, :], other=0)
-            b_dk_pre = tl.dot(
-                b_v.to(tl.float32), b_dh.to(tl.float32), b_dk_pre, allow_tf32=False
-            )
-
-        p_k_c = k + r_c[:, None] * (H * K) + o_k[None, :]
-        b_k_c = tl.load(p_k_c, mask=m_c[:, None] & m_k[None, :], other=0)
-        p_gc, m_gc = _g_block_ptr(g_base, T, i_tc_c, BC, G_T_CONTIG, HV)
-        b_gc = tl.load(p_gc, mask=m_gc, other=0).to(tl.float32)
-        b_dk_pre = b_dk_pre * tl.where(m_c, exp2(-b_gc + b_g_last), 0)[:, None]
-        b_dg_last += tl.sum(b_dk_pre * b_k_c.to(tl.float32))
-
-    for r in range(n_sub):
-        i_tc_r = i_t * BT + r * BC
-        r_r = i_tc_r + o_i
-        m_r = r_r < T
-        p_dq_r = dq_f32 + r_r[:, None] * (HV * K) + o_k[None, :]
-        p_dk_r = dk_f32 + r_r[:, None] * (HV * K) + o_k[None, :]
-        p_q_r = q + r_r[:, None] * (H * K) + o_k[None, :]
-        p_k_r = k + r_r[:, None] * (H * K) + o_k[None, :]
-        b_dq_r = tl.load(p_dq_r, mask=m_r[:, None] & m_k[None, :], other=0)
-        b_dk_r = tl.load(p_dk_r, mask=m_r[:, None] & m_k[None, :], other=0)
-        b_q_r = tl.load(p_q_r, mask=m_r[:, None] & m_k[None, :], other=0).to(tl.float32)
-        b_k_r = tl.load(p_k_r, mask=m_r[:, None] & m_k[None, :], other=0).to(tl.float32)
-        b_dg_r = tl.sum(b_dq_r * b_q_r, axis=1) - tl.sum(b_dk_r * b_k_r, axis=1)
-        b_dg_r = tl.where(r_r < last_idx, b_dg_r, b_dg_r + b_dg_last)
-        p_dg_r = dg + r_r * HV
-        tl.store(p_dg_r, b_dg_r.to(p_dg_r.dtype.element_ty), mask=m_r)
 
 
 @input_guard
@@ -1403,12 +935,10 @@ def chunk_bwd_dv_local_npu(
         bwd_kernel[(num_core,)](**kernel_kwargs)
     else:
         kernel_kwargs["BC"] = BC
-        kernel_kwargs["NT_OFFSET"] = 0
-        kernel_kwargs["BH_OFFSET"] = 0
-        _launch_bwd_2d_kernel(
+        launch_grid_chunked(
             bwd_kernel,
-            nt=NT,
-            bh_total=B * HV,
+            (NT, B * HV),
+            offset_keys=('NT_OFFSET', 'BH_OFFSET'),
             kernel_kwargs=kernel_kwargs,
         )
     return dv
@@ -1502,23 +1032,18 @@ def chunk_bwd_dv_npu(
 
 
 @input_guard
-def chunk_bwd_dqkwg_npu(
+def chunk_bwd_dqk_npu(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     do: torch.Tensor,
     h: torch.Tensor,
     dh: torch.Tensor,
-    w: torch.Tensor | None = None,
-    g: torch.Tensor | None = None,
-    g_gamma: torch.Tensor | None = None,
-    dv: torch.Tensor | None = None,
     scale: float | None = None,
-    state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V, HV = *k.shape, v.shape[-1], v.shape[2]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -1527,24 +1052,15 @@ def chunk_bwd_dqkwg_npu(
     if scale is None:
         scale = K**-0.5
 
-    use_dw = w is not None
-    # Ungated full-BT hits Triton-Ascend `tl.trans` cc→cc copy on Cube-resident
-    # ds[BT,BT]. Gated paths flush ds via exp2 (vector) and compile cleanly.
-    # The BC sub-block kernel traps with an aicore exception (507015) for a
-    # wide, non-GQA, power-of-two head with K,V >= 128 (minimal repro: B=1 T=64
-    # H=1 D=128 - no T/B dependence), so hand only those shapes to the full-BT
-    # kernel.  Conversely the full-BT kernel miscomputes `dk` for a
-    # non-power-of-two head (D=60 -> dk err ratio 0.76 against fp32), hence the
-    # `pow2_head` guard.  Every other ungated shape keeps the historical BC path.
-    full_tiles = _get_dqkwg_full_tiles(BT, K, V, use_dw)
+    # wide power-of-two heads overflow the sub-block kernel on Ascend, while
+    # partial head tiles need its masked dk accumulation.
+    full_tiles = _get_dqk_full_tiles(BT, K, V)
     pow2_head = triton.next_power_of_2(K) == K and triton.next_power_of_2(V) == V
     bc_kernel_faults = pow2_head and H == HV and K >= 128 and V >= 128
-    use_full = full_tiles is not None and (
-        g is not None or g_gamma is not None or bc_kernel_faults
-    )
+    use_full = full_tiles is not None and bc_kernel_faults
     if use_full:
         BK, BV = full_tiles
-        dqkwg_kernel = chunk_bwd_kernel_dqkwg_full_npu
+        dqk_kernel = chunk_bwd_kernel_dqk_full_npu
     else:
         BC = _get_bc(BT, K, V)
         # The BC kernel forms `tl.dot(ds[BC, BC], k[BC, BK])`: the reduction
@@ -1554,40 +1070,22 @@ def chunk_bwd_dqkwg_npu(
         # K/V tiles inside the causal sub-block width.
         BK = min(_get_bk(K, BC), BC)
         BV = min(_get_bv(V, BC), BC)
-        dqkwg_kernel = chunk_bwd_kernel_dqkwg_npu
-        # The kernel accumulates dq/dk through this scratch (store -> load):
-        # never leave it uninitialised, otherwise any read that lands before the
-        # producing store propagates garbage (NaN) into the gradients.
-        dq_f32 = torch.zeros(B, T, HV, K, dtype=torch.float32, device=q.device)
+        dqk_kernel = chunk_bwd_kernel_dqk_npu
+        # the first sub-block adds its contribution to this accumulator.
         dk_f32 = torch.zeros(B, T, HV, K, dtype=torch.float32, device=q.device)
     NK = triton.cdiv(K, BK)
-    if g is not None:
-        g_arg, g_t_contig = _g_npu_arg(g, HV)
-    else:
-        g_arg = q
-        g_t_contig = False
     dq = q.new_empty(B, T, HV, K)
     dk = k.new_empty(B, T, HV, K)
-    dg = (
-        torch.empty(NK, *g.shape, dtype=torch.float32, device=g.device)
-        if g is not None
-        else None
-    )
-    dw = torch.empty_like(w) if use_dw else None
 
-    dqkwg_kwargs = {
+    dqk_kwargs = {
         "q": q,
         "k": k,
         "v": v,
-        "g": g_arg,
-        "g_gamma": g_gamma,
         "h": h,
         "do": do,
         "dh": dh,
-        "dw": dw,
         "dq": dq,
         "dk": dk,
-        "dv": dv,
         "cu_seqlens": cu_seqlens,
         "chunk_indices": chunk_indices,
         "scale": scale,
@@ -1599,99 +1097,25 @@ def chunk_bwd_dqkwg_npu(
         "BT": BT,
         "BK": BK,
         "BV": BV,
-        "USE_G": g is not None,
-        "USE_G_GAMMA": g_gamma is not None,
-        "USE_DW": use_dw,
-        "G_T_CONTIG": g_t_contig,
-        "STATE_V_FIRST": state_v_first,
         "IS_VARLEN": cu_seqlens is not None,
     }
     if use_full:
-        dqkwg_kwargs["dg"] = dg if dg is not None else dq
-        dqkwg_kwargs["B"] = B
+        dqk_kwargs["B"] = B
         num_core = get_npu_properties()["num_aicore"]
-        dqkwg_kwargs["task_num"] = NT * B * HV
-        dqkwg_kwargs["num_core"] = num_core
-        dqkwg_kernel[(num_core,)](**dqkwg_kwargs)
+        dqk_kwargs["task_num"] = NT * B * HV
+        dqk_kwargs["num_core"] = num_core
+        dqk_kernel[(num_core,)](**dqk_kwargs)
     else:
-        dqkwg_kwargs["dq_f32"] = dq_f32
-        dqkwg_kwargs["dk_f32"] = dk_f32
-        dqkwg_kwargs["BC"] = BC
-        dqkwg_kwargs["K_OFFSET"] = 0
-        dqkwg_kwargs["NT_OFFSET"] = 0
-        dqkwg_kwargs["BH_OFFSET"] = 0
-        _launch_bwd_3d_kernel(
-            dqkwg_kernel,
-            nk=NK,
-            nt=NT,
-            bh_total=B * HV,
-            kernel_kwargs=dqkwg_kwargs,
-        )
-
-    if dg is not None and not use_full:
-        _launch_bwd_3d_kernel(
-            chunk_bwd_kernel_dg_npu,
-            nk=NK,
-            nt=NT,
-            bh_total=B * HV,
-            kernel_kwargs={
-                "q": q,
-                "k": k,
-                "v": v,
-                "g": g_arg,
-                "h": h,
-                "dh": dh,
-                "dq_f32": dq_f32,
-                "dk_f32": dk_f32,
-                "dg": dg,
-                "cu_seqlens": cu_seqlens,
-                "chunk_indices": chunk_indices,
-                "B": B,
-                "T": T,
-                "H": H,
-                "HV": HV,
-                "K": K,
-                "V": V,
-                "BT": BT,
-                "BC": BC,
-                "BK": BK,
-                "BV": BV,
-                "G_T_CONTIG": g_t_contig,
-                "STATE_V_FIRST": state_v_first,
-                "IS_VARLEN": cu_seqlens is not None,
-                "K_OFFSET": 0,
-                "NT_OFFSET": 0,
-                "BH_OFFSET": 0,
-            },
+        dqk_kwargs["dk_f32"] = dk_f32
+        dqk_kwargs["BC"] = BC
+        launch_grid_chunked(
+            dqk_kernel,
+            (NK, NT, B * HV),
+            offset_keys=('K_OFFSET', 'NT_OFFSET', 'BH_OFFSET'),
+            kernel_kwargs=dqk_kwargs,
         )
 
     if H != HV:
         dq = dq.view(B, T, H, HV // H, K).sum(3)
         dk = dk.view(B, T, H, HV // H, K).sum(3)
-    if dg is not None:
-        dg = dg.sum(0)
-        if use_full:
-            hdh_bk, hdh_bv = _get_hdh_tiles(K, V)
-            num_vec = get_npu_properties()["num_vectorcore"]
-            chunk_bwd_kernel_dg_hdh_npu[(num_vec,)](
-                h=h,
-                dh=dh,
-                g=g_arg,
-                dg=dg,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                T=T,
-                task_num=NT * B * HV,
-                num_core=num_vec,
-                B=B,
-                HV=HV,
-                K=K,
-                V=V,
-                BT=BT,
-                BK=hdh_bk,
-                BV=hdh_bv,
-                G_T_CONTIG=g_t_contig,
-                STATE_V_FIRST=state_v_first,
-                IS_VARLEN=cu_seqlens is not None,
-            )
-    return dq, dk, dw, dg
+    return dq, dk

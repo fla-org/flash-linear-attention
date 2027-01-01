@@ -24,9 +24,12 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.ops.utils import prepare_chunk_offsets
+from fla.utils import input_guard
+from fla.utils.ascend_ub_manager import launch_grid_chunked
+
 from .ascend_limits import DH_UB_BUDGET_BYTES as _DH_UB_BUDGET_BYTES
-from .ascend_ub_manager import launch_grid_chunked
-from .utils import exp2, input_guard, prepare_chunk_offsets, zero_acc
+from .utils import exp2, zero_acc
 
 # Fixed tiles: avoids autotune picking UB-overflowing configs on Ascend.
 _BK = 64
@@ -49,7 +52,7 @@ def _chunk_h_tile_size(K: int, V: int) -> tuple[int, int]:
 # kernel: BiShengIR emits a bulk MTE transfer that writes past the allocated
 # region and every program traps at run time, which the runtime surfaces as
 # "aicore error exception ... mte error info: <nonzero>" (error code 507015).
-# The value lives in kernel/ascend_limits.py together with the other budgets.
+# The value lives in ascend_limits.py together with the other budgets.
 
 
 def _chunk_bwd_dh_tile_size(
@@ -291,19 +294,20 @@ def chunk_bwd_dh_npu(
     # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:
         assert B == 1, "NPU varlen chunk_bwd_dh expects packed batch B=1"
-        split_offsets = prepare_chunk_offsets(cu_seqlens, BS)
+        bounds = cu_seqlens.cpu()
+        split_offsets = prepare_chunk_offsets(bounds, BS).tolist()
+        boundaries = bounds.tolist()
         N = len(cu_seqlens) - 1
-        NS = int(split_offsets[-1].item())
+        NS = split_offsets[-1]
         state_shape = (V, K) if state_v_first else (K, V)
         dh = k.new_zeros(
             B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else k.dtype
         )
         dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
         for i_n in range(N):
-            bos = int(cu_seqlens[i_n].item())
-            eos = int(cu_seqlens[i_n + 1].item())
-            boh = int(split_offsets[i_n].item())
-            n_i = int(split_offsets[i_n + 1].item()) - boh
+            bos, eos = boundaries[i_n:i_n + 2]
+            boh = split_offsets[i_n]
+            n_i = split_offsets[i_n + 1] - boh
             if eos <= bos or n_i <= 0:
                 if dh0 is not None and dht is not None:
                     dh0[i_n].copy_(dht[i_n])

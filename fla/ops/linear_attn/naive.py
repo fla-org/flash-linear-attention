@@ -86,4 +86,5 @@ def naive_chunk_linear_attn(
     scale: float | None = None,
     normalize: bool = False,
 ) -> torch.Tensor:
+    """Evaluate chunked attention. The Ascend backend pads T to a multiple of 64 and computes in FP32."""
     return _naive_chunk_linear_attn(q, k, v, scale=scale, normalize=normalize)

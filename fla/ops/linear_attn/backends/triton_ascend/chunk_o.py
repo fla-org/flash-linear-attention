@@ -17,7 +17,6 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-# ruff: noqa: E501
 
 from __future__ import annotations
 
@@ -25,7 +24,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .utils import normalize_chunk_size, prepare_chunk_offsets, safe_exp
+from fla.ops.utils import prepare_chunk_offsets
+from fla.utils.ascend_ub_manager import launch_grid_chunked
+
+from .utils import normalize_chunk_size, safe_exp
 
 
 @triton.heuristics(
@@ -34,7 +36,7 @@ from .utils import normalize_chunk_size, prepare_chunk_offsets, safe_exp
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=['T', 'V_OFFSET', 'NH_OFFSET'])
 def chunk_fwd_kernel_o(
     q,
     k,
@@ -46,6 +48,8 @@ def chunk_fwd_kernel_o(
     chunk_offsets,
     scale,
     T,
+    V_OFFSET,
+    NH_OFFSET,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -56,7 +60,8 @@ def chunk_fwd_kernel_o(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_v = tl.program_id(0).to(tl.int64) + V_OFFSET
+    i_nh = tl.program_id(1).to(tl.int64) + NH_OFFSET
     i_n, i_h = i_nh // H, i_nh % H
     T_max = T
 
@@ -85,7 +90,7 @@ def chunk_fwd_kernel_o(
         b_o = tl.zeros([BT, BV], dtype=tl.float32)
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
 
-        o_t = i_t * BT + tl.arange(0, BT)
+        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_t = o_t < T
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
@@ -161,32 +166,31 @@ def chunk_fwd_o(
             prepare_chunk_offsets(cu_seqlens, BT),
         )
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
-
-    # The kernel has a USE_G branch; keep the host path symmetric for un-gated
-    # linear attention (`g=None`), which is the trajectory-A use case.
     g = None if g is None else g.transpose(1, 2).contiguous()
     BK = BV = 128
-    chunk_fwd_kernel_o[grid](
-        q=q,
-        k=k,
-        v=v,
-        h=h,
-        g=g,
-        o_buf=o_buf,
-        cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
-        scale=scale,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        V=V,
-        BT=BT,
-        BK=BK,
-        BV=BV,
-        num_warps=4,
-        num_stages=2,
+    grid = (triton.cdiv(V, BV), N * H)
+    launch_grid_chunked(
+        chunk_fwd_kernel_o,
+        grid,
+        offset_keys=('V_OFFSET', 'NH_OFFSET'),
+        kernel_kwargs=dict(
+            q=q,
+            k=k,
+            v=v,
+            h=h,
+            g=g,
+            o_buf=o_buf,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            scale=scale,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BK=BK,
+            BV=BV,
+        ),
     )
     return o_buf
