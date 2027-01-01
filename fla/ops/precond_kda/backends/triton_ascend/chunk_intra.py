@@ -27,7 +27,7 @@ from fla.ops.precond_kda.backends.triton_ascend.chunk_intra_token_parallel impor
 # Direct `_npu` import: the dispatched mainline entry would re-enter dispatch
 # only to route straight back into this backend (kda backend precedent).
 from fla.ops.precond_kda.backends.triton_ascend.wy_fast import recompute_w_u_fwd_npu as recompute_w_u_fwd
-from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.utils import IS_GATHER_SUPPORTED, ascend_compile_kwargs
@@ -762,6 +762,9 @@ def chunk_precond_kda_bwd_kernel_intra(
     b_q = tl.load(p_q, mask=m_ti[:, None] & m_k[None, :], other=0.0).to(tl.float32)
     b_k = tl.load(p_k, mask=m_ti[:, None] & m_k[None, :], other=0.0).to(tl.float32)
 
+    p_kp_diag = k_precond + o_ti[:, None] * (H*K) + o_k[None, :]
+    b_kp_diag = tl.load(p_kp_diag, mask=m_ti[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+
     if SAFE_GATE:
         # Vectorized upper diagonal (dq2/dk2): column side uses k_precond
         if USE_GATHER:
@@ -770,15 +773,12 @@ def chunk_precond_kda_bwd_kernel_intra(
             b_gn = tl.load(g + i_ti * H*K + o_k, mask=m_k, other=0)[None, :]
         b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
 
-        p_kp_diag = k_precond + o_ti[:, None] * (H*K) + o_k[None, :]
-        b_kp_diag = tl.load(p_kp_diag, mask=m_ti[:, None] & m_k[None, :], other=0.0).to(tl.float32)
-
         p_dAqk = dAqk + o_ti[:, None] * (H*BT) + (i_i * BC + o_i)[None, :]
         p_dAkk = dAkk + o_ti[:, None] * (H*BT) + (i_i * BC + o_i)[None, :]
         b_dAqk_diag_qk = tl.load(p_dAqk, mask=m_ti[:, None] & (o_i[None, :] < BC), other=0.0).to(tl.float32)
         b_dAkk_diag_qk = tl.load(p_dAkk, mask=m_ti[:, None] & (o_i[None, :] < BC), other=0.0).to(tl.float32)
 
-        m_i_diag_qk = (o_i[:, None] >= o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
+        m_i_diag_qk = (o_i[:, None] > o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
         m_j_diag_qk = (i_ti + o_i[:, None]) < T
 
         b_dAqk_diag_qk = tl.where(m_i_diag_qk, b_dAqk_diag_qk, 0.)
@@ -799,7 +799,8 @@ def chunk_precond_kda_bwd_kernel_intra(
             b_kpj = tl.load(p_kpj, mask=m_k, other=0).to(tl.float32)
             b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
 
-            m_ij = o_i[:, None] >= j
+            # same as o_i > j, which makes this backend's compiler emit a slower loop
+            m_ij = o_i[:, None] >= j + 1
             b_kpgj = b_kpj[None, :] * exp2(b_g - b_gkj[None, :])
             b_dq2 += tl.where(m_ij, b_dAqk_val[:, None] * b_kpgj, 0.)
             b_dk2 += tl.where(m_ij, b_dAkk_val[:, None] * b_kpgj, 0.)
@@ -816,7 +817,10 @@ def chunk_precond_kda_bwd_kernel_intra(
     p_dq = dq + o_ti[:, None] * (H*K) + o_k[None, :]
     p_dq2 = dq2 + o_ti[:, None] * (H*K) + o_k[None, :]
 
+    # i == j terms of dAqk cancel in dg2 only up to fp32 rounding, which dominates under strong decay: keep them out of dg2
+    b_dAqk_ii = tl.load(dAqk + o_dA + o_i, mask=m_dA, other=0.0).to(tl.float32)
     b_dg2 = b_q * b_dq2
+    b_dq2 += b_dAqk_ii[:, None] * b_kp_diag
     b_dq2 = b_dq2 + tl.load(p_dq, mask=m_tik, other=0.0)
     tl.store(p_dq2, b_dq2.to(dq2.dtype.element_ty), mask=m_tik)
 
@@ -880,7 +884,7 @@ def chunk_precond_kda_bwd_kernel_intra(
         b_dAqk_diag_kk = tl.load(p_dAqk_diag_kk, mask=m_dA_kk, other=0.0).to(tl.float32)
         b_dAkk_diag_kk = tl.load(p_dAkk_diag_kk, mask=m_dA_kk, other=0.0).to(tl.float32)
 
-        m_i_diag_kk = (o_i[:, None] <= o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
+        m_i_diag_kk = (o_i[:, None] < o_i[None, :]) & ((i_ti + o_i[:, None]) < T) & ((i_ti + o_i[None, :]) < T)
         m_j_diag_kk = (i_ti + o_i[:, None]) < T
 
         b_dAqk_diag_kk = tl.where(m_i_diag_kk, b_dAqk_diag_kk, 0.)
@@ -913,7 +917,7 @@ def chunk_precond_kda_bwd_kernel_intra(
             b_gkj_t = tl.load(p_gkj_t, mask=m_k, other=0).to(tl.float32)
             b_bj = tl.load(p_bj).to(tl.float32)  # beta at row position j
             # [BC, BK]
-            m_ij = o_i[:, None] <= j
+            m_ij = o_i[:, None] < j
             b_gkq_t = exp2(b_gkj_t[None, :] - b_g)
             # k with beta from ROW position, q without beta (Aqk has no beta)
             b_dkt += tl.where(m_ij, (b_dAkk_t[:, None] * b_kj[None, :] * b_bj +
@@ -935,6 +939,7 @@ def chunk_precond_kda_bwd_kernel_intra(
     p_dg2 = dg2 + o_ti[:, None] * (H*K) + o_k[None, :]
 
     b_dg2 += b_dk2 * b_k - b_dkt * b_kp_local + tl.load(p_dg, mask=m_tik, other=0.0)
+    b_dkt += b_dAqk_ii[:, None] * b_q
     b_dk2 += tl.load(p_dk, mask=m_tik, other=0.0)
     b_dk_precond2 = b_dkt + tl.load(p_dk_precond, mask=m_tik, other=0.0)
 
@@ -1020,12 +1025,4 @@ def chunk_precond_kda_bwd_intra_npu(
     dk = dk2
     dk_precond = dk_precond2
     db = db2.sum(0).add_(db)
-    dg = chunk_local_cumsum(
-        dg2,
-        chunk_size=chunk_size,
-        reverse=True,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-
-    return dq, dk, dk_precond, db, dg
+    return dq, dk, dk_precond, db, dg2

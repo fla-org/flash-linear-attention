@@ -43,7 +43,7 @@ class TritonAscendLinearAttentionBackend(TritonAscendBackend):
 
     def fused_recurrent_linear_attn_verifier(
         self, q=None, k=None, v=None, scale=None, initial_state=None, output_final_state=False, reverse=False,
-        normalize=False, cu_seqlens=None,
+        normalize=False, cu_seqlens=None, out=None,
     ):
         return self._verify_common(q, k, v, cu_seqlens)
 

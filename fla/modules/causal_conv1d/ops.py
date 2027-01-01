@@ -18,7 +18,7 @@ from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard
+from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
 
 try:
     from causal_conv1d import causal_conv1d_fn as causal_conv1d_fn_cuda
@@ -328,7 +328,7 @@ def causal_conv1d_bwd_kernel(
 
     if USE_FINAL_STATE:
         if i_t * BT + BT >= T-W:
-            start_tok = max(0, T - (W - 1))
+            start_tok = max(0, T - W)
             offset = i_t * BT + tl.arange(0, BT)
             mask = (offset >= start_tok) & (offset < T)
             # state slot w is token T - W + w, so token t takes dht[:, t + W - T].
@@ -404,8 +404,8 @@ def causal_conv1d_update_kernel(
         p_cache_read = cache + i_n * D*W + o_d[:, None] * W + (o_w + 1)[None, :]
         b_cache = tl.load(p_cache_read, mask=m_d[:, None] & ((o_w + 1) < W)[None, :], other=0.0).to(tl.float32)
 
-        m_update = o_w == (W - 1)
-        b_cache = tl.where(m_update[None, :], b_x[:, None], b_cache)
+    m_update = o_w == (W - 1)
+    b_cache = tl.where(m_update[None, :], b_x[:, None], b_cache)
 
     if HAS_WEIGHT:
         b_w = tl.load(weight + o_d[:, None] * W + o_w, mask=m_d[:, None] & m_w, other=0)
@@ -727,8 +727,10 @@ def causal_conv1d_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     BT = chunk_size
     shape = x.shape
+    dr = dy if residual is not None else None
     if x.shape[-1] != weight.shape[0]:
         x = rearrange(x, 'b t ... -> b t (...)')
+        dy = rearrange(dy, 'b t ... -> b t (...)')
     B, T, D = x.shape
     W = weight.shape[1] if weight is not None else None
 
@@ -757,7 +759,6 @@ def causal_conv1d_bwd(
     dx = torch.empty_like(x)
     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
     db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
-    dr = dy if residual is not None else None
 
     stride_dx_n, stride_dx_t, stride_dx_d = dx.stride()
 
@@ -1115,6 +1116,12 @@ def causal_conv1d(
         raise ValueError(f"Unsupported backend: {backend}")
 
 
+@tensor_cache
+def _is_one_token_per_sequence(cu_seqlens: torch.LongTensor) -> bool:
+    # reads the device once per cu_seqlens tensor, not once per convolution layer
+    return bool((cu_seqlens.diff() == 1).all())
+
+
 class ShortConvolution(nn.Conv1d):
     """Depthwise causal convolution with optional activation and state caching.
 
@@ -1246,7 +1253,7 @@ class ShortConvolution(nn.Conv1d):
             x = x.mul_(mask.unsqueeze(-1))
 
         # the in-place decode kernel requires autograd off and exactly one token per sequence, including packed inputs.
-        if not torch.is_grad_enabled() and B * T == N and (cu_seqlens is None or bool((cu_seqlens.diff() == 1).all())):
+        if not torch.is_grad_enabled() and B * T == N and (cu_seqlens is None or _is_one_token_per_sequence(cu_seqlens)):
             y, cache = self.step(
                 x=x,
                 residual=residual,
@@ -1294,7 +1301,7 @@ class ShortConvolution(nn.Conv1d):
         if cache is None:
             cache = x.new_zeros(N, D, W)
         if self.backend == 'triton':
-            y, cache = causal_conv1d_update(
+            y, updated_cache = causal_conv1d_update(
                 x=x,
                 cache=cache,
                 residual=residual,
@@ -1302,6 +1309,9 @@ class ShortConvolution(nn.Conv1d):
                 bias=self.bias,
                 activation=self.activation,
             )
+            # The input guard materializes non-contiguous cache views for the update kernel.
+            if updated_cache is not cache:
+                cache.copy_(updated_cache)
             return y, (cache if output_final_state else None)
 
         shape = x.shape

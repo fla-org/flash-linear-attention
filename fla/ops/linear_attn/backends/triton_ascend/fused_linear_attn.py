@@ -27,11 +27,11 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import assert_inference_only, autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 from .linear_attn import normalize_with_z_state
-from .utils import autocast_qkv, empty_attn_outputs, normalize_chunk_size, zero_acc
+from .utils import empty_attn_outputs, normalize_chunk_size, prepare_qkv, zero_acc
 
 
 @triton.heuristics(
@@ -602,6 +602,7 @@ def _fused_recurrent_fwd(
     output_final_state,
     reverse,
     cu_seqlens,
+    out=None,
 ):
     B, T, H, K = q.shape
     V = v.shape[-1]
@@ -610,7 +611,7 @@ def _fused_recurrent_fwd(
     BV = min(triton.next_power_of_2(V), 64)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
 
-    o_buf = torch.empty(NK, *v.shape, device=v.device, dtype=torch.float32)
+    o_buf = out if out is not None and NK == 1 else v.new_empty((NK, *v.shape), dtype=torch.float32)
     ht = (
         torch.empty(N, H, K, V, device=q.device, dtype=torch.float32)
         if output_final_state
@@ -640,8 +641,9 @@ def _fused_recurrent_fwd(
             REVERSE=reverse,
         ),
     )
-    o_buf = o_buf.sum(0)
-    return o_buf, ht
+    if out is not None:
+        return (out if NK == 1 else out.copy_(o_buf.sum(0))), ht
+    return o_buf.sum(0), ht
 
 
 def _fused_chunk_bwd(q, k, v, do, initial_state, dht, scale, cu_seqlens, chunk_size):
@@ -889,8 +891,7 @@ def fused_chunk_linear_attn(
     else:
         kv_init, z_init = initial_state, None
 
-    if not normalize:
-        q, k, v = autocast_qkv(q, k, v)
+    q, k, v, out_dtype = prepare_qkv(q, k, v, normalize)
     _validate_varlen(q, cu_seqlens, kv_init)
 
     if scale is None:
@@ -905,19 +906,7 @@ def fused_chunk_linear_attn(
         o, final_state, z_state = empty_attn_outputs(
             q, k, v, kv_init, z_init, output_final_state, num_seqs
         )
-        return (o, (final_state, z_state)) if normalize else (o, final_state)
-
-    if not normalize:
-        return FusedChunkLinearAttnFunction.apply(
-            q,
-            k,
-            v,
-            scale,
-            kv_init,
-            output_final_state,
-            cu_seqlens,
-            chunk_size,
-        )
+        return o.to(out_dtype), (final_state, z_state) if normalize else final_state
 
     o_buf, final_state = FusedChunkLinearAttnFunction.apply(
         q,
@@ -929,13 +918,16 @@ def fused_chunk_linear_attn(
         cu_seqlens,
         chunk_size,
     )
+    if not normalize:
+        return o_buf.to(out_dtype), final_state
     o_buf, z_state = normalize_with_z_state(
         o_buf, q, k, scale, z_init, reverse=False, cu_seqlens=cu_seqlens
     )
-    return o_buf, (final_state, z_state)
+    return o_buf.to(out_dtype), (final_state, z_state)
 
 
 @torch.compiler.disable
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_linear_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -946,35 +938,42 @@ def fused_recurrent_linear_attn(
     reverse: bool = False,
     normalize: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | tuple | None]:
     if normalize and isinstance(initial_state, tuple):
         kv_init, z_init = initial_state
     else:
         kv_init, z_init = initial_state, None
 
-    if not normalize:
-        q, k, v = autocast_qkv(q, k, v)
     _validate_varlen(q, cu_seqlens, kv_init)
-
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    if out is not None:
+        assert not normalize, "out= is not supported when normalize=True"
+        assert_inference_only(q, k, v, kv_init)
+        assert out.shape == v.shape and out.is_contiguous() and out.device == v.device
+        if q.shape[1] > 0:
+            return _fused_recurrent_fwd(
+                q=q,
+                k=k,
+                v=v,
+                scale=scale,
+                initial_state=kv_init,
+                output_final_state=output_final_state,
+                reverse=reverse,
+                cu_seqlens=cu_seqlens,
+                out=out,
+            )
+
+    q, k, v, out_dtype = prepare_qkv(q, k, v, normalize)
     if q.shape[1] == 0:
         num_seqs = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
         o, final_state, z_state = empty_attn_outputs(
             q, k, v, kv_init, z_init, output_final_state, num_seqs
         )
-        return (o, (final_state, z_state)) if normalize else (o, final_state)
-    if not normalize:
-        return FusedRecurrentLinearAttnFunction.apply(
-            q,
-            k,
-            v,
-            scale,
-            kv_init,
-            output_final_state,
-            reverse,
-            cu_seqlens,
-        )
+        if out is not None:
+            return out, final_state
+        return o.to(out_dtype), (final_state, z_state) if normalize else final_state
 
     o_buf, final_state = FusedRecurrentLinearAttnFunction.apply(
         q,
@@ -986,7 +985,9 @@ def fused_recurrent_linear_attn(
         reverse,
         cu_seqlens,
     )
+    if not normalize:
+        return o_buf.to(out_dtype), final_state
     o_buf, z_state = normalize_with_z_state(
         o_buf, q, k, scale, z_init, reverse=reverse, cu_seqlens=cu_seqlens
     )
-    return o_buf, (final_state, z_state)
+    return o_buf.to(out_dtype), (final_state, z_state)

@@ -10,12 +10,47 @@ from unittest import mock
 import pytest
 import torch
 
-from fla.layers.gsa2 import GatedSlotAttention2
+from fla.layers import GatedDeltaNet2, GatedSlotAttention2
 from fla.models.cache_utils import Cache
 from fla.utils import IS_AMD, IS_NPU, IS_NVIDIA, assert_close, device
 
 # the layer runs the GDN-2 kernels, which tests/ops/test_gdn2.py guards the same way
 pytestmark = pytest.mark.skipif(not (IS_NVIDIA or IS_AMD or IS_NPU), reason="CUDA/ROCm or Ascend NPU required")
+
+
+@pytest.mark.parametrize(
+    ('num_heads', 'num_v_heads', 'use_short_conv'),
+    [
+        pytest.param(*case, id='H{}-HV{}-conv{}'.format(*case))
+        for case in [
+            (2, 2, False),
+            (2, 4, False),
+            (2, 2, True),
+        ]
+    ],
+)
+def test_gdn2_layer(num_heads: int, num_v_heads: int, use_short_conv: bool):
+    torch.manual_seed(42)
+    hidden_size, head_dim, B, T = 128, 32, 2, 128
+    layer = GatedDeltaNet2(
+        hidden_size=hidden_size,
+        head_dim=head_dim,
+        num_heads=num_heads,
+        num_v_heads=num_v_heads,
+        use_short_conv=use_short_conv,
+    ).to(device=device, dtype=torch.float32).train()
+
+    x = torch.randn(B, T, hidden_size, device=device, dtype=torch.float32, requires_grad=True)
+    o, _, _ = layer(x)
+    assert o.shape == (B, T, hidden_size)
+    assert torch.isfinite(o).all()
+
+    o.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    for name, p in layer.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None, f'{name}.grad is None'
+            assert torch.isfinite(p.grad).all(), f'{name}.grad has non-finite values'
 
 
 @pytest.mark.parametrize(

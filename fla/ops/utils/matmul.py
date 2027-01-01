@@ -12,7 +12,9 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.libdevice import tanh
 
+from fla.backends import dispatch
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs, input_guard
 
@@ -166,19 +168,13 @@ def sigmoid(x):
 
 
 @triton.jit
-def tanh(x):
-    # tanh(x) = (exp(x) - exp(-x)) / (exp(x) + exp(-x))
-    # 2 * sigmoid(2x) - 1
-    return (exp(x) - exp(-x)) / (exp(x) + exp(-x))
-
-
-@triton.jit
 def relu(x):
     # ReLU(x) = max(0, x)
     return tl.maximum(x, 0.0)
 
 
 @input_guard
+@dispatch
 def matmul(a, b, activation=''):
     assert a.dim() in [2, 3], "a must be 2D or 3D"
     assert b.dim() == 2, "b must be 2D"
@@ -211,6 +207,7 @@ def matmul(a, b, activation=''):
 
 
 @input_guard
+@dispatch
 def addmm(
     x: torch.Tensor,
     a: torch.Tensor,

@@ -26,12 +26,17 @@ import triton
 import triton.language as tl
 
 
-def autocast_qkv(q, k, v):
-    # custom_fwd tracks the autocast context but Triton does not cast its inputs.
-    if torch.is_autocast_enabled("npu") and q.dtype == k.dtype == v.dtype == torch.float32:
+def prepare_qkv(q, k, v, normalize):
+    # Triton does not cast inputs under autocast. Normalized attention keeps
+    # the numerator in FP32 until division, even under autocast.
+    if not normalize and torch.is_autocast_enabled("npu") and q.dtype == k.dtype == v.dtype == torch.float32:
         dtype = torch.get_autocast_dtype("npu")
-        return q.to(dtype), k.to(dtype), v.to(dtype)
-    return q, k, v
+        q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+    out_dtype = q.dtype
+    # Avoid rounding intermediate scores and recurrent states to BF16.
+    if normalize or out_dtype == torch.bfloat16:
+        q, k, v = q.float(), k.float(), v.float()
+    return q, k, v, out_dtype
 
 
 def normalize_chunk_size(chunk_size: int) -> int:

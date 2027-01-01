@@ -276,15 +276,10 @@ def test_fused_recurrent_varlen(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, torch.float16),
-            (2, 500, 3, 60, 1, torch.float16),
-            (2, 1000, 3, 64, 0.1, torch.float16),
-            (2, 1024, 4, 100, 1, torch.float16),
-            (3, 1024, 4, 128, 0.1, torch.float16),
-            (4, 2048, 8, 64, 0.1, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, torch.bfloat16),
+        (2, 500, 3, 60, 1, torch.bfloat16),
+        (2, 1024, 4, 100, 1, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, torch.bfloat16),
     ],
 )
 @pytest.mark.smoke

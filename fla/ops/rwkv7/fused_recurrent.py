@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.generalized_delta_rule import fused_recurrent_dplr_delta_rule
 from fla.ops.utils.op import exp
-from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils import assert_inference_only, autotune_cache_kwargs, input_guard
 
 
 @triton.heuristics({
@@ -130,7 +130,7 @@ def fused_recurrent_rwkv7_fwd_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
-@input_guard
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_rwkv7_fwd(
     r: torch.Tensor,
     w: torch.Tensor,
@@ -143,20 +143,27 @@ def fused_recurrent_rwkv7_fwd(
     output_final_state: bool = False,
     reverse: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK = triton.next_power_of_2(K)
-    # For packed varlen inputs, decode only when every sequence has exactly one token:
-    # a zero-length sequence would otherwise read/write out of bounds in the decode branch.
-    IS_DECODE = (T == 1) and (cu_seqlens is None or bool((cu_seqlens.diff() == 1).all()))
+    # packed varlen uses the loop to skip empty sequences without syncing on cu_seqlens
+    IS_DECODE = T == 1 and cu_seqlens is None
 
     h0 = initial_state
     if not output_final_state:
         ht = None
     else:
         ht = r.new_empty(N, H, K, V, dtype=torch.float32)
-    o = torch.empty_like(v)
+    # no inplace_final_state: the autotuned kernel re-runs during tuning and would advance an aliased state repeatedly
+    if out is None:
+        o = torch.empty_like(v)
+    else:
+        assert_inference_only(r, k, v, w, kk, a, initial_state)
+        assert out.shape == v.shape
+        assert out.is_contiguous()
+        o = out
 
     def grid(meta): return (triton.cdiv(V, meta['BV']) * N * H,)
     fused_recurrent_rwkv7_fwd_kernel[grid](

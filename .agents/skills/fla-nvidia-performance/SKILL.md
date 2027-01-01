@@ -16,8 +16,12 @@ Use datacenter NVIDIA GPUs with sm_90 or newer for PR performance conclusions; H
 1. Identify the changed kernel, its callers, and the production workloads it affects. Record a baseline commit and confirm which backend runs.
 2. Pass the relevant correctness tests before timing a candidate. Preserve the reference and tolerances; include outputs, states, and supported gradients.
 3. Compare baseline and candidate on the same GPU with identical workloads and dispatch settings. Include dense and supported variable-length cases. Use an end-to-end benchmark for a training or generation throughput claim.
-4. Use Nsight Compute when a bottleneck or regression needs hardware metrics. Match the optimization to the measured limit, then rerun correctness and timing.
+4. Use Nsight Compute when a bottleneck or regression needs hardware metrics. Match the optimization to the measured limit, check [NVIDIA and Triton traps](references/TRAPS.md) before changing autotune configs, compiler guards, or fused routes, then rerun correctness and timing.
 5. Report latency or throughput, relevant memory changes, and any regressions. Keep raw profiler artifacts outside git, for example under `profile/<run_name>/`.
+
+## Shape-aware fusion
+
+Add specialized fused routes only when profiling shows distinct bottlenecks across shape regimes (such as head dimensions or chunk counts). Keep dispatch thresholds minimal in the top-level stage coordinator without importing internal backend classes, and verify before/after timings on both sides of every threshold so no regime regresses silently.
 
 ## Benchmark commands
 

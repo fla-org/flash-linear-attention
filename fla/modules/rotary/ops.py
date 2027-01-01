@@ -18,17 +18,8 @@ from fla.utils import IS_AMD, autotune_cache_kwargs, get_multiprocessor_count, i
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in NUM_WARPS_AUTOTUNE
-        for num_stages in [2, 3, 4]
-    ],
-    key=['B', 'H', 'D', 'INTERLEAVED'],
-    **autotune_cache_kwargs,
-)
 @triton.jit(do_not_specialize=['T'])
-def rotary_embedding_kernel(
+def _rotary_embedding_kernel(
     x,
     cos,
     sin,
@@ -119,6 +110,28 @@ def rotary_embedding_kernel(
         b_y = tl.where(o_d[None, :] % 2 == 0, b_o0 - b_o1, b_o0 + b_o1)
         p_y = y + (o_t[:, None] * H*D + o_d[None, :])
         tl.store(p_y, b_y, mask=mask)
+
+
+def _rotary_autotune_configs():
+    return [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in NUM_WARPS_AUTOTUNE
+        for num_stages in [2, 3, 4]
+    ]
+
+
+rotary_embedding_kernel = triton.autotune(
+    configs=_rotary_autotune_configs(),
+    key=['B', 'H', 'D', 'INTERLEAVED'],
+    **autotune_cache_kwargs,
+)(_rotary_embedding_kernel)
+
+rotary_embedding_inplace_kernel = triton.autotune(
+    configs=_rotary_autotune_configs(),
+    key=['B', 'H', 'D', 'INTERLEAVED'],
+    restore_value=['x'],
+    **autotune_cache_kwargs,
+)(_rotary_embedding_kernel)
 
 
 def rotate_half(x, interleaved=False):
@@ -217,7 +230,8 @@ def rotary_embedding_fwdbwd(
     NT = len(chunk_indices) if is_varlen else triton.cdiv(T, BT)
 
     grid = (NT, B, H)
-    rotary_embedding_kernel[grid](
+    kernel = rotary_embedding_inplace_kernel if inplace else rotary_embedding_kernel
+    kernel[grid](
         x=x,
         cos=cos,
         sin=sin,
@@ -244,7 +258,7 @@ def rotary_embedding_fwdbwd(
 class RotaryEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
-    @input_guard
+    @input_guard(no_guard_contiguous=['x'])
     def forward(
         ctx,
         x,
@@ -256,6 +270,11 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
         cu_seqlens: torch.Tensor | None = None,
         chunk_indices: torch.LongTensor | None = None,
     ):
+        if inplace:
+            if not x.is_contiguous():
+                raise ValueError('rotary_embedding(..., inplace=True) requires a contiguous input tensor x.')
+        else:
+            x = x.contiguous()
         y = rotary_embedding_fwdbwd(
             x=x,
             cos=cos,
@@ -276,6 +295,8 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
         ctx.interleaved = interleaved
         ctx.inplace = inplace
         ctx.chunk_indices = chunk_indices
+        if inplace:
+            ctx.mark_dirty(x)
         return y if not inplace else x
 
     @staticmethod

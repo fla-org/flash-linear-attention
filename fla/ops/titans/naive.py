@@ -178,7 +178,7 @@ def titans_linear(
         grad = grad * w
         # v_new = (D * grad - grad.sum(-1, keepdim = True) - km_hat * (grad * km_hat).sum(-1, keepdim = True)) / (
         #             rstd * D)
-        v_new = D * grad - grad.sum(-1, keepdim=True) / (rstd * D)
+        v_new = (D * grad - grad.sum(-1, keepdim=True)) / (rstd * D)
         proj_term = km_hat * (grad * km_hat).sum(-1, keepdim=True) / (rstd * D)
         v_new = v_new - proj_term
         # v_new = grad
@@ -269,7 +269,7 @@ def chunk_titans_linear(
 
         grad = w * km_hat + b - reconstruction_target
         grad *= w
-        v_new = D * grad - grad.sum(-1, keepdim=True) / (rstd * D)
+        v_new = (D * grad - grad.sum(-1, keepdim=True)) / (rstd * D)
         proj_term = km_hat * (grad * km_hat).sum(-1, keepdim=True) / (rstd * D)
         v_new = v_new - proj_term
         # v_new = (D * grad - grad.sum(-1, True))

@@ -91,7 +91,7 @@ def rwkv_channel_mixing_pow_and_relu(
     x0 = xindex
     xmask = xindex < n_elements
     x = tl.load(in_ptr + (x0), mask=xmask, other=0.0)
-    x = tl.maximum(x, 0.0).to(tl.float32)
+    x = tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL).to(tl.float32)
     x = tl.cast(x * x, dtype=out_ptr.dtype.element_ty, fp_downcast_rounding='rtne')
     tl.store(out_ptr + (x0), x, mask=xmask)
 
@@ -189,7 +189,7 @@ def relu_square_bwd_kernel(
     x = tl.load(forward_input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     grad = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
-    x = tl.maximum(x, 0.0)
+    x = tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL)
 
     grad_input = grad * 2 * x
 
@@ -307,7 +307,7 @@ class Rwkv7ChannelMixing(torch.autograd.Function):
     @staticmethod
     @input_guard
     @autocast_custom_fwd
-    def forward(ctx, x, x_prev, x_k, key_weight, value_weight, inplace: bool = True):
+    def forward(ctx, x, x_prev, x_k, key_weight, value_weight, inplace: bool = False):
         k1 = rwkv_mix_fwd(x, x_prev, x_k)
         k1_K = k1 @ key_weight
         k = rwkv_relu_and_square_fwd(k1_K, inplace=True)
@@ -329,14 +329,14 @@ class Rwkv7ChannelMixing(torch.autograd.Function):
 
 
 def channel_mixing_rwkv7(x: torch.Tensor, x_prev: torch.Tensor, x_k: torch.Tensor,
-                         key_weight: torch.Tensor, value_weight: torch.Tensor, inplace: bool = True):
+                         key_weight: torch.Tensor, value_weight: torch.Tensor, inplace: bool = False):
     assert x.dim() == 3
 
-    return Rwkv7ChannelMixing.apply(x, x_prev, x_k, key_weight, value_weight, inplace), x[-1, :]
+    return Rwkv7ChannelMixing.apply(x, x_prev, x_k, key_weight, value_weight, inplace), x[:, -1, :].clone()
 
 
 def channel_mixing_rwkv7_torch(x, x_prev, x_k, key_weight, value_weight):
     k1 = rwkv_mix_torch(x, x_prev, x_k)
     k1_K = k1 @ key_weight
     k = rwkv_relu_and_square_torch(k1_K)
-    return k @ value_weight, x[-1, :]
+    return k @ value_weight, x[:, -1, :].clone()

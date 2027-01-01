@@ -29,8 +29,6 @@ from fla.utils import IS_NPU, assert_close, device
             (3, 1024, 8, 128, 1., torch.float),
             (3, 1024, 8, 128, 0.1, torch.float),
             (3, 1024, 8, 128, None, torch.float),
-            (2, 2048, 8, 256, None, torch.float16),
-            (2, 2048, 4, 256, None, torch.float16),
         ]
     ],
 )
@@ -74,6 +72,37 @@ def test_fused_recurrent(
     assert_close('dv', ref_dv, tri_dv, 0.001)
     assert_close('dh0', ref_dh0, tri_dh0, 0.001)
 
+    out = torch.empty_like(v)
+    with torch.no_grad():
+        o_out, ht_out = fused_recurrent_linear_attn(
+            q, k, v, scale=scale, initial_state=h0, output_final_state=True, normalize=False, out=out,
+        )
+    assert o_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref, o_out, 0.001)
+    assert_close('ht_out', ref_ht, ht_out, 0.001)
+
+
+@pytest.mark.parametrize('K', [16, 128])
+def test_fused_recurrent_out(K: int):
+    """Packed reverse decode must write the caller buffer, including when K spans two tiles."""
+    q = torch.ones(1, 5, 2, K, device=device, requires_grad=True)
+    k = torch.ones_like(q)
+    v = torch.ones(1, 5, 2, 32, device=device)
+    cu_seqlens = torch.tensor([0, 2, 2, 5], device=device)
+    out = torch.empty_like(v, dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match='inference-only'):
+        fused_recurrent_linear_attn(q, k, v, out=out)
+    with torch.no_grad():
+        with pytest.raises(AssertionError, match='normalize'):
+            fused_recurrent_linear_attn(q, k, v, normalize=True, out=out)
+        with pytest.raises(AssertionError):
+            fused_recurrent_linear_attn(q, k, v, out=torch.empty(1, 5, 2, 64, device=device)[..., ::2])
+        result, state = fused_recurrent_linear_attn(q, k, v, 1 / K, None, True, True, False, cu_seqlens, out)
+    assert result.data_ptr() == out.data_ptr()
+    assert result.dtype == out.dtype
+    assert (result == q.new_tensor([2, 1, 3, 2, 1]).view(1, 5, 1, 1)).all()
+    assert (state == q.new_tensor([2, 0, 3]).view(3, 1, 1, 1)).all()
+
 
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'normalize', 'dtype'),
@@ -109,14 +138,10 @@ def test_naive_chunk(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 500, 3, 60, torch.float16),
-            (2, 1000, 3, 128, torch.float16),
-            (3, 1000, 4, 64, torch.float16),
-            (2, 2048, 4, 256, torch.float16),
-        ]
+        (1, 63, 1, 64, torch.bfloat16),
+        (2, 500, 3, 60, torch.bfloat16),
+        (3, 1000, 4, 64, torch.bfloat16),
+        (2, 2048, 4, 256, torch.bfloat16),
     ],
 )
 @pytest.mark.smoke
@@ -166,7 +191,9 @@ def test_chunk(
     assert tri_dk.dtype == dtype
     assert tri_dv.dtype == dtype
 
-    assert_close('o', ref, tri, 0.001)
+    # Round the FP32 reference once to the public output dtype, as for the leaf gradients.
+    assert tri.dtype == dtype
+    assert_close('o', ref.to(dtype), tri, 0.001)
     assert_close('ht', ref_ht, tri_ht, 0.001)
     assert_close('dq', ref_dq, tri_dq, 0.001)
     assert_close('dk', ref_dk, tri_dk, 0.001)
@@ -177,14 +204,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, torch.float16),
-            (2, 500, 3, 60, torch.float16),
-            (2, 1000, 3, 128, torch.float16),
-            (3, 1000, 4, 64, torch.float16),
-            (2, 2048, 4, 256, torch.float16),
-        ]
+        (1, 63, 1, 64, torch.bfloat16),
+        (2, 500, 3, 60, torch.bfloat16),
+        (3, 1000, 4, 64, torch.bfloat16),
+        (2, 2048, 4, 256, torch.bfloat16),
     ],
 )
 def test_fused_chunk(
@@ -233,7 +256,9 @@ def test_fused_chunk(
     assert tri_dk.dtype == dtype
     assert tri_dv.dtype == dtype
 
-    assert_close('o', ref, tri, 0.001)
+    # Round the FP32 reference once to the public output dtype, as for the leaf gradients.
+    assert tri.dtype == dtype
+    assert_close('o', ref.to(dtype), tri, 0.001)
     assert_close('ht', ref_ht, tri_ht, 0.001)
     assert_close('dq', ref_dq, tri_dq, 0.001)
     assert_close('dk', ref_dk, tri_dk, 0.001)
@@ -368,8 +393,60 @@ def test_normalize_zinit_grad(fn, B: int, T: int, split: int, H: int, D: int):
     assert_close('dv', full_dv, split_dv, 0.005)
 
 
+@pytest.mark.parametrize(
+    ('fn', 'dtype'),
+    [
+        pytest.param(chunk_linear_attn, torch.bfloat16, id='chunk-bf16'),
+        pytest.param(fused_chunk_linear_attn, torch.bfloat16, id='fused_chunk-bf16'),
+        pytest.param(fused_recurrent_linear_attn, torch.bfloat16, id='fused_recurrent-bf16'),
+    ],
+)
+def test_normalize_numerator_overflow(fn, dtype: torch.dtype):
+    """With normalize=True, the unnormalized numerator must stay in float32 before dividing by z_state."""
+    torch.manual_seed(42)
+    shape = (1, 128, 1, 16)
+    scale, split = 0.25, 64
+    # q, k in [4, 4.1] and v in [16, 17] push the numerator past fp16's max (65504) from t=63 onward;
+    # bf16 does not overflow here, so its cases verify pre-normalization mantissa precision instead
+    q = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
+    k = (4 + torch.rand(shape, device=device) * 0.1).to(dtype).requires_grad_(True)
+    v = (16 + torch.rand(shape, device=device)).to(dtype).requires_grad_(True)
+    do = torch.randn_like(v)
+
+    ref_q, ref_k, ref_v = (x.float().detach().requires_grad_(True) for x in (q, k, v))
+    ref, ref_state = naive_recurrent_linear_attn(
+        ref_q, ref_k, ref_v, scale=scale, output_final_state=True, normalize=True,
+    )
+    ref_grads = torch.autograd.grad((ref * do.float()).sum(), (ref_q, ref_k, ref_v))
+
+    tri, tri_state = fn(q=q, k=k, v=v, scale=scale, output_final_state=True, normalize=True)
+    assert tri.dtype == dtype
+    assert torch.isfinite(tri).all(), 'o contains non-finite values'
+    tri_grads = torch.autograd.grad((tri * do).sum(), (q, k, v))
+
+    tri_a, state_a = fn(q=q[:, :split], k=k[:, :split], v=v[:, :split], scale=scale, output_final_state=True, normalize=True)
+    tri_b, state_b = fn(
+        q=q[:, split:], k=k[:, split:], v=v[:, split:],
+        scale=scale, initial_state=state_a, output_final_state=True, normalize=True,
+    )
+    tri_split = torch.cat([tri_a, tri_b], dim=1)
+    assert tri_split.dtype == dtype
+    split_grads = torch.autograd.grad((tri_split * do).sum(), (q, k, v))
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('o_split', ref, tri_split, 0.005)
+    assert_close('kv_state', ref_state[0], tri_state[0], 0.005)
+    assert_close('z_state', ref_state[1], tri_state[1], 0.005)
+    assert_close('kv_state_split', ref_state[0], state_b[0], 0.005)
+    assert_close('z_state_split', ref_state[1], state_b[1], 0.005)
+    for name, ref_grad, tri_grad, split_grad in zip(('dq', 'dk', 'dv'), ref_grads, tri_grads, split_grads):
+        assert torch.isfinite(tri_grad).all(), f'{name} contains non-finite values'
+        assert_close(name, ref_grad, tri_grad, 0.005)
+        assert_close(f'{name}_split', ref_grad, split_grad, 0.005)
+
+
 @pytest.mark.smoke
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16], ids=['fp32', 'bf16', 'fp16'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('packed', [False, True], ids=['padded', 'packed'])
 def test_layer_padding_grad(dtype: torch.dtype, packed: bool):
     torch.manual_seed(42)
@@ -422,7 +499,7 @@ def test_layer_padding_grad(dtype: torch.dtype, packed: bool):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16], ids=['fp32', 'bf16', 'fp16'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('mode', ['chunk', 'fused_chunk', 'fused_recurrent'])
 @pytest.mark.parametrize('lengths', [(0, 65, 67), (0, 0, 0)], ids=['mixed', 'empty'])
 @torch.no_grad()

@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-from fla.utils import IS_GATHER_SUPPORTED, IS_NVIDIA_BLACKWELL
+from fla.utils import IS_GATHER_SUPPORTED, IS_NPU, IS_NVIDIA_BLACKWELL
 
 
 @triton.jit
@@ -51,6 +51,22 @@ else:
     def log2(x): return tl.log2(x.to(tl.float32))
     @triton.jit
     def tanh(x): return tldevice.tanh(x.to(tl.float32))
+
+
+if IS_NPU:
+    @triton.jit
+    def expm1(x):
+        x = x.to(tl.float32)
+        # Ascend SIMD lacks libdevice.expm1; a Taylor polynomial avoids cancellation for small |x|
+        return tl.where(
+            tl.abs(x) < 0.25,
+            x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0))))),
+            exp(x) - 1.0,
+        )
+else:
+    @triton.jit
+    def expm1(x):
+        return tldevice.expm1(x.to(tl.float32))
 
 
 @triton.jit

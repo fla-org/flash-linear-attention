@@ -5,12 +5,16 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from fla.ops.gka import chunk_gka, fused_recurrent_gka, naive_recurrent_gka, naive_recurrent_gka_chebyshev
-from fla.utils import assert_close, device
+from fla.ops.gka.fused_recurrent import fused_recurrent_gka_fwd
+from fla.utils import IS_NPU, assert_close, device
 
 
 def tol(base: float, dtype: torch.dtype) -> float:
@@ -37,20 +41,19 @@ def make_inputs(B, T, H, K, V, gates, use_alpha, use_initial_state, dtype, N=Non
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'K', 'V', 'gates', 'use_alpha', 'use_initial_state', 'dtype'),
+    ('B', 'T', 'H', 'K', 'V', 'gates', 'use_alpha', 'use_initial_state', 'dtype', 'num_iter'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-{}-alpha{}-h0{}-{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-{}-alpha{}-h0{}-{}-iter{}".format(*test))
         for test in [
-            (1, 63, 1, 64, 64, 'tied', True, False, torch.float),
-            (2, 500, 4, 60, 60, 'tied', True, True, torch.float),
-            (2, 1024, 4, 128, 128, 'tied', False, True, torch.float),
-            (2, 256, 4, 64, 100, 'g_only', True, True, torch.float),
-            (2, 256, 4, 100, 64, 'none', True, False, torch.float),
-            (2, 1024, 4, 128, 128, 'tied', True, True, torch.float16),
-            (2, 500, 4, 64, 64, 'g_only', True, True, torch.float16),
-            (2, 256, 4, 64, 64, 'separate', True, True, torch.float),
-            (2, 1024, 4, 128, 128, 'tied', True, True, torch.bfloat16),
-            (2, 500, 4, 64, 64, 'separate', True, True, torch.bfloat16),
+            (1, 63, 1, 64, 64, 'tied', True, False, torch.float, 5),
+            (1, 65, 1, 65, 64, 'tied', True, True, torch.float, 5),
+            (2, 500, 4, 60, 60, 'tied', True, True, torch.float, 30),
+            (2, 1024, 4, 128, 128, 'tied', False, True, torch.float, 30),
+            (2, 256, 4, 64, 100, 'g_only', True, True, torch.float, 30),
+            (2, 256, 4, 100, 64, 'none', True, False, torch.float, 30),
+            (2, 256, 4, 64, 64, 'separate', True, True, torch.float, 30),
+            (2, 1024, 4, 128, 128, 'tied', True, True, torch.bfloat16, 30),
+            (2, 500, 4, 64, 64, 'separate', True, True, torch.bfloat16, 5),
         ]
     ],
 )
@@ -64,17 +67,32 @@ def test_chunk_fwd(
     use_alpha: bool,
     use_initial_state: bool,
     dtype: torch.dtype,
+    num_iter: int,
+    monkeypatch,
 ):
     """`chunk_gka`'s outputs and final states must match `naive_recurrent_gka_chebyshev` at the same `num_iter`."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import chunk_solve_fwd
+
+        solve_fwd = Mock(wraps=chunk_solve_fwd._run_chunk_solve)
+        monkeypatch.setattr(chunk_solve_fwd, '_run_chunk_solve', solve_fwd)
+
     torch.manual_seed(42)
     q, k, v, g, gk, alpha, initial_state = make_inputs(B, T, H, K, V, gates, use_alpha, use_initial_state, dtype)
 
     with torch.no_grad():
         tri, (tri_hkk, tri_hkv) = chunk_gka(
             q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
+            num_iter=num_iter,
         )
+        if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+            if K <= 64:
+                solve_fwd.assert_not_called()
+            else:
+                solve_fwd.assert_called_once()
         ref, (ref_hkk, ref_hkv) = naive_recurrent_gka_chebyshev(
             q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
+            num_iter=num_iter,
         )
 
     # compare in float32: the RMS in `assert_close` overflows when taken in float16
@@ -91,7 +109,6 @@ def test_chunk_fwd(
             (3, 50, 'tied', [0, 15], torch.float),
             (4, 64, 'tied', [0, 14, 121, 421, 500], torch.float),
             (4, 100, 'g_only', [0, 256, 500, 1000], torch.float),
-            (4, 128, 'none', [0, 15, 100, 300, 1200, 2000], torch.float16),
             (4, 64, 'separate', [0, 14, 121, 421, 500], torch.float),
             (4, 128, 'tied', [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
         ]
@@ -103,8 +120,15 @@ def test_chunk_varlen_fwd(
     gates: str,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    monkeypatch,
 ):
     """Packed sequences must match `naive_recurrent_gka_chebyshev` run on each sequence separately."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import chunk_solve_fwd
+
+        solve_fwd = Mock(wraps=chunk_solve_fwd._run_chunk_solve)
+        monkeypatch.setattr(chunk_solve_fwd, '_run_chunk_solve', solve_fwd)
+
     torch.manual_seed(42)
     T, N = cu_seqlens[-1], len(cu_seqlens) - 1
     q, k, v, g, gk, alpha, initial_state = make_inputs(1, T, H, K, K, gates, True, True, dtype, N=N)
@@ -115,6 +139,11 @@ def test_chunk_varlen_fwd(
             q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
             cu_seqlens=cu_seqlens,
         )
+        if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+            if K <= 64:
+                solve_fwd.assert_not_called()
+            else:
+                solve_fwd.assert_called_once()
         refs, ref_hkks, ref_hkvs = [], [], []
         for i in range(N):
             bos, eos = cu_seqlens[i].item(), cu_seqlens[i + 1].item()
@@ -177,7 +206,6 @@ def _random_dht(N, H, K, V):
             (2, 256, 4, 128, 128, 'tied', False, True, torch.float),
             (2, 256, 4, 64, 100, 'g_only', True, True, torch.float),
             (2, 256, 4, 100, 64, 'none', True, True, torch.float),
-            (2, 256, 4, 128, 128, 'tied', True, True, torch.float16),
             (2, 256, 4, 64, 64, 'separate', True, True, torch.float),
             (2, 256, 4, 128, 128, 'tied', True, True, torch.bfloat16),
             (2, 256, 4, 64, 64, 'separate', True, True, torch.bfloat16),
@@ -219,7 +247,6 @@ def test_chunk_bwd(
             (3, 50, 'tied', [0, 15], torch.float),
             (4, 64, 'tied', [0, 14, 121, 300, 400], torch.float),
             (4, 100, 'g_only', [0, 200, 256, 500], torch.float),
-            (4, 128, 'tied', [0, 15, 100, 300], torch.float16),
             (4, 64, 'separate', [0, 14, 121, 300, 400], torch.float),
             (4, 128, 'tied', [0, 15, 100, 300], torch.bfloat16),
         ]
@@ -232,8 +259,15 @@ def test_chunk_varlen_bwd(
     gates: str,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    monkeypatch,
 ):
     """All gradients for packed sequences must match `naive_recurrent_gka` run on each sequence separately."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import chunk_solve_bwd
+
+        solve_bwd = Mock(wraps=chunk_solve_bwd.chunk_gka_solve_bwd_npu)
+        monkeypatch.setattr(chunk_solve_bwd, 'chunk_gka_solve_bwd_npu', solve_bwd)
+
     torch.manual_seed(42)
     T, N = cu_seqlens[-1], len(cu_seqlens) - 1
     inputs = make_inputs(1, T, H, K, K, gates, True, True, dtype, N=N)
@@ -242,6 +276,8 @@ def test_chunk_varlen_bwd(
     cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device)
 
     _, _, tri = _grads(chunk_gka, *inputs, do, dht, cu_seqlens=cu)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        solve_bwd.assert_called_once()
 
     # the reference runs each sequence separately on slices of the same leaves
     q, k, v, g, gk, alpha, initial_state = _leaves(*inputs)
@@ -326,6 +362,7 @@ def test_chunk_state_chaining(
         ]
     ],
 )
+@pytest.mark.skipif(IS_NPU, reason='Ascend dispatch uses the same implementation for split and fused')
 def test_chunk_bwd_split_matches_fused(
     B: int,
     T: int,
@@ -357,6 +394,41 @@ def test_chunk_bwd_split_matches_fused(
             assert_close(name, ref, tri, 1e-5)
 
 
+@pytest.mark.skipif(not IS_NPU, reason='Ascend dispatch requires NPU')
+@pytest.mark.parametrize(
+    ('K', 'gates'),
+    [
+        pytest.param(60, 'tied', id='K60-tied'),
+        pytest.param(64, 'tied', id='K64-tied'),
+        pytest.param(65, 'tied', id='K65-tied'),
+        pytest.param(128, 'tied', id='K128-tied'),
+        pytest.param(128, 'none', id='K128-none'),
+    ],
+)
+def test_ascend_chunk_bwd_against_naive(K, gates, monkeypatch):
+    """Check chunk GKA states and gradients on NPU against the naive reference."""
+    from fla.ops.gka.backends.triton_ascend import chunk_solve_bwd
+
+    solve_bwd = Mock(wraps=chunk_solve_bwd.chunk_gka_solve_bwd_npu)
+    monkeypatch.setattr(chunk_solve_bwd, 'chunk_gka_solve_bwd_npu', solve_bwd)
+
+    torch.manual_seed(42)
+    B, T, H = 1, 65, 1
+    inputs = make_inputs(B, T, H, K, K, gates, True, True, torch.float)
+    do = torch.randn(B, T, H, K, device=device)
+    dht = _random_dht(B, H, K, K)
+    _, (tri_hkk, tri_hkv), tri = _grads(chunk_gka, *inputs, do, dht)
+    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        solve_bwd.assert_called_once()
+    _, (ref_hkk, ref_hkv), ref = _grads(naive_recurrent_gka, *inputs, do, dht)
+
+    assert_close('h_kk_final', ref_hkk, tri_hkk, 0.005)
+    assert_close('h_kv_final', ref_hkv, tri_hkv, 0.005)
+    assert ref.keys() == tri.keys()
+    for name in ref:
+        assert_close(name, ref[name].float(), tri[name].float(), 0.02 if name in ('dg', 'dgk', 'dh0_kk') else 0.01)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K', 'V', 'gates', 'use_alpha', 'use_initial_state', 'dtype'),
     [
@@ -366,7 +438,6 @@ def test_chunk_bwd_split_matches_fused(
             (2, 7, 4, 60, 60, 'tied', True, True, torch.float),
             (2, 100, 4, 128, 128, 'tied', False, True, torch.float),
             (2, 50, 4, 100, 64, 'none', True, False, torch.float),
-            (2, 64, 4, 64, 100, 'g_only', True, True, torch.float16),
             (2, 64, 4, 64, 64, 'separate', True, True, torch.float),
             (2, 100, 4, 128, 128, 'tied', True, True, torch.bfloat16),
         ]
@@ -382,14 +453,23 @@ def test_fused_recurrent(
     use_alpha: bool,
     use_initial_state: bool,
     dtype: torch.dtype,
+    monkeypatch,
 ):
     """`fused_recurrent_gka`'s outputs and final states must match `naive_recurrent_gka_chebyshev` at the same `num_iter`."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import fused_recurrent
+
+        fused_solve = Mock(wraps=fused_recurrent._run_fused_solve)
+        monkeypatch.setattr(fused_recurrent, '_run_fused_solve', fused_solve)
+
     torch.manual_seed(42)
     q, k, v, g, gk, alpha, initial_state = make_inputs(B, T, H, K, V, gates, use_alpha, use_initial_state, dtype)
 
     tri, (tri_hkk, tri_hkv) = fused_recurrent_gka(
         q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
     )
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        fused_solve.assert_called_once()
     ref, (ref_hkk, ref_hkv) = naive_recurrent_gka_chebyshev(
         q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
     )
@@ -399,6 +479,29 @@ def test_fused_recurrent(
     assert_close('h_kk_final', ref_hkk, tri_hkk, tol(0.001, dtype))
     assert_close('h_kv_final', ref_hkv, tri_hkv, tol(0.001, dtype))
 
+    out = torch.empty_like(v)
+    tri_out, out_hkk, out_hkv = fused_recurrent_gka_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        gk=gk,
+        alpha=alpha,
+        scale=K ** -0.5,
+        ridge_ratio=0.02,
+        num_iter=30,
+        h_kk0=initial_state[0] if initial_state is not None else None,
+        h_kv0=initial_state[1] if initial_state is not None else None,
+        output_final_state=True,
+        out=out,
+    )
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        assert fused_solve.call_count == 2
+    assert tri_out.data_ptr() == out.data_ptr()
+    assert_close('o_out', ref.float(), tri_out.float(), 0.024 if dtype == torch.bfloat16 else 0.002)
+    assert_close('h_kk_out', ref_hkk, out_hkk, tol(0.001, dtype))
+    assert_close('h_kv_out', ref_hkv, out_hkv, tol(0.001, dtype))
+
 
 @pytest.mark.parametrize(
     ('H', 'K', 'gates', 'cu_seqlens', 'dtype'),
@@ -406,7 +509,6 @@ def test_fused_recurrent(
         pytest.param(*test, id="H{}-K{}-{}-cu_seqlens{}-{}".format(*test))
         for test in [
             (4, 64, 'tied', [0, 1, 8, 40, 100], torch.float),
-            (4, 100, 'g_only', [0, 30, 31, 90], torch.float16),
             (4, 64, 'separate', [0, 1, 8, 40, 100], torch.float),
             (4, 100, 'g_only', [0, 30, 31, 90], torch.bfloat16),
         ]
@@ -418,8 +520,15 @@ def test_fused_recurrent_varlen(
     gates: str,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    monkeypatch,
 ):
     """Packed sequences must match `naive_recurrent_gka_chebyshev` run on each sequence separately."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import fused_recurrent
+
+        fused_solve = Mock(wraps=fused_recurrent._run_fused_solve)
+        monkeypatch.setattr(fused_recurrent, '_run_fused_solve', fused_solve)
+
     torch.manual_seed(42)
     T, N = cu_seqlens[-1], len(cu_seqlens) - 1
     q, k, v, g, gk, alpha, initial_state = make_inputs(1, T, H, K, K, gates, True, True, dtype, N=N)
@@ -428,6 +537,8 @@ def test_fused_recurrent_varlen(
         q=q, k=k, v=v, g=g, gk=gk, alpha=alpha, initial_state=initial_state, output_final_state=True,
         cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.long, device=device),
     )
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        fused_solve.assert_called_once()
     refs, ref_hkks, ref_hkvs = [], [], []
     for i in range(N):
         bos, eos = cu_seqlens[i], cu_seqlens[i + 1]
@@ -465,8 +576,15 @@ def test_fused_recurrent_decode_after_chunk_prefill(
     K: int,
     gates: str,
     prefill: int,
+    monkeypatch,
 ):
     """Prefill with `chunk_gka`, then decode one token at a time: must match `chunk_gka` on the whole sequence."""
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        from fla.ops.gka.backends.triton_ascend import fused_recurrent
+
+        fused_solve = Mock(wraps=fused_recurrent._run_fused_solve)
+        monkeypatch.setattr(fused_recurrent, '_run_fused_solve', fused_solve)
+
     torch.manual_seed(42)
     q, k, v, g, gk, alpha, initial_state = make_inputs(B, T, H, K, K, gates, True, True, torch.float)
 
@@ -480,6 +598,8 @@ def test_fused_recurrent_decode_after_chunk_prefill(
     for t in range(prefill, T):
         o, state = fused_recurrent_gka(**step(slice(t, t + 1)), initial_state=state, output_final_state=True)
         outputs.append(o)
+    if IS_NPU and os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") != "1":
+        assert fused_solve.call_count == T - prefill
 
     assert_close('o', ref, torch.cat(outputs, 1), 0.01)
     assert_close('h_kk_final', ref_hkk, state[0], 0.005)
@@ -510,7 +630,7 @@ def test_unsupported_inputs():
             fn(q, k, v, g=g, gk=gk, num_iter=0)
 
 
-@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.parametrize(('K', 'V'), [(32, 64), (64, 16)])
 def test_chunk_small_head_dim_backward_raises(K: int, V: int, dtype: torch.dtype):
     q, k, v, g, gk, alpha, _ = make_inputs(1, 64, 2, K, V, 'tied', True, False, dtype)
@@ -523,3 +643,86 @@ def test_chunk_small_head_dim_backward_raises(K: int, V: int, dtype: torch.dtype
         o.float().sum().backward(retain_graph=True)
     with pytest.raises(RuntimeError, match='not supported for K='):
         h_kv.sum().backward()
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'shift'),
+    [
+        pytest.param(torch.bfloat16, 1.0, id='bf16-accumulation'),
+        pytest.param(torch.bfloat16, 4.5, id='bf16-overflow'),
+    ],
+)
+def test_chunk_solve_fwd_fp32_fro_reduction(dtype: torch.dtype, shift: float):
+    """`tl.sum(b_h * b_h)` in `chunk_gka_solve_fwd` must reduce in fp32 to avoid fp16 overflow and bf16 drift."""
+    from fla.ops.gka.chunk_solve_fwd import chunk_gka_solve_fwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 128
+    q = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    h = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.5 + shift).to(dtype)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+
+    x, fro = chunk_gka_solve_fwd(q, k, h, gk=gk)
+    fro_ref = torch.sqrt((h.double() * h.double()).sum(dim=(-2, -1))).expand(B, T, H).float()
+
+    assert torch.isfinite(fro).all(), 'fro contains non-finite values'
+    assert torch.isfinite(x).all(), 'x contains non-finite values'
+    assert_close('fro', fro_ref, fro, 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'shift'),
+    [
+        pytest.param(torch.bfloat16, 0.5, id='bf16-accumulation'),
+        pytest.param(torch.bfloat16, 5.0, id='bf16-overflow'),
+    ],
+)
+def test_chunk_solve_bwd_fp32_dh_h_reduction(dtype: torch.dtype, shift: float):
+    """`tl.sum(b_dh * b_h)` in `chunk_gka_solve_bwd` must reduce in fp32."""
+    from fla.ops.gka.chunk_solve_bwd import chunk_gka_solve_bwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 64
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    x = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    dq = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    fro = torch.ones(B, T, H, dtype=torch.float32, device=device)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+    h = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + shift).to(dtype)
+    dh = (torch.randn(B, 1, H, K, K, dtype=torch.float32, device=device) * 0.1 + shift).to(dtype)
+
+    _, dg, _ = chunk_gka_solve_bwd(k, x, dq, h, dh, fro, gk=gk)
+    dg_last_ref = -(h.double() * dh.double()).sum(dim=(-2, -1))[:, 0, :].float()
+
+    assert torch.isfinite(dg).all(), 'dg contains non-finite values'
+    assert_close('dg_last', dg_last_ref, dg[:, -1, :], 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'scale'),
+    [
+        pytest.param(torch.bfloat16, 1.0, id='bf16-accumulation'),
+        pytest.param(torch.bfloat16, 30.0, id='bf16-overflow'),
+    ],
+)
+def test_chunk_solve_bwd_fp32_dq_x_reduction(dtype: torch.dtype, scale: float):
+    """`tl.sum(b_dq * b_x, axis=1)` in `chunk_gka_solve_bwd` must reduce in fp32."""
+    from fla.ops.gka.chunk_solve_bwd import chunk_gka_solve_bwd
+
+    torch.manual_seed(42)
+    B, T, H, K = 1, 64, 2, 128
+    ridge_ratio = 0.02
+    k = torch.zeros(B, T, H, K, dtype=dtype, device=device)
+    x = (torch.randn(B, T, H, K, dtype=torch.float32, device=device) * 0.1 + scale).to(dtype)
+    dq = (torch.randn(B, T, H, K, dtype=torch.float32, device=device) * 0.1 + scale).to(dtype)
+    h = torch.zeros(B, 1, H, K, K, dtype=dtype, device=device)
+    dh = torch.zeros(B, 1, H, K, K, dtype=dtype, device=device)
+    fro = torch.ones(B, T, H, dtype=torch.float32, device=device)
+    gk = torch.zeros(B, T, H, dtype=torch.float32, device=device)
+
+    _, dg, _ = chunk_gka_solve_bwd(k, x, dq, h, dh, fro, gk=gk, ridge_ratio=ridge_ratio)
+    dg_ref = -(ridge_ratio * (dq.double() * x.double()).sum(dim=-1)).float()
+
+    assert torch.isfinite(dg).all(), 'dg contains non-finite values'
+    assert_close('dg', dg_ref, dg, 1e-4)

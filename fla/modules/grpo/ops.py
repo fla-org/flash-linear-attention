@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.utils.op import exp, log
+from fla.ops.utils.op import exp, expm1, log
 from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autotune_cache_kwargs, input_guard
 
 NUM_WARPS_AUTOTUNE = [4, 8, 16] if IS_AMD else [4, 8, 16, 32]
@@ -75,9 +75,14 @@ def grpo_fwd_kernel(
             logits = tl.load(logits_ptr+cols, mask=mask, other=-float('inf')).to(tl.float32)
             m_ij = tl.max(logits)
             new_m_i = tl.maximum(m_i, m_ij)
-            l_i = l_i * exp(m_i - new_m_i) + tl.sum(exp(logits - new_m_i))
+            new_m_safe = tl.where(new_m_i == -float("inf"), 0.0, new_m_i)
+            l_i = tl.where(
+                new_m_i == -float("inf"),
+                0.0,
+                l_i * exp(m_i - new_m_safe) + tl.sum(exp(logits - new_m_safe)),
+            )
             m_i = new_m_i
-        lse = log(l_i) + m_i
+        lse = tl.where(m_i == -float("inf"), -float("inf"), log(l_i) + m_i)
 
         idx = tl.load(input_ids_ptr)
         x = tl.load(logits_ptr+idx).to(tl.float32)
@@ -85,13 +90,16 @@ def grpo_fwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
         diff = ref_logp - logp
-        kl = exp(diff) - diff - 1
-        loss = kl * beta - advantage
+        loss = -advantage
+        if save_kl or beta != 0:
+            kl = expm1(diff) - diff
+            if beta != 0:
+                loss = kl * beta - advantage
+            if save_kl:
+                tl.store(loss_ptr + M, kl.to(loss_ptr.dtype.element_ty))
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
         tl.store(lse_ptr, lse.to(lse_ptr.dtype.element_ty))
-        if save_kl:
-            tl.store(loss_ptr+M, kl.to(loss_ptr.dtype.element_ty))
     else:
         # store 0
         tl.store(loss_ptr, 0.0)
@@ -154,10 +162,14 @@ def grpo_bwd_kernel(
         tl.debug_barrier()
         logp = x - lse
 
-        dlogp = (beta * (-1.0 * exp(ref_logp - logp) + 1) - advantage) * dloss
-        if save_kl:
-            dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += (-1.0 * exp(ref_logp - logp) + 1) * dkl
+        dlogp = -advantage * dloss
+        dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32) if save_kl else 0.0
+        if beta != 0 or dkl != 0:
+            neg_expm1 = -expm1(ref_logp - logp)
+            if beta != 0:
+                dlogp = (beta * neg_expm1 - advantage) * dloss
+            if dkl != 0:
+                dlogp += neg_expm1 * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols
@@ -311,11 +323,14 @@ def grpo_loss_torch(logits, ref_logp, input_ids, advantages, beta=0.1, completio
 
     logits = logits[:, :-1]
     per_token_logps = get_log_probs(logits, input_ids)
-    ref_per_token_logps = ref_logp
-    per_token_kl = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
+    use_kl = not isinstance(beta, (int, float)) or beta != 0
+    if use_kl or save_kl:
+        per_token_kl = torch.expm1(ref_logp - per_token_logps) - (ref_logp - per_token_logps)
 
     per_token_loss = torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
-    per_token_loss = -(per_token_loss - beta * per_token_kl)
+    # Keep a zero reference gradient independent of the optional raw KL output.
+    penalty = beta * per_token_kl if use_kl else (ref_logp - per_token_logps).zero_()
+    per_token_loss = -(per_token_loss - penalty)
     if completion_mask is not None:
         per_token_loss *= completion_mask
         if save_kl:
@@ -357,7 +372,7 @@ def grpo_loss_with_old_logps(
 
     Returns:
         torch.Tensor:
-            Scalar loss averaged over valid completion tokens.
+            Scalar loss averaged over valid completion tokens, or zero if all tokens are masked.
     """
     B = logps.shape[0]
     assert B > 1, "Batch * Num generations should be greater than 1"
@@ -365,15 +380,21 @@ def grpo_loss_with_old_logps(
     rewards_shaped = rewards.view(-1, B)  # B,num_generations
     advantages = (rewards_shaped - rewards_shaped.mean(dim=1, keepdim=True)) / (rewards_shaped.std(dim=1, keepdim=True) + 1e-8)
     advantages = advantages.view(-1)  # B*num_generations
-    per_token_kl = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1
+    completion_mask = (torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0) & pad_mask
+    padding = completion_mask == 0
+
+    # a masked log probability can be -inf, so exclude padding before forming either log ratio
+    logps = logps.masked_fill(padding, 0.0)
+    ref_logps = ref_logps.masked_fill(padding, 0.0)
+    old_logps = old_logps.masked_fill(padding, 0.0)
+    if isinstance(beta, (int, float)) and beta == 0:
+        # Keep a zero gradient for the reference even if expm1 would overflow.
+        per_token_kl = (ref_logps - logps).zero_()
+    else:
+        per_token_kl = torch.expm1(ref_logps - logps) - (ref_logps - logps)
 
     importance_weights = torch.exp(logps - old_logps)
-
     importance_weights_clipped = torch.clamp(importance_weights, 1 - epsilon, 1 + epsilon)
-
-    completion_mask = torch.arange(logits_to_keep, device=logps.device)[None, :] >= 0
-
-    completion_mask = completion_mask & pad_mask
 
     advantages = advantages.unsqueeze(1)
 
@@ -381,6 +402,6 @@ def grpo_loss_with_old_logps(
         torch.min(advantages * importance_weights, advantages * importance_weights_clipped) - beta * per_token_kl
     ) * completion_mask
 
-    loss = token_loss.sum() / completion_mask.sum()
+    loss = token_loss.sum() / completion_mask.sum().clamp_min(1)
 
     return loss

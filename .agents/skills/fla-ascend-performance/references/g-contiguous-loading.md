@@ -28,10 +28,7 @@ For a contiguous gate base, use stride 1 along time. The original-layout branch 
 
 ## Validation
 
-Compare both layout paths against the same reference, including head sharing, variable lengths, non-aligned tails, and long sequences. The focused tests are:
-
-- `tests/ops/test_gdn_kernels.py::test_chunk_bwd_dv_local`
-- `tests/ops/test_gdn_kernels.py::test_chunk_bwd_dqkwg`
+Compare both layout paths against the same reference, including head sharing, variable lengths, non-aligned tails, and long sequences. The focused tests live in `tests/ops/test_gdn.py`.
 
 Inspect wall-clock duration and MTE activity before and after, including transpose and gradient-finalization work. Sum-of-block profiler durations may differ from one launch's elapsed time.
 

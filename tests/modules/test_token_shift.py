@@ -9,7 +9,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fla.modules.token_shift import token_shift, token_shift_ref
+from fla.modules.token_shift import token_shift
+from fla.modules.token_shift.naive import naive_token_shift
 from fla.utils import assert_close, device
 
 test_b_list = [4]
@@ -43,7 +44,7 @@ def test_token_shift(B, T, H, cu_seqlens_val, dtype):
     x = torch.randn(B, T, H, device=device).to(dtype).requires_grad_(True)
     dy = torch.randn_like(x)
 
-    ref = token_shift_ref(x, cu_seqlens_tensor)
+    ref = naive_token_shift(x, cu_seqlens_tensor)
     tri = token_shift(x, cu_seqlens_tensor)
 
     ref.backward(dy)
@@ -73,7 +74,7 @@ def test_token_shift_cache(B, T, D):
     x = torch.randn(B, T, D, device=device, dtype=torch.float, requires_grad=True)
     dy = torch.randn_like(x)
 
-    ref = token_shift_ref(x=x)
+    ref = naive_token_shift(x=x)
     ref.backward(dy)
     ref_dx, x.grad = x.grad.clone(), None
 
@@ -105,7 +106,7 @@ def test_token_shift_cache_varlen(cu_seqlens, cache):
     if cache is not None:
         cache = torch.tensor(cache, device=device).unsqueeze(-1)
 
-    ref = token_shift_ref(x=x, cu_seqlens=cu_seqlens)
+    ref = naive_token_shift(x=x, cu_seqlens=cu_seqlens)
     if cache is not None:
         ref[0, cu_seqlens[:-1]] += cache
     ref_cache = x[0, cu_seqlens[1:] - 1]
@@ -114,6 +115,51 @@ def test_token_shift_cache_varlen(cu_seqlens, cache):
 
     assert_close('o', ref, tri, 1e-3)
     assert_close('cache', ref_cache, tri_cache, 1e-3)
+
+
+@pytest.mark.parametrize('use_cache', [True, False], ids=['with-cache', 'without-cache'])
+def test_token_shift_varlen_empty_sequence(use_cache):
+    torch.manual_seed(42)
+    cu_seqlens = torch.tensor([0, 3, 3, 6], dtype=torch.int32, device=device)
+    x = torch.randn(1, 6, 16, device=device, requires_grad=True)
+    cache = torch.randn(3, 16, device=device, requires_grad=True) if use_cache else None
+    dy, dcache_out = torch.randn_like(x), torch.randn(3, 16, device=device)
+
+    ref, ref_cache = naive_token_shift(x, cu_seqlens, cache=cache, output_cache=True)
+    ((ref * dy).sum() + (ref_cache * dcache_out).sum()).backward()
+    ref_dx, x.grad = x.grad.clone(), None
+    if use_cache:
+        ref_dcache, cache.grad = cache.grad.clone(), None
+
+    tri, tri_cache = token_shift(x, cu_seqlens, cache=cache, output_cache=True)
+    ((tri * dy).sum() + (tri_cache * dcache_out).sum()).backward()
+
+    assert_close(' o', ref, tri, 1e-3)
+    assert_close('cache', ref_cache, tri_cache, 1e-3)
+    assert_close('dx', ref_dx, x.grad, 1e-3)
+    if use_cache:
+        assert_close('dcache', ref_dcache, cache.grad, 1e-3)
+
+
+@pytest.mark.parametrize('use_cache', [True, False], ids=['with-cache', 'without-cache'])
+def test_token_shift_empty_batch(use_cache):
+    torch.manual_seed(42)
+    x = torch.randn(3, 0, 16, device=device, requires_grad=True)
+    cache = torch.randn(3, 16, device=device, requires_grad=True) if use_cache else None
+    dcache_out = torch.randn(3, 16, device=device)
+
+    ref, ref_cache = naive_token_shift(x, cache=cache, output_cache=True)
+    if use_cache:
+        (ref_cache * dcache_out).sum().backward()
+        ref_dcache, cache.grad = cache.grad.clone(), None
+
+    tri, tri_cache = token_shift(x, cache=cache, output_cache=True)
+    (tri_cache * dcache_out).sum().backward()
+
+    assert tri.shape == ref.shape
+    assert_close('cache', ref_cache, tri_cache, 1e-3)
+    if use_cache:
+        assert_close('dcache', ref_dcache, cache.grad, 1e-3)
 
 
 def _packed_cu_seqlens(total_tokens: int, doc_len: int) -> torch.Tensor:
@@ -130,7 +176,7 @@ def test_token_shift_varlen_uses_max_doc_len_for_short_kernel():
     cu_seqlens = _packed_cu_seqlens(total_tokens, doc_len=752)
     x = torch.randn(1, total_tokens, hidden_size, device=device, dtype=torch.bfloat16)
 
-    ref = token_shift_ref(x, cu_seqlens)
+    ref = naive_token_shift(x, cu_seqlens)
     tri = token_shift(x, cu_seqlens)
 
     assert_close(" x", ref, tri, 1e-3)
@@ -143,7 +189,7 @@ def test_token_shift_varlen_long_kernel_matches_reference():
     x = torch.randn(1, cu_seqlens[-1].item(), 32, device=device, dtype=torch.float, requires_grad=True)
     dy = torch.randn_like(x)
 
-    ref = token_shift_ref(x, cu_seqlens)
+    ref = naive_token_shift(x, cu_seqlens)
     tri = token_shift(x, cu_seqlens)
 
     ref.backward(dy)

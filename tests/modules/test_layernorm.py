@@ -14,7 +14,15 @@ from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
 from fla.modules import GroupNorm, GroupNormLinear, LayerNorm, LayerNormLinear, RMSNorm, RMSNormLinear
 from fla.modules.fused_bitlinear import activation_quant, layer_norm_linear_quant, weight_quant
-from fla.modules.layernorm import GroupNormRef, rms_norm_ref
+from fla.modules.norm.layernorm import (
+    GroupNormRef,
+    group_norm,
+    layer_norm,
+    layer_norm_linear,
+    rms_norm,
+    rms_norm_linear,
+    rms_norm_ref,
+)
 from fla.utils import assert_close, device
 
 
@@ -470,3 +478,39 @@ def test_groupnorm_small_t(T: int, D: int, G: int, is_rms_norm: bool):
     ref_db = torch.autograd.grad(ref(ref_x).sum(), ref.bias)[0]
     tri_db = torch.autograd.grad(tri(x).sum(), tri.bias)[0]
     assert_close('db', ref_db, tri_db, 1e-3)
+
+
+@pytest.mark.parametrize(
+    ('shape', 'D', 'dtype'),
+    [
+        pytest.param(*test, id="shape{}-D{}-{}".format(*test))
+        for test in [
+            ((0,), 64, torch.float32),
+            ((2, 0), 64, torch.bfloat16),
+            ((0,), 1024, torch.bfloat16),
+            ((2, 0), 1024, torch.float32),
+        ]
+    ],
+)
+def test_norm_empty_input(shape: tuple[int, ...], D: int, dtype: torch.dtype):
+    # D=64 and D=1024 take the block and the row forward paths before the backward.
+    torch.manual_seed(42)
+    x, r = (torch.randn(*shape, D, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
+    w, b = (torch.randn(D, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
+    lw = torch.randn(32, D, device=device, dtype=dtype, requires_grad=True)
+    lb = torch.randn(32, device=device, dtype=dtype, requires_grad=True)
+    cases = [
+        (rms_norm(x, w, None, eps=1e-6), (x, w)),
+        (layer_norm(x, w, b, eps=1e-5), (x, w, b)),
+        (group_norm(x, w, b, eps=1e-5, num_groups=2), (x, w, b)),
+        (rms_norm(x, w, None, residual=r, prenorm=True, residual_in_fp32=True), (x, r, w)),
+        (rms_norm_linear(x, w, None, lw, lb), (x, w, lw, lb)),
+        (layer_norm_linear(x, w, b, lw, lb), (x, w, b, lw, lb)),
+    ]
+    for outs, leaves in cases:
+        outs = outs if isinstance(outs, (tuple, list)) else (outs,)
+        grads = torch.autograd.grad(outs, leaves, [torch.randn_like(o) for o in outs], allow_unused=True)
+        for leaf, grad in zip(leaves, grads, strict=True):
+            assert grad is not None and grad.shape == leaf.shape
+            if leaf.numel() > 0:
+                assert grad.count_nonzero() == 0

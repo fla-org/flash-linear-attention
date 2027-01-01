@@ -29,7 +29,7 @@ from .chunk_h_ascend import chunk_bwd_dh_npu
 from .chunk_o import chunk_fwd_o
 from .chunk_o_ascend_bwd import chunk_bwd_dqk_npu, chunk_bwd_dv_npu
 from .global_cumsum import chunk_global_cumsum
-from .utils import autocast_qkv, empty_attn_outputs, normalize_chunk_size
+from .utils import empty_attn_outputs, normalize_chunk_size, prepare_qkv
 
 
 class StatefulNormalizeFunction(torch.autograd.Function):
@@ -356,8 +356,7 @@ def chunk_linear_attn(
     else:
         kv_init, z_init = initial_state, None
 
-    if not normalize:
-        q, k, v = autocast_qkv(q, k, v)
+    q, k, v, out_dtype = prepare_qkv(q, k, v, normalize)
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:
@@ -386,19 +385,7 @@ def chunk_linear_attn(
         o, final_state, z_state = empty_attn_outputs(
             q, k, v, kv_init, z_init, output_final_state, num_seqs
         )
-        return (o, (final_state, z_state)) if normalize else (o, final_state)
-
-    if not normalize:
-        return ChunkLinearAttnFunction.apply(
-            q,
-            k,
-            v,
-            scale,
-            kv_init,
-            output_final_state,
-            cu_seqlens,
-            chunk_size,
-        )
+        return o.to(out_dtype), (final_state, z_state) if normalize else final_state
 
     o_buf, final_state = ChunkLinearAttnFunction.apply(
         q,
@@ -410,7 +397,9 @@ def chunk_linear_attn(
         cu_seqlens,
         chunk_size,
     )
+    if not normalize:
+        return o_buf.to(out_dtype), final_state
     o_buf, z_state = normalize_with_z_state(
         o_buf, q, k, scale, z_init, reverse=False, cu_seqlens=cu_seqlens
     )
-    return o_buf, (final_state, z_state)
+    return o_buf.to(out_dtype), (final_state, z_state)

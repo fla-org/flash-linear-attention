@@ -19,7 +19,7 @@ from einops import rearrange
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import RMSNorm, ShortConvolution
 from fla.modules.activations import swish
-from fla.modules.layernorm import rms_norm_linear
+from fla.modules.norm.layernorm import rms_norm_linear
 from fla.ops.gla import chunk_gla, fused_chunk_gla, fused_recurrent_gla
 
 if TYPE_CHECKING:
@@ -208,7 +208,14 @@ class HGRN2Attention(nn.Module):
         )
 
         o = rearrange(o, '... h d -> ... (h d)')
-        o = rms_norm_linear(o, self.g_norm.weight, self.g_norm.bias, self.o_proj.weight, self.o_proj.bias)
+        o = rms_norm_linear(
+            o,
+            self.g_norm.weight,
+            self.g_norm.bias,
+            self.o_proj.weight,
+            self.o_proj.bias,
+            eps=self.g_norm.eps,
+        )
         o = repad_hidden_states(o, indices, batch_size, q_len)
 
         return o, None, past_key_values

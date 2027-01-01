@@ -29,6 +29,7 @@ import triton.language as tl
 
 from fla.ops.common.backends.triton_ascend.chunk_h import chunk_fwd_h_npu, chunk_fwd_h_verifier
 from fla.ops.utils import prepare_chunk_offsets
+from fla.utils import TRITON_ABOVE_3_4_0
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 from .utils import normalize_chunk_size, zero_acc
@@ -59,6 +60,7 @@ def chunk_fwd_kernel_h_contrib(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    EVEN_T: tl.constexpr,
 ):
     i_k = tl.program_id(0).to(tl.int64) + K_OFFSET
     i_v = tl.program_id(1).to(tl.int64) + V_OFFSET
@@ -77,12 +79,12 @@ def chunk_fwd_kernel_h_contrib(
     # and the masked lanes are folded with `other=0.0` afterwards, so pointing
     # them past the end of the tensor leaks out-of-range data into the
     # accumulator (seen as NaN in the fp16 final state for T < BT).
-    o_k_s = tl.minimum(o_k, K - 1)
-    o_v_s = tl.minimum(o_v, V - 1)
+    o_k_s = o_k if K % BK == 0 else tl.minimum(o_k, K - 1)
+    o_v_s = o_v if V % BV == 0 else tl.minimum(o_v, V - 1)
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
-    o_t_s = tl.minimum(o_t, T - 1)
+    o_t_s = o_t if EVEN_T else tl.minimum(o_t, T - 1)
     p_k = (
         k
         + (bos * H + i_h) * K
@@ -147,8 +149,8 @@ def chunk_fwd_h(
     B, T, H, K = k.shape
     BT = normalize_chunk_size(chunk_size)
 
-    # limit static unrolling in the shared kernel to bound on-chip memory use
-    if 0 < T <= 16 * BT and chunk_fwd_h_verifier(k, v)[0]:
+    # Triton-Ascend 3.2 cannot lower the dynamic loop in the shared state scan.
+    if TRITON_ABOVE_3_4_0 and 0 < T <= 16 * BT and chunk_fwd_h_verifier(k, v)[0]:
         return chunk_fwd_h_npu(
             k=k,
             v=v,
@@ -235,6 +237,7 @@ def chunk_fwd_h(
             BT=BT,
             BK=BK,
             BV=BV,
+            EVEN_T=T % BT == 0,
         ),
         compile_kwargs=dict(multibuffer=False, enable_auto_bind_sub_block=False),
     )

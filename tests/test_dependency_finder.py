@@ -60,7 +60,7 @@ def test_backend_changes_follow_dispatch_ownership(backend_project, changed, exp
 @pytest.mark.parametrize(
     ('backend_file', 'expected'),
     [
-        ('fla/ops/gdn2/backends/triton_ascend/chunk_bwd.py', {'fla/kda.py', 'fla/gdn2.py'}),
+        ('fla/ops/gdn2/backends/triton_ascend/chunk_bwd_wy.py', {'fla/kda.py', 'fla/gdn2.py'}),
         ('fla/modules/activations/triton_ascend/ops.py', {'fla/kda.py', 'fla/modules.py'}),
     ],
 )
@@ -141,7 +141,7 @@ def repository_finder():
     [
         ('fla/ops/attn/backends/tilelang.py', 'fla/ops/attn/parallel.py', 'fla/ops/common/chunk_o.py'),
         ('fla/ops/common/backends/tilelang.py', 'fla/ops/common/chunk_o.py', 'fla/ops/attn/parallel.py'),
-        ('fla/ops/kda/backends/triton_ascend/chunk_bwd.py', 'fla/ops/gdn2/chunk_bwd.py', 'fla/ops/attn/parallel.py'),
+        ('fla/ops/kda/backends/triton_ascend/chunk_bwd.py', 'fla/ops/gdn2/chunk_bwd_wy.py', 'fla/ops/attn/parallel.py'),
         ('fla/ops/kda/backends/flash_kda.py', 'fla/ops/kda/chunk.py', 'fla/ops/attn/parallel.py'),
     ],
 )

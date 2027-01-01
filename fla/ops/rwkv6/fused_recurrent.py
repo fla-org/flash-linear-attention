@@ -104,6 +104,7 @@ def fused_recurrent_rwkv6_fwd_kernel(
 
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
+    'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
@@ -125,6 +126,8 @@ def fused_recurrent_rwkv6_bwd_kernel_dq(
     dq,  # gradient of query [NV, B, H, T, K]/[NV, B, T, H, K]
     dq1,  # gradient of query_aux [NV, B, H, T, K]/[NV, B, T, H, K]
     h0,
+    dht,  # gradient of final hidden state [N, H, K, V]
+    z0,  # terminal gate gradient seed [N, H, NV, K]
     cu_seqlens,
     scale,
     T,
@@ -136,6 +139,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dq(
     BV: tl.constexpr,
     REVERSE: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -171,7 +175,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dq(
         p_h0 = h0 + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
-    for _ in range(0, T):
+    for i_t in range(0, T):
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         b_w = tl.load(p_w, mask=mask_k, other=0).to(tl.float32)
@@ -182,7 +186,12 @@ def fused_recurrent_rwkv6_bwd_kernel_dq(
         b_dq = tl.sum(b_hq + b_kv * b_u[:, None] * b_do[None, :], 1) * scale
         b_dq1 = tl.sum(b_hq, 1)
         b_h = b_h * exp(b_w)[:, None]
-        b_h += b_kv
+        if USE_FINAL_STATE_GRADIENT:
+            # keep the final decayed pre-update state to seed dw without subtracting k * v from rounded ht
+            if i_t < T - 1:
+                b_h += b_kv
+        else:
+            b_h += b_kv
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=mask_k)
         tl.store(p_dq1, b_dq1.to(p_dq1.dtype.element_ty), mask=mask_k)
 
@@ -193,9 +202,20 @@ def fused_recurrent_rwkv6_bwd_kernel_dq(
         p_dq += (-1 if REVERSE else 1) * H*K
         p_dq1 += (-1 if REVERSE else 1) * H*K
 
+    if USE_FINAL_STATE_GRADIENT:
+        if T > 0:
+            p_dht = dht + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
+            b_dht = tl.load(p_dht, mask=mask_h, other=0).to(tl.float32)
+            b_z0 = tl.sum(b_h * b_dht, 1)
+        else:
+            b_z0 = tl.zeros([BK], dtype=tl.float32)
+        p_z0 = z0 + (i_nh * NV + i_v) * K + o_k
+        tl.store(p_z0, b_z0.to(p_z0.dtype.element_ty), mask=mask_k)
+
 
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['dh0'] is not None,
+    'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
@@ -219,6 +239,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dkv(
     dk1,  # gradient of key_aux [NV, B, H, T, K]/[NK, B, T, H, K]
     dv,  # gradient of value [NK, B, H, T, V]/[NV, B, T, H, V]
     dh0,  # gradient of initial hidden state [N, H, K, V]
+    dht,  # gradient of final hidden state [N, H, K, V]
     cu_seqlens,
     scale,
     T,
@@ -230,6 +251,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dkv(
     BV: tl.constexpr,
     REVERSE: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -263,6 +285,9 @@ def fused_recurrent_rwkv6_bwd_kernel_dkv(
     b_u = tl.load(p_u, mask=mask_k, other=0).to(tl.float32)
 
     b_dh = tl.zeros([BK, BV], dtype=tl.float32)
+    if USE_FINAL_STATE_GRADIENT:
+        p_dht = dht + i_nh * K*V + o_k[:, None] * V + o_v[None, :]
+        b_dh += tl.load(p_dht, mask=mask_h, other=0).to(tl.float32)
     for _ in range(T - 1, -1, -1):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32) * scale
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
@@ -295,6 +320,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dkv(
 
 
 @triton.heuristics({
+    'USE_FINAL_STATE_GRADIENT': lambda args: args['z0'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
@@ -314,6 +340,7 @@ def fused_recurrent_rwkv6_bwd_kernel_dw(
     dq,
     dk,
     dw,
+    z0,
     cu_seqlens,
     scale,
     T,
@@ -322,6 +349,8 @@ def fused_recurrent_rwkv6_bwd_kernel_dw(
     BT: tl.constexpr,
     BK: tl.constexpr,
     REVERSE: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -341,13 +370,20 @@ def fused_recurrent_rwkv6_bwd_kernel_dw(
     m_k = o_k < K
 
     b_z = tl.zeros([BK], dtype=tl.float32)
+    if USE_FINAL_STATE_GRADIENT:
+        p_z0 = z0 + i_nh * K + o_k
+        b_z += tl.load(p_z0, mask=m_k, other=0.0).to(tl.float32)
 
     i_t = 0 if not REVERSE else NT - 1
     for _ in range(NT):
-        o_q = i_t.to(tl.int64) * BT + 1 + o_i
+        # This scan runs opposite to the forward recurrence.
+        o_q = i_t.to(tl.int64) * BT + (1 if REVERSE else -1) + o_i
         o_kt = i_t.to(tl.int64) * BT + o_i
-        m_q = (o_q[:, None] < T) & m_k[None, :]
-        m_kt = (o_kt[:, None] < T - 1) & m_k[None, :]
+        m_q = (o_q[:, None] >= 0) & (o_q[:, None] < T) & m_k[None, :]
+        if REVERSE:
+            m_kt = (o_kt[:, None] < T - 1) & m_k[None, :]
+        else:
+            m_kt = (o_kt[:, None] > 0) & (o_kt[:, None] < T) & m_k[None, :]
         m_wt = (o_kt[:, None] < T) & m_k[None, :]
         p_q = q + (bos*H + i_h) * K + o_q[:, None] * (H*K) + o_k[None, :]
         p_k = k + (bos*H + i_h) * K + o_kt[:, None] * (H*K) + o_k[None, :]
@@ -361,6 +397,9 @@ def fused_recurrent_rwkv6_bwd_kernel_dw(
         b_dk = tl.load(p_dk, mask=m_kt, other=0.0).to(tl.float32)
         b_dw = (b_q * b_dq * scale) - b_k * b_dk
         b_c = b_z[None, :] + tl.dot(m_i, b_dw, allow_tf32=False)
+        if USE_FINAL_STATE_GRADIENT and not USE_INITIAL_STATE:
+            first = 0 if REVERSE else T - 1
+            b_c = tl.where(o_kt[:, None] == first, 0., b_c)
         tl.store(p_dw, b_c.to(p_dw.dtype.element_ty), mask=m_wt)
         if i_t >= 0:
             b_z += tl.sum(b_dw, 0)
@@ -420,20 +459,30 @@ def fused_recurrent_rwkv6_bwd(
     v: torch.Tensor,
     w: torch.Tensor,
     u: torch.Tensor,
-    do: torch.Tensor,
+    do: torch.Tensor | None,
     scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     reverse: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    *,
+    dht: torch.Tensor | None = None,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    if dht is not None:
+        if dht.shape != (N, H, K, V):
+            raise ValueError(f"Expected dht with shape {(N, H, K, V)}, got {tuple(dht.shape)}.")
+        if dht.device != k.device:
+            raise ValueError("Expected dht on the input device.")
+        dht = dht.contiguous()
+    do = v.new_zeros(v.shape) if do is None else do.contiguous()
 
     BK, BV = min(triton.next_power_of_2(K), 16), min(triton.next_power_of_2(V), 64)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
 
     dq = q.new_empty(NV, *q.shape, dtype=torch.float)
     dq1 = torch.empty_like(dq)
+    z0 = q.new_empty(N, H, NV, K, dtype=torch.float) if dht is not None else None
 
     grid = (NV * NK * N * H,)
     fused_recurrent_rwkv6_bwd_kernel_dq[grid](
@@ -445,6 +494,8 @@ def fused_recurrent_rwkv6_bwd(
         dq,
         dq1,
         initial_state,
+        dht,
+        z0,
         cu_seqlens,
         scale,
         T=T,
@@ -458,6 +509,7 @@ def fused_recurrent_rwkv6_bwd(
     )
     dq = dq.sum(0)
     dq1 = dq1.sum(0)
+    z0 = z0.sum(2).contiguous() if z0 is not None else None
 
     BK, BV = min(triton.next_power_of_2(K), 32), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
@@ -479,6 +531,7 @@ def fused_recurrent_rwkv6_bwd(
         dk1,
         dv,
         dh0,
+        dht,
         cu_seqlens,
         scale,
         T=T,
@@ -502,12 +555,14 @@ def fused_recurrent_rwkv6_bwd(
         dq1,
         dk1,
         dw,
+        z0,
         cu_seqlens,
         scale,
         T=T,
         H=H,
         K=K,
         REVERSE=not reverse,
+        USE_INITIAL_STATE=initial_state is not None or dht is None,
     )
     du = (do.float() * v).sum(-1, True, dtype=torch.float) * q * k * scale
     du = du.sum((0, 1))
@@ -544,6 +599,7 @@ class FusedRecurrentRWKV6Function(torch.autograd.Function):
             reverse=reverse,
             cu_seqlens=cu_seqlens,
         )
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(q, k, v, w, u, initial_state)
         ctx.scale = scale
         ctx.reverse = reverse
@@ -554,6 +610,8 @@ class FusedRecurrentRWKV6Function(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do, dht):
+        if do is None and dht is None:
+            return (None,) * 10
         q, k, v, w, u, initial_state = ctx.saved_tensors
 
         dq, dk, dv, dw, du, dh0 = fused_recurrent_rwkv6_bwd(
@@ -567,6 +625,7 @@ class FusedRecurrentRWKV6Function(torch.autograd.Function):
             initial_state=initial_state,
             reverse=ctx.reverse,
             cu_seqlens=ctx.cu_seqlens,
+            dht=dht,
         )
         dh0 = dh0.to(initial_state) if dh0 is not None else dh0
         return dq.to(q), dk.to(k), dv.to(v), dw.to(w), du.to(u), None, dh0, None, None, None

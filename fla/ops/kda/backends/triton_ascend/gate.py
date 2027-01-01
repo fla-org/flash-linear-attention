@@ -9,22 +9,18 @@
 
 from __future__ import annotations
 
-from functools import cache
-
 import torch
 import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.kda.gate import fused_kda_gate, kda_gate_bwd, kda_gate_chunk_cumsum, kda_gate_fwd
-from fla.ops.utils.index import prepare_chunk_indices
+from fla.ops.kda.gate import fused_kda_gate, kda_gate_bwd, kda_gate_fwd
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
-    get_ub_manager,
     max_grid_axis_chunks,
 )
 
@@ -32,11 +28,9 @@ NUM_WARPS = 4
 # Peak live fp32 tiles: input + output (+ bias path).
 GATE_FWD_MEM_MULT = 3.0
 GATE_BWD_MEM_MULT = 5.0
-CHUNK_CUMSUM_MEM_MULT = 8.0
 SAFETY_MARGIN = 0.85
 FALLBACK_BT = 32
 FALLBACK_BT_FWD = 64
-FALLBACK_BS = 32
 
 
 def get_gate_fwd_bt(T: int, K: int) -> int:
@@ -62,22 +56,6 @@ def get_gate_bwd_bt(T: int, K: int) -> int:
         dtype_size=4,
         fallback=FALLBACK_BT,
         max_block=FALLBACK_BT,
-    )
-
-
-@cache
-def get_chunk_cumsum_bs(BT: int, S: int, *, ub_capacity_bits: int) -> int:
-    # the budget keys the cache; the shared helper still owns the resource calculation.
-    return compute_row_tile_block_size(
-        row_dim=BT,
-        fixed_dim=S,
-        memory_multiplier=CHUNK_CUMSUM_MEM_MULT,
-        tiling_row=False,
-        safety_margin=SAFETY_MARGIN,
-        dtype_size=4,
-        fallback=FALLBACK_BS,
-        min_block=1,
-        max_block=triton.next_power_of_2(S),
     )
 
 
@@ -165,62 +143,6 @@ def launch_gate_bwd(
                 NT_OFFSET=nt_off,
                 H_OFFSET=h_off,
             )
-
-
-def launch_gate_chunk_cumsum(
-    *,
-    s: torch.Tensor,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    o: torch.Tensor,
-    scale: float | None,
-    cu_seqlens: torch.LongTensor | None,
-    chunk_indices: torch.LongTensor | None,
-    lower_bound: float | None,
-    T: int,
-    B: int,
-    H: int,
-    S: int,
-    BT: int,
-    BS: int,
-    NT: int,
-    reverse: bool,
-    use_graph: bool,
-) -> None:
-    bh_total = B * H
-    ns = triton.cdiv(S, BS)
-    kernel_kwargs = dict(
-        s=s,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=o,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        H=H,
-        S=S,
-        BT=BT,
-        BS=BS,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-        num_warps=NUM_WARPS,
-    )
-    max_nt = max_grid_axis_chunks(NT, ns * bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, NT, max_nt):
-        nt_len = min(max_nt, NT - nt_off)
-        if cu_seqlens is not None:
-            kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-            kernel_kwargs['NT_OFFSET'] = 0
-        else:
-            kernel_kwargs['chunk_indices'] = chunk_indices
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        max_bh = max_grid_axis_chunks(bh_total, ns * nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for bh_off in range(0, bh_total, max_bh):
-            bh_len = min(max_bh, bh_total - bh_off)
-            kernel_kwargs['BH_OFFSET'] = bh_off
-            kda_gate_chunk_cumsum_vector_kernel_npu[(ns, nt_len, bh_len)](**kernel_kwargs)
 
 
 @triton.heuristics({
@@ -429,138 +351,6 @@ def _launch_gate_bwd(
             )
 
 
-@triton.heuristics({
-    'HAS_A': lambda args: args['A_log'] is not None,
-    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-    'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
-})
-@triton.jit(do_not_specialize=['T'])
-def kda_gate_chunk_cumsum_vector_kernel_npu(
-    s,
-    A_log,
-    dt_bias,
-    o,
-    scale,
-    cu_seqlens,
-    chunk_indices,
-    lower_bound,
-    T,
-    H: tl.constexpr,
-    S: tl.constexpr,
-    BT: tl.constexpr,
-    BS: tl.constexpr,
-    REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
-    NT_OFFSET: tl.constexpr,
-    BH_OFFSET: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
-):
-    i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_t += NT_OFFSET
-    i_bh += BH_OFFSET
-    i_b, i_h = i_bh // H, i_bh % H
-
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = (eos - bos).to(tl.int32)
-    else:
-        bos = tl.cast(i_b, tl.int64) * T
-        eos = bos + T
-
-    o_t = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
-    m_t = (o_t >= 0) & (o_t < T)
-    o_s = i_s * BS + tl.arange(0, BS)
-    m_s = (o_s >= 0) & (o_s < S)
-    m_p_s = m_t[:, None] & m_s[None, :]
-    p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H * S) + o_s[None, :]
-    p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H * S) + o_s[None, :]
-    b_s = tl.load(p_s, mask=m_p_s, other=0).to(tl.float32)
-
-    if HAS_BIAS:
-        p_b = dt_bias + i_h * S + o_s
-        b_bias = tl.load(p_b, mask=m_s, other=0).to(tl.float32)
-        b_s = b_s + b_bias[None, :]
-
-    b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
-    if not USE_LOWER_BOUND:
-        b_gate = -(exp(b_A) if HAS_A else b_A) * softplus(b_s)
-    else:
-        b_gate = lower_bound * tl.sigmoid((exp(b_A) if HAS_A else b_A) * b_s)
-
-    if REVERSE:
-        b_o = tl.cumsum(b_gate, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_gate, axis=0)
-
-    if HAS_SCALE:
-        b_o *= scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_p_s)
-
-
-def _launch_gate_chunk_cumsum(
-    *,
-    s: torch.Tensor,
-    A_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    o: torch.Tensor,
-    scale: float | None,
-    cu_seqlens: torch.LongTensor | None,
-    chunk_indices: torch.LongTensor | None,
-    lower_bound: float | None,
-    T: int,
-    B: int,
-    H: int,
-    S: int,
-    BT: int,
-    BS: int,
-    NT: int,
-    reverse: bool,
-    use_graph: bool,
-) -> None:
-    bh_total = B * H
-    ns = triton.cdiv(S, BS)
-    kernel_kwargs = dict(
-        s=s,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=o,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        H=H,
-        S=S,
-        BT=BT,
-        BS=BS,
-        REVERSE=reverse,
-        USE_GRAPH=use_graph,
-    )
-    max_nt = max_grid_axis_chunks(NT, ns * bh_total, max_grid=ASCEND_MAX_GRID_DIM)
-    for nt_off in range(0, NT, max_nt):
-        nt_len = min(max_nt, NT - nt_off)
-        if cu_seqlens is not None:
-            kernel_kwargs['chunk_indices'] = chunk_indices[nt_off:nt_off + nt_len]
-            kernel_kwargs['NT_OFFSET'] = 0
-        else:
-            kernel_kwargs['chunk_indices'] = chunk_indices
-            kernel_kwargs['NT_OFFSET'] = nt_off
-        max_bh = max_grid_axis_chunks(bh_total, ns * nt_len, max_grid=ASCEND_MAX_GRID_DIM)
-        for bh_off in range(0, bh_total, max_bh):
-            bh_len = min(max_bh, bh_total - bh_off)
-            kernel_kwargs['BH_OFFSET'] = bh_off
-            kda_gate_chunk_cumsum_vector_kernel_npu[(ns, nt_len, bh_len)](**kernel_kwargs)
-
-
 @register(kda_gate_fwd, backend=TritonAscendBackend)
 @input_guard
 def kda_gate_fwd_npu(
@@ -625,54 +415,6 @@ def kda_gate_bwd_npu(
     dbias = dbias.sum(0).to(dt_bias) if dt_bias is not None else None
 
     return dg, dA, dbias
-
-
-@register(kda_gate_chunk_cumsum, backend=TritonAscendBackend)
-@input_guard
-def kda_gate_chunk_cumsum_npu(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None,
-    chunk_size: int,
-    scale: float = None,
-    dt_bias: torch.Tensor | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-    chunk_indices: torch.LongTensor | None = None,
-    lower_bound: float | None = None,
-    use_graph: bool = False,
-) -> torch.Tensor:
-    if cu_seqlens is not None:
-        assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
-    assert len(g.shape) == 4
-    B, T, H, S = g.shape
-    BT = chunk_size
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    assert chunk_size == 2 ** (chunk_size.bit_length() - 1), "chunk_size must be a power of 2"
-
-    BS = get_chunk_cumsum_bs(BT, S, ub_capacity_bits=get_ub_manager().ub_capacity_bits)
-    g_org, o = g, (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=output_dtype or g.dtype)
-    launch_gate_chunk_cumsum(
-        s=g_org,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=o,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        B=B,
-        H=H,
-        S=S,
-        BT=BT,
-        BS=BS,
-        NT=NT,
-        reverse=False,
-        use_graph=use_graph,
-    )
-    return o
 
 
 class KDAGateFunctionNPU(torch.autograd.Function):

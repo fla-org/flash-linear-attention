@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets, solve_tril
 from fla.ops.utils.op import exp
 from fla.utils import IS_TF32_SUPPORTED
@@ -335,6 +336,7 @@ def get_state_block_size(K: int, E: int) -> tuple[int, int]:
     return BV, 4 if E <= 2 else 8
 
 
+@dispatch
 def chunk_triadic_gdn_fwd_h(
     k: torch.Tensor,
     v: torch.Tensor,

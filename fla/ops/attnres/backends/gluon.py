@@ -28,7 +28,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy as cp
 
 from fla.backends import GluonBackend, register
-from fla.ops.attnres.fused import fused_attnres
+from fla.ops.attnres.fused import _flatten_residual, fused_attnres
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import barrier
 from fla.utils import (
@@ -37,6 +37,12 @@ from fla.utils import (
     autotune_cache_kwargs,
     input_guard,
 )
+
+# Triton versions before 3.8 expose only the legacy async copy name.
+if hasattr(cp, "async_load"):
+    async_load = cp.async_load
+else:
+    async_load = cp.async_copy_global_to_shared
 
 # tokens per bwd program (BT * KT); each program spills one fp32 dqw/dow partial row
 GROUP = 32
@@ -176,9 +182,9 @@ def attnres_fwd_kernel_gluon(
     # double-buffered cp.async over the L sources
     b_vs = gl.allocate_shared_memory(res[0].dtype.element_ty, [2, BT, BD], smem_layout)
     if NEEDS_DMASK:
-        cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
+        async_load(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
     else:
-        cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
+        async_load(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
     cp.commit_group()
 
     b_m = gl.full([BT], float('-inf'), gl.float32, layout=sl_t)
@@ -187,14 +193,14 @@ def attnres_fwd_kernel_gluon(
     for i_l in gl.static_range(L):
         if i_l + 1 < L:
             if NEEDS_DMASK:
-                cp.async_copy_global_to_shared(
+                async_load(
                     b_vs.index((i_l + 1) % 2),
                     res[i_l + 1] + o_v,
                     mask=m_d[None, :],
                     eviction_policy="evict_first",
                 )
             else:
-                cp.async_copy_global_to_shared(b_vs.index((i_l + 1) % 2), res[i_l + 1] + o_v, eviction_policy="evict_first")
+                async_load(b_vs.index((i_l + 1) % 2), res[i_l + 1] + o_v, eviction_policy="evict_first")
             cp.commit_group()
             cp.wait_group(1)
         else:
@@ -307,28 +313,28 @@ def attnres_bwd_kernel_dv_gluon(
 
         # do goes first so its wait count is independent of the V schedule
         if NEEDS_DMASK:
-            cp.async_copy_global_to_shared(b_dos, do + o_v, mask=m_d[None, :])
+            async_load(b_dos, do + o_v, mask=m_d[None, :])
         else:
-            cp.async_copy_global_to_shared(b_dos, do + o_v)
+            async_load(b_dos, do + o_v)
         cp.commit_group()
         if RESIDENT:
             for i_l in gl.static_range(L):
                 if NEEDS_DMASK:
-                    cp.async_copy_global_to_shared(
+                    async_load(
                         b_vs.index(i_l),
                         res[i_l] + o_v,
                         mask=m_d[None, :],
                         eviction_policy="evict_first",
                     )
                 else:
-                    cp.async_copy_global_to_shared(b_vs.index(i_l), res[i_l] + o_v, eviction_policy="evict_first")
+                    async_load(b_vs.index(i_l), res[i_l] + o_v, eviction_policy="evict_first")
                 cp.commit_group()
             cp.wait_group(L)
         else:
             if NEEDS_DMASK:
-                cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
+                async_load(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
             else:
-                cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
+                async_load(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
             cp.commit_group()
             cp.wait_group(1)
 
@@ -353,14 +359,14 @@ def attnres_bwd_kernel_dv_gluon(
                 else:
                     if i_l + 1 < L:
                         if NEEDS_DMASK:
-                            cp.async_copy_global_to_shared(
+                            async_load(
                                 b_vs.index((i_l + 1) % 2),
                                 res[i_l + 1] + o_v,
                                 mask=m_d[None, :],
                                 eviction_policy="evict_first",
                             )
                         else:
-                            cp.async_copy_global_to_shared(
+                            async_load(
                                 b_vs.index((i_l + 1) % 2),
                                 res[i_l + 1] + o_v,
                                 eviction_policy="evict_first",
@@ -392,9 +398,9 @@ def attnres_bwd_kernel_dv_gluon(
         if not RESIDENT and not SAVE_OPRE:
             # re-prime the ring for the second streaming pass
             if NEEDS_DMASK:
-                cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
+                async_load(b_vs.index(0), res[0] + o_v, mask=m_d[None, :], eviction_policy="evict_first")
             else:
-                cp.async_copy_global_to_shared(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
+                async_load(b_vs.index(0), res[0] + o_v, eviction_policy="evict_first")
             cp.commit_group()
 
         for i_l in gl.static_range(L):
@@ -404,14 +410,14 @@ def attnres_bwd_kernel_dv_gluon(
             else:
                 if i_l + 1 < L:
                     if NEEDS_DMASK:
-                        cp.async_copy_global_to_shared(
+                        async_load(
                             b_vs.index((i_l + 1) % 2),
                             res[i_l + 1] + o_v,
                             mask=m_d[None, :],
                             eviction_policy="evict_first",
                         )
                     else:
-                        cp.async_copy_global_to_shared(
+                        async_load(
                             b_vs.index((i_l + 1) % 2),
                             res[i_l + 1] + o_v,
                             eviction_policy="evict_first",
@@ -594,6 +600,9 @@ def _fused_attnres_bwd(
 
     dvs = [torch.empty_like(r) for r in residuals]
     dres = _check_sources(dvs)
+    # cp.async needs a 16-byte-aligned source; contiguous() keeps the base pointer of an offset view
+    if do.data_ptr() % 16 != 0:
+        do = do.clone(memory_format=torch.contiguous_format)
     dqw = torch.empty(NP, D, device=do.device, dtype=torch.float32)
     dq = torch.empty_like(q)
     dw = torch.empty_like(w)
@@ -740,7 +749,7 @@ def fused_attnres_gluon(
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     output_shape = residuals[0].shape
     D = output_shape[-1]
-    flat_residuals = tuple(r.reshape(-1, D).contiguous() for r in residuals)
+    flat_residuals = tuple(_flatten_residual(r, D) for r in residuals)
 
     o, p = FusedAttnresGluonFunction.apply(
         query, rms_weight, output_rms_weight, rms_eps, scale, return_weights, checkpoint_level, *flat_residuals,

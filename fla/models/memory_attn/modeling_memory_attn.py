@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -178,51 +177,30 @@ class MemoryAttnPreTrainedModel(FLAPreTrainedModel):
     _no_split_modules = ['MemoryAttnBlock']
     _supports_cache_class = True
 
-    def __init__(self, *inputs, **kwargs):
-        super().__init__(*inputs, **kwargs)
-
-    def _init_weights(
+    def resize_token_embeddings(
         self,
-        module: nn.Module,
-        rescale_prenorm_residual: bool = False,
-        num_residuals_per_layer: int = 2,
-    ):
-        if isinstance(module, (nn.Linear, nn.Conv1d)):
-            if getattr(module, '_is_attnres_proj', False):
-                # attnres pseudo-query (per-layer projection): zero init keeps
-                # the initial softmax uniform (paper §5)
-                nn.init.zeros_(module.weight)
-            else:
-                # Slightly different from the TF version which uses truncated_normal for initialization
-                # cf https://github.com/pytorch/pytorch/pull/5617
-                nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-        elif hasattr(module, 'reset_parameters'):
-            module.reset_parameters()
+        new_num_tokens: int | None = None,
+        pad_to_multiple_of: int | None = None,
+        mean_resizing: bool = True,
+    ) -> nn.Embedding:
+        embeddings = super().resize_token_embeddings(
+            new_num_tokens=new_num_tokens,
+            pad_to_multiple_of=pad_to_multiple_of,
+            mean_resizing=mean_resizing,
+        )
+        if new_num_tokens is None and pad_to_multiple_of is None:
+            return embeddings
 
-        if rescale_prenorm_residual:
-            # Reinitialize selected weights subject to the OpenAI GPT-2 Paper Scheme:
-            #   > A modified initialization which accounts for the accumulation on the residual path with model depth. Scale
-            #   > the weights of residual layers at initialization by a factor of 1/√N where N is the # of residual layers.
-            #   >   -- GPT-2 :: https://openai.com/blog/better-language-models/
-            #
-            # Reference (Megatron-LM): https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/models/gpt/gpt_model.py
-            p = None
-            if hasattr(module, 'o_proj'):
-                p = module.o_proj.weight
-            elif hasattr(module, 'down_proj'):
-                p = module.down_proj.weight
-            if p is not None:
-                # Special Scaled Initialization --> There are 2 Layer Norms per Transformer Block
-                # Following Pytorch init, except scale by 1/sqrt(2 * n_layer)
-                # We need to reinit p since this code could be called multiple times
-                # Having just p *= scale would repeatedly scale it down
-                nn.init.kaiming_uniform_(p, a=math.sqrt(5))
-                with torch.no_grad():
-                    p /= math.sqrt(num_residuals_per_layer * self.config.num_hidden_layers)
+        self.base_model.vocab_size = self.vocab_size
+        for layer in self.base_model.layers:
+            requires_grad = layer.attn.m_proj.weight.requires_grad
+            layer.attn.m_proj = self._get_resized_embeddings(
+                old_embeddings=layer.attn.m_proj,
+                new_num_tokens=self.vocab_size,
+                mean_resizing=mean_resizing,
+            )
+            layer.attn.m_proj.requires_grad_(requires_grad)
+        return embeddings
 
 
 class MemoryAttnModel(MemoryAttnPreTrainedModel):
@@ -246,12 +224,6 @@ class MemoryAttnModel(MemoryAttnPreTrainedModel):
         self.gradient_checkpointing = False
 
         self.post_init()
-
-    def get_input_embeddings(self):
-        return self.embeddings
-
-    def set_input_embeddings(self, value):
-        self.embeddings = value
 
     def forward(
         self,
@@ -284,11 +256,7 @@ class MemoryAttnModel(MemoryAttnPreTrainedModel):
         if use_cache and not isinstance(past_key_values, Cache):
             past_key_values = Cache.from_legacy_cache(past_key_values)
 
-        if inputs_embeds is None:
-            inputs_embeds = self.embeddings(input_ids)
-
-        # embed positions
-        hidden_states = inputs_embeds
+        hidden_states = self.embeddings(input_ids)
 
         # list of completed block summaries (kept as separate tensors so
         # `fused_attnres` can ingest them via its pointer-table API

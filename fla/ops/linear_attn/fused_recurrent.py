@@ -10,9 +10,11 @@ import torch
 from fla.backends import dispatch
 from fla.ops.linear_attn.utils import normalize_with_z_state
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
+from fla.utils import input_guard
 
 
 @dispatch('linear_attn')
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_linear_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -23,6 +25,7 @@ def fused_recurrent_linear_attn(
     reverse: bool = False,
     normalize: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -48,6 +51,9 @@ def fused_recurrent_linear_attn(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        out (torch.Tensor, Optional):
+            Contiguous caller buffer of shape `[B, T, H, V]` overwritten in place. Not supported with `normalize=True`.
+            Inference-only: raises if inputs require grad under grad mode. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -74,6 +80,12 @@ def fused_recurrent_linear_attn(
             )
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    if out is not None:
+        assert not normalize, "out= is not supported when normalize=True"
+    out_dtype = q.dtype
+    if normalize and out_dtype in (torch.float16, torch.bfloat16):
+        # keep the unnormalized numerator in float32 so it does not overflow before normalization
+        q, k, v = q.float(), k.float(), v.float()
     o, final_state = fused_recurrent_simple_gla(
         q=q,
         k=k,
@@ -83,8 +95,9 @@ def fused_recurrent_linear_attn(
         output_final_state=output_final_state,
         reverse=reverse,
         cu_seqlens=cu_seqlens,
+        out=out,
     )
     if normalize:
         o, z_state = normalize_with_z_state(o, q, k, scale, z_init, reverse, cu_seqlens)
-        return o, (final_state, z_state)
+        return o.to(out_dtype), (final_state, z_state)
     return o, final_state

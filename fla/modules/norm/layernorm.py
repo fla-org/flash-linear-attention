@@ -421,7 +421,7 @@ def layer_norm_fwd(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # use the row kernel at D == 512 to fit Intel scratch-space limits.
     if D <= 512 and not (D == 512 and IS_INTEL):
-        NB = triton.cdiv(T, 2048)
+        NB = triton.next_power_of_2(triton.cdiv(T, 2048))
 
         def grid(meta):
             return (triton.cdiv(T, meta['BT']),)
@@ -503,6 +503,13 @@ def layer_norm_bwd(
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+    if T == 0:
+        # empty input: nothing to launch, the weight and bias gradients are zero
+        dw = torch.zeros_like(weight) if weight is not None else None
+        db = torch.zeros_like(bias) if bias is not None else None
+        if has_residual and dx.dtype == x.dtype:
+            dres_in = dx
+        return (dx, dw, db, dres_in) if not recompute_output else (dx, dw, db, dres_in, y)
     # cap the per-group program count for short sequences.
     NS = min(triton.cdiv(get_multiprocessor_count(x.device.index), G), T // G) * G
     BS = triton.cdiv(T, NS)
@@ -514,7 +521,7 @@ def layer_norm_bwd(
 
     # use the row kernel at D == 512 to fit Intel scratch-space limits.
     if D <= 512 and not (D == 512 and IS_INTEL):
-        NB = triton.cdiv(T, 2048)
+        NB = triton.next_power_of_2(triton.cdiv(T, 2048))
         layer_norm_bwd_kernel[grid](
             x=x,
             w=weight,

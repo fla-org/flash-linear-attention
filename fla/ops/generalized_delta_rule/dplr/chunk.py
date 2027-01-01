@@ -96,6 +96,9 @@ def chunk_dplr_fwd(
         chunk_indices=chunk_indices,
         safe_gate=safe_gate,
     )
+    del A_ab
+    if not disable_recompute:
+        del A_ak, ag, A_ab_inv
 
     if cp_context is not None:
         initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
@@ -124,6 +127,9 @@ def chunk_dplr_fwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del u
+    if not disable_recompute:
+        del w, kg, bg, gi, ge
 
     if cp_context is not None:
         initial_state = compress_h0(initial_state, context=cp_context)
@@ -349,6 +355,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
+        del A_qb
 
         if cp_context is not None:
             dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
@@ -380,6 +387,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
+        del qg, dv_new_intra
 
         dv = chunk_dplr_bwd_dv(
             A_qk=A_qk,
@@ -408,7 +416,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             scale=scale,
             chunk_indices=ctx.chunk_indices,
         )
-        del v_new
+        del v_new, h, dh, w, kg, bg
 
         dA_ab, dA_ak, dv, dag = chunk_dplr_bwd_wy(
             A_ab_inv=A_ab_inv,
@@ -422,7 +430,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
-        del A_ak
+        del A_ak, A_ab_inv, ag, dw, dv_new
 
         dq, dk, da, db, dgk = chunk_dplr_bwd_dqk_intra(
             q=q,
@@ -446,6 +454,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             safe_gate=ctx.safe_gate,
             chunk_indices=ctx.chunk_indices,
         )
+        del gi, ge, dA_qk, dA_qb, dA_ak, dA_ab, dgk_last, dqg, dkg, dag, dbg
 
         return (
             dq.to(q), dk.to(k), dv.to(v), da.to(a), db.to(b), dgk.to(gk),
