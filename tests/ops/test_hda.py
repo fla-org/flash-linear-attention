@@ -45,6 +45,12 @@ def check_state(ref, out, tol):
     [
         pytest.param(2, 63, 1, 2, 64, torch.float32, None, id='dense-grouped-tail'),
         pytest.param(1, 95, 1, 2, 64, torch.bfloat16, None, id='bf16-retrieval'),
+        pytest.param(2, 137, 2, 4, 128, torch.bfloat16, None, id='dense-bf16-d128-tail'),
+        pytest.param(
+            2, 225, 8, 64, 128, torch.bfloat16, None,
+            id='dense-bf16-d128-wide',
+            marks=pytest.mark.skipif(not IS_NVIDIA, reason='Wide CUDA backward tile at 1024 per-head chunks'),
+        ),
         pytest.param(1, 131, 1, 2, 128, torch.bfloat16, [0, 5, 130, 131], id='packed-one-token-tail'),
         pytest.param(1, 66, 2, 2, 128, torch.float32, [0, 1, 33, 66], id='packed-boundaries'),
         pytest.param(1, 9, 1, 1, 64, torch.float64, None, id='double'),

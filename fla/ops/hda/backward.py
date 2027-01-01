@@ -201,8 +201,9 @@ def hda_bwd_kernel_block(
     dlog = q * dq + k * (dk_read - dk_write)
     dg = tl.cumsum(dlog, 0, reverse=True) + dend[None, :]
     if D == 4 * L and cu_seqlens is None:
-        # One CTA owns these rows of DS. After the last load its BF16 tile
-        # can hold exactly two FP32 [L, BK] derivatives, including the tail.
+        # Each CTA owns BK rows of DS. The BF16 read and FP32 scratch strides
+        # match in bytes (D * 2 == 2 * L * 4), so both [L, BK] gradients fit
+        # in those same rows after the last load, even for a partial chunk.
         tl.debug_barrier()
         scratch = DS.to(tl.pointer_type(tl.float32))
         out = (p * D + tile * BK) * (2 * L) + t[:, None] * BK + tl.arange(0, BK)[None, :]

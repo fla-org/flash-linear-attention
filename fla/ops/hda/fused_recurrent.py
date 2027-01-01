@@ -9,7 +9,7 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from fla.ops.hda.naive import naive_recurrent_hda
 from fla.ops.hda.slots import advance, filter_channels, load_slots, saturate, store_slots, visit_slot

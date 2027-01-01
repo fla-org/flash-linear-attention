@@ -9,7 +9,7 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from fla.ops.utils.op import unflatten_program_id
 
