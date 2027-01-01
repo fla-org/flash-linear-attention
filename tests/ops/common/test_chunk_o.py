@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from einops import repeat
 
-from fla.ops.common.chunk_o import chunk_bwd_dv
+from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv
 from fla.ops.gated_delta_product import chunk_gated_delta_product, naive_recurrent_gated_delta_product
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, naive_recurrent_gated_delta_rule
 from fla.utils import IS_NPU, assert_close, device
@@ -115,7 +115,6 @@ def test_chunk_bwd_dv_gateless(B: int, T: int, HV: int):
         pytest.param(128, 64, 128, None, False, id='K128-V64-dense'),
         pytest.param(128, 32, 128, None, False, id='K128-V32-dense'),
         pytest.param(128, 128, 128, None, False, id='K128-V128-dense'),
-        pytest.param(128, 128, 130, [0, 1, 2, 65, 130], False, id='K128-V128-varlen'),
         pytest.param(64, 96, 128, None, False, id='K64-V96-dense'),
         pytest.param(100, 100, 128, None, False, id='K100-V100-dense'),
     ],
@@ -232,6 +231,112 @@ def test_chunk_gdp_bwd_k64_v32_ub_regression_npu(T: int, cu_seqlens: list[int] |
         tri_grads,
         (0.008, 0.008, 0.008, 0.02, 0.02),
         strict=False,
+    ):
+        assert torch.isfinite(actual).all(), name
+        assert_close(name, expected, actual, tol)
+
+
+@pytest.mark.skipif(not IS_NPU, reason="Ascend chunk_dg_bwd_kernel_hdh varlen regression")
+@pytest.mark.parametrize(
+    ('K', 'V', 'cu_seqlens'),
+    [
+        pytest.param(128, 128, [0, 1, 2, 65, 130], id='K128-V128-varlen'),
+        pytest.param(64, 96, [0, 1, 2, 65, 130], id='K64-V96-varlen'),
+    ],
+)
+def test_chunk_bwd_dqkwg_varlen_npu(K: int, V: int, cu_seqlens: list[int]):
+    torch.manual_seed(42)
+    B, H, HV, BT = 1, 2, 4, 64
+    T = cu_seqlens[-1]
+    dtype = torch.bfloat16
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.long, device=device)
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32), p=2, dim=-1).to(dtype).to(device)
+    v = (torch.randn(B, T, HV, V, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    w = (torch.randn(B, T, HV, K, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    do = (torch.randn(B, T, HV, V, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    dv = (torch.randn(B, T, HV, V, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    g = F.logsigmoid(torch.randn(B, T, HV, dtype=torch.float32, device=device))
+
+    # Build per-chunk cumulative gates and states for each variable-length sequence.
+    nt = sum((hi - lo + BT - 1) // BT for lo, hi in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=False))
+    h = (torch.randn(B, nt, HV, K, V, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    dh = (torch.randn(B, nt, HV, K, V, dtype=torch.float32) * 0.2).to(dtype).to(device)
+    scale = K ** -0.5
+
+    g_cum = torch.empty_like(g)
+    chunk_spans: list[tuple[int, int]] = []
+    for lo, hi in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=False):
+        for s in range(lo, hi, BT):
+            e = min(s + BT, hi)
+            g_cum[:, s:e] = g[:, s:e].cumsum(dim=1)
+            chunk_spans.append((s, e))
+
+    dq, dk, dw, dg = chunk_bwd_dqkwg(
+        q=q,
+        k=k,
+        v=v,
+        do=do,
+        h=h,
+        dh=dh,
+        w=w,
+        g=g_cum,
+        dv=dv,
+        scale=scale,
+        cu_seqlens=cu_seqlens_t,
+        chunk_size=BT,
+    )
+
+    # Pure PyTorch FP32 reference for chunk_bwd_dqkwg.
+    q_f = repeat(q.float(), 'b t h d -> b t (h r) d', r=HV // H)
+    k_f = repeat(k.float(), 'b t h d -> b t (h r) d', r=HV // H)
+    v_f, do_f, dv_f = v.float(), do.float(), dv.float()
+    h_f, dh_f = h.float(), dh.float()
+    dq_ref_hv = torch.zeros(B, T, HV, K, dtype=torch.float32, device=device)
+    dk_ref_hv = torch.zeros(B, T, HV, K, dtype=torch.float32, device=device)
+    dw_ref = torch.zeros(B, T, HV, K, dtype=torch.float32, device=device)
+    dg_ref = torch.zeros(B, T, HV, dtype=torch.float32, device=device)
+
+    for ci, (s, e) in enumerate(chunk_spans):
+        n = e - s
+        qi = q_f[0, s:e].transpose(0, 1)  # [HV, n, K]
+        ki = k_f[0, s:e].transpose(0, 1)
+        vi = v_f[0, s:e].transpose(0, 1)  # [HV, n, V]
+        doi = do_f[0, s:e].transpose(0, 1)
+        dvi = dv_f[0, s:e].transpose(0, 1)
+        hi_s = h_f[0, ci]  # [HV, K, V]
+        dhi_s = dh_f[0, ci]
+        gi = g_cum[0, s:e].transpose(0, 1)  # [HV, n]
+        g_last = gi[:, -1:]  # [HV, 1]
+
+        dwi = -(dvi @ hi_s.transpose(-1, -2))
+        dw_ref[0, s:e] = dwi.transpose(0, 1)
+
+        dqi = (doi @ hi_s.transpose(-1, -2)) * torch.exp2(gi).unsqueeze(-1) * scale
+        dki = (vi @ dhi_s.transpose(-1, -2)) * torch.exp2(g_last - gi).unsqueeze(-1)
+        dg_last = (hi_s * dhi_s).sum(dim=(-1, -2)) * torch.exp2(g_last.squeeze(-1)) + (dki * ki).sum(dim=(-1, -2))
+
+        tril = torch.tril(torch.ones(n, n, dtype=torch.bool, device=device))
+        ds = (doi @ vi.transpose(-1, -2)) * torch.exp2(gi.unsqueeze(-1) - gi.unsqueeze(-2)) * scale
+        ds = ds.masked_fill(~tril, 0.0)
+        dqi = dqi + ds @ ki
+        dki = dki + ds.transpose(-1, -2) @ qi
+
+        dgi = (dqi * qi).sum(dim=-1) - (dki * ki).sum(dim=-1)
+        dgi[:, -1] = dgi[:, -1] + dg_last
+
+        dq_ref_hv[0, s:e] = dqi.transpose(0, 1)
+        dk_ref_hv[0, s:e] = dki.transpose(0, 1)
+        dg_ref[0, s:e] = dgi.transpose(0, 1)
+
+    dq_ref = dq_ref_hv.view(B, T, H, HV // H, K).sum(3)
+    dk_ref = dk_ref_hv.view(B, T, H, HV // H, K).sum(3)
+
+    for name, expected, actual, tol in (
+        ('dq', dq_ref, dq, 0.008),
+        ('dk', dk_ref, dk, 0.008),
+        ('dw', dw_ref, dw, 0.008),
+        ('dg', dg_ref, dg, 0.02),
     ):
         assert torch.isfinite(actual).all(), name
         assert_close(name, expected, actual, tol)
