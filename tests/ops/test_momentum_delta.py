@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import math
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -463,13 +464,13 @@ def test_fused_recurrent(
     assert torch.equal(ref_ht, state)
 
 
-@pytest.mark.parametrize('op_name', ['fused_recurrent', 'chunk'])
 @pytest.mark.parametrize(
-    ('has_S', 'has_M'),
+    ('op_name', 'has_S', 'has_M'),
     [
-        pytest.param(False, True, id='M-only'),
-        pytest.param(True, False, id='S-only'),
-        pytest.param(True, True, id='S-and-M'),
+        pytest.param('fused_recurrent', False, True, id='fused_recurrent-M-only'),
+        pytest.param('fused_recurrent', True, False, id='fused_recurrent-S-only'),
+        pytest.param('chunk', False, True, id='chunk-M-only'),
+        pytest.param('chunk', True, False, id='chunk-S-only'),
     ],
 )
 def test_partial_initial_state_grad(op_name: str, has_S: bool, has_M: bool):
@@ -577,3 +578,35 @@ def test_fused_recurrent_inplace_partial_initial_state():
     assert state[0] is None
     assert tri_ht is state
     assert torch.equal(ref_ht[1], state[1])
+
+
+@pytest.mark.parametrize(
+    ('initial_state', 'expected_ok', 'expected_reason'),
+    [
+        pytest.param(None, True, None, id='none'),
+        pytest.param(('S0', 'M0'), True, None, id='both-tuple'),
+        pytest.param(['S0', 'M0'], True, None, id='both-list'),
+        pytest.param((None, None), True, None, id='both-none'),
+        pytest.param((None, 'M0'), False, 'partial initial_state is not supported in NPU chunk kernel', id='M-only-tuple'),
+        pytest.param([None, 'M0'], False, 'partial initial_state is not supported in NPU chunk kernel', id='M-only-list'),
+        pytest.param(('S0', None), False, 'partial initial_state is not supported in NPU chunk kernel', id='S-only-tuple'),
+        pytest.param(['S0', None], False, 'partial initial_state is not supported in NPU chunk kernel', id='S-only-list'),
+    ],
+)
+def test_chunk_npu_verifier_partial_initial_state(
+    initial_state,
+    expected_ok: bool,
+    expected_reason: str | None,
+):
+    from fla.ops.momentum_delta_rule.backends.triton_ascend import TritonAscendMomentumDeltaRuleBackend
+
+    backend = TritonAscendMomentumDeltaRuleBackend()
+    q = SimpleNamespace(device=SimpleNamespace(type='npu'))
+    k = SimpleNamespace(device=SimpleNamespace(type='npu'), shape=(1, 16, 2, 16))
+    v = SimpleNamespace(device=SimpleNamespace(type='npu'))
+    log_alpha = SimpleNamespace(device=SimpleNamespace(type='npu'))
+    log_mu = SimpleNamespace(device=SimpleNamespace(type='npu'))
+
+    assert backend.chunk_momentum_delta_rule_verifier(
+        q, k, v, log_alpha, log_mu, initial_state=initial_state,
+    ) == (expected_ok, expected_reason)
