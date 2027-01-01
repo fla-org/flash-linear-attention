@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
+from fla.ops.utils.grouped_heads import sum_grouped_heads
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, check_shared_mem
 
@@ -330,7 +331,7 @@ def prepare_precond_wy_repr_bwd(
     )
 
     if H != HV:
-        dk = dk.view(B, T, H, HV // H, K).sum(3)
-        dk_precond = dk_precond.view(B, T, H, HV // H, K).sum(3)
+        dk = sum_grouped_heads(x=dk, H=H)
+        dk_precond = sum_grouped_heads(x=dk_precond, H=H)
 
     return dk, dk_precond, dv, db, dg

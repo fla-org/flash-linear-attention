@@ -12,6 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.grouped_heads import sum_grouped_heads
 from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import (
     IS_INTEL,
@@ -796,8 +797,8 @@ def chunk_bwd_dqkwg(
     )
 
     if H != HV:
-        dq = dq.view(B, T, H, HV // H, K).sum(3)
-        dk = dk.view(B, T, H, HV // H, K).sum(3)
+        dq = sum_grouped_heads(x=dq, H=H)
+        dk = sum_grouped_heads(x=dk, H=H)
     if dg is not None:
         dg = dg.sum(0)
     return dq, dk, dw, dg
