@@ -422,10 +422,13 @@ def _run_activation_policy(rank, world_size, raw_gate):
             use_gate_in_kernel=raw_gate, use_beta_sigmoid_in_kernel=raw_gate,
             safe_gate=raw_gate, lower_bound=floor, **gate,
         )
+        expected_matrices = {'qkv_gate_beta': 0, 'packed_matrices': 1, 'matrices': 2, None: 2}
+        saved = out.grad_fn.saved_tensors
+        assert sum(t is not None and t.shape == (*q.shape[:-1], 64) for t in saved) == expected_matrices[policy]
         return (out.detach(), *torch.autograd.grad(out, leaves, do))
 
     expected = run(None)
-    for policy in ('inputs', 'matrices'):
+    for policy in ('qkv_gate_beta', 'matrices', 'packed_matrices'):
         torch.testing.assert_close(run(policy), expected, rtol=0, atol=0)
 
 

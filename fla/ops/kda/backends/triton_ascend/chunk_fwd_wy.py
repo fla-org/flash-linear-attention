@@ -188,6 +188,7 @@ def chunk_kda_fwd_kernel_wy_npu(
     GK_T_CONTIG: tl.constexpr,
     MASK_DMA: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
+    PACKED_MATRICES: tl.constexpr = False,
 ):
     T_max = T
     BH = B * HV
@@ -248,6 +249,11 @@ def chunk_kda_fwd_kernel_wy_npu(
             m_p_A = m_t[:, None]
             p_A = add_token_rows(A_ptr, row_base, rows[:, None], HV * BT, not MASK_DMA) + o_i[None, :]
             b_A = mload(p_A, m_p_A, MASK_DMA)
+            if PACKED_MATRICES:
+                # Akk is unit lower triangular. Its strict lower part lives in P.T.
+                upper = (o_i[:, None] < o_i[None, :]) & m_t[None, :]
+                diag = (o_i[:, None] == o_i[None, :]) & m_t[:, None]
+                b_A = tl.trans(tl.where(upper, b_A, diag.to(b_A.dtype)))
 
             last_idx = min(tl.cast(i_t, tl.int64) * BT + BT, T) - 1
 
@@ -310,6 +316,7 @@ def chunk_kda_fwd_wy_npu(
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
     _full_chunks: bool = False,
+    packed_matrices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -360,6 +367,7 @@ def chunk_kda_fwd_wy_npu(
             w=w,
             u=u,
             A=A,
+            PACKED_MATRICES=packed_matrices,
             gk=gk,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,

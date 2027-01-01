@@ -48,6 +48,7 @@ def chunk_kda_fwd(
     chunk_size: int = 64,
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
+    packed_matrices: bool = False,
 ):
     B, T, _, K = q.shape
     HV = v.shape[2]
@@ -59,7 +60,10 @@ def chunk_kda_fwd(
     )
     num_chunks = B * NT * HV
 
-    can_fuse = IS_TF32_SUPPORTED and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
+    can_fuse = (
+        not packed_matrices and IS_TF32_SUPPORTED
+        and q.dtype in (torch.bfloat16, torch.float16) and q.dtype == k.dtype == v.dtype
+    )
     use_intracard_cp = (
         cu_seqlens is not None
         and chunk_offsets is None
@@ -142,7 +146,13 @@ def chunk_kda_fwd(
                 use_graph=use_graph,
             )
         else:
-            w, u, qg, kg, Aqk, Akk = chunk_kda_fwd_intra(
+            intra = chunk_kda_fwd_intra
+            if packed_matrices:
+                from functools import partial
+
+                from fla.ops.kda.backends.triton_ascend.chunk_intra import chunk_kda_fwd_intra_npu
+                intra = partial(chunk_kda_fwd_intra_npu, packed_matrices=True)
+            w, u, qg, kg, Aqk, Akk = intra(
                 q=q,
                 k=k,
                 v=v,

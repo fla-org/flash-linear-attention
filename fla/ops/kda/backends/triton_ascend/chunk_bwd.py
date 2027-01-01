@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -126,6 +128,48 @@ def get_bwd_bv(V: int) -> int:
         min_block=16,
         max_block=min(MAX_TILE, triton.next_power_of_2(V)),
     )
+
+
+@triton.jit
+def _unpack_akk_kernel(
+    P, Out, CU, CI, T, tasks, stride_t, stride_h,
+    H: tl.constexpr, BT: tl.constexpr, ALIGNED: tl.constexpr,
+):
+    # Restore the unit lower triangle directly in the head-major WY workspace.
+    i = tl.arange(0, BT)
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        tile = (task // H).to(tl.int64)
+        head = (task % H).to(tl.int64)
+        if ALIGNED:
+            left = tile * BT
+            end = T
+        else:
+            doc = tl.load(CI + 2 * tile).to(tl.int64)
+            chunk = tl.load(CI + 2 * tile + 1).to(tl.int64)
+            left = tl.load(CU + doc).to(tl.int64) + chunk * BT
+            end = tl.load(CU + doc + 1).to(tl.int64)
+        valid = left + i < end
+        src = P + (left + i[:, None]) * stride_t + head * stride_h + i[None, :]
+        packed = mload(src, valid[:, None], not ALIGNED)
+        strict = (i[:, None] < i[None, :]) & valid[None, :]
+        diag = i[:, None] == i[None, :]
+        solved_t = tl.where(strict, packed, diag.to(packed.dtype))
+        dst = Out + (head * T + left + i[:, None]) * BT + i[None, :]
+        mstore(dst, tl.trans(solved_t), valid[:, None], not ALIGNED)
+
+
+def _unpack_akk(packed, cu_seqlens, chunk_indices, full_chunks):
+    _, t, h, bt = packed.shape
+    out = packed.new_empty(1, h, t, bt)
+    nt = len(chunk_indices)
+    # A subset of complete chunks in a packed batch can skip document tails.
+    aligned = not full_chunks and nt * bt == t
+    if nt:
+        _unpack_akk_kernel[(min(nt * h, ASCEND_MAX_GRID_DIM),)](
+            packed, out, cu_seqlens, chunk_indices, t, nt * h, packed.stride(1), packed.stride(2),
+            H=h, BT=bt, ALIGNED=aligned,
+        )
+    return out
 
 
 def prepare_time_contiguous_input(x: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, bool]:
@@ -1143,6 +1187,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
     cu_seqlens_cpu: torch.LongTensor | None = None,
     _full_chunks: bool = False,
     _feature_padded: bool = False,
+    packed_matrices: bool = False,
 ):
     B, T, H, K, HV, V = *k.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
@@ -1156,7 +1201,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
     if padding is not None:
         if _WY_TAIL_ONLY:
             outputs = wy_tail_only(
-                chunk_kda_bwd_wy_dqkg_npu,
+                partial(chunk_kda_bwd_wy_dqkg_npu, packed_matrices=True) if packed_matrices else chunk_kda_bwd_wy_dqkg_npu,
                 dict(q=q, k=k, v=v, v_new=v_new, g=g, beta=beta, A=A, h=h, do=do, dh=dh, dv=dv),
                 scale=scale,
                 state_v_first=state_v_first,
@@ -1170,6 +1215,7 @@ def chunk_kda_bwd_wy_dqkg_npu(
                 return outputs
         gather, valid, restore, padded_cu, padded_cu_cpu = padding
         outputs = chunk_kda_bwd_wy_dqkg_npu(
+            packed_matrices=packed_matrices,
             q=_pad_recurrence_tokens(q, gather, valid),
             k=_pad_recurrence_tokens(k, gather, valid),
             v=pack_head_first(v, indices=gather, valid=valid),
@@ -1265,7 +1311,10 @@ def chunk_kda_bwd_wy_dqkg_npu(
 
     v_arg, g_t_contig = prepare_time_contiguous_input(v, HV)
     beta_arg = prepare_time_contiguous_input(beta, HV)[0]
-    A_arg = prepare_time_contiguous_input(A, HV)[0]
+    if packed_matrices:
+        A_arg = _unpack_akk(A, cu_seqlens, chunk_indices, _full_chunks)
+    else:
+        A_arg = prepare_time_contiguous_input(A, HV)[0]
     dv_arg = prepare_time_contiguous_input(dv, HV)[0]
     k_arg, k_t_contig = k, False
     # gate tiles are already contiguous in K; avoid another full FP32 transpose.

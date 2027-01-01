@@ -60,6 +60,7 @@ def chunk_kda_bwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     output_dtype: torch.dtype | None = None,
+    packed_matrices: bool = False,
     **kwargs,
 ):
     B, T, H, K = q.shape
@@ -105,6 +106,7 @@ def chunk_kda_bwd(
         # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
         initial_state = expand_h0(initial_state, context=cp_context)
 
+    bwd_wy = chunk_kda_bwd_wy_dqkg
     if not disable_recompute:
         if use_gate_in_kernel or g is None:
             g = chunk_gate_cumsum_fwd(
@@ -121,7 +123,16 @@ def chunk_kda_bwd(
             )
             if not use_gate_in_kernel:
                 g_org = None
-        if Akk is None:
+        fwd_wy = chunk_kda_fwd_wy
+        if packed_matrices:
+            from functools import partial
+
+            from fla.ops.kda.backends.triton_ascend.chunk_bwd import chunk_kda_bwd_wy_dqkg_npu
+            from fla.ops.kda.backends.triton_ascend.chunk_fwd_wy import chunk_kda_fwd_wy_npu
+            fwd_wy = partial(chunk_kda_fwd_wy_npu, packed_matrices=True)
+            bwd_wy = partial(chunk_kda_bwd_wy_dqkg_npu, packed_matrices=True)
+            Akk = Aqk
+        elif Akk is None:
             from fla.ops.kda.backends.triton_ascend.chunk_intra import _chunk_kda_fwd_matrices
 
             Aqk, Akk = _chunk_kda_fwd_matrices(
@@ -135,7 +146,7 @@ def chunk_kda_bwd(
                 chunk_indices=chunk_indices,
                 safe_gate=safe_gate,
             )
-        w, u, qg, kg = chunk_kda_fwd_wy(
+        w, u, qg, kg = fwd_wy(
             k=k,
             v=v,
             beta=beta,
@@ -275,7 +286,7 @@ def chunk_kda_bwd(
         )
         del w, qg, kg
 
-    dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg(
+    dq, dk, dv, db, dg, dAkk = bwd_wy(
         q=q,
         k=k,
         v=v,

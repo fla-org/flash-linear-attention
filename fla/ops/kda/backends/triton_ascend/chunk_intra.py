@@ -427,6 +427,7 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
     NT_OFFSET,
     BH_OFFSET,
     USE_GRAPH: tl.constexpr = False,
+    PACKED_MATRICES: tl.constexpr = False,
 ):
     # Diagonal Akkd blocks are inverted by diag_solve before this kernel.
     i_t = tl.program_id(0) + NT_OFFSET
@@ -619,23 +620,41 @@ def chunk_kda_fwd_kernel_inter_solve_npu(
             allow_tf32=False,
         )
 
-    p_Akk0 = dma_rows(Akk, i_tc0, o_i[:, None], HV * BT, MASK_DMA)
-    p_Akk1 = dma_rows(Akk, i_tc1, o_i[:, None], HV * BT, MASK_DMA)
-    p_Akk2 = dma_rows(Akk, i_tc2, o_i[:, None], HV * BT, MASK_DMA)
-    p_Akk3 = dma_rows(Akk, i_tc3, o_i[:, None], HV * BT, MASK_DMA)
+    if PACKED_MATRICES:
+        tl.static_assert(NC == 2)
+        # Each program owns both diagonal tiles. The earlier kernel wrote Aqk
+        # there, so preserve its diagonal and put the transposed unit solve above it.
+        p_Aqk0 = dma_rows(Aqk, i_tc0, o_i[:, None], HV * BT, MASK_DMA)
+        p_00 = p_Aqk0 + o_i[None, :]
+        p_11 = p_Aqk1 + BC + o_i[None, :]
+        b_q00 = mload(p_00, m_tc0[:, None], MASK_DMA)
+        b_q11 = mload(p_11, m_tc1[:, None], MASK_DMA)
+        upper = o_i[:, None] < o_i[None, :]
+        b_p00 = tl.where(upper, tl.trans(b_Ai00), b_q00.to(tl.float32))
+        b_p11 = tl.where(upper, tl.trans(b_Ai11), b_q11.to(tl.float32))
+        # Invalid columns of the last partial tile must stay zero.
+        b_p01 = tl.where(m_tc1[None, :], tl.trans(b_Ai10), 0.)
+        mstore(p_00, b_p00.to(Aqk.dtype.element_ty), m_tc0[:, None], MASK_DMA)
+        mstore(p_11, b_p11.to(Aqk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
+        mstore(p_Aqk0 + BC + o_i[None, :], b_p01.to(Aqk.dtype.element_ty), m_tc0[:, None], MASK_DMA)
+    else:
+        p_Akk0 = dma_rows(Akk, i_tc0, o_i[:, None], HV * BT, MASK_DMA)
+        p_Akk1 = dma_rows(Akk, i_tc1, o_i[:, None], HV * BT, MASK_DMA)
+        p_Akk2 = dma_rows(Akk, i_tc2, o_i[:, None], HV * BT, MASK_DMA)
+        p_Akk3 = dma_rows(Akk, i_tc3, o_i[:, None], HV * BT, MASK_DMA)
 
-    mstore(p_Akk0 + o_i[None, :], b_Ai00.to(Akk.dtype.element_ty), m_tc0[:, None], MASK_DMA)
-    mstore(p_Akk1 + o_i[None, :], b_Ai10.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
-    mstore(p_Akk1 + BC + o_i[None, :], b_Ai11.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
-    if NC >= 3:
-        mstore(p_Akk2 + o_i[None, :], b_Ai20.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
-        mstore(p_Akk2 + BC + o_i[None, :], b_Ai21.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
-        mstore(p_Akk2 + 2 * BC + o_i[None, :], b_Ai22.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
-    if NC >= 4:
-        mstore(p_Akk3 + o_i[None, :], b_Ai30.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
-        mstore(p_Akk3 + BC + o_i[None, :], b_Ai31.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
-        mstore(p_Akk3 + 2 * BC + o_i[None, :], b_Ai32.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
-        mstore(p_Akk3 + 3 * BC + o_i[None, :], b_Ai33.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
+        mstore(p_Akk0 + o_i[None, :], b_Ai00.to(Akk.dtype.element_ty), m_tc0[:, None], MASK_DMA)
+        mstore(p_Akk1 + o_i[None, :], b_Ai10.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
+        mstore(p_Akk1 + BC + o_i[None, :], b_Ai11.to(Akk.dtype.element_ty), m_tc1[:, None], MASK_DMA)
+        if NC >= 3:
+            mstore(p_Akk2 + o_i[None, :], b_Ai20.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
+            mstore(p_Akk2 + BC + o_i[None, :], b_Ai21.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
+            mstore(p_Akk2 + 2 * BC + o_i[None, :], b_Ai22.to(Akk.dtype.element_ty), m_tc2[:, None], MASK_DMA)
+        if NC >= 4:
+            mstore(p_Akk3 + o_i[None, :], b_Ai30.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
+            mstore(p_Akk3 + BC + o_i[None, :], b_Ai31.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
+            mstore(p_Akk3 + 2 * BC + o_i[None, :], b_Ai32.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
+            mstore(p_Akk3 + 3 * BC + o_i[None, :], b_Ai33.to(Akk.dtype.element_ty), m_tc3[:, None], MASK_DMA)
 
 
 @input_guard
@@ -651,6 +670,7 @@ def _chunk_kda_fwd_matrices(
     safe_gate: bool = False,
     lower_bound: float | None = None,
     use_graph: bool = False,
+    packed_matrices: bool = False,
 ):
     B, T, H, K, HV = *k.shape, gk.shape[2]
     BT = chunk_size
@@ -677,7 +697,7 @@ def _chunk_kda_fwd_matrices(
         )
 
     Aqk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
-    Akk = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    Akk = Aqk if packed_matrices else torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
     Akkd = torch.zeros(B, T, HV, BC, device=k.device, dtype=torch.float32)
 
     if safe_gate:
@@ -784,6 +804,7 @@ def _chunk_kda_fwd_matrices(
             BC=BC,
             NC=NC,
             BK=inter_bk,
+            PACKED_MATRICES=packed_matrices,
             IS_VARLEN=is_varlen,
             MASK_DMA=_aligned_tile_mask(T, BT, K, inter_bk, cu_seqlens),
             USE_GRAPH=use_graph,
@@ -1107,11 +1128,13 @@ def chunk_kda_fwd_intra_npu(
     lower_bound: float | None = None,
     disable_recompute: bool = False,
     use_graph: bool = False,
+    packed_matrices: bool = False,
 ):
     B, T, H, K, HV = *k.shape, gk.shape[2]
     BT = chunk_size
     if cu_seqlens is not None or T % BT != 0:
         Aqk, Akk = _chunk_kda_fwd_matrices(
+            packed_matrices=packed_matrices,
             q=q,
             k=k,
             gk=gk,
@@ -1125,6 +1148,7 @@ def chunk_kda_fwd_intra_npu(
             use_graph=use_graph,
         )
         w, u, qg, kg = _chunk_kda_fwd_wy(
+            packed_matrices=packed_matrices,
             k=k,
             v=v,
             beta=beta,

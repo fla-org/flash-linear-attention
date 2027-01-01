@@ -112,6 +112,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
             cp_context=cp_context,
+            packed_matrices=activation_policy == 'packed_matrices',
             use_graph=use_graph,
         )
 
@@ -124,8 +125,11 @@ class ChunkKDAFunction(torch.autograd.Function):
             q, k = original_q, original_k
             q_rstd = k_rstd = beta = g_cumsum = None
             g_input = g
-            if activation_policy == 'inputs':
+            if activation_policy == 'qkv_gate_beta':
                 Aqk = Akk = None
+            elif activation_policy == 'packed_matrices':
+                # One tensor owns both triangles, including under saved-tensor hooks.
+                Akk = None
         ctx.save_for_backward(
             q,
             q_rstd,
@@ -216,6 +220,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             chunk_offsets=chunk_offsets,
             chunk_size=ctx.chunk_size,
             cp_context=ctx.cp_context,
+            packed_matrices=ctx.activation_policy == 'packed_matrices',
             use_graph=ctx.use_graph,
             output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
         )
@@ -323,10 +328,13 @@ def chunk_kda(
         activation_policy (str, Optional):
             Controls saved activations for contiguous Ascend CP training with BF16,
             equal query and value heads, 128-wide states and 64-token chunks.
-            ``None`` preserves normal behavior. ``'inputs'`` keeps the original operands,
-            the compressed CP entry and indexing metadata. ``'matrices'`` additionally
-            saves Aqk and Akk. Both policies reuse the ordinary backward reconstruction
-            of WY and local states, and require ``disable_recompute=False``.
+            ``None`` preserves normal behavior. ``'qkv_gate_beta'`` saves the projected
+            Q, K, V, gate and beta operands, any gate parameters, CP entry and
+            indexing metadata. Backward reconstructs the local matrices.
+            ``'matrices'`` also retains Aqk and Akk. ``'packed_matrices'`` retains the
+            same information in one BF16 tensor of shape [1, T, H, 64], storing
+            Aqk on and below the diagonal and transposed strict-lower Akk above it.
+            All three require ``disable_recompute=False`` and rebuild WY and local states.
             Region-level checkpoint replay is controlled independently.
         return_intermediate_states (bool, Optional):
             Return the recurrent state entering each chunk as a third output.
@@ -531,8 +539,8 @@ def chunk_kda(
     if scale is None:
         scale = K ** -0.5
     if activation_policy is not None:
-        if activation_policy not in ('inputs', 'matrices'):
-            raise ValueError("activation_policy must be 'inputs', 'matrices', or None.")
+        if activation_policy not in ('qkv_gate_beta', 'matrices', 'packed_matrices'):
+            raise ValueError("activation_policy must be 'qkv_gate_beta', 'matrices', 'packed_matrices', or None.")
         if _DISPATCH_DISABLED:
             raise ValueError("The activation policy requires Triton-Ascend backend dispatch.")
         if disable_recompute or return_intermediate_states:
