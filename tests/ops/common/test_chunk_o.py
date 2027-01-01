@@ -231,3 +231,74 @@ def test_chunk_gdp_bwd_k64_v32_ub_regression_npu(T: int, cu_seqlens: list[int] |
     ):
         assert torch.isfinite(actual).all(), name
         assert_close(name, expected, actual, tol)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(1, 66, 1, 128, 64, None, torch.bfloat16, id='B1-T66-H1-K128-V64-dense-bf16'),
+        pytest.param(2, 66, 2, 96, 64, None, torch.bfloat16, id='B2-T66-H2-K96-V64-dense-bf16'),
+        pytest.param(1, 130, 1, 128, 64, [0, 65, 130], torch.bfloat16, id='B1-T130-H1-K128-V64-varlen-bf16'),
+        pytest.param(1, 66, 1, 128, 64, None, torch.float32, id='B1-T66-H1-K128-V64-dense-fp32'),
+    ],
+)
+def test_chunk_fwd_o_state_overwrite_cancellation(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.zeros(B, T, H, K, device=device, dtype=dtype)
+    k = torch.zeros(B, T, H, K, device=device, dtype=dtype)
+    v = torch.zeros(B, T, H, V, device=device, dtype=dtype)
+    q[:, :, :, 0] = 1.0
+    k[:, 0, :, 0] = 1.0
+    v[:, 0, :, 0] = 128.0
+    g = torch.zeros(B, T, H, device=device, dtype=torch.float32)
+    beta = torch.ones(B, T, H, device=device, dtype=dtype)
+    cu = torch.tensor(cu_seqlens, device=device, dtype=torch.long) if cu_seqlens is not None else None
+    overwrite_positions = [eos - 1 for eos in cu_seqlens[1:]] if cu_seqlens is not None else [T - 2]
+    for pos in overwrite_positions:
+        k[:, pos, :, 0] = 1.0
+    scale = K ** -0.5
+
+    q_ref = q.clone().requires_grad_(True)
+    k_ref = k.clone().requires_grad_(True)
+    v_ref = v.clone().requires_grad_(True)
+    if cu_seqlens is None:
+        ref, _ = naive_recurrent_gated_delta_rule(q=q_ref, k=k_ref, v=v_ref, g=g, beta=beta, scale=scale)
+    else:
+        ref = torch.cat(
+            [
+                naive_recurrent_gated_delta_rule(
+                    q=q_ref[:, lo:hi],
+                    k=k_ref[:, lo:hi],
+                    v=v_ref[:, lo:hi],
+                    g=g[:, lo:hi],
+                    beta=beta[:, lo:hi],
+                    scale=scale,
+                )[0]
+                for lo, hi in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=False)
+            ],
+            dim=1,
+        )
+    do = torch.randn_like(ref)
+    ref.backward(do)
+
+    q.requires_grad_(True)
+    k.requires_grad_(True)
+    v.requires_grad_(True)
+    tri, _ = chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta, scale=scale, cu_seqlens=cu)
+    tri.backward(do)
+
+    assert_close('o', ref, tri, 0.005)
+    assert_close('dq', q_ref.grad, q.grad, 0.008)
+    assert_close('dk', k_ref.grad, k.grad, 0.008)
+    assert_close('dv', v_ref.grad, v.grad, 0.008)
+    for pos in overwrite_positions:
+        end = min(pos + 2, T)
+        assert torch.all(tri[:, pos:end, :, 0] == 0.0)
