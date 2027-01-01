@@ -65,11 +65,32 @@ def test_matmul_activation(shape, n, dtype, activation):
     ('shape', 'n', 'dtype', 'bias_shape'),
     [
         pytest.param((65, 33), 17, torch.float32, (17,), id='vector-bias'),
+        pytest.param((2, 63, 33), 17, torch.bfloat16, (1, 17), id='row-broadcast-bias'),
         pytest.param((2, 63, 65), 33, torch.bfloat16, (63, 33), id='batched-matrix-bias'),
+        pytest.param((2, 63, 65), 33, torch.bfloat16, (2, 63, 33), id='batched-3d-bias'),
+        pytest.param((2, 63, 65), 33, torch.float32, (1, 63, 33), id='batch-broadcast-3d-bias'),
         pytest.param((2, 257, 129), 1024, torch.bfloat16, (257, 1024), id='multi-col-tile-bias'),
     ],
 )
 def test_addmm(shape, n, dtype, bias_shape):
+    torch.manual_seed(42)
+    a = torch.randn(shape, dtype=dtype, device=device)
+    b = torch.randn((shape[-1], n), dtype=dtype, device=device)
+    x = torch.randn(bias_shape, dtype=dtype, device=device)
+    ref = (a.float() @ b.float() + x.float()).to(dtype)
+    tri = addmm(x=x, a=a, b=b)
+    assert_close('addmm', ref, tri, 0.006)
+
+
+@pytest.mark.parametrize(
+    ('shape', 'n', 'dtype', 'bias_shape'),
+    [
+        pytest.param((2, 63, 65), 33, torch.bfloat16, (2, 1, 33), id='3d-row-broadcast'),
+        pytest.param((2, 63, 65), 33, torch.bfloat16, (2, 63, 1), id='3d-col-broadcast'),
+        pytest.param((2, 63, 65), 33, torch.bfloat16, (1, 1, 1), id='3d-scalar-broadcast'),
+    ],
+)
+def test_addmm_broadcast_bias(shape, n, dtype, bias_shape):
     torch.manual_seed(42)
     a = torch.randn(shape, dtype=dtype, device=device)
     b = torch.randn((shape[-1], n), dtype=dtype, device=device)

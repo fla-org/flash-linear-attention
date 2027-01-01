@@ -56,6 +56,7 @@ def matmul_kernel_npu(
     stride_ab, stride_am, stride_ak,
     stride_bk, stride_bn,
     stride_cb, stride_cm, stride_cn,
+    stride_xb, stride_xm, stride_xn,
     NM, NN,
     b_offset, m_offset, n_offset,
     BM: tl.constexpr,
@@ -67,7 +68,7 @@ def matmul_kernel_npu(
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
-    X_DIM: tl.constexpr = 1,
+    BROADCAST_X_M: tl.constexpr = False,
 ):
     i_b = (tl.program_id(0) + b_offset).to(tl.int64)
     i_m = (tl.program_id(1) + m_offset).to(tl.int64)
@@ -113,8 +114,8 @@ def matmul_kernel_npu(
         b_c *= tl.load(alpha)
 
     if HAS_INPUT:
-        p_i = input + (stride_cm * o_cm[:, None] if X_DIM == 2 else 0) + stride_cn * o_cn[None, :]
-        mask_p = (o_cn[None, :] < N) if X_DIM == 1 else mask
+        p_i = input + i_b * stride_xb + (0 if BROADCAST_X_M else stride_xm * o_cm[:, None]) + stride_xn * o_cn[None, :]
+        mask_p = (o_cn[None, :] < N) if BROADCAST_X_M else mask
         b_i = tl.load(p_i, mask=mask_p, other=0.0).to(tl.float32)
         if HAS_BETA:
             b_i *= tl.load(beta)
@@ -125,11 +126,18 @@ def matmul_kernel_npu(
     tl.store(p_c, b_c.to(c.dtype.element_ty), mask=mask)
 
 
-def _launch(a, b, c, x, alpha, beta, activation, has_input, x_dim):
+def _launch(a, b, c, x, alpha, beta, activation, has_input):
     B, M, K = a.shape[0], a.shape[1], a.shape[2]
     N = b.shape[1]
     BM, BK, BN = _get_tiles(M, N, K, a.element_size())
     MT, NT = triton.cdiv(M, BM), triton.cdiv(N, BN)
+    if has_input:
+        x = x.expand(B, M, N)
+        stride_xb, stride_xm, stride_xn = x.stride(0), x.stride(1), x.stride(2)
+        broadcast_x_m = stride_xm == 0
+    else:
+        stride_xb = stride_xm = stride_xn = 0
+        broadcast_x_m = False
 
     kernel_kwargs = dict(
         a=a, b=b, c=c, input=x, alpha=alpha, beta=beta,
@@ -137,6 +145,7 @@ def _launch(a, b, c, x, alpha, beta, activation, has_input, x_dim):
         stride_ab=a.stride(0), stride_am=a.stride(1), stride_ak=a.stride(2),
         stride_bk=b.stride(0), stride_bn=b.stride(1),
         stride_cb=c.stride(0), stride_cm=c.stride(1), stride_cn=c.stride(2),
+        stride_xb=stride_xb, stride_xm=stride_xm, stride_xn=stride_xn,
         NM=MT, NN=NT,
         b_offset=0, m_offset=0, n_offset=0,
         BM=BM, BK=BK, BN=BN, G=4,
@@ -145,7 +154,7 @@ def _launch(a, b, c, x, alpha, beta, activation, has_input, x_dim):
         HAS_INPUT=has_input,
         HAS_ALPHA=alpha is not None,
         HAS_BETA=beta is not None,
-        X_DIM=x_dim if x_dim else 1,
+        BROADCAST_X_M=broadcast_x_m,
     )
     grid = (B, MT, NT)
     if B * MT * NT <= ASCEND_MAX_GRID_DIM:
@@ -175,7 +184,7 @@ def matmul_npu(a, b, activation=''):
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
     c = a.new_empty(B, M, N)
-    _launch(a, b, c, None, None, None, activation, False, 0)
+    _launch(a, b, c, None, None, None, activation, False)
     return c.squeeze(0) if a_dim == 2 else c
 
 
@@ -201,6 +210,7 @@ def addmm_npu(
     B, M, K = a.shape[0], a.shape[1], a.shape[2]
     K_b, N = b.shape
     assert K_b == K, f"Incompatible K dimension: A {K} vs B {K_b}"
+    assert x.dim() <= a_dim, f"Incompatible bias dimensions: x {x.shape} for output {(B, M, N)}"
     c = a.new_empty(B, M, N)
-    _launch(a, b, c, x, alpha, beta, None, True, x.dim())
+    _launch(a, b, c, x, alpha, beta, None, True)
     return c.squeeze(0) if a_dim == 2 else c
