@@ -17,7 +17,8 @@ def _naive_recurrent_slstm_dense(
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None]:
     B, T, _, H, D = x.shape
     if initial_state is None:
-        h, c, n, m = (x.new_zeros(B, H, D, dtype=torch.float) for _ in range(4))
+        h, c, n = (x.new_zeros(B, H, D, dtype=torch.float) for _ in range(3))
+        m = x.new_full((B, H, D), float('-inf'), dtype=torch.float)
     else:
         h, c, n, m = (s.float() for s in initial_state)
     rw = recurrent_weight.float()

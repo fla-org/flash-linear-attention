@@ -227,3 +227,75 @@ def test_saturated_gate_grads():
     torch.testing.assert_close(x.grad[:, :, 3], ref_dx[:, :, 3].float().to(device), rtol=1e-4, atol=0)
     torch.testing.assert_close(x.grad[:, 1:, 1], ref_dx[:, 1:, 1].float().to(device), rtol=1e-4, atol=0)
     assert_close('d_recurrent_weight', ref_drw.to(device), recurrent_weight.grad, 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('cu_seqlens', 'H', 'D', 'dtype'),
+    [
+        pytest.param(None, 2, 16, torch.float32, id='dense-H2-D16-fp32'),
+        pytest.param(None, 2, 16, torch.bfloat16, id='dense-H2-D16-bf16'),
+        pytest.param([0, 0, 2, 5], 2, 16, torch.float32, id='varlen-empty-prefix-H2-D16-fp32'),
+    ],
+)
+def test_negative_input_gate_without_initial_state(cu_seqlens, H, D, dtype):
+    torch.manual_seed(42)
+    if cu_seqlens is None:
+        B, T = 1, 2
+        cu = None
+        starts = [0]
+    else:
+        B, T = 1, cu_seqlens[-1]
+        cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device)
+        starts = cu_seqlens[:-1]
+
+    x = torch.zeros(B, T, 4, H, D, dtype=dtype, device=device)
+    for start in starts:
+        if start < T:
+            x[:, start, 0] = -105.0
+            x[:, start, 2] = 1.0
+            x[:, start, 3] = 1.0
+    recurrent_weight = torch.zeros(H, 4, D, D, dtype=dtype, device=device)
+    dy = torch.randn(B, T, H, D, dtype=dtype, device=device)
+
+    # compare both naive and fused implementations against the fp64 official reference
+    ref_x = x.detach().cpu().double().requires_grad_(True)
+    ref_rw = recurrent_weight.detach().cpu().double().requires_grad_(True)
+    ref_ys = []
+    for bos, eos in ([(0, T)] if cu_seqlens is None else list(zip(cu_seqlens[:-1], cu_seqlens[1:], strict=True))):
+        if bos == eos:
+            continue
+        y_seg = official_slstm(ref_x[:, bos:eos], ref_rw)
+        ref_ys.append((bos, eos, y_seg))
+    ref_y = torch.cat([seg for _, _, seg in ref_ys], dim=1)
+    ref_dx, ref_drw = torch.autograd.grad(ref_y, (ref_x, ref_rw), dy.cpu().double())
+
+    for fn in (naive_recurrent_slstm, fused_recurrent_slstm):
+        xi = x.clone().requires_grad_(True)
+        rwi = recurrent_weight.clone().requires_grad_(True)
+        y, ht = fn(xi, rwi, initial_state=None, output_final_state=True, cu_seqlens=cu)
+        y.backward(dy)
+
+        tol = 1e-4 if dtype == torch.float32 else 0.01
+        assert torch.isfinite(y).all()
+        assert torch.isfinite(xi.grad).all()
+        assert torch.isfinite(rwi.grad).all()
+        for s in ht[:3]:
+            assert torch.isfinite(s).all()
+        assert not torch.isnan(ht[3]).any()
+        assert_close(f'{fn.__name__}_y', ref_y.to(dtype).to(device), y, tol)
+        assert_close(f'{fn.__name__}_dx', ref_dx.to(dtype).to(device), xi.grad, tol)
+        assert_close(f'{fn.__name__}_drw', ref_drw.to(dtype).to(device), rwi.grad, tol)
+
+    # verify empty-sequence final state passes cleanly into a subsequent step
+    if cu_seqlens is not None:
+        cu_empty = torch.tensor([0, 0, 0, 2], dtype=torch.long, device=device)
+        _, h_empty = fused_recurrent_slstm(x[:, :2], recurrent_weight, output_final_state=True, cu_seqlens=cu_empty)
+        h_empty_0 = tuple(s[:1].clone() for s in h_empty)
+        x_single = torch.zeros(1, 2, 4, H, D, dtype=dtype, device=device)
+        x_single[:, 0, 0] = -105.0
+        x_single[:, 0, 2] = 1.0
+        x_single[:, 0, 3] = 1.0
+        y_cont, _ = fused_recurrent_slstm(x_single, recurrent_weight, initial_state=h_empty_0, output_final_state=True)
+        y_single_ref = official_slstm(x_single.cpu().double(), recurrent_weight.cpu().double()).to(dtype).to(device)
+        assert torch.isfinite(y_cont).all()
+        assert_close('empty_prefix_cont_y', y_single_ref, y_cont, 1e-4)
