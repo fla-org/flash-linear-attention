@@ -56,6 +56,14 @@ def test_fused_recurrent(B, T, H, D, use_h0, output_final_state, dtype):
     ref, ref_ht, ref_grads = run(naive_recurrent_slstm)
     tri, tri_ht, tri_grads = run(fused_recurrent_slstm)
     tol = 1e-4 if dtype == torch.float else 0.01
+    with torch.no_grad():
+        y, ht = fused_recurrent_slstm(x, recurrent_weight, initial_state=h0, output_final_state=output_final_state)
+    assert_close('inference_y', ref, y, tol)
+    if output_final_state:
+        for name, r, t in zip('hcnm', ref_ht, ht):
+            assert_close(f'inference_{name}', r, t, tol)
+    else:
+        assert ht is None
     assert_close('y', ref, tri, tol)
     if output_final_state:
         for name, r, t in zip('hcnm', ref_ht, tri_ht):
@@ -132,6 +140,11 @@ def test_fused_recurrent_varlen(cu_seqlens, H, D, use_h0, dtype):
     naive_var, naive_var_ht, naive_var_grads = run(naive_recurrent_slstm, cu_seqlens=cu)
     tri, tri_ht, tri_grads = run(fused_recurrent_slstm, cu_seqlens=cu)
     tol = 1e-4 if dtype == torch.float else 0.01
+    with torch.no_grad():
+        y, ht = fused_recurrent_slstm(x, recurrent_weight, initial_state=h0, output_final_state=True, cu_seqlens=cu)
+    assert_close('inference_y', ref, y, tol)
+    for name, r, t in zip('hcnm', ref_ht, ht):
+        assert_close(f'inference_{name}', r, t, tol)
     assert_close('naive_var_y', ref, naive_var, 1e-6)
     for name, r, nv in zip('hcnm', ref_ht, naive_var_ht):
         assert_close(f'naive_var_h{name}', r, nv, 1e-6)

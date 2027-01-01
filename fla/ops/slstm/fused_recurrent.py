@@ -23,6 +23,7 @@ def logsigmoid(x):
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
     'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
+    'SAVE_INTERMEDIATES': lambda args: args['gs'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
@@ -54,6 +55,7 @@ def fused_recurrent_slstm_fwd_kernel(
     BD: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
+    SAVE_INTERMEDIATES: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     i_nh = tl.program_id(0).to(tl.int64)
@@ -104,13 +106,14 @@ def fused_recurrent_slstm_fwd_kernel(
         b_h = tl.sigmoid(b_ro) * b_c / b_n
 
         tl.store(y + o_s, b_h.to(y.dtype.element_ty), mask=m_d)
-        tl.store(gs + o_g, b_ri, mask=m_d)
-        tl.store(gs + o_g + H * D, b_rf, mask=m_d)
-        tl.store(gs + o_g + 2 * H * D, b_rz, mask=m_d)
-        tl.store(gs + o_g + 3 * H * D, b_ro, mask=m_d)
-        tl.store(cs + o_s, b_c, mask=m_d)
-        tl.store(ns + o_s, b_n, mask=m_d)
-        tl.store(ms + o_s, b_m, mask=m_d)
+        if SAVE_INTERMEDIATES:
+            tl.store(gs + o_g, b_ri, mask=m_d)
+            tl.store(gs + o_g + H * D, b_rf, mask=m_d)
+            tl.store(gs + o_g + 2 * H * D, b_rz, mask=m_d)
+            tl.store(gs + o_g + 3 * H * D, b_ro, mask=m_d)
+            tl.store(cs + o_s, b_c, mask=m_d)
+            tl.store(ns + o_s, b_n, mask=m_d)
+            tl.store(ms + o_s, b_m, mask=m_d)
 
     if STORE_FINAL_STATE:
         o_s = i_nh * D + o_d
@@ -235,12 +238,18 @@ def fused_recurrent_slstm_fwd(
     initial_state: StateTuple | None = None,
     output_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, StateTuple | None]:
+    save_intermediates: bool = True,
+) -> tuple[
+    torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, StateTuple | None,
+]:
     B, T, _, H, D = x.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     y = x.new_empty(B, T, H, D)
-    gs = x.new_empty(B, T, 4, H, D, dtype=torch.float)
-    cs, ns, ms = (x.new_empty(B, T, H, D, dtype=torch.float) for _ in range(3))
+    if save_intermediates:
+        gs = x.new_empty(B, T, 4, H, D, dtype=torch.float)
+        cs, ns, ms = (x.new_empty(B, T, H, D, dtype=torch.float) for _ in range(3))
+    else:
+        gs = cs = ns = ms = None
     h0, c0, n0, m0 = initial_state if initial_state is not None else (None, None, None, None)
     if output_final_state:
         ht, ct, nt, mt = (x.new_empty(N, H, D, dtype=torch.float) for _ in range(4))
@@ -343,6 +352,7 @@ class FusedRecurrentSLSTMFunction(torch.autograd.Function):
         m0: torch.Tensor | None,
         output_final_state: bool,
         cu_seqlens: torch.LongTensor | None,
+        grad_enabled: bool = True,
     ):
         initial_state = (h0, c0, n0, m0) if h0 is not None else None
         y, gs, cs, ns, ms, final_state = fused_recurrent_slstm_fwd(
@@ -351,6 +361,7 @@ class FusedRecurrentSLSTMFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            save_intermediates=grad_enabled and any(ctx.needs_input_grad),
         )
         ctx.save_for_backward(recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms)
         ctx.cu_seqlens = cu_seqlens
@@ -376,7 +387,7 @@ class FusedRecurrentSLSTMFunction(torch.autograd.Function):
         )
         if initial_state is not None:
             dh0, dc0, dn0 = dh0.to(h0), dc0.to(c0), dn0.to(n0)
-        return dgs.to(dy.dtype), d_recurrent_weight.to(recurrent_weight), dh0, dc0, dn0, None, None, None
+        return dgs.to(dy.dtype), d_recurrent_weight.to(recurrent_weight), dh0, dc0, dn0, None, None, None, None
 
 
 @torch.compiler.disable
@@ -488,4 +499,6 @@ def fused_recurrent_slstm(
         m0,
         output_final_state,
         cu_seqlens,
+        # Custom autograd forwards always run with grad disabled, including training.
+        torch.is_grad_enabled(),
     )
