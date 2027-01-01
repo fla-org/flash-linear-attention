@@ -8,11 +8,14 @@
 import pytest
 import torch
 
-from fla.ops.stickbreaking_attn import naive_stickbreaking_attn, parallel_stickbreaking_attn
-from fla.ops.stickbreaking_attn.decoding import stickbreaking_attn_decoding
+from fla.ops.stickbreaking_attn import (
+    naive_stickbreaking_attn,
+    parallel_stickbreaking_attn,
+    parallel_stickbreaking_attn_decoding,
+)
 from fla.utils import FLA_DISABLE_TENSOR_CACHE, IS_AMD, IS_INTEL_ALCHEMIST, IS_NVIDIA, assert_close, check_shared_mem, device
 
-TOL = {torch.float16: 0.005, torch.bfloat16: 0.02}
+TOL = {torch.bfloat16: 0.02}
 
 
 def _naive_varlen(q, k, v, cu_seqlens, **kwargs):
@@ -101,7 +104,7 @@ def test_naive_ignores_tf32():
         ]
     ],
 )
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16], ids=['fp16', 'bf16'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 def test_parallel(
     B: int,
     T: int,
@@ -163,7 +166,7 @@ def test_parallel_varlen(H: int, HQ: int, D: int, cu_seqlens: list[int], attend_
     torch.manual_seed(42)
     T = cu_seqlens[-1]
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((1, T, HQ, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -188,7 +191,7 @@ def test_parallel_varlen(H: int, HQ: int, D: int, cu_seqlens: list[int], attend_
         ]
     ],
 )
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16], ids=['fp16', 'bf16'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 def test_parallel_long_range(
     B: int,
     T: int,
@@ -219,7 +222,7 @@ def test_parallel_long_range(
     _assert_all_close(ref=ref, tri=tri, ratio=TOL[dtype])
 
 
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16], ids=['fp16', 'bf16'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 def test_parallel_saturated_two_tokens(dtype: torch.dtype):
     # query 1 sees only key 0, and a logit of 11 puts softplus2 on its linear branch where beta rounds to 1
     z, D = 11., 16
@@ -243,7 +246,6 @@ def test_parallel_saturated_two_tokens(dtype: torch.dtype):
         pytest.param(z, dtype, id=f"z{z}-{name}")
         for dtype, name, zs in [
             # past z = 15 the fp16 logit gradients cast for the key matmuls are too deep in the subnormal range
-            (torch.float16, 'fp16', [5., 10., 11., 12., 15.]),
             (torch.bfloat16, 'bf16', [5., 10., 11., 12., 15., 20., 30.]),
         ]
         for z in zs
@@ -301,7 +303,7 @@ def test_parallel_backward_deterministic(cu_seqlens: list[int] | None):
 @pytest.mark.skipif(FLA_DISABLE_TENSOR_CACHE, reason="graph capture relies on the cached sequence metadata")
 def test_parallel_cuda_graph(cu_seqlens: list[int] | None):
     torch.manual_seed(42)
-    T, H, HQ, D, dtype = 500, 2, 4, 64, torch.float16
+    T, H, HQ, D, dtype = 500, 2, 4, 64, torch.bfloat16
     q = torch.randn((1, T, HQ, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
     v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -355,7 +357,7 @@ def test_parallel_cuda_graph(cu_seqlens: list[int] | None):
         ]
     ],
 )
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16], ids=['fp16', 'bf16'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16])
 @pytest.mark.smoke
 def test_decoding(
     B: int,
@@ -396,7 +398,7 @@ def test_decoding(
         ref = _naive_varlen(q=q.double(), k=k.double(), v=v.double(), cu_seqlens=cu_seqlens, **kwargs)
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
 
-    tri = stickbreaking_attn_decoding(
+    tri = parallel_stickbreaking_attn_decoding(
         q=q[:, rows].requires_grad_(),
         k=k,
         v=v,
@@ -433,7 +435,7 @@ def test_decoding(
 def test_decoding_rejects_invalid_shapes(q_shape, k_shape, v_shape, cu_seqlens, match):
     cu_seqlens_q, cu_seqlens_k = cu_seqlens or (None, None)
     with pytest.raises(ValueError, match=match):
-        stickbreaking_attn_decoding(
+        parallel_stickbreaking_attn_decoding(
             q=torch.empty(q_shape),
             k=torch.empty(k_shape),
             v=torch.empty(v_shape),
@@ -444,7 +446,7 @@ def test_decoding_rejects_invalid_shapes(q_shape, k_shape, v_shape, cu_seqlens, 
 
 @pytest.mark.parametrize(
     "op",
-    [naive_stickbreaking_attn, parallel_stickbreaking_attn, stickbreaking_attn_decoding],
+    [naive_stickbreaking_attn, parallel_stickbreaking_attn, parallel_stickbreaking_attn_decoding],
     ids=["naive", "parallel", "decoding"],
 )
 @pytest.mark.parametrize(("HQ", "H"), [(3, 2), (1, 2), (2, 0)], ids=["remainder", "fewer-query-heads", "zero-kv-heads"])

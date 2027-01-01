@@ -69,7 +69,7 @@ class WallAttnTritonAscendBackend(BaseBackend):
         from fla.ops.wall_attn.backends.triton_ascend.parallel import parallel_wall_attn_bwd_npu
         return parallel_wall_attn_bwd_npu(*args, **kwargs)
 
-    def parallel_wall_attn_decode_verifier(
+    def parallel_wall_attn_decoding_verifier(
         self,
         q: torch.Tensor,
         v: torch.Tensor,
@@ -79,12 +79,12 @@ class WallAttnTritonAscendBackend(BaseBackend):
         **kwargs,
     ) -> tuple[bool, str | None]:
         if q.device.type != 'npu':
-            return False, 'parallel_wall_attn_decode NPU override requires NPU tensors'
+            return False, 'parallel_wall_attn_decoding NPU override requires NPU tensors'
         return self._verify_head_dim(k_tilde)
 
-    def parallel_wall_attn_decode(self, *args, **kwargs):
-        from fla.ops.wall_attn.backends.triton_ascend.decode import parallel_wall_attn_decode_npu
-        return parallel_wall_attn_decode_npu(*args, **kwargs)
+    def parallel_wall_attn_decoding(self, *args, **kwargs):
+        from fla.ops.wall_attn.backends.triton_ascend.decode import parallel_wall_attn_decoding_npu
+        return parallel_wall_attn_decoding_npu(*args, **kwargs)
 
 
 __all__ = ['WallAttnTritonAscendBackend']

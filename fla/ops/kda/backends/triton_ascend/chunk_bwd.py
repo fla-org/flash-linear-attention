@@ -24,14 +24,15 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_kv_dma_mask,
 )
 from fla.ops.kda.backends.triton_ascend.wy_tail import wy_tail_only
-from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv, chunk_kda_bwd_wy_dqkg_fused
+from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
+from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_full_tail
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, mload, mstore, token_rows
 from fla.ops.utils.triton_ascend.packing import pack_head_first
-from fla.utils import ascend_compile_kwargs, input_guard
+from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv, input_guard
 from fla.utils.ascend_ub_manager import (
     ASCEND_MAX_GRID_DIM,
     compute_row_tile_block_size,
@@ -85,7 +86,11 @@ def launch_dav_kernel(kernel, *, nt: int, bh_total: int, kernel_kwargs: dict) ->
         for bh_off in range(0, bh_total, max_bh):
             bh_len = min(max_bh, bh_total - bh_off)
             kernel_kwargs['BH_OFFSET'] = bh_off
-            kernel[(nt_len, bh_len)](num_warps=DAV_NUM_WARPS, **kernel_kwargs)
+            kernel[(nt_len, bh_len)](
+                num_warps=DAV_NUM_WARPS,
+                **kernel_kwargs,
+                **ascend_compile_kwargs(workspace_multibuffer=2),
+            )
 
 
 def get_bwd_bk(K: int) -> int:
@@ -224,10 +229,9 @@ def chunk_kda_bwd_kernel_dAv_npu(
         p_dv = add_token_rows(dv, row_base, rows[:, None], HV * V, True) + o_v[None, :]
         b_v = mload(p_v, m_p_do, MASK_DMA).to(tl.float32)
         b_do = mload(p_do, m_p_do, MASK_DMA).to(tl.float32)
-        b_do_c = b_do + 0.0
         b_dA = tl.dot(b_do, tl.trans(b_v), b_dA, allow_tf32=False)
-        b_A_i = (b_A + 0.0).to(tl.float32)
-        b_dv = tl.dot(b_A_i, b_do_c, allow_tf32=False)
+        b_A_i = b_A.to(tl.float32)
+        b_dv = tl.dot(b_A_i, b_do, allow_tf32=False)
         mstore(p_dv, b_dv.to(p_dv.dtype.element_ty), m_p_do, MASK_DMA)
 
     m_p_dA = m_t[:, None]
@@ -545,9 +549,7 @@ def chunk_kda_bwd_kernel_wy_v_part_npu(
                 b_dv = mload(p_dv, m_p_dv, MASK_DMA)
                 b_v = mload(p_v, m_p_dv, MASK_DMA)
                 b_dA = tl.dot(b_dv, tl.trans(b_v), b_dA, allow_tf32=False)
-                # Ascend tl.dot clobbers lhs; copy A before every V-slab use.
-                b_A_c = b_A + 0.0
-                b_dvb = tl.dot(b_A_c, b_dv, allow_tf32=False)
+                b_dvb = tl.dot(b_A, b_dv, allow_tf32=False)
                 b_db += tl.sum(b_dvb * b_v, 1)
                 p_dv2 = add_token_rows(dv2_ptr, row_base, rows[:, None], HV * V, not MASK_DMA) + o_v[None, :]
                 mstore(p_dv2,  (b_dvb * b_beta[:, None]).to(p_dv2.dtype.element_ty), m_p_dv, MASK_DMA)
@@ -1004,7 +1006,6 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
 
     Fuses the old mask kernel into mid+finalize so dA_acc stays in UB.
     TAIL_MODE 0 = aligned bulk (tile is in bounds, no mask). TAIL_MODE 1 = tail/varlen.
-    First tl.dot clobbers masked dA (dead). Second uses b_A as lhs (dead after store).
     """
     core_id = tl.program_id(0)
     T_seq = T
@@ -1076,7 +1077,6 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
                 m_A = (rows[:, None] > rows[None, :]) & (m_rows[:, None] & m_rows[None, :])
 
             b_dA = tl.where(m_A, b_dA * b_beta[None, :], 0)
-            # mid: (mask * dA_acc * beta) @ A. lhs clobbers b_dA; A is rhs then lhs.
             b_mid = tl.dot(b_dA.to(b_A.dtype), b_A, allow_tf32=False)
             b_fin = tl.dot(b_A, b_mid.to(b_A.dtype), allow_tf32=False)
             b_fin = tl.where(m_A, -b_fin, 0)
@@ -1089,7 +1089,7 @@ def chunk_kda_bwd_kernel_wy_dA_finalize_npu(
                 tl.store(p_db, tl.load(p_db_acc, mask=m_rows, other=0).to(p_db.dtype.element_ty), mask=m_rows)
 
 
-def chunk_kda_bwd_wy_dqkg_fused_verifier(
+def chunk_kda_bwd_wy_dqkg_verifier(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1101,6 +1101,7 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -1112,12 +1113,14 @@ def chunk_kda_bwd_wy_dqkg_fused_verifier(
     chunk_size = 64 if chunk_size is None else int(chunk_size)
     if chunk_size % SUB_CHUNK_SIZE != 0:
         return False, f'KDA Ascend bwd requires chunk_size % {SUB_CHUNK_SIZE} == 0, got {chunk_size}'
+    if dAqk is not None:
+        return False, 'KDA Ascend bwd does not support fused dAqk output'
     return True, None
 
 
-@register(chunk_kda_bwd_wy_dqkg_fused, backend=TritonAscendBackend, verifier=chunk_kda_bwd_wy_dqkg_fused_verifier)
+@register(chunk_kda_bwd_wy_dqkg, backend=TritonAscendBackend, verifier=chunk_kda_bwd_wy_dqkg_verifier)
 @input_guard(no_guard_contiguous=['v', 'dv', 'A'])
-def chunk_kda_bwd_wy_dqkg_fused_npu(
+def chunk_kda_bwd_wy_dqkg_npu(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1129,6 +1132,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
     do: torch.Tensor,
     dh: torch.Tensor,
     dv: torch.Tensor,
+    dAqk: torch.Tensor | None = None,
     scale: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
@@ -1152,7 +1156,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
     if padding is not None:
         if _WY_TAIL_ONLY:
             outputs = wy_tail_only(
-                chunk_kda_bwd_wy_dqkg_fused_npu,
+                chunk_kda_bwd_wy_dqkg_npu,
                 dict(q=q, k=k, v=v, v_new=v_new, g=g, beta=beta, A=A, h=h, do=do, dh=dh, dv=dv),
                 scale=scale,
                 state_v_first=state_v_first,
@@ -1165,7 +1169,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
             if outputs is not None:
                 return outputs
         gather, valid, restore, padded_cu, padded_cu_cpu = padding
-        outputs = chunk_kda_bwd_wy_dqkg_fused_npu(
+        outputs = chunk_kda_bwd_wy_dqkg_npu(
             q=_pad_recurrence_tokens(q, gather, valid),
             k=_pad_recurrence_tokens(k, gather, valid),
             v=pack_head_first(v, indices=gather, valid=valid),
@@ -1203,7 +1207,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
 
             state_pad = (0, k_pad - K, 0, v_pad - V) if state_v_first else (0, v_pad - V, 0, k_pad - K)
             # The padded lanes contribute zero to all state and token products.
-            dq, dk, dv2, db, dg, dA = chunk_kda_bwd_wy_dqkg_fused_npu(
+            dq, dk, dv2, db, dg, dA = chunk_kda_bwd_wy_dqkg_npu(
                 q=pad_k(q), k=pad_k(k), v=pack_head_first(v, width=v_pad), v_new=pad_v(v_new),
                 g=pad_k(g), beta=beta, A=A, h=F.pad(h, state_pad),
                 do=pad_v(do), dh=F.pad(dh, state_pad), dv=pack_head_first(dv, width=v_pad),
@@ -1231,10 +1235,6 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
         dk = g.new_empty(B, T, HV, K, dtype=torch.float)
         dv2 = v.new_empty(v.shape)
         dg = torch.empty_like(g, dtype=torch.float)
-        db = torch.empty_like(beta, dtype=torch.float)
-        dA = torch.empty_like(A, dtype=torch.float)
-    dA_acc = torch.zeros(B, T, HV, BT, dtype=torch.float, device=A.device)
-    db_acc = torch.zeros(B, T, HV, dtype=torch.float, device=beta.device)
 
     BK = get_bwd_bk(K)
     BV = get_bwd_bv(V)
@@ -1308,6 +1308,7 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
             G_T_CONTIG=g_t_contig,
             MASK_DMA=v_mask,
             **ascend_compile_kwargs(),
+            **ascend_disable_dynamiccv(),
         )
 
         k_part_kwargs = dict(
@@ -1388,6 +1389,14 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
                 **dw_kwargs,
                 **ascend_compile_kwargs(),
             )
+
+        del dw_kwargs
+
+    # release the temporary input copies before allocating the final gradients.
+    del v_arg, dv_arg
+    if not use_graph:
+        db = torch.empty_like(beta, dtype=torch.float)
+        dA = torch.empty_like(A, dtype=torch.float)
 
     launch_wy_da_finalize(
         chunk_kda_bwd_kernel_wy_dA_finalize_npu,

@@ -5,8 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import os
-
 import pytest
 import torch
 
@@ -40,12 +38,13 @@ def test_modeling(
     attnres_block_size: int | None,
     dtype: torch.dtype,
     conv_backend: str,
+    monkeypatch,
 ):
     """
     Test the forward and backward pass of the Mamba2 model by manually
     instantiating the configuration and the model.
     """
-    os.environ['FLA_CONV_BACKEND'] = conv_backend
+    monkeypatch.setenv('FLA_CONV_BACKEND', conv_backend)
 
     # Manually create a consistent configuration
     # The key relationship is: num_heads = expand * hidden_size / head_dim

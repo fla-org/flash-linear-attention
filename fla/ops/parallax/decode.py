@@ -52,7 +52,7 @@ def parallax_decode_kernel(
 
     # First valid key index (left-padding); 0 when the whole cache is valid.
     if USE_CACHE_START:
-        kv_lo = tl.load(cache_start + i_b).to(tl.int32)
+        kv_lo = tl.maximum(tl.load(cache_start + i_b).to(tl.int32), 0)
     else:
         kv_lo = 0
 

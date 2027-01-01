@@ -8,20 +8,30 @@
 import torch
 
 
-def naive_recurrent_gated_delta_product(q, k, v, g, beta, scale, cu_seqlens=None,
-                                        initial_state=None, output_final_state=False,
-                                        num_householder=1):
+def naive_recurrent_gated_delta_product(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float,
+    cu_seqlens: torch.LongTensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    num_householder: int = 1,
+):
     if cu_seqlens is not None:
         outputs, final_states = [], []
         offsets = cu_seqlens.tolist()
         for i, (bos, eos) in enumerate(zip(offsets[:-1], offsets[1:], strict=False)):
             o_i, h_i = naive_recurrent_gated_delta_product(
                 q=q[:, bos:eos],
-                k=k[:, bos*num_householder:eos*num_householder],
-                v=v[:, bos*num_householder:eos*num_householder],
+                k=k[:, bos * num_householder:eos * num_householder],
+                v=v[:, bos * num_householder:eos * num_householder],
                 g=None if g is None else g[:, bos:eos],
-                beta=beta[:, bos*num_householder:eos*num_householder],
+                beta=beta[:, bos * num_householder:eos * num_householder],
                 scale=scale,
+                cu_seqlens=None,
                 initial_state=None if initial_state is None else initial_state[i:i + 1],
                 output_final_state=output_final_state,
                 num_householder=num_householder,
@@ -34,12 +44,12 @@ def naive_recurrent_gated_delta_product(q, k, v, g, beta, scale, cu_seqlens=None
     q_original_dtype = q.dtype
     B, T, H, K = q.shape
     V = v.shape[-1]
-    assert k.shape == (B, T*num_householder, H, K)
-    assert v.shape == (B, T*num_householder, H, V)
-    assert beta.shape == (B, T*num_householder, H)
+    assert k.shape == (B, T * num_householder, H, K)
+    assert v.shape == (B, T * num_householder, H, V)
+    assert beta.shape == (B, T * num_householder, H)
     if g is not None:
         assert g.shape == (B, T, H)
-    q, k, v, beta = map(lambda x: x.float(), (q, k, v, beta))
+    q, k, v, beta = (x.float() for x in (q, k, v, beta))
     q = q * scale
 
     h = torch.zeros(B, H, K, V, dtype=torch.float32, device=q.device)
@@ -51,14 +61,12 @@ def naive_recurrent_gated_delta_product(q, k, v, g, beta, scale, cu_seqlens=None
     for i in range(T):
         if g is not None:
             h = h * g[:, i, :].exp()[..., None, None]
-        # multiple state transition
         for j in range(num_householder):
-            k_ij = k[:, i*num_householder+j, :, :]
-            v_ij = v[:, i*num_householder+j, :, :]
-            beta_ij = beta[:, i*num_householder+j, :]
+            step = i * num_householder + j
+            k_ij = k[:, step, :, :]
+            v_ij = v[:, step, :, :]
+            beta_ij = beta[:, step, :]
             h = h + (v_ij - (h * k_ij[..., None]).sum(-2)).unsqueeze(-2) * k_ij[..., None] * beta_ij[..., None, None]
-        # memory readout
         q_i = q[:, i, :, :]
-        o_i = (h * q_i[..., None]).sum(-2)
-        o[:, i] = o_i
+        o[:, i] = (h * q_i[..., None]).sum(-2)
     return o.to(q_original_dtype), h

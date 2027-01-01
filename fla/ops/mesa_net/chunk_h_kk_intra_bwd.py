@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
+from fla.utils import maxnreg_kwargs
 
 
 @triton.heuristics({
@@ -196,6 +197,7 @@ def chunk_mesa_net_h_kk_bwd_intra_fn(
         BT=BT,
         BK=BK,
         BV=BV,
+        **maxnreg_kwargs,
     )
     dlamb = dlamb.sum([0, 1])
     return dk, dg, dlamb, dbeta

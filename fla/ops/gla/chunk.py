@@ -537,6 +537,7 @@ def chunk_gla_bwd_kernel_intra(
     p_gkj = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_dq = dq + (bos*H + i_h) * K + o_c[:, None] * (H*K) + o_k[None, :]
 
+    b_dq_d = tl.zeros_like(b_dq)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
@@ -547,9 +548,10 @@ def chunk_gla_bwd_kernel_intra(
         m_i = o_i[:, None] >= j
         # [BC, BK]
         # (SY 09/17) important to not use bf16 here to have a good precision.
-        b_dq += tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp2(b_g - b_gkj[None, :]), 0.)
+        b_dq_d += tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp2(b_g - b_gkj[None, :]), 0.)
         p_kj += H*K
         p_gkj += H*K
+    b_dq += b_dq_d
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_ck)
 
     tl.debug_barrier()
@@ -585,6 +587,7 @@ def chunk_gla_bwd_kernel_intra(
     p_qj = q + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_gqj = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
     p_dk = dk + (bos*H+i_h)*K + o_c[:, None] * (H*K) + o_k[None, :]
+    b_dk_d = tl.zeros_like(b_dk)
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
         b_dA = tl.load(dA + o_dA + j * H*BT)
@@ -593,9 +596,10 @@ def chunk_gla_bwd_kernel_intra(
         b_gqj = tl.load(p_gqj, mask=m_k, other=0).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] <= j
-        b_dk += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_g), 0.)
+        b_dk_d += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_g), 0.)
         p_qj += H*K
         p_gqj += H*K
+    b_dk += b_dk_d
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_ck)
 
 
@@ -1006,8 +1010,9 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # Please ensure zeros, since vllm will use padding v
-    o = torch.zeros_like(v)
+    # varlen calls keep zeros: vllm pads v, and the graph path skips padding chunks;
+    # otherwise the kernel writes every element of o
+    o = torch.zeros_like(v) if cu_seqlens is not None else torch.empty_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
@@ -1046,7 +1051,7 @@ def chunk_gla_bwd_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BV = min(64, triton.next_power_of_2(V))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
     grid = (NT, B * H)
@@ -1119,7 +1124,7 @@ def chunk_gla_bwd_dqk_intra(
     B, T, H, K = q.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
+    BK = min(64, max(16, triton.next_power_of_2(K)))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
@@ -1238,6 +1243,7 @@ def chunk_gla_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     # the intra A is kept in fp32
@@ -1304,6 +1310,7 @@ def chunk_gla_bwd(
             chunk_size=chunk_size,
             states_in_fp32=True,
             state_v_first=state_v_first,
+            chunk_indices=chunk_indices,
         )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -1320,6 +1327,7 @@ def chunk_gla_bwd(
         chunk_size=chunk_size,
         states_in_fp32=True,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     dv = chunk_gla_bwd_dv(

@@ -428,16 +428,23 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
         key = []
 
     def decorator(fn):
-        kwargs = {}
-        if TRITON_ABOVE_3_4_0:
-            kwargs = {"cache_results": cache_results}
+        kwargs = {"do_bench": do_bench, "cache_results": cache_results} if TRITON_ABOVE_3_4_0 else {}
 
-        return CachedAutotuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value,
-                               pre_hook=pre_hook, post_hook=post_hook,
-                               prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
-                               use_cuda_graph=use_cuda_graph, do_bench=do_bench,
-                               **kwargs,
-                               )
+        return CachedAutotuner(
+            fn=fn,
+            arg_names=fn.arg_names,
+            configs=configs,
+            key=key,
+            reset_to_zero=reset_to_zero,
+            restore_value=restore_value,
+            pre_hook=pre_hook,
+            post_hook=post_hook,
+            prune_configs_by=prune_configs_by,
+            warmup=warmup,
+            rep=rep,
+            use_cuda_graph=use_cuda_graph,
+            **kwargs,
+        )
 
     return decorator
 

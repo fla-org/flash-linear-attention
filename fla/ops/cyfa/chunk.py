@@ -92,6 +92,9 @@ _FUSED_READOUT_FWD_AUTOTUNE_CONFIGS = [
     for num_warps in NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
+# On pre-Hopper NVIDIA, ptxas 12 (bundled with Triton 3.8 and 3.9) miscompiles the 2-warp build of the separate
+# dq/dk kernel at BK=128, BV=64 on 16-bit inputs, and 2 warps was not the fastest for any shape tested there.
+_RECURRENCE_BWD_NUM_WARPS = NUM_WARPS if USE_FUSED_DQK_DV else [num_warps for num_warps in NUM_WARPS if num_warps > 2]
 _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     triton.Config(
         {'BK': bk, 'BV': bv},
@@ -100,7 +103,7 @@ _RECURRENCE_BWD_AUTOTUNE_CONFIGS = [
     )
     for bk in BKV_LIST
     for bv in BKV_LIST
-    for num_warps in NUM_WARPS
+    for num_warps in _RECURRENCE_BWD_NUM_WARPS
     for num_stages in [2, 3, 4]
 ]
 
@@ -272,11 +275,22 @@ def _chunk_cyfa_bwd_dqk_kernel(
     dq += (bos * H + i_h) * K
     dk += (bos * H + i_h) * K
 
+    # g_last transports recurrent state into the next chunk; inject its boundary adjoint at the last cumsum coordinate.
+    # Decouple the FP32 b_dg_last reduction from the dot loop so no tl.dot accumulators are live during the reduction.
+    b_dg_last = tl.zeros((1,), dtype=tl.float32)
+    for i_v in range(0, tl.cdiv(V, BV)):
+        o_h_0 = i_v * BV + tl.arange(0, BV)
+        o_h_1 = i_k * BK + tl.arange(0, BK)
+        p_h = h + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        m_h = (o_h_0[:, None] < V) & (o_h_1[None, :] < K)
+        p_dh = dh + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        b_h = tl.load(p_h, mask=m_h, other=0.0).to(tl.float32)
+        b_dh = tl.load(p_dh, mask=m_h, other=0.0).to(tl.float32)
+        b_dg_last += tl.sum(b_h * b_dh)
+
     b_dq = tl.zeros((BT, BK), dtype=tl.float32)
     b_dk = tl.zeros((BT, BK), dtype=tl.float32)
     b_ds = tl.zeros((BT, BT), dtype=tl.float32)
-    # g_last transports recurrent state into the next chunk; inject its boundary adjoint at the last cumsum coordinate.
-    b_dg_last = tl.zeros((1,), dtype=tl.float32)
     for i_v in range(0, tl.cdiv(V, BV)):
         o_v_0 = i_t * BT + tl.arange(0, BT)
         o_v_1 = i_v * BV + tl.arange(0, BV)
@@ -298,7 +312,6 @@ def _chunk_cyfa_bwd_dqk_kernel(
         b_do = tl.load(p_do, mask=m_do, other=0.0)
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_dh, other=0.0)
-        b_dg_last += tl.sum(b_h * b_dh)
         b_ds += tl.dot(b_do, tl.trans(b_v))
         b_dq += tl.dot(b_do, b_h.to(b_do.dtype))
         b_dk += tl.dot(b_v, b_dh.to(b_v.dtype))
@@ -481,10 +494,20 @@ def _chunk_cyfa_bwd_dqk_dv_kernel(
     b_A_dv = b_A_dv.to(do.dtype.element_ty)
     b_dv_decay = tl.where(mask_t, exp2(-b_g + b_g_last), 0.0)
 
+    b_dg_last = tl.zeros((1,), dtype=tl.float32)
+    for i_v in range(0, tl.cdiv(V, BV)):
+        o_h_0 = i_v * BV + tl.arange(0, BV)
+        o_h_1 = 0 + tl.arange(0, BK)
+        p_h = h + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        m_h = (o_h_0[:, None] < V) & (o_h_1[None, :] < K)
+        p_dh = dh + o_h_0[:, None] * (1) + o_h_1[None, :] * (V)
+        b_h = tl.load(p_h, mask=m_h, other=0.0).to(tl.float32)
+        b_dh = tl.load(p_dh, mask=m_h, other=0.0).to(tl.float32)
+        b_dg_last += tl.sum(b_h * b_dh)
+
     b_dq = tl.zeros((BT, BK), dtype=tl.float32)
     b_dk = tl.zeros((BT, BK), dtype=tl.float32)
     b_ds = tl.zeros((BT, BT), dtype=tl.float32)
-    b_dg_last = tl.zeros((1,), dtype=tl.float32)
     for i_v in range(0, tl.cdiv(V, BV)):
         o_v_0 = i_t * BT + tl.arange(0, BT)
         o_v_1 = i_v * BV + tl.arange(0, BV)
@@ -510,7 +533,6 @@ def _chunk_cyfa_bwd_dqk_dv_kernel(
         b_do = tl.load(p_do, mask=m_do, other=0.0)
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_dh, other=0.0)
-        b_dg_last += tl.sum(b_h * b_dh)
         b_ds += tl.dot(b_do, tl.trans(b_v))
         b_dq += tl.dot(b_do, b_h.to(b_do.dtype))
         b_dk += tl.dot(b_v, b_dh.to(b_v.dtype))
@@ -632,6 +654,7 @@ def _scalar_decay_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     out = chunk_fwd_o(
         q=q,
@@ -673,6 +696,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -686,6 +710,7 @@ def _scalar_decay_bwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         states_in_fp32=False,
+        chunk_indices=chunk_indices,
     )
     if fuse_dv_single_k and q.shape[-1] <= 128:
         dq, dk, dv, dg_force = _scalar_decay_bwd_dqk_dv_single_k(
@@ -900,6 +925,7 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
     H: tl.constexpr,
     K: tl.constexpr,
     M: tl.constexpr,
+    BM: tl.constexpr,
     C: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
@@ -934,10 +960,11 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
     # the row offset is bounded by BT; global time offsets remain int64
     o_t = i_t * BT + (i_r * BR).to(tl.int32) + tl.arange(0, BR)
     o_s = i_t * BT + tl.arange(0, BT)
-    o_m = tl.arange(0, M)
+    o_m = tl.arange(0, BM)
     m_t = o_t < T
     m_s = o_s < T
-    b_x = tl.zeros((BR, M), dtype=tl.float32)
+    m_m = o_m < M
+    b_x = tl.zeros((BR, BM), dtype=tl.float32)
 
     if USE_G:
         p_g_t = g + (bos + o_t) * H + i_h
@@ -946,7 +973,7 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
         b_g_s = tl.load(p_g_s, mask=m_s, other=0.0)
     m_A = (o_t[:, None] >= o_s[None, :]) & m_t[:, None] & m_s[None, :]
     p_write = write + o_s[:, None] * (H * M) + o_m[None, :]
-    b_write = tl.load(p_write, mask=m_s[:, None], other=0.0)
+    b_write = tl.load(p_write, mask=m_s[:, None] & m_m[None, :], other=0.0)
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
@@ -959,7 +986,7 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
         b_q_weight = tl.load(q_weight + o_k, mask=m_k, other=0.0).to(tl.float32)
         b_q = (b_q * b_q_scale[:, None] * b_q_weight[None, :]).to(q.dtype.element_ty)
         b_k = tl.load(p_k, mask=m_k[:, None] & m_s[None, :], other=0.0)
-        b_h = tl.load(p_h, mask=m_k[None, :], other=0.0)
+        b_h = tl.load(p_h, mask=m_k[None, :] & m_m[:, None], other=0.0)
         b_x_partial = tl.dot(b_q, tl.trans(b_h))
         b_A_partial = tl.dot(b_q, b_k)
         if USE_G:
@@ -970,23 +997,24 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
         b_x += b_x_partial.to(q.dtype.element_ty).to(tl.float32)
 
     p_x = ((bos + o_t[:, None]) * H + i_h) * M + o_m[None, :]
+    m_x = m_t[:, None] & m_m[None, :]
     if STORE_RAW:
-        tl.store(raw_output + p_x, b_x, mask=m_t[:, None])
+        tl.store(raw_output + p_x, b_x, mask=m_x)
 
-    o_even = 2 * tl.arange(0, M // 2)
-    x_even, x_odd = tl.split(tl.reshape(b_x, (BR, M // 2, 2)))
+    o_even = 2 * tl.arange(0, BM // 2)
+    x_even, x_odd = tl.split(tl.reshape(b_x, (BR, BM // 2, 2)))
     b_lambda = tl.load(lambdas + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
     phase = modal_phase(b_lambda[:, None], o_even[None, :], M)
     c = cyfa_cos(phase)
     s = cyfa_sin(phase)
-    z = tl.reshape(tl.join(c * x_even - s * x_odd, s * x_even + c * x_odd), (BR, M))
-    z = tl.where(m_t[:, None], z, 0.0)
+    z = tl.reshape(tl.join(c * x_even - s * x_odd, s * x_even + c * x_odd), (BR, BM))
+    z = tl.where(m_x, z, 0.0)
 
-    o_r = tl.arange(0, M)
+    o_r = tl.arange(0, BM)
     m_r = o_r < C
     w = tl.load(
         table + i_h * C * M + o_r[:, None] * M + o_m[None, :],
-        mask=m_r[:, None],
+        mask=m_r[:, None] & m_m[None, :],
         other=0.0,
     ).to(tl.float32)
     logits = tl.dot(z.to(q.dtype.element_ty), tl.trans(w.to(q.dtype.element_ty)))
@@ -997,9 +1025,9 @@ def _chunk_cyfa_fused_readout_fwd_kernel(
     probs *= tl.where(denom > 0.0, 1.0 / denom, 0.0)[:, None]
 
     u = tl.dot(probs.to(weights.dtype.element_ty), w.to(weights.dtype.element_ty))
-    u_even, u_odd = tl.split(tl.reshape(u, (BR, M // 2, 2)))
-    y = tl.reshape(tl.join(c * u_even + s * u_odd, -s * u_even + c * u_odd), (BR, M))
-    tl.store(weights + p_x, y, mask=m_t[:, None])
+    u_even, u_odd = tl.split(tl.reshape(u, (BR, BM // 2, 2)))
+    y = tl.reshape(tl.join(c * u_even + s * u_odd, -s * u_even + c * u_odd), (BR, BM))
+    tl.store(weights + p_x, y, mask=m_x)
 
 
 def _scalar_decay_fused_readout_fwd(
@@ -1034,6 +1062,7 @@ def _scalar_decay_fused_readout_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=True,
+        chunk_indices=chunk_indices,
     )
     weights = torch.empty_like(write)
     raw_output = torch.empty_like(weights) if save_o_prime else None
@@ -1060,6 +1089,7 @@ def _scalar_decay_fused_readout_fwd(
         H=n_heads,
         K=d_k,
         M=num_slots,
+        BM=triton.next_power_of_2(num_slots),
         C=readout_slots,
         BT=chunk_size,
         STORE_RAW=save_o_prime,

@@ -25,7 +25,7 @@ from fla.utils import autocast_custom_fwd, autotune_cache_kwargs, check_shared_m
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['TQ', 'T'])
-def stickbreaking_attn_decoding_fwd_kernel(
+def parallel_stickbreaking_attn_decoding_fwd_kernel(
     q,
     k,
     v,
@@ -98,7 +98,7 @@ def stickbreaking_attn_decoding_fwd_kernel(
         tl.store(rem + i_th, exp2(b_log_rem).to(rem.dtype.element_ty))
 
 
-class StickBreakingAttentionDecodingFunction(torch.autograd.Function):
+class ParallelStickBreakingAttentionDecodingFunction(torch.autograd.Function):
 
     @staticmethod
     @input_guard
@@ -120,7 +120,7 @@ class StickBreakingAttentionDecodingFunction(torch.autograd.Function):
         rem = q.new_empty(q.shape[:-1])
         # query tokens and heads go on the first grid axis, which is not limited to 65535 programs
         grid = (q.shape[0] * q.shape[1] * HQ, NV)
-        stickbreaking_attn_decoding_fwd_kernel[grid](
+        parallel_stickbreaking_attn_decoding_fwd_kernel[grid](
             q=q,
             k=k,
             v=v,
@@ -150,7 +150,7 @@ class StickBreakingAttentionDecodingFunction(torch.autograd.Function):
         raise NotImplementedError("Stick-breaking attention decoding is forward only.")
 
 
-def stickbreaking_attn_decoding(
+def parallel_stickbreaking_attn_decoding(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -214,5 +214,5 @@ def stickbreaking_attn_decoding(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    o, rem = StickBreakingAttentionDecodingFunction.apply(q, k, v, scale, attend_current, cu_seqlens_q, cu_seqlens_k)
+    o, rem = ParallelStickBreakingAttentionDecodingFunction.apply(q, k, v, scale, attend_current, cu_seqlens_q, cu_seqlens_k)
     return o, rem

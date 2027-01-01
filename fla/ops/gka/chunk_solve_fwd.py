@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.utils import autotune_cache_kwargs
@@ -94,8 +95,9 @@ def chunk_gka_solve_fwd_kernel(
     else:
         # ||H_t||_F^2 = ||sum_j m_tj k_j k_j^T||^2 + gh_t^2 ||h||^2 + 2 gh_t sum_j m_tj k_j^T h k_j
         b_kk = tl.dot(b_k, tl.trans(b_k))
-        b_fro = tl.sum(tl.dot(b_m, (b_kk * b_kk).to(b_q.dtype)) * b_m, axis=1)
-        b_fro += b_gh * (b_gh * tl.sum(b_h * b_h))
+        # reduce the squared Gram in fp32 so small fp16 keys do not underflow below 2^-24
+        b_fro = tl.sum(tl.dot(b_m.to(tl.float32), b_kk * b_kk) * b_m, axis=1)
+        b_fro += b_gh * (b_gh * tl.sum(b_h.to(tl.float32) * b_h.to(tl.float32)))
         b_khk = tl.sum(b_k * tl.dot(b_k.to(b_h.dtype), b_h), axis=1)
         b_fro = tl.sqrt(b_fro + 2 * b_gh * tl.sum(b_m * b_khk[None, :], axis=1))
         # rows past the end of the sequence are never stored; keep their step size finite
@@ -131,6 +133,7 @@ def chunk_gka_solve_fwd_kernel(
         tl.store(fro + o_t * H, b_fro.to(fro.dtype.element_ty), mask=m_t)
 
 
+@dispatch
 def chunk_gka_solve_fwd(
     q: torch.Tensor,
     k: torch.Tensor,

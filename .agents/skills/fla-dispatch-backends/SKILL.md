@@ -9,9 +9,9 @@ Use this skill for registration, selection, or verifier changes in `fla/backends
 
 ## 1. Define the supported calls
 
-Identify the default entry point and the calls the backend can handle: inputs, layouts, dtypes, gradient modes, and optional dependencies. Match the entry point's signature, parameter order, defaults, return structure, and supported gradients.
+Identify the default entry point and the calls the backend can handle: inputs, layouts, dtypes, gradient modes, and optional dependencies. Match the entry point's signature, parameter order, defaults, return structure, and supported gradients. When adding an optional parameter to a public entry point, append it to preserve positional callers and update every registered backend and verifier for that entry in the same pass so unsupported values are rejected explicitly rather than failing on arity or slipping through `**kwargs`.
 
-A verifier returns `(True, None)` or `(False, reason)`. It checks support without changing inputs or global state. Keep it beside the implementation; put helpers shared by several implementations in a utility module.
+A verifier returns `(True, None)` or `(False, reason)`. It checks support without changing inputs or global state. Keep it beside the implementation; put helpers shared by several implementations in a utility module. Centralize shared unsupported-mode checks (such as graph mode on unsupported platforms) at the public entry point or verifier instead of duplicating them across stage backends.
 
 ## 2. Register the implementation
 
@@ -43,7 +43,7 @@ Keep selection outside `torch.compile` graphs. Do not cache availability or enab
 
 ## 4. Verify through the entry point
 
-Run the decorated entry point for accepted calls, verifier rejection, disabled/unavailable backends, and fallback. Check optional arguments omitted as well as supplied, changed support boundaries, outputs, and supported gradients.
+Run the decorated entry point for accepted calls, verifier rejection, disabled/unavailable backends, and fallback. Check optional arguments omitted as well as supplied, changed support boundaries, outputs, and supported gradients. Place routing checks with the owning operator's tests and exercise real dispatch selection, fallback, and rejection paths rather than isolated signature-binding mocks for pass-through verifiers.
 
 Use explicit backend flags in routing tests. For the default path, set `FLA_DISABLE_BACKEND_DISPATCH=1` before importing FLA. Use fresh processes for import-order checks, and verify public aliases and shared backend ownership after registration changes.
 

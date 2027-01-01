@@ -10,13 +10,14 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils.index import prepare_chunk_offsets
+from fla.utils import input_guard
 
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
     'USE_BLOCK_COUNTS': lambda args: isinstance(args['block_counts'], torch.Tensor),
 })
-@triton.jit(do_not_specialize=['T', 'N'])
+@triton.jit(do_not_specialize=['T', 'N', 'TC'])
 def prepare_block_csr_kernel(
     block_indices,
     block_counts,
@@ -29,9 +30,10 @@ def prepare_block_csr_kernel(
     T,
     H: tl.constexpr,
     S: tl.constexpr,
+    S_PAD: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
-    TC: tl.constexpr,
+    TC,
     COUNT_ONLY: tl.constexpr,
     USE_BLOCK_COUNTS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -39,18 +41,19 @@ def prepare_block_csr_kernel(
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
-    o_s = tl.arange(0, S)
+    o_s = tl.arange(0, S_PAD)
     m_t = o_t < T
+    m_s = o_s < S
+    m_ts = m_t[:, None] & m_s[None, :]
     # [BT] flattened (batch, query, kv-head) index; int64 to keep address arithmetic safe at large T
     i_qh = ((i_b * T).to(tl.int64) + o_t) * H + i_h
 
-    # [BT, S] selected blocks, masked to each query's valid causal in-range slots
-    b_i = tl.load(block_indices + i_qh[:, None] * S + o_s[None, :], mask=m_t[:, None], other=-1).to(tl.int64)
+    # [BT, S_PAD] selected blocks, masked to each query's valid causal in-range slots
+    b_i = tl.load(block_indices + i_qh[:, None] * S + o_s[None, :], mask=m_ts, other=-1).to(tl.int64)
     if USE_BLOCK_COUNTS:
-        b_m = m_t[:, None] & (o_s[None, :] < tl.load(block_counts + i_qh, mask=m_t, other=0)[:, None])
+        b_m = m_ts & (o_s[None, :] < tl.load(block_counts + i_qh, mask=m_t, other=0)[:, None])
     else:
-        b_m = m_t[:, None] & (o_s[None, :] < block_counts)
-    b_m = b_m & (b_i >= 0) & (b_i < TC) & (b_i * BS <= o_t[:, None])
+        b_m = m_ts & (o_s[None, :] < block_counts)
 
     if IS_VARLEN:
         # vectorized binary search for the sequence holding each query (32 steps cover any num_seq)
@@ -59,19 +62,31 @@ def prepare_block_csr_kernel(
             mid = (lo + hi) // 2
             go = tl.load(cu_seqlens + mid + 1, mask=m_t, other=0) <= o_t
             lo, hi = tl.where(go, mid + 1, lo), tl.where(go, hi, mid)
+        bos = tl.load(cu_seqlens + lo, mask=m_t, other=0)
+        o_t_local = o_t - bos
         block_base = tl.load(chunk_offsets + lo, mask=m_t, other=0).to(tl.int64)
+        block_end = tl.load(chunk_offsets + lo + 1, mask=m_t, other=0).to(tl.int64)
+        b_m = (
+            b_m
+            & (b_i >= 0)
+            & (b_i < TC)
+            & (b_i < (block_end - block_base)[:, None])
+            & (b_i * BS <= o_t_local[:, None])
+        )
         block_id = (block_base[:, None] + b_i) * H + i_h
     else:
+        b_m = b_m & (b_i >= 0) & (b_i < TC) & (b_i * BS <= o_t[:, None])
         block_id = (i_b * H + i_h) * TC + b_i
 
     if COUNT_ONLY:
         tl.atomic_add(csr_offsets + block_id + 1, 1, mask=b_m)
     else:
         dst = tl.load(csr_offsets + block_id, mask=b_m, other=0).to(tl.int64) + tl.atomic_add(cursor + block_id, 1, mask=b_m)
-        b_q = tl.broadcast_to((i_b * T + o_t)[:, None], (BT, S))
+        b_q = tl.broadcast_to((i_b * T + o_t)[:, None], (BT, S_PAD))
         tl.store(csr_indices + dst, b_q.to(csr_indices.dtype.element_ty), mask=b_m)
 
 
+@input_guard
 def prepare_block_csr(
     block_indices: torch.LongTensor,
     block_counts: torch.LongTensor | int,
@@ -139,11 +154,15 @@ def prepare_block_csr(
     NB = B * H * num_blocks if cu_seqlens is None else chunk_indices.shape[0] * H
     chunk_offsets = prepare_chunk_offsets(cu_seqlens, block_size) if cu_seqlens is not None else None
 
-    cursor = block_indices.new_zeros(NB, dtype=torch.int32)
     csr_offsets = block_indices.new_zeros(NB + 1, dtype=torch.int32)
     csr_indices = block_indices.new_empty(B * T * H * S, dtype=torch.int32)
+    if S == 0 or T == 0:
+        return csr_indices, csr_offsets
 
-    BT = max(1, min(128, triton.next_power_of_2(max(1, 2048 // S))))
+    cursor = block_indices.new_zeros(NB, dtype=torch.int32)
+
+    S_PAD = triton.next_power_of_2(S)
+    BT = max(1, min(128, triton.next_power_of_2(max(1, 2048 // S_PAD))))
     grid = (triton.cdiv(T, BT), B * H)
 
     # counting sort: tally per-block counts, prefix-sum them into start offsets, then scatter.
@@ -160,6 +179,7 @@ def prepare_block_csr(
         T=T,
         H=H,
         S=S,
+        S_PAD=S_PAD,
         BT=BT,
         BS=block_size,
         TC=num_blocks,

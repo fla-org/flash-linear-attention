@@ -5,12 +5,18 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import ctypes
+import threading
 import warnings
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from fla import utils
+from fla.ops.utils import unpad_input
+from fla.utils.env import CU_LIMIT_STACK_SIZE, cuda_driver, cuda_stack_limit
 
 
 def test_assert_close_accepts_close_tensors_and_rejects_mismatch():
@@ -44,6 +50,19 @@ def test_tensor_cache_uses_identity_until_disabled(monkeypatch):
     monkeypatch.setattr(utils, 'FLA_DISABLE_TENSOR_CACHE', True)
     assert cached_add_one(x) is not y
     assert calls['count'] == 3
+
+
+def test_tensor_cache_unpadding_backward_after_inference():
+    mask = torch.tensor([[0, 1, 1], [1, 1, 1]], dtype=torch.bool)
+    q = torch.randn(2, 3, 4, requires_grad=True)
+    k = torch.randn_like(q, requires_grad=True)
+    with torch.inference_mode():
+        unpad_input(q, (k,), mask, q_len=3)
+
+    packed_q, (packed_k,), *_ = unpad_input(q, (k,), mask, q_len=3)
+    (packed_q * packed_k).sum().backward()
+    torch.testing.assert_close(q.grad, k.detach() * mask.unsqueeze(-1))
+    torch.testing.assert_close(k.grad, q.detach() * mask.unsqueeze(-1))
 
 
 def test_input_guard_makes_tensors_contiguous_except_skipped():
@@ -109,6 +128,66 @@ def test_checkpoint_passes_use_reentrant_explicitly():
         square(x).sum().backward()
 
     utils.assert_close('grad', 2 * x.detach(), x.grad, 1e-6)
+
+
+@pytest.mark.skipif(not utils.IS_NVIDIA, reason='The stack limit belongs to a CUDA context')
+def test_restore_cuda_stack_gives_back_what_a_candidate_grew():
+    """A candidate that spills makes the driver grow every thread's stack; its benchmark must not leave it grown."""
+    torch.zeros(1, device=utils.device)
+    limit, grown = cuda_stack_limit(), []
+
+    def candidate():
+        # what launching a kernel whose frame exceeds the limit makes the driver do
+        cuda_driver().cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ctypes.c_size_t(limit + 1024))
+        grown.append(cuda_stack_limit())
+
+    utils.restore_cuda_stack()(candidate, quantiles=None)
+
+    assert grown and min(grown) == limit + 1024
+    assert cuda_stack_limit() == limit
+
+
+def test_restore_cuda_stack_leaves_other_backends_alone(monkeypatch):
+    monkeypatch.setattr('fla.utils.env.cuda_driver', lambda: None)
+    do_bench = object()
+
+    assert utils.restore_cuda_stack(do_bench) is do_bench
+    assert utils.restore_cuda_stack() is None
+
+
+@pytest.mark.skipif(not utils.IS_NVIDIA, reason='Launches a kernel written for the CUDA backend')
+def test_serialize_autotune_lets_threads_share_an_untuned_kernel():
+    """Threads that enter one kernel while it is being tuned must all get its result; unserialized, one raises."""
+    @triton.autotune(
+        configs=[triton.Config({'BS': BS}, num_warps=num_warps) for BS in (64, 128, 256, 512) for num_warps in (2, 4)],
+        key=['T'],
+    )
+    @triton.jit
+    def add_one(x, y, T, BS: tl.constexpr):
+        o_t = tl.program_id(0) * BS + tl.arange(0, BS)
+        m_t = o_t < T
+        tl.store(y + o_t, tl.load(x + o_t, mask=m_t) + 1, mask=m_t)
+
+    T, n_threads = 4133, 4
+    barrier, failures = threading.Barrier(n_threads), []
+
+    def launch():
+        x = torch.arange(T, dtype=torch.float32, device=utils.device)
+        y = torch.zeros_like(x)
+        barrier.wait()
+        try:
+            add_one[(triton.cdiv(T, 64),)](x, y, T)
+            assert torch.equal(y, x + 1)
+        except Exception as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=launch) for _ in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not failures, failures
 
 
 def test_public_utils_are_reexported():

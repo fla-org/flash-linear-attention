@@ -59,6 +59,7 @@ jobs:
 
       - uses: actions/checkout@v7.0.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Test PR commit subject validation
@@ -92,3 +93,157 @@ jobs:
             const check_pr_size = require('./scripts/check_pr_size.cjs');
             const error = check_pr_size(pr);
             if (error) core.setFailed(error);
+
+      - name: Detect release PR or version change
+        id: detect_release
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --tags --force origin \
+            "+refs/heads/${BASE_REF}:refs/fla-ci/base" \
+            "+refs/pull/${PR_NUMBER}/head:refs/fla-ci/head"
+          merge_base=$(git merge-base refs/fla-ci/base refs/fla-ci/head)
+          if grep -qiE '^(\[fla\][[:space:]]*release|\[release\])([[:space:]`]|$)' <<<"$PR_TITLE" || ! git diff --quiet "$merge_base" refs/fla-ci/head -- fla/__init__.py; then
+            echo "needs_check=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_check=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python for release validation
+        if: steps.detect_release.outputs.needs_check == 'true'
+        uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Validate release PR and version monotonicity
+        if: steps.detect_release.outputs.needs_check == 'true'
+        id: release_pr
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          python -m pip install -q packaging
+          python - <<'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+          from packaging.version import InvalidVersion, Version
+
+          def git(*args: str) -> str:
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+          def read_ver(rev: str) -> str:
+              m = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]\s*$', git("show", f"{rev}:fla/__init__.py"), re.M)
+              if not m:
+                  raise SystemExit(f"Could not find __version__ in {rev}:fla/__init__.py")
+              return m.group(1)
+
+          def pypi_exists(pkg: str, ver: str) -> bool:
+              req = urllib.request.Request(f"https://pypi.org/pypi/{pkg}/{ver}/json", headers={"User-Agent": "fla-ci"})
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          json.loads(r.read().decode())
+                          return True
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return False
+                      if e.code not in {429, 500, 502, 503, 504} or i == 2:
+                          raise SystemExit(f"PyPI check failed for {pkg}=={ver}: HTTP {e.code}")
+                  except (urllib.error.URLError, TimeoutError) as e:
+                      if i == 2:
+                          raise SystemExit(f"PyPI check failed for {pkg}=={ver}: {e}")
+                  time.sleep(i + 1)
+              return False
+
+          out_file = os.environ["GITHUB_OUTPUT"]
+          title = os.environ["PR_TITLE"].strip()
+          base_ref = os.environ["BASE_REF"]
+          merge_base = git("merge-base", "refs/fla-ci/base", "refs/fla-ci/head").strip()
+          pr_base_ver, live_base_ver, head_ver = read_ver(merge_base), read_ver("refs/fla-ci/base"), read_ver("refs/fla-ci/head")
+          init_changed = bool(git("diff", "--name-only", merge_base, "refs/fla-ci/head", "--", "fla/__init__.py").strip())
+          ver_changed = head_ver != pr_base_ver
+          is_release = bool(re.match(r"^(?:\[fla\]\s*release|\[release\])(?:[\s`]|$)", title, re.I))
+
+          if not is_release and not ver_changed:
+              with open(out_file, "a", encoding="utf-8") as fh:
+                  fh.write("is_release=false\n")
+              raise SystemExit(0)
+          if not is_release:
+              raise SystemExit(f"Changing __version__ ({pr_base_ver!r} -> {head_ver!r}) requires PR title '[FLA] Release `v{head_ver}`'")
+          if base_ref != "main":
+              raise SystemExit(f"Release PR must target 'main', got {base_ref!r}")
+          m = re.match(r"^\[FLA\] Release `v([^`\s]+)`$", title)
+          if not m:
+              raise SystemExit(f"Release PR title must have exact format '[FLA] Release `v<version>`', got {title!r}")
+          if not init_changed or not ver_changed:
+              raise SystemExit(f"Release PR must modify __version__ in fla/__init__.py (still {head_ver!r})")
+          if head_ver != m.group(1):
+              raise SystemExit(f"PR title version {m.group(1)!r} does not match fla/__init__.py ({head_ver!r})")
+
+          subjects = [s.strip() for s in git("log", "--no-merges", "--format=%s", f"{merge_base}..refs/fla-ci/head").splitlines() if s.strip()]
+          if len(subjects) == 1 and subjects[0] != title:
+              raise SystemExit(f"Single-commit release PR commit subject ({subjects[0]!r}) must match PR title ({title!r})")
+
+          try:
+              parsed = Version(head_ver)
+          except InvalidVersion as e:
+              raise SystemExit(f"Invalid PEP 440 version {head_ver!r}: {e}")
+          if parsed.local is not None or str(parsed) != head_ver:
+              raise SystemExit(f"Version {head_ver!r} must be canonical non-local PEP 440 ({str(parsed)!r})")
+          for label, ref_ver in (("PR base", pr_base_ver), ("main", live_base_ver)):
+              if parsed <= Version(ref_ver):
+                  raise SystemExit(f"New __version__ {head_ver!r} must be strictly greater than {label} ({ref_ver!r})")
+
+          tags = {}
+          for t in git("tag", "-l", "v[0-9]*").splitlines():
+              try:
+                  tags[t.strip()] = Version(t.strip()[1:])
+              except InvalidVersion:
+                  pass
+          if f"v{head_ver}" in tags or (tags and parsed <= max(tags.values())):
+              raise SystemExit(f"New __version__ {head_ver!r} must exceed all existing v* tags")
+          if not parsed.is_prerelease:
+              for pkg in ("fla-core", "flash-linear-attention"):
+                  if pypi_exists(pkg, head_ver):
+                      raise SystemExit(f"{pkg}=={head_ver} is already published on PyPI")
+          with open(out_file, "a", encoding="utf-8") as fh:
+              fh.write("is_release=true\n")
+              fh.write(f"version={head_ver}\n")
+          EOF
+
+      - name: Dry-run package build and smoke test
+        if: steps.release_pr.outputs.is_release == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release_pr.outputs.version }}
+        run: |
+          python -m pip install -U pip
+          pip install 'setuptools>=77.0.3' wheel twine build packaging
+          git checkout --detach refs/fla-ci/head
+          git -c user.name="fla-ci" -c user.email="ci@fla.local" merge --no-commit --no-ff refs/fla-ci/base
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct refs/fla-ci/head)
+          python scripts/build_packages.py
+          python - <<'EOF'
+          import os
+          from pathlib import Path
+
+          v = os.environ["RELEASE_VERSION"]
+          expected = {
+              f"fla_core-{v}-py3-none-any.whl",
+              f"fla_core-{v}.tar.gz",
+              f"flash_linear_attention-{v}-py3-none-any.whl",
+              f"flash_linear_attention-{v}.tar.gz",
+          }
+          actual = {p.name for p in Path("dist-packages").iterdir() if not p.name.startswith(".")}
+          assert actual == expected, f"Expected {sorted(expected)}, got {sorted(actual)}"
+          EOF
+          twine check dist-packages/*
+          python scripts/smoke_test_split_packages.py dist-packages --version "$RELEASE_VERSION"
+          git reset --hard HEAD
+          rm -rf dist-packages scripts/dist

@@ -179,7 +179,10 @@ class CyclicFlowAttention(nn.Module):
         self.o_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
     def _project_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if any(isinstance(module.weight, DTensor) for module in (self.q_proj, self.k_proj, self.v_proj)):
+        single_token_inference = not self.training and not torch.is_grad_enabled() and hidden_states.shape[1] == 1
+        if single_token_inference or any(
+            isinstance(module.weight, DTensor) for module in (self.q_proj, self.k_proj, self.v_proj)
+        ):
             return self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states)
         qkv = F.linear(
             hidden_states,

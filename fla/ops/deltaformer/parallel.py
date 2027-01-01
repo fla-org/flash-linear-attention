@@ -12,7 +12,9 @@ import torch
 import triton
 import triton.language as tl
 
-from . import invcum
+from fla.ops.deltaformer import invcum
+from fla.ops.utils.padding import pad_input, unpad_input
+from fla.utils import autotune_cache_kwargs, input_guard
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -21,9 +23,7 @@ except ImportError:
         "Flash Attention is not installed. Please install it via `pip install flash-attn --no-build-isolation`",
         category=ImportWarning,
     )
-    flash_attn_func = None
-
-from fla.layers.utils import pad_input, unpad_input
+    flash_attn_func = flash_attn_varlen_func = None
 
 BLOCK_SIZE_C = 512
 
@@ -63,7 +63,7 @@ def parallel_deltaformer_bwd_u_chunk(
 
     parallel_deltaformer_bwd_kernel_u[grid](
         grad_u, q, k, grad_v, lse, beta,
-        H, T, C, D, fa_scale,
+        H, T, C, triton.next_power_of_2(T), D, fa_scale,
     )
     return grad_u
 
@@ -86,7 +86,7 @@ def parallel_deltaformer_bwd_qk(
 
     parallel_deltaformer_bwd_kernel_row_sum[grid_bp](
         row_dot_sum, q, k, grad_v, u, lse,
-        H, T, D,
+        H, T, triton.next_power_of_2(T), D,
         fa_scale,
     )
     grad_k = torch.empty_like(k)
@@ -94,7 +94,7 @@ def parallel_deltaformer_bwd_qk(
 
     parallel_deltaformer_bwd_kernel_qk[grid_bp](
         grad_q, grad_k, q, k, grad_v, u, lse, beta, row_dot_sum,
-        H, T, D,
+        H, T, triton.next_power_of_2(T), D,
         fa_scale, qk_scale,
     )
     return grad_q, grad_k, row_dot_sum
@@ -118,10 +118,12 @@ def parallel_deltaformer_kernel(
 
     parallel_deltaformer_fwd_kernel[grid](
         q, k, v, u, w, lse, beta,
-        H, T, C, D, qk_scale,
+        H, T, C, triton.next_power_of_2(T), D, qk_scale,
     )
 
 
+# The kernels tune on T_BUCKET, the next power of two of T, rather than on T or C: both change with every
+# packed batch, and each tune takes seconds.
 def _config_deltaformer():
     return [
         triton.Config({'BLOCK_C': BC, 'BLOCK_T': BT}, num_stages=ns, num_warps=nw)
@@ -132,8 +134,8 @@ def _config_deltaformer():
     ]
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['C', 'D'])
-@triton.jit
+@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_fwd_kernel(
     q_ptr,
     k_ptr,
@@ -145,6 +147,7 @@ def parallel_deltaformer_fwd_kernel(
     H,
     T,
     C,
+    T_BUCKET,
     D: tl.constexpr,
     qk_scale: float,
     BLOCK_C: tl.constexpr,
@@ -227,8 +230,8 @@ def parallel_deltaformer_fwd_kernel(
         tl.store(w_blk_ptr, p.to(w_ptr.dtype.element_ty), mask=m_c[:, None] & (o_wc[None, :] < C))
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['C', 'D'])
-@triton.jit
+@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_u(
     o_ptr,
     q_ptr,
@@ -239,6 +242,7 @@ def parallel_deltaformer_bwd_kernel_u(
     H,
     T,
     C,
+    T_BUCKET,
     D: tl.constexpr,
     fa_scale,
     BLOCK_C: tl.constexpr,
@@ -277,8 +281,8 @@ def parallel_deltaformer_bwd_kernel_u(
     tl.store(o_blk_ptr, acc.to(o_ptr.dtype.element_ty), mask=m_c[:, None])
 
 
-@triton.autotune(configs=_config_deltaformer(), key=['T', 'D'])
-@triton.jit
+@triton.autotune(configs=_config_deltaformer(), key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_row_sum(
     row_dot_ptr,
     q_ptr,
@@ -288,6 +292,7 @@ def parallel_deltaformer_bwd_kernel_row_sum(
     lse_ptr,
     H,
     T,
+    T_BUCKET,
     D: tl.constexpr,
     fa_scale,
     BLOCK_C: tl.constexpr,
@@ -333,8 +338,8 @@ def parallel_deltaformer_bwd_kernel_row_sum(
 @triton.autotune(configs=[triton.Config({'BLOCK_C': BC}, num_stages=ns, num_warps=nw)
                           for BC in [64, 32]
                           for ns in [4, 3]
-                          for nw in [4]], key=['T', 'D'])
-@triton.jit
+                          for nw in [4]], key=['T_BUCKET', 'D'], **autotune_cache_kwargs)
+@triton.jit(do_not_specialize=['T', 'T_BUCKET'])
 def parallel_deltaformer_bwd_kernel_qk(
     grad_q_ptr,
     grad_k_ptr,
@@ -347,6 +352,7 @@ def parallel_deltaformer_bwd_kernel_qk(
     row_dot_ptr,
     H,
     T,
+    T_BUCKET,
     D: tl.constexpr,
     fa_scale: tl.constexpr,
     qk_scale: tl.constexpr,
@@ -380,7 +386,7 @@ def parallel_deltaformer_bwd_kernel_qk(
         p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
 
         u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_kv[None, :] * (H * D)
-        ut = tl.load(u_blk_ptr)
+        ut = tl.load(u_blk_ptr, mask=(o_kv < T)[None, :], other=0.0)
         dp = tl.dot(grad_v_row, ut)
         da = p * (dp - row_dot_row[:, None])
         k = tl.trans(kt, 1, 0)
@@ -391,7 +397,7 @@ def parallel_deltaformer_bwd_kernel_qk(
     qk = tl.dot(k_row, tl.trans(k_row_true, 1, 0)) * fa_scale
     p = tl.math.exp2(qk - lse[:, None]) * beta[:, None]
     u_blk_ptr = u_ptr + pid_h * D + o_d[:, None] + o_c[None, :] * (H * D)
-    ut = tl.load(u_blk_ptr)
+    ut = tl.load(u_blk_ptr, mask=m_c[None, :], other=0.0)
     dp = tl.dot(grad_v_row, ut)
     dpm = dp - row_dot_row[:, None]
     mask = block_i[None, :] < block_i[:, None]
@@ -437,6 +443,7 @@ def parallel_deltaformer_bwd_kernel_qk(
 
 class ParallelDeltaformerFunction(torch.autograd.Function):
     @staticmethod
+    @input_guard
     def forward(
         ctx,
         qo: torch.Tensor,
@@ -470,6 +477,7 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         return u
 
     @staticmethod
+    @input_guard
     def backward(
         ctx,
         grad_u: torch.Tensor,
@@ -717,6 +725,7 @@ class ParallelDeltaformerFunction(torch.autograd.Function):
         return u_full, ws, lses
 
 
+@input_guard
 def deltaformer_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -738,24 +747,28 @@ def deltaformer_attn(
     B, T, H, D = k.shape
     C = min(C, T)
 
+    indices_q = None
+    if attention_mask is not None and cu_seqlens is None:
+        states = (k, v) if beta is None else (k, v, beta)
+        q, states, indices_q, cu_seqlens_lens, max_seq_lens = unpad_input(
+            q, states, attention_mask, T, keepdim=True,
+        )
+        k, v = states[:2]
+        beta = states[2] if beta is not None else None
+        cu_seqlens = cu_seqlens_lens[0]
+        max_seqlen = max_seq_lens[0]
+        if q.shape[1] == 0:
+            # keep zero gradients connected when every token is masked.
+            o = q + k + v
+            if beta is not None:
+                o = o + beta.sum()
+            return pad_input(o.squeeze(0), indices_q, B, T)
+
     u = ParallelDeltaformerFunction.apply(q, k, v, beta, C, cu_seqlens)
 
-    if attention_mask is not None:
-        q_padded, (k_padded, u_padded), indices_q, cu_seqlens_lens, max_seq_lens = unpad_input(q, (k, u), attention_mask, T)
-        cu_seqlens_q, cu_seqlens_k = cu_seqlens_lens
-        max_seqlen_q, max_seqlen_k = max_seq_lens
-        o = flash_attn_varlen_func(
-            q_padded, k_padded, u_padded,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            causal=True,
-            window_size=(-1, -1),
-        )
-        o = pad_input(o, indices_q, B, T)
-    elif cu_seqlens is not None:
-        max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    if cu_seqlens is not None:
+        if indices_q is None:
+            max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         o = flash_attn_varlen_func(
             q.squeeze(0), k.squeeze(0), u.squeeze(0),
             cu_seqlens_q=cu_seqlens,
@@ -768,6 +781,8 @@ def deltaformer_attn(
     else:
         o = flash_attn_func(q, k, u, causal=True, window_size=(-1, -1))
 
+    if indices_q is not None:
+        o = pad_input(o.squeeze(0), indices_q, B, T)
     return o
 
 

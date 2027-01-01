@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
-from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs, check_shared_mem, maxnreg_kwargs
 
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [2, 4, 8, 16, 32]
 
@@ -208,7 +208,7 @@ def chunk_dplr_bwd_kernel_intra(
     p_dag = dag + o_c[:, None] * stride_qk + o_k[None, :]
     p_dbg = dbg + o_c[:, None] * stride_qk + o_k[None, :]
     p_gn = gi + (min(i_t * BT + BT, T) - 1)*stride_qk + o_k
-    p_gn = tl.max_contiguous(tl.multiple_of(p_gn, BK), BK)
+    p_gn = tl.max_contiguous(p_gn, BK)
     b_gn = tl.load(p_gn, mask=m_k, other=0)
     b_da += tl.load(p_dag, mask=m_kc, other=0.0) * exp2(b_ge)
     b_dq += tl.load(p_dqg, mask=m_kc, other=0.0) * exp2(b_gi) * scale
@@ -225,16 +225,25 @@ def chunk_dplr_bwd_kernel_intra(
     tl.store(p_dgk_offset, b_dgk_offset.to(p_dgk_offset.dtype.element_ty), mask=m_kc)
 
 
+def _prune_intra_tensorcore_configs(configs, named_args, **kwargs):
+    # 64-row chunks need more than 255 registers, which ptxas answers with 32 unless asked for 255;
+    # smaller chunks fit, and there the request only changes the allocation
+    lift = {**named_args, **kwargs}['BT'] >= 64
+    return [config for config in configs if (config.maxnreg is not None) == lift] or configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **extra)
+        for extra in ([{}, maxnreg_kwargs] if maxnreg_kwargs else [{}])
         for num_warps in [4, 8]
         for num_stages in [2, 3, 4]
     ],
     key=['BK', 'BT'],
+    prune_configs_by={'early_config_prune': _prune_intra_tensorcore_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -489,7 +498,7 @@ def chunk_dplr_bwd_dqk_intra(
 ):
     B, T, H, K = q.shape
     BT = chunk_size
-    BK = min(64, triton.next_power_of_2(K)) if check_shared_mem() else min(32, triton.next_power_of_2(K))
+    BK = min(max(triton.next_power_of_2(K), 16), 64) if check_shared_mem() else min(max(triton.next_power_of_2(K), 16), 32)
 
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None

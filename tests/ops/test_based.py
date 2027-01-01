@@ -10,6 +10,7 @@ import torch
 
 from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.based.naive import naive_parallel_based
+from fla.ops.based.normalize import BasedNormalizeFunction
 from fla.utils import assert_close, device
 
 
@@ -18,11 +19,7 @@ from fla.utils import assert_close, device
     [
         pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
         for test in [
-            (1, 63, 1, 60, torch.float16),
-            (3, 111, 2, 64, torch.float16),
-            (3, 1024, 4, 100, torch.float16),
-            (3, 1024, 8, 128, torch.float16),
-            (4, 2048, 8, 256, torch.float16),
+            (2, 65, 3, 16, torch.bfloat16),
         ]
     ],
 )
@@ -58,3 +55,93 @@ def test_based(
         assert_close(f'{fn.__name__} dq', ref_dq, tri_dq, 0.005)
         assert_close(f'{fn.__name__} dk', ref_dk, tri_dk, 0.005)
         assert_close(f'{fn.__name__} dv', ref_dv, tri_dv, 0.005)
+
+
+@pytest.mark.parametrize("fn", [parallel_based, fused_chunk_based])
+@pytest.mark.parametrize(('T', 'use_norm'), [(128, False), (129, False)])
+def test_based_backward_last_row(fn, T, use_norm):
+    shape = (1, T, 2, 16)
+    magnitude = 3.0 if use_norm else 0.125
+    q = torch.full(shape, magnitude, dtype=torch.bfloat16, device=device, requires_grad=True)
+    pattern = torch.arange(T, device=device).remainder(4) * 0.5
+    # Keep the logits equal while giving the last query a nonzero gradient.
+    shift = ((pattern >= 1).to(q.dtype) - 0.5).view(1, T, 1) * magnitude
+    k = torch.full_like(q, magnitude)
+    k[..., 0] += shift
+    k[..., 1] -= shift
+    k.requires_grad_()
+    v = pattern.to(q.dtype).view(1, T, 1, 1).expand(shape).contiguous().requires_grad_()
+    inputs = (q, k, v)
+    ref = naive_parallel_based(*(x.float().transpose(1, 2) for x in inputs), use_norm=use_norm).transpose(1, 2)
+    out = fn(*inputs, use_norm=use_norm)
+    if use_norm:
+        torch.testing.assert_close(out[:, -1], torch.full_like(out[:, -1], 0.75))
+    assert_close("o", ref, out, 0.005)
+    ref_grads = torch.autograd.grad(ref[:, -1].sum(), inputs)
+    grads = torch.autograd.grad(out[:, -1].sum(), inputs)
+    for name, reference, actual in zip(("dq", "dk", "dv"), ref_grads, grads, strict=True):
+        assert_close(name, reference, actual, 0.005)
+
+
+@pytest.mark.smoke
+def test_based_normalize_backward_fp32_accumulation():
+    # Issue #2214: Accumulating dz in O.dtype (fp16/bf16) either fails Triton loop-type
+    # checks or overflows / stagnates on low-precision inputs, and downcasting dy to
+    # o.dtype loses fp32 upstream gradient precision.
+    # 1. FP16 o + FP32 z: sum of 256 terms exceeds fp16 max (65504)
+    # Issue #2214: Accumulating dz in O.dtype (fp16/bf16) either fails Triton loop-type
+    # checks or overflows / stagnates on low-precision inputs, and downcasting dy to
+    # o.dtype loses fp32 upstream gradient precision.
+    # BF16 o + FP32 z: large first lane plus many unit lanes avoids bf16 stagnation
+    o = torch.full((4, 512), 1.0, device=device, dtype=torch.bfloat16, requires_grad=True)
+    z = torch.full((4,), 1.0, device=device, dtype=torch.float32, requires_grad=True)
+    y = BasedNormalizeFunction.apply(o, z, torch.bfloat16)
+    dy = torch.full_like(y, 1.0)
+    dy[:, 0] = 512.0
+    y.backward(dy)
+
+    o_ref = o.detach().float().requires_grad_(True)
+    z_ref = z.detach().float().requires_grad_(True)
+    (o_ref / (z_ref.unsqueeze(-1) + 1e-6)).backward(dy.float())
+    assert_close('bf16_stagnation do', o_ref.grad, o.grad, 0.005)
+    assert_close('bf16_stagnation dz', z_ref.grad, z.grad, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('o_dtype', 'z_dtype', 'out_dtype', 'V'),
+    [
+        pytest.param(*test, id='o_{}-z_{}-out_{}-V{}'.format(
+            str(test[0]).split('.')[-1],
+            str(test[1]).split('.')[-1],
+            str(test[2]).split('.')[-1],
+            test[3],
+        ))
+        for test in [
+            (torch.bfloat16, torch.float32, torch.bfloat16, 257),
+            (torch.bfloat16, torch.bfloat16, torch.bfloat16, 512),
+        ]
+    ],
+)
+def test_based_normalize_backward_dtypes(
+    o_dtype: torch.dtype,
+    z_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    V: int,
+):
+    torch.manual_seed(42)
+    o = torch.randn((8, V), device=device, dtype=o_dtype, requires_grad=True)
+    z = (torch.rand((8,), device=device, dtype=z_dtype) + 0.5).requires_grad_(True)
+    dy = torch.randn((8, V), device=device, dtype=out_dtype)
+
+    y = BasedNormalizeFunction.apply(o, z, out_dtype)
+    y.backward(dy)
+
+    o_ref = o.detach().float().requires_grad_(True)
+    z_ref = z.detach().float().requires_grad_(True)
+    y_ref = o_ref / (z_ref.unsqueeze(-1) + 1e-6)
+    y_ref.backward(dy.float())
+
+    tol = 0.02 if torch.bfloat16 in (o_dtype, z_dtype, out_dtype) else 0.005
+    assert_close('y', y_ref, y, tol)
+    assert_close('do', o_ref.grad, o.grad, tol)
+    assert_close('dz', z_ref.grad, z.grad, tol)

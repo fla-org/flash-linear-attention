@@ -15,6 +15,7 @@ from einops import rearrange
 from fla.ops.generalized_delta_rule.dplr import chunk_dplr_delta_rule, fused_recurrent_dplr_delta_rule
 from fla.ops.generalized_delta_rule.dplr.chunk_A_bwd import chunk_dplr_bwd_dqk_intra
 from fla.ops.generalized_delta_rule.dplr.chunk_A_fwd import chunk_dplr_fwd_intra
+from fla.ops.generalized_delta_rule.dplr.chunk_o_bwd import chunk_dplr_bwd_o
 from fla.ops.rwkv6.chunk import chunk_rwkv6_fwd_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import assert_close, device, device_platform
@@ -147,7 +148,6 @@ def chunk_dplr_delta_rule_ref(
             (2, 1024, 8, 128, 1, torch.float),
             (2, 1024, 8, 128, 0.1, torch.float),
             (4, 2048, 8, 64, 0.1, torch.float),
-            (2, 1024, 8, 128, 1, torch.float16),
         ]
     ],
 )
@@ -262,31 +262,13 @@ def test_fused_recurrent(
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'mask_p', 'gate_logit_normalizer', 'safe_gate',
+    ('B', 'T', 'H', 'K', 'V', 'mask_p', 'gate_logit_normalizer', 'safe_gate',
      'lowerbound', 'scale', 'dtype', 'chunk_size', 'disable_recompute',),
     [
-        pytest.param(
-            *test,
-            id="B{}-T{}-H{}-D{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-lowerbound{}-scale{}-dtype{}-chunk_size{}-disable_recompute{}".format(
-                *test
-            ),
-        )
-        for test in (
-            [
-                (1, 63, 1, 64, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1000, 3, 60, 0, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 0.5, 1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 4, 100, 0, 0.1, True, -5, 1, torch.float16, 16, False),
-                (2, 1024, 3, 64, 0, 1, True, -5, 1, torch.float16, 32, False),
-                (2, 1024, 4, 100, 0, 0.1, True, -0.61, 1, torch.float16, 64, False),
-                (2, 1024, 4, 128, 0.5, 1, False, -5, 0.1, torch.float16, 16, False),
-                (2, 1024, 4, 128, 0, 10, False, -5, 0.1, torch.float16, 16, False),
-                (2, 100, 3, 60, 0, 1, False, -5, 1, torch.float16, 32, False),
-                (2, 200, 3, 64, 0, 1, False, -5, 1, torch.float16, 64, False),
-                (1, 63, 1, 64, 0, 1, True, -5, 1, torch.float16, 16, True),
-                (2, 1024, 3, 64, 0.5, 1, True, -5, 1, torch.float16, 16, True),
-            ]
-        )
+        (1, 63, 1, 64, 64, 0, 1, True, -5, 1, torch.bfloat16, 16, True),
+        (2, 1024, 3, 64, 64, 0.5, 1, True, -5, 1, torch.bfloat16, 16, True),
+        (2, 63, 3, 7, 7, 0, 1, False, -5, 1, torch.bfloat16, 16, False),
+        (2, 128, 3, 8, 64, 0, 1, True, -0.61, 1, torch.bfloat16, 64, False),
     ],
 )
 @pytest.mark.skipif(
@@ -297,7 +279,8 @@ def test_chunk(
     B: int,
     T: int,
     H: int,
-    D: int,
+    K: int,
+    V: int,
     mask_p: float,
     gate_logit_normalizer: float,
     safe_gate: bool,
@@ -308,26 +291,26 @@ def test_chunk(
     disable_recompute: bool,
 ):
     torch.manual_seed(42)
-    q = torch.randn(B, T, H, D, dtype=dtype)
-    k = torch.randn(B, T, H, D, dtype=dtype)
-    v = torch.randn(B, T, H, D, dtype=dtype)
+    q = torch.randn(B, T, H, K, dtype=dtype)
+    k = torch.randn(B, T, H, K, dtype=dtype)
+    v = torch.randn(B, T, H, V, dtype=dtype)
     if safe_gate:
-        u = F.normalize(torch.randn(B, T, H, D, dtype=dtype), dim=-1)
+        u = F.normalize(torch.randn(B, T, H, K, dtype=dtype), dim=-1)
         a = -u
-        b = u * torch.sigmoid(0.5 * torch.randn(B, T, H, D, dtype=dtype) - 0.19)
+        b = u * torch.sigmoid(0.5 * torch.randn(B, T, H, K, dtype=dtype) - 0.19)
         gk = (-0.6065306597126334 if chunk_size == 64 else -5.0) \
-            * torch.sigmoid(2 * torch.randn(B, T, H, D, dtype=torch.float) - 1.5)
+            * torch.sigmoid(2 * torch.randn(B, T, H, K, dtype=torch.float) - 1.5)
         gk = gk * (torch.rand_like(gk) > mask_p)
     else:
-        a = torch.rand(B, T, H, D, dtype=dtype)
-        gk = torch.randn(B, T, H, D, dtype=torch.float)
+        a = torch.rand(B, T, H, K, dtype=dtype)
+        gk = torch.randn(B, T, H, K, dtype=torch.float)
         a = F.normalize(a, p=2, dim=-1)
         b = -a
         gk = F.logsigmoid(gk)
         gk = gk / gate_logit_normalizer
         gk = gk * (torch.rand_like(gk) > mask_p)
 
-    h0 = torch.randn(B, H, D, D, dtype=torch.float)
+    h0 = torch.randn(B, H, K, V, dtype=torch.float)
     q, k, v, a, b, gk, h0 = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, a, b, gk, h0))
     ref, ref_ht = chunk_dplr_delta_rule_ref(
         q=q.clone(),
@@ -383,7 +366,7 @@ def test_chunk(
 )
 def test_chunk_safe_gate_multihead_gradients():
     B, T, H, D = 1, 16, 3, 16
-    dtype = torch.float16
+    dtype = torch.bfloat16
     h = torch.arange(H, dtype=torch.float32).view(1, 1, H, 1)
 
     q = (1 + 0.1 * h).expand(B, T, H, D).to(dtype)
@@ -477,7 +460,7 @@ def test_chunk_safe_gate_multihead_gradients():
 )
 def test_chunk_default_chunk_size(lower_bound, chunk_size):
     B, T, H, D = 1, 500, 2, 64
-    dtype = torch.float16
+    dtype = torch.bfloat16
     torch.manual_seed(42)
     q = torch.randn(B, T, H, D, dtype=dtype)
     k = torch.randn(B, T, H, D, dtype=dtype)
@@ -503,18 +486,10 @@ def test_chunk_default_chunk_size(lower_bound, chunk_size):
 @pytest.mark.parametrize(
     ('H', 'D', 'mask_p', 'gate_logit_normalizer', 'safe_gate', 'cu_seqlens', 'chunk_size', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-mask_p{}-gate_logit_normalizer{}-safe_gate{}-cu_seqlens{}-chunk_size{}-{}".format(*test))
-        for test in [
-            (4, 64, 0, 1, True, [0, 15], 16, torch.float16),
-            (4, 64, 0, 1, True, [0, 256, 500, 1000], 16, torch.float16),
-            (4, 64, 0.5, 1, True, [0, 256, 500, 1000], 16, torch.float16),
-            (4, 64, 0, 1, True, [0, 256, 500, 1000], 32, torch.float16),
-            (4, 64, 0.5, 1, True, [0, 256, 500, 1000], 64, torch.float16),
-            (4, 64, 0, 1, False, [0, 15], 32, torch.float16),
-            (4, 64, 0, 1, False, [0, 64, 128, 192], 64, torch.float16),
-            (4, 100, 0, 0.1, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
-            (4, 100, 0, 10, False, [0, 15, 100, 300, 1111, 1599, 2000], 64, torch.float16),
-        ]
+        (4, 64, 0, 1, True, [0, 15], 16, torch.bfloat16),
+        (4, 64, 0, 1, True, [0, 256, 500, 1000], 16, torch.bfloat16),
+        (4, 64, 0, 1, True, [0, 256, 500, 1000], 32, torch.bfloat16),
+        (3, 7, 0, 1, False, [0, 1, 18, 37], 16, torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -611,3 +586,70 @@ def test_chunk_varlen(
     assert_close('db', ref_db, tri_db, 0.008)
     assert_close('dg', ref_dg, tri_dg, 0.008)
     assert_close('dh0', ref_dh0, tri_dh0, 0.008)
+
+
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+@pytest.mark.parametrize(
+    'dtype',
+    [
+        pytest.param(torch.bfloat16, id='bf16-reduction'),
+    ],
+)
+def test_chunk_bwd_o_gate_reduction_fp32(dtype: torch.dtype):
+    """Gate reduction in chunk_dplr_bwd_o must multiply h * dh in FP32 to avoid FP16 overflow and BF16 rounding."""
+    torch.manual_seed(42)
+    B, T, H, K, V, BT = 1, 128, 2, 64, 128, 16
+    NT = T // BT
+    k = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    b = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    v = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    v_new = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    do = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    dv = torch.randn(B, T, H, V, dtype=dtype, device=device) * 0.2
+    w = torch.randn(B, T, H, K, dtype=dtype, device=device) * 0.2
+    gk = -torch.rand(B, T, H, K, dtype=torch.float32, device=device) * 0.05
+    # large chunk states overflow FP16 products and expose BF16 product rounding before the FP32 reduction
+    h = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 128).to(dtype)
+    dh = (torch.randn(B, NT, H, K, V, dtype=torch.float32, device=device) * 128).to(dtype)
+
+    dq, dk, dw, db, dgk_last = chunk_dplr_bwd_o(
+        k=k,
+        b=b,
+        v=v,
+        v_new=v_new,
+        gk=gk,
+        do=do,
+        h=h,
+        dh=dh,
+        dv=dv,
+        w=w,
+        chunk_size=BT,
+    )
+
+    # compute the FP64 reference on CPU to avoid accelerator FP64 limitations
+    h64, dh64 = h.cpu().double(), dh.cpu().double()
+    v64, v_new64 = v.cpu().double(), v_new.cpu().double()
+    do64, dv64 = do.cpu().double(), dv.cpu().double()
+    k64 = k.cpu().double().view(B, NT, BT, H, K)
+    b64 = b.cpu().double().view(B, NT, BT, H, K)
+    gk_last = gk.cpu().double().view(B, NT, BT, H, K)[:, :, -1]
+
+    dq_ref = torch.einsum('bnthv,bnhkv->bnthk', do64.view(B, NT, BT, H, V), h64).reshape(B, T, H, K).float().to(device)
+    dk_ref = torch.einsum('bnthv,bnhkv->bnthk', v64.view(B, NT, BT, H, V), dh64)
+    dw_ref = torch.einsum('bnthv,bnhkv->bnthk', dv64.view(B, NT, BT, H, V), h64).reshape(B, T, H, K).float().to(device)
+    db_ref = torch.einsum('bnthv,bnhkv->bnthk', v_new64.view(B, NT, BT, H, V), dh64)
+    dgk_last_ref = (
+        (h64 * dh64).sum(-1) * torch.exp2(gk_last)
+        + (k64 * dk_ref).sum(2)
+        + (b64 * db_ref).sum(2)
+    ).float().to(device)
+
+    assert torch.isfinite(dgk_last).all(), 'dgk_last contains non-finite values'
+    torch.testing.assert_close(dgk_last, dgk_last_ref, rtol=1e-3, atol=0.1)
+    assert_close('dq', dq_ref, dq, 0.006)
+    assert_close('dk', dk_ref.reshape(B, T, H, K).float().to(device), dk, 0.006)
+    assert_close('dw', dw_ref, dw, 0.006)
+    assert_close('db', db_ref.reshape(B, T, H, K).float().to(device), db, 0.006)

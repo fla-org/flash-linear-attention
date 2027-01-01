@@ -7,7 +7,7 @@
 
 import torch
 
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.gated_oja_rule.chunk_h import chunk_oja_bwd_dhu, chunk_oja_bwd_dvwg_h, chunk_oja_fwd_h
 from fla.ops.gated_oja_rule.chunk_kkt import chunk_scaled_dot_kkt_bwd_gk, chunk_scaled_dot_kkt_fwd
 from fla.ops.gated_oja_rule.chunk_o import (
@@ -73,6 +73,7 @@ def chunk_oja_fwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, u, vg
     _, o = chunk_oja_fwd_o(
         q=q,
         k=k_new,
@@ -125,6 +126,7 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del u
 
     dAqk = chunk_oja_bwd_dA(
         v=v,
@@ -148,6 +150,7 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del dAqk
 
     dh, dh0, dk_new = chunk_oja_bwd_dhu(
         q=q,
@@ -164,6 +167,7 @@ def chunk_oja_bwd(
         states_in_fp32=False,
         chunk_size=chunk_size,
     )
+    del vg, w
 
     dv, dw, dgv_last = chunk_oja_bwd_dvwg_h(
         k=k_new,
@@ -177,6 +181,7 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del k_new, h, dh
 
     dv, dgv1 = chunk_oja_bwd_dv_o(
         v=v,
@@ -189,6 +194,7 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del Aqk
 
     dk, dv1, db, dgv2, dAvv = prepare_wy_repr_bwd(
         k=k,
@@ -201,6 +207,7 @@ def chunk_oja_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    del dw, dk_new
 
     dv2, dgv3, db2 = chunk_scaled_dot_kkt_bwd_gk(
         k=v,
@@ -211,11 +218,14 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del dAvv
 
     dv = dv.add_(dv1).add_(dv2)
     db = db.add_(db2)
+    dgv1.add_(dgv2).add_(dgv3)
+    del dv1, dv2, db2, dgv2, dgv3
     dgv = dgv_last.add_(chunk_local_cumsum(
-        dgv1.add_(dgv2).add_(dgv3), chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        dgv1, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     ))
     return dq, dk, dv, db, dgv, dh0
 

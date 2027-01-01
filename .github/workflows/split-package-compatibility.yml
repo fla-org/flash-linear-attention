@@ -1,0 +1,38 @@
+name: Split package compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'fla/**'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'scripts/build_packages.py'
+      - 'scripts/smoke_test_split_packages.py'
+      - 'scripts/find_dependent_tests.py'
+      - 'tests/test_split_package_release.py'
+      - 'tests/test_public_api.py'
+      - 'tests/test_dependency_finder.py'
+      - '.github/workflows/split-package-compatibility.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  split-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install CPU test dependencies
+        run: |
+          pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[cpu,test]' 'transformers==5.6.2' setuptools wheel
+      - name: Check split packages, public API, and dependent-test discovery
+        run: |
+          python -m pytest -q \
+            tests/test_split_package_release.py \
+            tests/test_public_api.py \
+            tests/test_dependency_finder.py

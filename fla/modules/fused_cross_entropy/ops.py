@@ -59,7 +59,8 @@ def cross_entropy_fwd_kernel(
     if label_smoothing > 0:
         b_sum = tl.sum(tl.where(m_v, b_logits, 0.0), 0)
     b_max = tl.max(b_logits, 0)
-    b_lse = log(tl.sum(exp(b_logits - b_max), 0)) + b_max
+    b_max_safe = tl.where(b_max == -float('inf'), 0.0, b_max)
+    b_lse = tl.where(b_max == -float('inf'), -float('inf'), log(tl.sum(exp(b_logits - b_max_safe), 0)) + b_max)
 
     b_target = tl.load(target + i_n).to(tl.int64)
     b_loss = 0.0
@@ -111,7 +112,10 @@ def cross_entropy_bwd_kernel(
     p_dlogits = dlogits + i_n * s_dlogits + o_v
 
     b_target = tl.load(target + i_n).to(tl.int64)
-    b_dloss = tl.load(dloss + i_n * s_dloss, mask=b_target != ignore_index, other=0).to(tl.float32)
+    if b_target == ignore_index:
+        tl.store(p_dlogits, tl.zeros([BV], dtype=dlogits.dtype.element_ty), mask=m_v)
+        return
+    b_dloss = tl.load(dloss + i_n * s_dloss).to(tl.float32)
     # [BV]
     b_logits = tl.load(p_logits, mask=m_v, other=0).to(tl.float32) * logit_scale
     if logit_softcapping is not None:
@@ -156,7 +160,12 @@ def cross_entropy_fwd_kernel_reduce(
     mask = (o_s[:, None] < NV) & (o_n[None, :] < N)
     b_lse = tl.load(partial_lse + offsets, mask=mask, other=-float('inf')).to(tl.float32)
     b_max = tl.max(b_lse, 0)
-    b_lse = b_max + log(tl.sum(exp(b_lse - b_max[None, :]), 0))
+    b_max_safe = tl.where(b_max == -float('inf'), 0.0, b_max)
+    b_lse = tl.where(
+        b_max == -float('inf'),
+        -float('inf'),
+        b_max + log(tl.sum(exp(b_lse - b_max_safe[None, :]), 0)),
+    )
     if REDUCE_LOSS:
         b_loss = tl.sum(tl.load(partial_loss + offsets, mask=mask, other=0).to(tl.float32), 0)
     else:

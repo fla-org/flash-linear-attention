@@ -10,11 +10,11 @@ import torch
 
 from fla.layers.forgetting_attn import ForgettingAttention
 from fla.models.cache_utils import Cache
-from fla.utils import device
+from fla.utils import assert_close, device
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_dense_decode_without_mask_is_rejected(dtype: torch.dtype):
+def test_dense_decode_without_mask(dtype: torch.dtype):
     B, T, H, D = 2, 8, 2, 64
     torch.manual_seed(42)
     layer = ForgettingAttention(
@@ -24,9 +24,35 @@ def test_dense_decode_without_mask_is_rejected(dtype: torch.dtype):
     ).to(device=device, dtype=dtype).eval()
     hidden_states = torch.randn(B, T, H * D, device=device, dtype=dtype)
     next_hidden_states = torch.randn(B, 1, H * D, device=device, dtype=dtype)
+    tol = 0.005 if dtype == torch.float16 else 0.02
 
     with torch.no_grad():
+        expected_next, _, _ = layer(hidden_states=torch.cat([hidden_states, next_hidden_states], dim=1))
         cache = Cache()
         layer(hidden_states=hidden_states, past_key_values=cache, use_cache=True)
-        with pytest.raises(AssertionError, match="only support q_len == kv_len"):
-            layer(hidden_states=next_hidden_states, past_key_values=cache, use_cache=True)
+        actual_next, _, returned_cache = layer(
+            hidden_states=next_hidden_states,
+            past_key_values=cache,
+            use_cache=True,
+        )
+        masked_cache = Cache()
+        layer(
+            hidden_states=hidden_states,
+            attention_mask=torch.ones(B, T, dtype=torch.long, device=device),
+            past_key_values=masked_cache,
+            use_cache=True,
+        )
+        masked_next, _, _ = layer(
+            hidden_states=next_hidden_states,
+            attention_mask=torch.ones(B, T + 1, dtype=torch.long, device=device),
+            past_key_values=masked_cache,
+            use_cache=True,
+        )
+
+    assert_close("decode", expected_next[:, -1:], actual_next, tol)
+    assert_close("masked_decode", masked_next, actual_next, tol)
+    assert returned_cache is cache
+    cached_k, cached_v, cached_f = cache[0]['attn_state']
+    assert cached_k.shape == cached_v.shape == (B, T + 1, H * D)
+    assert cached_f.shape == (B, T + 1, H)
+    assert cache.get_seq_length(0) == T + 1

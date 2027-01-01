@@ -63,9 +63,10 @@ def logsumexp_fwd_kernel(
             b_x = tl.where(o < D, b_x, float('-inf'))
             blk_max = tl.max(b_x, 0)
             new_m = tl.maximum(m, blk_max)
-            d = d * exp(m - new_m) + tl.sum(exp(b_x - new_m), 0)
+            new_m_safe = tl.where(new_m == float('-inf'), 0.0, new_m)
+            d = d * exp(m - new_m_safe) + tl.sum(exp(b_x - new_m_safe), 0)
             m = new_m
-        tl.store(z + i_n, m + log(d))
+        tl.store(z + i_n, tl.where(m == float('-inf'), float('-inf'), m + log(d)))
     else:
         i_d = tl.program_id(1).to(tl.int64)
         o_d = i_d * B + tl.arange(0, B)
@@ -78,7 +79,8 @@ def logsumexp_fwd_kernel(
             b_x = softcapping * tanh(b_x / softcapping)
         b_x = tl.where(m_d, b_x, -float('inf'))
         b_m = tl.max(b_x, 0)
-        b_z = log(tl.sum(exp(b_x - b_m), 0)) + b_m
+        b_m_safe = tl.where(b_m == -float('inf'), 0.0, b_m)
+        b_z = tl.where(b_m == -float('inf'), -float('inf'), log(tl.sum(exp(b_x - b_m_safe), 0)) + b_m)
         tl.store(z + i_n * tl.cdiv(D, B) + i_d, b_z)
 
 
@@ -117,7 +119,6 @@ def cross_entropy_kernel(
     if HAS_SOFTCAPPING:
         b_t_y = tanh(b_l / logit_softcapping)
         b_l = logit_softcapping * b_t_y
-        b_softcap_deriv_y = 1.0 - b_t_y * b_t_y
     b_lse = tl.load(lse + i_n)
 
     b_loss = b_lse - b_l
@@ -134,7 +135,8 @@ def cross_entropy_kernel(
             b_capped = b_logits
         if label_smoothing > 0:
             b_z += tl.sum(tl.where(o_v < V, -eps * b_capped, 0.0))
-        b_p = (exp(b_capped - b_lse) - eps) * logit_scale
+        b_p = exp(b_capped - b_lse) - eps
+        b_p = tl.where(o_v == b_y, b_p - (1.0 - label_smoothing), b_p) * logit_scale
         if HAS_SOFTCAPPING:
             b_p = b_p * (1.0 - b_t * b_t)
         if reduction == "mean":
@@ -144,21 +146,9 @@ def cross_entropy_kernel(
     if label_smoothing > 0:
         b_loss = b_loss * (1 - label_smoothing) + (b_z + label_smoothing * b_lse)
 
-    b_l = tl.load(logits + b_y)
-
-    if HAS_SOFTCAPPING:
-        b_sc_factor = b_softcap_deriv_y
-    else:
-        b_sc_factor = 1.0
-
-    if reduction == 'mean':
+    if reduction == "mean":
         b_loss = b_loss / b_total
-        b_l += (label_smoothing - 1) / b_total * logit_scale * b_sc_factor
-    else:
-        b_l += (label_smoothing - 1) * logit_scale * b_sc_factor
-
     tl.store(loss + i_n, b_loss)
-    tl.store(logits + b_y, b_l)
 
 
 @triton.jit

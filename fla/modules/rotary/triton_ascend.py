@@ -31,17 +31,8 @@ NUM_WARPS_AUTOTUNE = [2, 4]
 NUM_STAGES_AUTOTUNE = [1, 2]
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in NUM_WARPS_AUTOTUNE
-        for num_stages in NUM_STAGES_AUTOTUNE
-    ],
-    key=['B', 'H', 'D', 'INTERLEAVED'],
-    **autotune_cache_kwargs,
-)
 @triton.jit(do_not_specialize=['T'])
-def rotary_embedding_kernel(
+def _rotary_embedding_kernel(
     x,
     cos,
     sin,
@@ -128,6 +119,28 @@ def rotary_embedding_kernel(
         tl.store(p_y, b_y, mask=mask)
 
 
+def _rotary_autotune_configs():
+    return [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in NUM_WARPS_AUTOTUNE
+        for num_stages in NUM_STAGES_AUTOTUNE
+    ]
+
+
+rotary_embedding_kernel = triton.autotune(
+    configs=_rotary_autotune_configs(),
+    key=['B', 'H', 'D', 'INTERLEAVED'],
+    **autotune_cache_kwargs,
+)(_rotary_embedding_kernel)
+
+rotary_embedding_inplace_kernel = triton.autotune(
+    configs=_rotary_autotune_configs(),
+    key=['B', 'H', 'D', 'INTERLEAVED'],
+    restore_value=['x'],
+    **autotune_cache_kwargs,
+)(_rotary_embedding_kernel)
+
+
 @register(rotary_embedding_fwdbwd, backend=TritonAscendBackend)
 def rotary_embedding_fwdbwd_npu(
     x: torch.Tensor,
@@ -208,6 +221,7 @@ def rotary_embedding_fwdbwd_npu(
         INTERLEAVED=interleaved,
         CONJUGATE=conjugate,
     )
+    kernel = rotary_embedding_inplace_kernel if inplace else rotary_embedding_kernel
     max_nt = max_grid_axis_chunks(axis_size=NT, other_grid_product=B * H, max_grid=ASCEND_MAX_GRID_DIM)
     for nt_off in range(0, NT, max_nt):
         nt_len = min(max_nt, NT - nt_off)
@@ -217,5 +231,5 @@ def rotary_embedding_fwdbwd_npu(
         else:
             kernel_kwargs['chunk_indices'] = chunk_indices
             kernel_kwargs['NT_OFFSET'] = nt_off
-        rotary_embedding_kernel[(nt_len, B, H)](**kernel_kwargs)
+        kernel[(nt_len, B, H)](**kernel_kwargs)
     return y

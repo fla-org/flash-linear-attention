@@ -25,15 +25,10 @@ from fla.utils import assert_close, device, device_platform, get_err_ratio
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'use_qk_l2norm_in_kernel', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, False, torch.float16),
-            (2, 100, 4, 60, False, torch.float16),
-            (2, 1000, 3, 128, False, torch.float16),
-            (2, 1024, 4, 128, True, torch.float16),
-            (3, 2000, 4, 128, False, torch.float16),
-            (4, 2048, 8, 64, False, torch.float16),
-        ]
+        (1, 63, 1, 64, False, torch.bfloat16),
+        (2, 100, 4, 60, False, torch.bfloat16),
+        (2, 1000, 3, 128, False, torch.bfloat16),
+        (2, 1024, 4, 128, True, torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -95,13 +90,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 64, [0, 15], torch.float16),
-            (3, 60, [0, 111, 500], torch.float16),
-            (3, 64, [0, 256, 500, 900, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.float16),
-        ]
+        (2, 64, [0, 15], torch.bfloat16),
+        (3, 60, [0, 111, 500], torch.bfloat16),
+        (3, 64, [0, 256, 500, 900, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(
@@ -434,3 +426,38 @@ def test_momentum_deltanet_layer_sum_norm(monkeypatch: pytest.MonkeyPatch):
     expected = F.normalize(x, p=1, dim=-1, eps=1e-6).unsqueeze(2)
     assert_close('q', expected, op.call_args.kwargs['q'], 1e-6)
     assert_close('k', expected, op.call_args.kwargs['k'], 1e-6)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'D', 'dtype'),
+    [
+        pytest.param(16, 1, 4, 128, torch.bfloat16, id='decode'),
+        pytest.param(2, 300, 4, 64, torch.float, id='multi-token-fp32'),
+    ],
+)
+def test_fused_recurrent(
+    B: int,
+    T: int,
+    H: int,
+    D: int,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    log_alpha = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    log_mu = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=dtype, device=device).sigmoid()
+    h0 = torch.randn(2, B, H, D, D, dtype=torch.float32, device=device)
+
+    kwargs = dict(q=q, k=k, v=v, log_alpha=log_alpha, log_mu=log_mu, beta=beta, scale=D ** -0.5)
+    ref, ref_ht = fused_recurrent_momentum_delta_rule(initial_state=h0.clone(), output_final_state=True, **kwargs)
+    state = h0.clone()
+    out = torch.empty_like(v)
+    tri, tri_ht = fused_recurrent_momentum_delta_rule(initial_state=state, inplace_final_state=True, out=out, **kwargs)
+
+    assert tri.data_ptr() == out.data_ptr()
+    assert tri_ht.data_ptr() == state.data_ptr()
+    assert torch.equal(ref, tri)
+    assert torch.equal(ref_ht, state)

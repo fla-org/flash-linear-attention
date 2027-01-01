@@ -126,16 +126,16 @@ def chunk_cp_fwd_bwd_kernel_merge(
             return
 
         # seq_offsets indexes summaries; init_offsets indexes outputs with the first subsequence omitted
-        bos = tl.load(seq_offsets + i_n).to(tl.int32)
-        eos = tl.load(seq_offsets + i_n + 1).to(tl.int32)
-        boh = tl.load(init_offsets + i_n).to(tl.int32)
+        bos = tl.load(seq_offsets + i_n).to(tl.int64)
+        eos = tl.load(seq_offsets + i_n + 1).to(tl.int64)
+        boh = tl.load(init_offsets + i_n).to(tl.int64)
         NS = eos - bos
 
         stride_hm_n = HV * K * (V + K)
         stride_hm_h = K * (V + K)
 
         if USE_INITIAL_STATE:
-            i_n0 = tl.load(h0_seq_ids + i_n).to(tl.int32)
+            i_n0 = tl.load(h0_seq_ids + i_n).to(tl.int64)
             if STATE_V_FIRST:
                 p_h0 = h0 + (i_n0 * HV + i_h) * V * K + o_v[:, None] * K + o_k[None, :]
                 b_h = tl.load(p_h0, mask=m_v[:, None] & m_k[None, :], other=0.0).to(tl.float32)
@@ -181,9 +181,9 @@ def chunk_cp_fwd_bwd_kernel_merge(
             h += tl.load(h_seq_idx).to(tl.int64) * HV * K * V
         if NUM_RANKS_ON_DEVICE:
             # graph replay must read refreshed rank counts instead of capture-time Python scalars
-            NR = tl.load(num_ranks).to(tl.int32)
+            NR = tl.load(num_ranks).to(tl.int64)
         else:
-            NR = num_ranks.to(tl.int32)
+            NR = num_ranks.to(tl.int64)
         h += i_h * K * V
         ag_hm += i_h * K * (K + V)
         stride_hm = HV * K * (K + V)

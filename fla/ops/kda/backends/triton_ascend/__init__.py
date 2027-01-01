@@ -7,9 +7,9 @@
 
 from fla.ops.kda.backends.triton_ascend import (  # noqa: F401
     chunk_bwd,
+    chunk_fwd_wy,
     chunk_intra,
     chunk_intra_token_parallel,
     fused_recurrent,
     gate,
-    wy_fast,
 )

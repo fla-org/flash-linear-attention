@@ -18,7 +18,7 @@ from torch.nn import functional as F
 from fla.layers.rwkv6 import LoRA
 from fla.layers.utils import get_layer_cache, update_layer_cache
 from fla.modules import GroupNorm
-from fla.modules.l2norm import l2_norm
+from fla.modules.norm.l2norm import l2_norm
 from fla.modules.token_shift import token_shift
 from fla.ops.rwkv7 import chunk_rwkv7, fused_mul_recurrent_rwkv7
 from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7
@@ -198,8 +198,15 @@ class RWKV7Attention(nn.Module):
 
             # v0 initialization - ones (for non-first layers)
             if self.layer_idx != 0:
+                if self.value_dim == self.hidden_size:
+                    v_linear = linear
+                else:
+                    v_linear = torch.zeros(self.value_dim, device=self.x_r.device)
+                    for n in range(self.value_dim):
+                        v_linear[n] = n / max(self.value_dim - 1, 1) - 0.5
                 self.v_lora._initialize_weights(self.v_lora)
-                self.v_lora.set_bias_value(0.73 - linear*0.4)
+                self.v_lora.set_bias_value(0.73 - v_linear*0.4)
+                del v_linear
 
             # Initialize GroupNorm
             self.g_norm.weight.data[:] = ((self.layer_idx + 1) / self.num_hidden_layers) ** 0.7

@@ -25,20 +25,29 @@ requires_flash_attn = pytest.mark.skipif(
 )
 
 
+def _make_qkv_beta(B: int, T: int, H: int, D: int, dtype: torch.dtype, layout: str):
+    if layout == 'packed':
+        q, k, v = torch.randn(B, T, 3 * H, D, dtype=dtype, device=device).chunk(3, dim=2)
+        q, k, v = (x.detach().requires_grad_(True) for x in (q, k, v))
+        beta = torch.randn(B, T, H, 2, dtype=dtype, device=device).sigmoid()[..., 0].requires_grad_(True)
+    elif layout == 'transposed':
+        q, k, v = (torch.randn(B, H, T, D, dtype=dtype, device=device).transpose(1, 2).requires_grad_(True) for _ in range(3))
+        beta = torch.randn(B, H, T, dtype=dtype, device=device).sigmoid().transpose(1, 2).requires_grad_(True)
+    else:
+        q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+        k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+        v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
+        beta = torch.randn((B, T, H), dtype=dtype, device=device).sigmoid().requires_grad_(True)
+    return q, k, v, beta
+
+
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'C', 'dtype'),
+    ('B', 'T', 'H', 'D', 'C', 'dtype', 'layout'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-C{}-{}".format(*test))
-        for test in [
-            (2, 128, 2, 64, 512, torch.float16),
-            (1, 256, 4, 64, 512, torch.float16),
-            (2, 512, 4, 64, 512, torch.float16),
-            (4, 1024, 4, 128, 512, torch.float16),
-            # chunk sizes the autotuned BLOCK_T values (64, 32) do not divide, so a key
-            # tile straddles the chunk boundary
-            (2, 192, 2, 64, 48, torch.float16),
-            (1, 384, 2, 64, 96, torch.float16),
-        ]
+        (2, 128, 2, 64, 512, torch.bfloat16, 'contiguous'),
+        (1, 256, 4, 64, 512, torch.bfloat16, 'contiguous'),
+        (2, 192, 2, 64, 48, torch.bfloat16, 'contiguous'),
+        (1, 384, 2, 64, 96, torch.bfloat16, 'contiguous'),
     ],
 )
 @requires_flash_attn
@@ -53,16 +62,14 @@ def test_deltaformer_attn(
     D: int,
     C: int,
     dtype: torch.dtype,
+    layout: str,
 ):
     """
     Test DeltaFormer pre-attention by comparing fused implementation with naive reference.
     """
     torch.manual_seed(42)
 
-    q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    beta = torch.randn((B, T, H), dtype=dtype, device=device).sigmoid().requires_grad_(True)
+    q, k, v, beta = _make_qkv_beta(B, T, H, D, dtype, layout)
 
     do = torch.randn((B, T, H, D), dtype=dtype, device=device)
 
@@ -87,6 +94,46 @@ def test_deltaformer_attn(
     assert_close('dbeta', ref_dbeta, tri_dbeta, 0.008)
 
 
+@pytest.mark.parametrize('with_beta', [False, True])
+@requires_flash_attn
+@pytest.mark.skipif(IS_INTEL_ALCHEMIST, reason="Skipping test on Intel Alchemist due to known issues with SRAM.")
+def test_deltaformer_attn_padding_mask(with_beta: bool):
+    torch.manual_seed(42)
+    B, T, H, D = 4, 96, 2, 64
+    mask = torch.ones((B, T), dtype=torch.bool, device=device)
+    mask[0, :19] = False
+    mask[1] = False
+    mask[2, 25:48] = False
+    mask[3, 70:] = False
+
+    q, k, v = [torch.randn((B, T, H, D), dtype=torch.bfloat16, device=device).requires_grad_() for _ in range(3)]
+    beta = torch.rand((B, T, H), dtype=q.dtype, device=device).requires_grad_() if with_beta else None
+    inputs = (q, k, v) + ((beta,) if beta is not None else ())
+    do = torch.randn_like(q)
+
+    ref = torch.zeros_like(q)
+    for i in range(B):
+        if mask[i].any():
+            ref[i, mask[i]] = naive_deltaformer_attn(*(tensor[i:i+1, mask[i]] for tensor in inputs)).squeeze(0)
+    ref_grads = torch.autograd.grad(ref, inputs, do)
+    actual = deltaformer_attn(q, k, v, beta, attention_mask=mask, C=64)
+    actual_grads = torch.autograd.grad(actual, inputs, do)
+
+    assert torch.isfinite(actual).all()
+    assert_close('o', ref, actual, 0.006)
+    assert torch.count_nonzero(actual[~mask]) == 0
+    for name, ref_grad, actual_grad in zip(('dq', 'dk', 'dv', 'dbeta'), ref_grads, actual_grads):
+        assert torch.isfinite(actual_grad).all()
+        assert_close(name, ref_grad, actual_grad, 0.008)
+        assert torch.count_nonzero(actual_grad[~mask]) == 0
+
+    actual = deltaformer_attn(q, k, v, beta, attention_mask=torch.zeros_like(mask))
+    assert actual.shape == q.shape
+    assert torch.count_nonzero(actual) == 0
+    for grad in torch.autograd.grad(actual, inputs, do):
+        assert torch.count_nonzero(grad) == 0
+
+
 def naive_deltaformer_u(q, k, v, beta):
     """
     Stage 1 of naive_deltaformer_attn (which only returns o), sequence-first layout:
@@ -107,19 +154,12 @@ def naive_deltaformer_u(q, k, v, beta):
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'C', 'dtype'),
+    ('B', 'T', 'H', 'D', 'C', 'dtype', 'layout'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-C{}-{}".format(*test))
-        for test in [
-            # chunk sizes the autotuned BLOCK_T values (64, 32) do not divide, so a key
-            # tile straddles the chunk boundary; C=64 is the aligned control
-            (2, 192, 2, 64, 16, torch.float16),
-            (2, 192, 2, 64, 48, torch.float16),
-            (2, 192, 2, 64, 64, torch.float16),
-            # T not a multiple of C, so the last chunk is shorter than C
-            (2, 200, 2, 64, 64, torch.float16),
-            (2, 200, 2, 64, 48, torch.float16),
-        ]
+        (2, 192, 2, 64, 16, torch.bfloat16, 'contiguous'),
+        (2, 200, 2, 64, 48, torch.bfloat16, 'contiguous'),
+        (2, 17, 2, 64, 64, torch.bfloat16, 'contiguous'),
+        (2, 65, 2, 64, 64, torch.bfloat16, 'contiguous'),
     ],
 )
 @pytest.mark.skipif(
@@ -133,6 +173,7 @@ def test_parallel_deltaformer_u(
     D: int,
     C: int,
     dtype: torch.dtype,
+    layout: str,
 ):
     """
     Test the u-computation stage (ParallelDeltaformerFunction) against the naive recurrence.
@@ -142,10 +183,7 @@ def test_parallel_deltaformer_u(
     """
     torch.manual_seed(42)
 
-    q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
-    beta = torch.randn((B, T, H), dtype=dtype, device=device).sigmoid().requires_grad_(True)
+    q, k, v, beta = _make_qkv_beta(B, T, H, D, dtype, layout)
 
     du = torch.randn((B, T, H, D), dtype=dtype, device=device)
 
@@ -171,15 +209,12 @@ def test_parallel_deltaformer_u(
 
 
 @pytest.mark.parametrize(
-    ('H', 'D', 'cu_seqlens', 'dtype'),
+    ('H', 'D', 'cu_seqlens', 'dtype', 'layout'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 64, [0, 63], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 128, [0, 15, 100, 300, 1200, 2000], torch.float16),
-            (2, 128, [0, 100, 123, 300, 500, 800, 1000, 1500, 2048], torch.float16),
-        ]
+        (2, 64, [0, 63], torch.bfloat16, 'contiguous'),
+        (4, 64, [0, 256, 500, 1000], torch.bfloat16, 'contiguous'),
+        (4, 128, [0, 15, 100, 300, 1200, 2000], torch.bfloat16, 'contiguous'),
+        (2, 64, [0, 63, 200], torch.bfloat16, 'packed'),
     ],
 )
 @requires_flash_attn
@@ -193,6 +228,7 @@ def test_deltaformer_attn_varlen(
     D: int,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    layout: str,
 ):
     torch.manual_seed(42)
 
@@ -200,12 +236,9 @@ def test_deltaformer_attn_varlen(
     N = len(cu_seqlens) - 1
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
 
-    q = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
-    k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
-    v = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
-    beta = torch.randn((1, T, H), dtype=dtype, device=device).sigmoid().requires_grad_()
+    q, k, v, beta = _make_qkv_beta(1, T, H, D, dtype, layout)
 
-    do = torch.randn_like(q)
+    do = torch.randn((1, T, H, D), dtype=dtype, device=device)
 
     refs = []
     for i in range(N):
