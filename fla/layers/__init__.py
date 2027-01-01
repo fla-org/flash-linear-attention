@@ -21,6 +21,7 @@ from .gka import GatedKalmaNet
 from .gla import GatedLinearAttention
 from .gsa import GatedSlotAttention
 from .gsa2 import GatedSlotAttention2
+from .hda import HydrogeniumDeltaAttention
 from .hgrn import HGRNAttention
 from .hgrn2 import HGRN2Attention
 from .iso_kdn import IsotropicKalmanDeltaNetwork
@@ -71,6 +72,7 @@ __all__ = [
     'GatedSlotAttention2',
     'HGRN2Attention',
     'HGRNAttention',
+    'HydrogeniumDeltaAttention',
     'IsotropicKalmanDeltaNetwork',
     'KimiDeltaAttention',
     'LightNetAttention',
