@@ -263,6 +263,9 @@ def test_fused_recurrent_varlen(
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 0, 64, False),
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 1, 64, False),
             (1, 64, 2, 2, 32, 32, 32, 1, torch.float32, 2, 64, True),
+            (1, 65, 2, 2, 64, 64, 96, 4, torch.float32, 1, 64, False),
+            (2, 17, 2, 2, 64, 64, 128, None, torch.bfloat16, 2, 64, True),
+            (1, 32, 2, 2, 64, 64, 256, None, torch.bfloat16, 2, 64, False),
         ]
     ],
 )
@@ -284,7 +287,7 @@ def test_chunk(
     chunk_size: int,
     state_v_first: bool,
 ):
-    if (D > 64 or M > 64) and check_shared_mem('hopper') is False:
+    if (D > 64 or (M > 64 and not check_shared_mem('ampere'))) and check_shared_mem('hopper') is False:
         pytest.skip(reason='Current CI do not support this config')
     torch.manual_seed(42)
     os.environ['TRITON_F32_DEFAULT'] = 'ieee'
@@ -375,6 +378,7 @@ def test_chunk(
         for test in [
             (2, 2, 32, 48, 32, [0, 1, 17, 65], None, torch.float32, 2, False),
             (2, 2, 32, 48, 32, [0, 1, 17, 65], None, torch.bfloat16, 2, True),
+            (2, 4, 32, 48, 32, [0, 1, 2, 65, 66, 131], None, torch.bfloat16, 1, False),
         ]
     ],
 )
