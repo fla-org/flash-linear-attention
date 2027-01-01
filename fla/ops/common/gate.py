@@ -365,7 +365,7 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
         if USE_A:
-            b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)), 0)
+            b_dA = tl.sum(tl.where(m_t, b_dyg * (-b_A * softplus(b_g)), 0.0), 0)
     else:
         b_inner = b_A * b_g
         # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
@@ -374,13 +374,13 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
         if USE_A:
-            b_dA = tl.sum(b_dg * b_g, 0)
+            b_dA = tl.sum(tl.where(m_t, b_dg * b_g, 0.0), 0)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
     if USE_A:
         tl.store(dA + i_tg * H + i_h, b_dA)
     if USE_BIAS:
-        tl.store(dbias + i_tg * H + i_h, tl.sum(b_dg, 0))
+        tl.store(dbias + i_tg * H + i_h, tl.sum(tl.where(m_t, b_dg, 0.0), 0))
 
 
 @triton.heuristics({
@@ -471,7 +471,7 @@ def chunk_gate_cumsum_bwd_vector_kernel(
     if not USE_LOWER_BOUND:
         b_dg = -b_A * (b_dyg * tl.sigmoid(b_g))
         if USE_A:
-            b_dA = tl.sum(b_dyg * (-b_A * softplus(b_g)))
+            b_dA = tl.sum(tl.where(m_s, b_dyg * (-b_A * softplus(b_g)), 0.0))
     else:
         b_inner = b_A * b_g
         # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
@@ -480,13 +480,13 @@ def chunk_gate_cumsum_bwd_vector_kernel(
         b_dsig = b_r * (b_inv * b_inv)
         b_dg = b_dyg * (lower_bound * b_dsig) * b_A
         if USE_A:
-            b_dA = tl.sum(b_dg * b_g)
+            b_dA = tl.sum(tl.where(m_s, b_dg * b_g, 0.0))
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_s)
     if USE_A:
         tl.store(dA + (i_tg * tl.cdiv(S, BS) + i_s) * H + i_h, b_dA)
     if USE_BIAS:
-        tl.store(dbias + (i_tg * H + i_h) * S + o_s, tl.sum(b_dg, 0), mask=o_s < S)
+        tl.store(dbias + (i_tg * H + i_h) * S + o_s, tl.sum(tl.where(m_s, b_dg, 0.0), 0), mask=o_s < S)
 
 
 @input_guard

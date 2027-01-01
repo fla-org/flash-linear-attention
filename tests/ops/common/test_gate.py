@@ -313,3 +313,41 @@ def test_chunk_gate_cumsum_varlen_unused_capacity_nan_safe(D: int | None):
     assert_close('dg', g_valid.grad, tri_dg[:, :T_valid], 5e-3)
     assert_close('dA', A_log.grad, tri_dA, 5e-3)
     assert_close('dbias', dt_bias.grad, tri_dbias, 5e-3)
+
+
+@pytest.mark.parametrize('D', [None, 3], ids=['scalar', 'vector'])
+@pytest.mark.parametrize('lower_bound', [None, -5.0], ids=['unbounded', 'lower_bound'])
+def test_chunk_gate_cumsum_bwd_padded_lane_overflow_nan_safe(D: int | None, lower_bound: float | None):
+    """Padded lanes when T % BT != 0 must not poison dA/dbias when dt_bias overflows on masked-out elements."""
+    shape = (1, 1, 1) if D is None else (1, 1, 1, D)
+    g = torch.full(shape, -1e37, dtype=torch.float32, device=device)
+    A_log = torch.tensor([5.0], dtype=torch.float32, device=device)
+    dt_bias = torch.full((1 if D is None else D,), 1e37, dtype=torch.float32, device=device)
+    dy = torch.ones(shape, dtype=torch.float32, device=device)
+
+    g_ref = g.clone().requires_grad_()
+    A_ref = A_log.clone().requires_grad_()
+    b_ref = dt_bias.clone().requires_grad_()
+    g_in = g_ref.unsqueeze(-1) if D is None else g_ref
+    if lower_bound is not None:
+        gate = naive_kda_lowerbound_gate(g_in, A_ref, b_ref, lower_bound=lower_bound)
+    else:
+        gate = naive_kda_gate(g_in, A_ref, b_ref)
+    if D is None:
+        gate = gate.squeeze(-1)
+    (gate * dy).sum().backward()
+
+    tri_dg, tri_dA, tri_dbias = chunk_gate_cumsum_bwd(
+        dg=dy,
+        g=g,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=lower_bound,
+    )
+
+    assert torch.isfinite(tri_dg).all()
+    assert torch.isfinite(tri_dA).all()
+    assert torch.isfinite(tri_dbias).all()
+    assert_close('dg', g_ref.grad, tri_dg, 1e-4)
+    assert_close('dA', A_ref.grad, tri_dA, 1e-4)
+    assert_close('dbias', b_ref.grad, tri_dbias, 1e-4)

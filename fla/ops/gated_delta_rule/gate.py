@@ -92,12 +92,12 @@ def gdn_gate_bwd_kernel(
     b_neg_expA = -exp(b_A)
     b_yg = b_neg_expA * softplus(b_g)
     b_dg = b_neg_expA * (b_dyg * tl.sigmoid(b_g))
-    b_dA = tl.sum(b_dyg * b_yg, 0)
+    b_dA = tl.sum(tl.where(m_t, b_dyg * b_yg, 0.0), 0)
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
     tl.store(dA + i_t * H + i_h, b_dA)
     if HAS_BIAS:
-        b_dbias = tl.sum(b_dg, 0)
+        b_dbias = tl.sum(tl.where(m_t, b_dg, 0.0), 0)
         tl.store(dbias + i_t * H + i_h, b_dbias)
 
 

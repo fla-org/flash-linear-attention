@@ -223,6 +223,30 @@ def test_gate(
         assert_close('dbias', ref_grads[2] / grad_scale, tri_grads[2] / grad_scale, 1e-4)
 
 
+def test_gate_padded_lane_overflow_nan_safe():
+    """Padded lanes when T % BT != 0 must not produce NaN in dA/dbias when exp(A_log) * softplus(dt_bias) overflows."""
+    g = torch.full((1, 1, 1), -1e37, dtype=torch.float32, device=device)
+    A_log = torch.tensor([5.0], dtype=torch.float32, device=device)
+    dt_bias = torch.tensor([1e37], dtype=torch.float32, device=device)
+    dy = torch.ones((1, 1, 1), dtype=torch.float32, device=device)
+
+    g_ref = g.clone().requires_grad_()
+    A_ref = A_log.clone().requires_grad_()
+    b_ref = dt_bias.clone().requires_grad_()
+    naive_gdn_gate(g=g_ref, A_log=A_ref, dt_bias=b_ref).backward(dy)
+
+    g_tri = g.clone().requires_grad_()
+    A_tri = A_log.clone().requires_grad_()
+    b_tri = dt_bias.clone().requires_grad_()
+    fused_gdn_gate(g=g_tri, A_log=A_tri, dt_bias=b_tri).backward(dy)
+
+    assert torch.isfinite(A_tri.grad).all()
+    assert torch.isfinite(b_tri.grad).all()
+    assert_close('dg', g_ref.grad, g_tri.grad, 1e-4)
+    assert_close('dA', A_ref.grad, A_tri.grad, 1e-4)
+    assert_close('dbias', b_ref.grad, b_tri.grad, 1e-4)
+
+
 @pytest.mark.parametrize(
     (
         'B',
