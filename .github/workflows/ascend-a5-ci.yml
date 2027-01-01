@@ -251,10 +251,10 @@ jobs:
             tests/ops/utils/test_rounding.py \
             tests/ops/test_gka.py \
             tests/ops/test_triadic_gdn.py \
+            tests/ops/test_linear_attn.py \
             tests/test_dependency_finder.py \
             tests/test_dispatch.py \
             tests/test_public_api.py
-          FLA_CI_ENV=0 pytest -s -v --exitfirst -n 8 --dist load tests/ops/test_linear_attn.py
 
       - name: Save A5 pytest Triton-Ascend kernel cache
         if: |

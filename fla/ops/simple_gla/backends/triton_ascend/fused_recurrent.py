@@ -449,12 +449,12 @@ def fused_recurrent_fwd(
     else:
         ht = None
     if out is None:
-        o = q.new_empty(NK, *v.shape, dtype=torch.float32)
+        o = q.new_empty((NK, *v.shape) if NK > 1 else v.shape, dtype=torch.float32)
     else:
         assert_inference_only(q, k, v, g, g_gamma, gk, gv, initial_state)
         assert out.shape == v.shape
         assert out.is_contiguous()
-        o = out.unsqueeze(0) if NK == 1 else q.new_empty(NK, *v.shape, dtype=torch.float32)
+        o = out if NK == 1 else q.new_empty((NK, *v.shape), dtype=torch.float32)
 
     grid = (NV * NK * N * H,)
     fwd_kwargs = dict(
@@ -494,12 +494,8 @@ def fused_recurrent_fwd(
         )
     else:
         fused_recurrent_fwd_kernel[grid](**fwd_kwargs)
-    if out is not None and NK == 1:
-        o = o.squeeze(0)
-    elif NK > 1:
+    if NK > 1:
         o = out.copy_(o.sum(0)) if out is not None else o.sum(0)
-    else:
-        o = o.sum(0)
     return o, ht
 
 
@@ -527,9 +523,9 @@ def fused_recurrent_bwd(
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
 
     h0 = initial_state
-    dq = q.new_empty(NV, *q.shape, dtype=torch.float32)
-    dk = q.new_empty(NV, *k.shape, dtype=torch.float32)
-    dv = q.new_empty(NK, *v.shape, dtype=torch.float32)
+    dq = q.new_empty((NV, *q.shape) if NV > 1 else q.shape, dtype=torch.float32)
+    dk = q.new_empty((NV, *k.shape) if NV > 1 else k.shape, dtype=torch.float32)
+    dv = q.new_empty((NK, *v.shape) if NK > 1 else v.shape, dtype=torch.float32)
     dh0 = torch.empty_like(h0) if h0 is not None else None
 
     dg, dgk, dgv = None, None, None
@@ -588,9 +584,11 @@ def fused_recurrent_bwd(
         )
     else:
         fused_recurrent_bwd_kernel[grid](**bwd_kwargs, **ascend_compile_kwargs())
-    dq = dq.sum(0)
-    dk = dk.sum(0)
-    dv = dv.sum(0)
+    if NV > 1:
+        dq = dq.sum(0)
+        dk = dk.sum(0)
+    if NK > 1:
+        dv = dv.sum(0)
     if g is not None:
         dg = dg.sum(0).to(g)
     if gk is not None:

@@ -61,17 +61,6 @@ Gluon switches apply to the `triton` path. They do not select the convolution ba
 | `FLA_USE_TMA`     | `0`     | `0` / `1`                                 | Allow TMA kernels on NVIDIA Hopper/Blackwell and AMD gfx1250, subject to Triton support and input constraints. |
 | `FLA_USE_COMPILE` | `1`     | `0` / `1`, `true` / `false`, `yes` / `no` | Enable `torch.compile` for RWKV7 fused addcmul. Case-insensitive; disabled on Python < 3.11.                   |
 
-### Ascend linear attention
-
-These overrides affect kernel tile selection. Increasing a limit beyond the device capacity can cause compilation or execution failures.
-
-| Variable                           | Default  | Description                                                |
-| ---------------------------------- | -------- | ---------------------------------------------------------- |
-| `FLA_ASCEND_UB_BYTES`              | `196608` | Unified Buffer capacity in bytes for backward tiling.      |
-| `FLA_ASCEND_UB_SAFETY_MARGIN`      | `0.80`   | Fraction of capacity available for backward tiles.         |
-| `FLA_ASCEND_DH_UB_BUDGET_BYTES`    | `49152`  | State gradient tile budget in bytes with a final gradient. |
-| `FLA_ASCEND_MAX_CUMSUM_TILE_ELEMS` | `1024`   | Maximum elements in a two-dimensional cumulative sum tile. |
-
 ## Autotune & config cache
 
 | Variable                   | Default       | Options                         | Description                                                       |
