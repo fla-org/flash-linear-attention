@@ -14,8 +14,9 @@ per unrolled iteration, so UB demand grows with ``NT`` until BiShengIR
 ``PlanMemory`` aborts (repro: B=1 T=2048 BT=64 -> NT=32). A real loop keeps a
 single rotating buffer set while ``NT`` stays a compile-time constant.
 A dynamic ``for i_t in range(tl.cdiv(T, BT))`` under-iterates when ``T`` is
-unspecialized. The kernels below only handle equal-length inputs; varlen inputs
-are split per sequence on the host (see ``chunk_bwd_dh_npu``).
+unspecialized. On Triton-Ascend 3.2, short ungated sequences with the same
+chunk count share a launch. The general backward path splits packed inputs
+per sequence on the host.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_offsets
-from fla.utils import input_guard
+from fla.ops.utils.index import ensure_cu_seqlens_cpu
+from fla.utils import TRITON_ABOVE_3_4_0, input_guard, tensor_cache
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
 from .ascend_limits import DH_UB_BUDGET_BYTES as _DH_UB_BUDGET_BYTES
@@ -34,6 +36,9 @@ from .utils import exp2, zero_acc
 # Fixed tiles: avoids autotune picking UB-overflowing configs on Ascend.
 _BK = 64
 _BV = 64
+
+# bound the number of loop specializations and keep long scans parallel.
+_MAX_SCAN_CHUNKS = 16
 
 
 def _chunk_h_tile_size(K: int, V: int) -> tuple[int, int]:
@@ -85,6 +90,138 @@ def _chunk_bwd_dh_tile_size(
         BK //= 2
         BV //= 2
     return BK, BV
+
+
+@triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
+    'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
+})
+@triton.jit(do_not_specialize=['T', 'K_OFFSET', 'V_OFFSET', 'NH_OFFSET'])
+def chunk_state_kernel(
+    k, v, h, h0, ht, cu_seqlens, chunk_offsets, seq_ids, scale, T,
+    K_OFFSET, V_OFFSET, NH_OFFSET,
+    H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr, NT: tl.constexpr,
+    IS_VARLEN: tl.constexpr, REVERSE: tl.constexpr, USE_INITIAL_STATE: tl.constexpr, STORE_FINAL_STATE: tl.constexpr,
+):
+    i_k = tl.program_id(0).to(tl.int64) + K_OFFSET
+    i_v = tl.program_id(1).to(tl.int64) + V_OFFSET
+    i_nh = tl.program_id(2).to(tl.int64) + NH_OFFSET
+    i_n, i_h = i_nh // H, i_nh % H
+    if IS_VARLEN:
+        i_n = tl.load(seq_ids + i_n).to(tl.int64)
+        i_nh = i_n * H + i_h
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        T = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
+        boh = tl.load(chunk_offsets + i_n).to(tl.int64)
+    else:
+        bos = i_n * T
+        boh = i_n * NT
+
+    o_k = i_k * BK + tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    o_h = o_k[:, None] * V + o_v[None, :]
+    m_h = (o_k[:, None] < K) & (o_v[None, :] < V)
+    b_h = zero_acc(BK, BV)
+    if USE_INITIAL_STATE:
+        b_h += tl.load(h0 + i_nh * K * V + o_h, mask=m_h, other=0.).to(tl.float32)
+
+    for step in tl.range(NT):
+        i_t = NT - 1 - step if REVERSE else step
+        p_h = h + ((boh + i_t) * H + i_h) * K * V + o_h
+        tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=m_h)
+        o_t = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
+        m_t = o_t < T
+        p_k = k + (bos * H + i_h) * K + o_k[:, None] + o_t[None, :] * (H * K)
+        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        b_k = tl.load(p_k, mask=(o_k[:, None] < K) & m_t[None, :], other=0.).to(tl.float32)
+        b_v = tl.load(p_v, mask=m_t[:, None] & (o_v[None, :] < V), other=0.).to(tl.float32)
+        if REVERSE:
+            b_k *= scale
+        b_h = tl.dot(b_k, b_v, b_h)
+
+    if STORE_FINAL_STATE:
+        tl.store(ht + i_nh * K * V + o_h, b_h, mask=m_h)
+
+
+@tensor_cache
+def prepare_scan_groups(cu_seqlens: torch.Tensor, chunk_size: int):
+    """Group sequence IDs by exact loop length so short segments need no inactive steps."""
+    bounds = ensure_cu_seqlens_cpu(cu_seqlens)
+    offsets = prepare_chunk_offsets(bounds, chunk_size)
+    groups = {}
+    for i, count in enumerate(offsets.diff().tolist()):
+        if count > _MAX_SCAN_CHUNKS:
+            return None
+        groups.setdefault(count, []).append(i)
+    return int(offsets[-1]), [(nt, cu_seqlens.new_tensor(indices)) for nt, indices in groups.items()]
+
+
+def chunk_state_scan(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h0: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_size: int,
+    states_in_fp32: bool,
+    scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Scan K/V forward, or scaled Q/dO backward from dht when scale is supplied."""
+    B, T, H, K, V = *k.shape, v.shape[-1]
+    BT = chunk_size
+    if T == 0:
+        return None
+    if cu_seqlens is not None:
+        assert B == 1, "packed varlen state scan expects B=1"
+        metadata = prepare_scan_groups(cu_seqlens, BT)
+        if metadata is None:
+            return None
+        N = len(cu_seqlens) - 1
+        NS, groups = metadata
+        offsets = prepare_chunk_offsets(cu_seqlens, BT)
+    else:
+        NT = triton.cdiv(T, BT)
+        if NT > _MAX_SCAN_CHUNKS:
+            return None
+        N, NS, offsets = B, NT, None
+        groups = [(NT, None)]
+    BK, BV = _chunk_bwd_dh_tile_size(K, V, BT, h0 is not None, k.element_size())
+    h = k.new_empty(B, NS, H, K, V, dtype=torch.float32 if states_in_fp32 else k.dtype)
+    ht = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
+    for NT, seq_ids in groups:
+        count = N if seq_ids is None else len(seq_ids)
+        if NT == 0:
+            if ht is not None:
+                ht[seq_ids] = 0 if h0 is None else h0[seq_ids].float()
+            continue
+        launch_grid_chunked(
+            chunk_state_kernel,
+            (triton.cdiv(K, BK), triton.cdiv(V, BV), count * H),
+            offset_keys=('K_OFFSET', 'V_OFFSET', 'NH_OFFSET'),
+            kernel_kwargs=dict(
+                k=k,
+                v=v,
+                h=h,
+                h0=h0,
+                ht=ht,
+                cu_seqlens=cu_seqlens,
+                chunk_offsets=offsets,
+                seq_ids=seq_ids,
+                scale=scale,
+                T=T,
+                H=H,
+                K=K,
+                V=V,
+                BT=BT,
+                BK=BK,
+                BV=BV,
+                NT=NT,
+                REVERSE=scale is not None,
+            ),
+        )
+    return h, ht
 
 
 @triton.heuristics(
@@ -290,6 +427,16 @@ def chunk_bwd_dh_npu(
     assert (
         BS % BT == 0
     ), f"The `split_size` (got {BS}) must be a multiple of `chunk_size` {BT}"
+
+    if (
+        not TRITON_ABOVE_3_4_0
+        and cu_seqlens is not None
+        and HQ == H and BT == BS and not state_v_first
+        and g is None and g_gamma is None and gk is None and gv is None
+    ):
+        result = chunk_state_scan(q, do, dht, h0 is not None, cu_seqlens, BT, states_in_fp32, scale=scale)
+        if result is not None:
+            return result
 
     # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:

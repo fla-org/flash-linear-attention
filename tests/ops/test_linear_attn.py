@@ -722,6 +722,55 @@ def test_linear_attn_launch_windows(monkeypatch, entry, packed):
         assert_close(name, ref, grad, 0.001)
 
 
+@pytest.mark.parametrize('stateful', [False, True])
+def test_linear_attn_packed_states(stateful: bool):
+    """Compare uneven, empty and partial segments against independent causal attention."""
+    torch.manual_seed(42)
+    lengths = (0, 65, 1, 0, 192, 63, 0)
+    H, K, V = 2, 32, 16
+    q, k = [torch.randn(1, sum(lengths), H, K, device=device, requires_grad=True) for _ in range(2)]
+    v = torch.randn(1, sum(lengths), H, V, device=device, requires_grad=True)
+    h0 = torch.randn(len(lengths), H, K, V, device=device, requires_grad=True) if stateful else None
+    cu = torch.tensor((0, *lengths), device=device).cumsum(0)
+    out, ht = chunk_linear_attn(
+        q=q,
+        k=k,
+        v=v,
+        initial_state=h0,
+        output_final_state=stateful,
+        normalize=False,
+        cu_seqlens=cu,
+    )
+
+    outputs, states = [], []
+    segments = [x.transpose(1, 2).split(lengths, dim=2) for x in (q, k, v)]
+    for i, (qi, ki, vi) in enumerate(zip(*segments)):
+        if lengths[i] == 0:
+            if stateful:
+                states.append(h0[i])
+            continue
+        scores = (qi @ ki.transpose(-1, -2)).tril()
+        value = scores @ vi
+        if stateful:
+            value = value + qi @ h0[i]
+            states.append(h0[i] + ki[0].transpose(-1, -2) @ vi[0])
+        outputs.append(value * (K ** -0.5))
+    ref = torch.cat(outputs, dim=2).transpose(1, 2)
+    assert_close('o', ref, out, 0.001)
+    if stateful:
+        assert_close('ht', torch.stack(states), ht, 0.001)
+    else:
+        assert ht is None
+    inputs = (q, k, v, h0) if stateful else (q, k, v)
+    expected = (ref, torch.stack(states)) if stateful else (ref,)
+    actual = (out, ht) if stateful else (out,)
+    grad_outputs = tuple(torch.randn_like(x) for x in expected)
+    ref_grads = torch.autograd.grad(expected, inputs, grad_outputs)
+    grads = torch.autograd.grad(actual, inputs, grad_outputs)
+    for name, ref_grad, grad in zip(('dq', 'dk', 'dv', 'dh0'), ref_grads, grads):
+        assert_close(name, ref_grad, grad, 0.001)
+
+
 @pytest.mark.skipif(not IS_NPU, reason='Requires the NPU autocast context')
 @pytest.mark.parametrize('name', ['chunk_linear_attn', 'fused_chunk_linear_attn', 'fused_recurrent_linear_attn'])
 def test_linear_attn_ascend_autocast(name):

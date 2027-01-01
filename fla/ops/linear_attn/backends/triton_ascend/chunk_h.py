@@ -32,6 +32,7 @@ from fla.ops.utils import prepare_chunk_offsets
 from fla.utils import TRITON_ABOVE_3_4_0
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
+from .chunk_h_ascend import chunk_state_scan
 from .utils import normalize_chunk_size, zero_acc
 
 # Keep the same conservative tile sizes as the validated FLA Ascend backend.
@@ -160,6 +161,11 @@ def chunk_fwd_h(
             chunk_size=BT,
             states_in_fp32=states_in_fp32,
         )
+
+    if not TRITON_ABOVE_3_4_0:
+        result = chunk_state_scan(k, v, h0, output_final_state, cu_seqlens, BT, states_in_fp32)
+        if result is not None:
+            return result
 
     if cu_seqlens is not None:
         assert B == 1, "packed varlen chunk_fwd_h expects B=1"
