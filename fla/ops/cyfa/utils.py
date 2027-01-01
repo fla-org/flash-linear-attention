@@ -26,12 +26,12 @@ def _cyfa_clock_cumsum_kernel(
     delta,
     clock,
     clock_total,
+    initial_clock,
     cu_seqlens,
     T,
     H: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     BT: tl.constexpr,
-    HAS_TOTAL: tl.constexpr,
 ):
     i_nh = tl.program_id(0).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
@@ -41,6 +41,9 @@ def _cyfa_clock_cumsum_kernel(
     else:
         bos, eos = i_n * T, (i_n + 1) * T
     length = eos - bos
+    # Apply the offset after each scan to preserve small increments at large clock values.
+    if initial_clock is not None:
+        b_initial = tl.load(initial_clock + i_nh).to(tl.float32)
     total = tl.full((), 0, tl.float32)
     for i_t in range(tl.cdiv(length, BT)):
         offsets = i_t * BT + tl.arange(0, BT)
@@ -48,8 +51,12 @@ def _cyfa_clock_cumsum_kernel(
         values = tl.load(delta + indices, mask=offsets < length, other=0).to(tl.float32)
         prefix = tl.cumsum(values, 0) + total
         total += tl.sum(values, 0)
+        if initial_clock is not None:
+            prefix += b_initial
         tl.store(clock + indices, prefix, mask=offsets < length)
-    if HAS_TOTAL:
+    if clock_total is not None:
+        if initial_clock is not None:
+            total += b_initial
         tl.store(clock_total + i_nh, total)
 
 
@@ -58,14 +65,15 @@ def cyfa_clock_cumsum(
     cu_seqlens: torch.Tensor | None = None,
     *,
     clock_total: torch.Tensor | None = None,
+    initial_clock: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # a fixed scan geometry keeps the cyclic phase identical for dense and packed layouts.
     B, T, H = delta.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     clock = torch.empty_like(delta, dtype=torch.float32)
     _cyfa_clock_cumsum_kernel[(N * H,)](
-        delta, clock, clock_total, cu_seqlens, T=T, H=H,
-        IS_VARLEN=cu_seqlens is not None, HAS_TOTAL=clock_total is not None,
+        delta, clock, clock_total, initial_clock, cu_seqlens, T=T, H=H,
+        IS_VARLEN=cu_seqlens is not None,
         BT=256, num_warps=4, num_stages=1,
     )
     return clock
@@ -174,20 +182,6 @@ def build_readout_table(readout: torch.Tensor) -> torch.Tensor:
     # only the fixed Fourier basis is cached, never the learned readout table.
     basis = _readout_basis(num_slots, readout.device)
     return torch.matmul(readout.float(), basis).contiguous()
-
-
-def add_segment_initial(
-    x: torch.Tensor,
-    initial: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-) -> torch.Tensor:
-    if cu_seqlens is None:
-        return x + initial[:, None, :]
-    out = x.clone()
-    boundaries = cu_seqlens.detach().cpu().tolist()
-    for i, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
-        out[:, start:end] += initial[i][None, None, :]
-    return out
 
 
 def validate_initial_state(

@@ -38,7 +38,6 @@ from fla.utils import (
 from .qk_norm import qk_rmsnorm_fwd
 from .utils import (
     CyFAState,
-    add_segment_initial,
     build_readout_table,
     cyfa_clock_cumsum,
     cyfa_cos,
@@ -1438,9 +1437,9 @@ class ChunkCyFAFunction(torch.autograd.Function):
             torch.empty(n_seqs, q.shape[2], device=q.device, dtype=torch.float32)
             if output_final_state else None
         )
-        lambdas = cyfa_clock_cumsum(delta, cu_seqlens=cu_seqlens, clock_total=lambda_total)
-        if initial_lambda is not None:
-            lambdas = add_segment_initial(lambdas, initial_lambda, cu_seqlens=cu_seqlens)
+        lambdas = cyfa_clock_cumsum(
+            delta, cu_seqlens=cu_seqlens, clock_total=lambda_total, initial_clock=initial_lambda,
+        )
         write = _point_write(
             lambdas,
             beta.float(),
@@ -1476,10 +1475,6 @@ class ChunkCyFAFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
         )
-        if output_final_state:
-            flt = lambda_total if initial_lambda is None else lambda_total + initial_lambda
-        else:
-            flt = None
 
         ctx.save_for_backward(
             q_input,
@@ -1505,7 +1500,7 @@ class ChunkCyFAFunction(torch.autograd.Function):
         ctx.k_norm_eps = float(k_norm_eps)
         ctx.scale = float(scale)
         ctx.cu_seqlens = cu_seqlens
-        return out.to(dtype=q.dtype), hkt, hvt, flt
+        return out.to(dtype=q.dtype), hkt, hvt, lambda_total
 
     @staticmethod
     @input_guard
