@@ -149,4 +149,4 @@ If you have access to multi-node GPUs, consider leveraging them for optimal perf
 This process is straightforward and well-documented in the PyTorch [docs](https://pytorch.org/docs/stable/elastic/run.html).
 
 Simply set the environment variables `MASTER_ADDR=<ip>` and `MASTER_PORT=<port>` before running the training script across all nodes. If you're using a job scheduler like Slurm, it will handle these variables for you.
-`torchtitan` provides a [Slurm script](https://github.com/pytorch/torchtitan/blob/main/multinode_trainer.slurm) for multi-node training.
+`torchtitan` provides a [Slurm script](https://github.com/pytorch/torchtitan/blob/main/scripts/multinode_trainer.slurm) for multi-node training.
