@@ -68,6 +68,9 @@ def naive_recurrent_rwkv6_fp64(r, k, v, w, u, scale, initial_state, reverse, cu_
             (64, 60, 100, False, False, True, True, torch.float32),
             (64, 32, 32, True, True, False, True, torch.float32),
             (33, 60, 100, False, True, True, False, torch.bfloat16),
+            (33, 31, 31, False, True, True, False, torch.bfloat16),
+            (64, 32, 64, True, True, True, True, torch.float32),
+            (33, 64, 32, False, True, False, False, torch.float32),
         ]
     ],
 )
