@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.common.backends.triton_ascend.chunk_h import chunk_fwd_h_npu, chunk_fwd_h_verifier
-from fla.ops.utils import prepare_chunk_offsets
+from fla.ops.utils.index import ensure_cu_seqlens_cpu, prepare_chunk_offsets
 from fla.utils import TRITON_ABOVE_3_4_0
 from fla.utils.ascend_ub_manager import launch_grid_chunked
 
@@ -162,15 +162,19 @@ def chunk_fwd_h(
             states_in_fp32=states_in_fp32,
         )
 
+    offsets = None
+    if cu_seqlens is not None:
+        assert B == 1, "packed varlen chunk_fwd_h expects B=1"
+        bounds = cu_seqlens.cpu() if TRITON_ABOVE_3_4_0 else ensure_cu_seqlens_cpu(cu_seqlens)
+        offsets = prepare_chunk_offsets(bounds, BT)
+
     if not TRITON_ABOVE_3_4_0:
-        result = chunk_state_scan(k, v, h0, output_final_state, cu_seqlens, BT, states_in_fp32)
+        result = chunk_state_scan(k, v, h0, output_final_state, cu_seqlens, offsets, BT, states_in_fp32)
         if result is not None:
             return result
 
     if cu_seqlens is not None:
-        assert B == 1, "packed varlen chunk_fwd_h expects B=1"
-        bounds = cu_seqlens.cpu()
-        offsets = prepare_chunk_offsets(bounds, BT).tolist()
+        offsets = offsets.tolist()
         boundaries = bounds.tolist()
         N = len(cu_seqlens) - 1
         NS = offsets[-1]

@@ -146,16 +146,14 @@ def chunk_state_kernel(
 
 
 @tensor_cache
-def prepare_scan_groups(cu_seqlens: torch.Tensor, chunk_size: int):
+def prepare_scan_groups(cu_seqlens: torch.Tensor, offsets_cpu: torch.Tensor):
     """Group sequence IDs by exact loop length so short segments need no inactive steps."""
-    bounds = ensure_cu_seqlens_cpu(cu_seqlens)
-    offsets = prepare_chunk_offsets(bounds, chunk_size)
     groups = {}
-    for i, count in enumerate(offsets.diff().tolist()):
+    for i, count in enumerate(offsets_cpu.diff().tolist()):
         if count > _MAX_SCAN_CHUNKS:
             return None
         groups.setdefault(count, []).append(i)
-    return int(offsets[-1]), [(nt, cu_seqlens.new_tensor(indices)) for nt, indices in groups.items()]
+    return int(offsets_cpu[-1]), [(nt, cu_seqlens.new_tensor(indices)) for nt, indices in groups.items()]
 
 
 def chunk_state_scan(
@@ -164,6 +162,7 @@ def chunk_state_scan(
     h0: torch.Tensor | None,
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None,
+    offsets_cpu: torch.Tensor | None,
     chunk_size: int,
     states_in_fp32: bool,
     scale: float | None = None,
@@ -174,8 +173,7 @@ def chunk_state_scan(
     if T == 0:
         return None
     if cu_seqlens is not None:
-        assert B == 1, "packed varlen state scan expects B=1"
-        metadata = prepare_scan_groups(cu_seqlens, BT)
+        metadata = prepare_scan_groups(cu_seqlens, offsets_cpu)
         if metadata is None:
             return None
         N = len(cu_seqlens) - 1
@@ -428,21 +426,22 @@ def chunk_bwd_dh_npu(
         BS % BT == 0
     ), f"The `split_size` (got {BS}) must be a multiple of `chunk_size` {BT}"
 
-    if (
-        not TRITON_ABOVE_3_4_0
-        and cu_seqlens is not None
-        and HQ == H and BT == BS and not state_v_first
-        and g is None and g_gamma is None and gk is None and gv is None
-    ):
-        result = chunk_state_scan(q, do, dht, h0 is not None, cu_seqlens, BT, states_in_fp32, scale=scale)
-        if result is not None:
-            return result
-
-    # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:
         assert B == 1, "NPU varlen chunk_bwd_dh expects packed batch B=1"
-        bounds = cu_seqlens.cpu()
-        split_offsets = prepare_chunk_offsets(bounds, BS).tolist()
+        bounds = cu_seqlens.cpu() if TRITON_ABOVE_3_4_0 else ensure_cu_seqlens_cpu(cu_seqlens)
+        split_offsets = prepare_chunk_offsets(bounds, BS)
+        if (
+            not TRITON_ABOVE_3_4_0
+            and HQ == H and BT == BS and not state_v_first
+            and g is None and g_gamma is None and gk is None and gv is None
+        ):
+            result = chunk_state_scan(
+                q, do, dht, h0 is not None, cu_seqlens, split_offsets, BT, states_in_fp32, scale=scale,
+            )
+            if result is not None:
+                return result
+
+        split_offsets = split_offsets.tolist()
         boundaries = bounds.tolist()
         N = len(cu_seqlens) - 1
         NS = split_offsets[-1]
