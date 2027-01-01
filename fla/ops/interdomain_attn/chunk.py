@@ -36,6 +36,7 @@ class ChunkInterdomainAttnFunction(torch.autograd.Function):
         output_final_state: bool,
         cu_seqlens: torch.LongTensor | None,
         cu_seqlens_cpu: torch.LongTensor | None,
+        output_alpha: bool,
     ):
         (
             o,
@@ -63,27 +64,29 @@ class ChunkInterdomainAttnFunction(torch.autograd.Function):
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
+            output_alpha=output_alpha,
         )
-        ctx.save_for_backward(
-            q,
-            k,
-            v,
-            log_decay,
-            readout,
-            h_k_all_r,
-            h_k_all_i,
-            h_v_all_r,
-            h_v_all_i,
-            a_r,
-            a_i,
-            alpha,
-            beta_r,
-            beta_i,
-            cu_seqlens,
-            chunk_indices,
-            chunk_offsets,
-        )
-        ctx.set_materialize_grads(False)
+        if output_alpha:
+            ctx.save_for_backward(
+                q,
+                k,
+                v,
+                log_decay,
+                readout,
+                h_k_all_r,
+                h_k_all_i,
+                h_v_all_r,
+                h_v_all_i,
+                a_r,
+                a_i,
+                alpha,
+                beta_r,
+                beta_i,
+                cu_seqlens,
+                chunk_indices,
+                chunk_offsets,
+            )
+            ctx.set_materialize_grads(False)
         return o, ht_k, ht_v
 
     @staticmethod
@@ -141,6 +144,7 @@ class ChunkInterdomainAttnFunction(torch.autograd.Function):
             dreadout if ctx.needs_input_grad[4] else None,
             dh0_k if ctx.needs_input_grad[5] else None,
             dh0_v if ctx.needs_input_grad[6] else None,
+            None,
             None,
             None,
             None,
@@ -217,6 +221,10 @@ def chunk_interdomain_attn(
         state_dtype=torch.float32,
     )
     h_k0, h_v0 = (None, None) if state is None else state
+    output_alpha = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad
+        for t in (q, k, v, log_decay, readout, h_k0, h_v0)
+    )
     o, ht_k, ht_v = ChunkInterdomainAttnFunction.apply(
         q,
         k,
@@ -228,6 +236,7 @@ def chunk_interdomain_attn(
         output_final_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        output_alpha,
     )
     final_state = (ht_k, ht_v) if output_final_state else None
     return o, final_state

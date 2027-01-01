@@ -321,6 +321,86 @@ def chunk_interdomain_attn_bwd_dv_kernel(
         triton.Config({}, num_warps=w, num_stages=1)
         for w in NUM_WARPS
     ],
+    key=['BM'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T', 'Hkv', 'M'])
+def chunk_interdomain_attn_bwd_dec_kernel(
+    da_r,
+    da_i,
+    log_decay,
+    dec_r,
+    dec_i,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    Hkv,
+    M,
+    NM: tl.constexpr,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    BM: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    i_m, i_h, i_chunk = unflatten_program_id(NM, H)
+    H_64 = tl.cast(H, tl.int64)
+    Hkv_64 = tl.cast(Hkv, tl.int64)
+    M_64 = tl.cast(M, tl.int64)
+    G_64 = H_64 // Hkv_64
+    i_kv = i_h // G_64
+
+    if IS_VARLEN:
+        i_n = tl.load(chunk_indices + i_chunk * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_chunk * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        seg_len = eos - bos
+    else:
+        T_64 = tl.cast(T, tl.int64)
+        nt_seq = tl.cdiv(T_64, BT)
+        i_n = i_chunk // nt_seq
+        i_t = i_chunk % nt_seq
+        bos = i_n * T_64
+        seg_len = T_64
+
+    t_start = i_t * BT
+    chunk_len = tl.minimum(BT, seg_len - t_start)
+    o_j = tl.arange(0, BT).to(tl.int64)
+    o_j32 = tl.arange(0, BT)
+    m_j = o_j < chunk_len
+    t_abs = bos + t_start + o_j
+
+    o_m = i_m * BM + tl.arange(0, BM).to(tl.int64)
+    m_m = o_m < M_64
+    m_jm = m_j[:, None] & m_m[None, :]
+
+    p_da = (t_abs[:, None] * H_64 + i_h) * M_64 + o_m[None, :]
+    b_dar = tl.load(da_r + p_da, mask=m_jm, other=0.0).to(tl.float32)
+    b_dai = tl.load(da_i + p_da, mask=m_jm, other=0.0).to(tl.float32)
+
+    p_ell = log_decay + (i_kv * M_64 + o_m) * 2
+    ell_r = tl.load(p_ell, mask=m_m, other=0.0).to(tl.float32)
+    ell_i = tl.load(p_ell + 1, mask=m_m, other=0.0).to(tl.float32)
+    p1_f = (o_j32 + 1).to(tl.float32)[:, None]
+    mag_s = exp(p1_f * ell_r[None, :])
+    ang_s = p1_f * ell_i[None, :]
+    b_sr = tl.where(m_m[None, :], mag_s * tl.cos(ang_s), 0.0)
+    b_si = tl.where(m_m[None, :], mag_s * tl.sin(ang_s), 0.0)
+
+    b_decr = b_dar * b_sr + b_dai * b_si
+    b_deci = b_dai * b_sr - b_dar * b_si
+    tl.store(dec_r + p_da, b_decr, mask=m_jm)
+    tl.store(dec_i + p_da, b_deci, mask=m_jm)
+
+
+@triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@triton.autotune(
+    configs=[
+        triton.Config({}, num_warps=w, num_stages=1)
+        for w in NUM_WARPS
+    ],
     key=['BK', 'BM'],
     **autotune_cache_kwargs,
 )
@@ -330,6 +410,8 @@ def chunk_interdomain_attn_bwd_dq_kernel(
     k,
     da_r,
     da_i,
+    dec_r,
+    dec_i,
     log_decay,
     h_k_all_r,
     h_k_all_i,
@@ -423,21 +505,10 @@ def chunk_interdomain_attn_bwd_dq_kernel(
         for m_start in range(0, M, BM):
             o_m = tl.cast(m_start, tl.int64) + tl.arange(0, BM).to(tl.int64)
             m_m = o_m < M_64
-            p_da = (t_abs[:, None] * H_64 + i_h) * M_64 + o_m[None, :]
+            p_dec = (t_abs[:, None] * H_64 + i_h) * M_64 + o_m[None, :]
             m_jm = m_j[:, None] & m_m[None, :]
-            b_dar = tl.load(da_r + p_da, mask=m_jm, other=0.0).to(tl.float32)
-            b_dai = tl.load(da_i + p_da, mask=m_jm, other=0.0).to(tl.float32)
-
-            p_ell = log_decay + (i_kv * M_64 + o_m) * 2
-            ell_r = tl.load(p_ell, mask=m_m, other=0.0).to(tl.float32)
-            ell_i = tl.load(p_ell + 1, mask=m_m, other=0.0).to(tl.float32)
-            mag_s = exp(p1_f * ell_r[None, :])
-            ang_s = p1_f * ell_i[None, :]
-            b_sr = tl.where(m_m[None, :], mag_s * tl.cos(ang_s), 0.0)
-            b_si = tl.where(m_m[None, :], mag_s * tl.sin(ang_s), 0.0)
-
-            b_decr = b_dar * b_sr + b_dai * b_si
-            b_deci = b_dai * b_sr - b_dar * b_si
+            b_decr = tl.load(dec_r + p_dec, mask=m_jm, other=0.0).to(tl.float32)
+            b_deci = tl.load(dec_i + p_dec, mask=m_jm, other=0.0).to(tl.float32)
 
             p_hk = hk_base + o_k[:, None] * M_64 + o_m[None, :]
             m_km = m_k[:, None] & m_m[None, :]
@@ -458,18 +529,8 @@ def chunk_interdomain_attn_bwd_dq_kernel(
         m_m = o_m < M_64
         p_da = (t_abs[:, None] * H_64 + i_h) * M_64 + o_m[None, :]
         m_jm = m_j[:, None] & m_m[None, :]
-        b_dar = tl.load(da_r + p_da, mask=m_jm, other=0.0).to(tl.float32)
-        b_dai = tl.load(da_i + p_da, mask=m_jm, other=0.0).to(tl.float32)
-
-        p_ell = log_decay + (i_kv * M_64 + o_m) * 2
-        ell_r = tl.load(p_ell, mask=m_m, other=0.0).to(tl.float32)
-        ell_i = tl.load(p_ell + 1, mask=m_m, other=0.0).to(tl.float32)
-        mag_s = exp(p1_f * ell_r[None, :])
-        ang_s = p1_f * ell_i[None, :]
-        b_sr = tl.where(m_m[None, :], mag_s * tl.cos(ang_s), 0.0)
-        b_si = tl.where(m_m[None, :], mag_s * tl.sin(ang_s), 0.0)
-        b_decr = b_dar * b_sr + b_dai * b_si
-        b_deci = b_dai * b_sr - b_dar * b_si
+        b_decr = tl.load(dec_r + p_da, mask=m_jm, other=0.0).to(tl.float32)
+        b_deci = tl.load(dec_i + p_da, mask=m_jm, other=0.0).to(tl.float32)
 
         b_pr = tl.zeros((BT, BM), dtype=tl.float32)
         b_pi = tl.zeros((BT, BM), dtype=tl.float32)
@@ -488,6 +549,11 @@ def chunk_interdomain_attn_bwd_dq_kernel(
         gc_r = tl.sum(p1_f * (b_decr * b_pr + b_deci * b_pi), axis=0)
         gc_i = tl.sum(p1_f * (b_deci * b_pr - b_decr * b_pi), axis=0)
 
+        b_dar = tl.load(da_r + p_da, mask=m_jm, other=0.0).to(tl.float32)
+        b_dai = tl.load(da_i + p_da, mask=m_jm, other=0.0).to(tl.float32)
+        p_ell = log_decay + (i_kv * M_64 + o_m) * 2
+        ell_r = tl.load(p_ell, mask=m_m, other=0.0).to(tl.float32)
+        ell_i = tl.load(p_ell + 1, mask=m_m, other=0.0).to(tl.float32)
         mag_d = exp(d_f * ell_r[None, :])
         ang_d = d_f * ell_i[None, :]
         b_dr = tl.where(m_m[None, :], mag_d * tl.cos(ang_d), 0.0)

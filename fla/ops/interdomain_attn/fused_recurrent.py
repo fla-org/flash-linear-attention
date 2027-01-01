@@ -467,7 +467,12 @@ def fused_recurrent_interdomain_attn(
             BM=BM,
         )
     else:
-        _, beta_r, beta_i = chunk_interdomain_attn_fwd_readout(a_r=a_r, a_i=a_i, readout=readout)
+        _, beta_r, beta_i = chunk_interdomain_attn_fwd_readout(
+            a_r=a_r,
+            a_i=a_i,
+            readout=readout,
+            output_alpha=False,
+        )
 
     if NM == 1:
         o = torch.empty((B, T, H, V), device=q.device, dtype=q.dtype)

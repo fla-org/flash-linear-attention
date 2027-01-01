@@ -35,6 +35,7 @@ def chunk_interdomain_attn_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
     chunk_size: int = 64,
+    output_alpha: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -45,7 +46,7 @@ def chunk_interdomain_attn_fwd(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
     torch.Tensor,
     torch.Tensor,
     torch.LongTensor | None,
@@ -149,7 +150,12 @@ def chunk_interdomain_attn_fwd(
         BM=BM,
     )
 
-    alpha, beta_r, beta_i = chunk_interdomain_attn_fwd_readout(a_r=a_r, a_i=a_i, readout=readout)
+    alpha, beta_r, beta_i = chunk_interdomain_attn_fwd_readout(
+        a_r=a_r,
+        a_i=a_i,
+        readout=readout,
+        output_alpha=output_alpha,
+    )
 
     chunk_interdomain_attn_fwd_o_kernel[(NT * H,)](
         v=v,

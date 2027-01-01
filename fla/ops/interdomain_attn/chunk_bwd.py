@@ -16,6 +16,7 @@ from fla.ops.interdomain_attn.chunk_bwd_dh import (
 )
 from fla.ops.interdomain_attn.chunk_bwd_intra import (
     chunk_interdomain_attn_bwd_dbeta_kernel,
+    chunk_interdomain_attn_bwd_dec_kernel,
     chunk_interdomain_attn_bwd_dk_kernel,
     chunk_interdomain_attn_bwd_dq_kernel,
     chunk_interdomain_attn_bwd_dv_kernel,
@@ -244,6 +245,55 @@ def chunk_interdomain_attn_bwd(
     dreadout = dc_part.sum(dim=0)
     del dc_part, dalpha, d_beta_r, d_beta_i
 
+    dec_r = torch.empty((B, T, H, M), device=q.device, dtype=torch.float32)
+    dec_i = torch.empty((B, T, H, M), device=q.device, dtype=torch.float32)
+
+    chunk_interdomain_attn_bwd_dec_kernel[(NM * H * NT,)](
+        da_r=da_r,
+        da_i=da_i,
+        log_decay=log_decay,
+        dec_r=dec_r,
+        dec_i=dec_i,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        T=T,
+        Hkv=Hkv,
+        M=M,
+        NM=NM,
+        H=H,
+        BT=BT,
+        BM=BM,
+    )
+
+    dq = torch.empty_like(q)
+    dlog_decay_ko = torch.empty((NT, H, M, 2), device=q.device, dtype=torch.float32)
+
+    chunk_interdomain_attn_bwd_dq_kernel[(NT * H,)](
+        q=q,
+        k=k,
+        da_r=da_r,
+        da_i=da_i,
+        dec_r=dec_r,
+        dec_i=dec_i,
+        log_decay=log_decay,
+        h_k_all_r=h_k_all_r,
+        h_k_all_i=h_k_all_i,
+        dq=dq,
+        dlog_decay_ko=dlog_decay_ko,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        T=T,
+        Hkv=Hkv,
+        K=K,
+        M=M,
+        H=H,
+        BT=BT,
+        BK=BK,
+        BM=BM,
+    )
+
+    del dec_r, dec_i
+
     dh_k_all_r = torch.empty((NT, Hkv, K, M), device=q.device, dtype=torch.float32)
     dh_k_all_i = torch.empty((NT, Hkv, K, M), device=q.device, dtype=torch.float32)
     dh0_k = torch.empty((N, Hkv, K, M, 2), device=q.device, dtype=torch.float32) if need_dh0_k else None
@@ -266,31 +316,6 @@ def chunk_interdomain_attn_bwd(
         M=M,
         NK=NK,
         NM=NM,
-        BT=BT,
-        BK=BK,
-        BM=BM,
-    )
-
-    dq = torch.empty_like(q)
-    dlog_decay_ko = torch.empty((NT, H, M, 2), device=q.device, dtype=torch.float32)
-
-    chunk_interdomain_attn_bwd_dq_kernel[(NT * H,)](
-        q=q,
-        k=k,
-        da_r=da_r,
-        da_i=da_i,
-        log_decay=log_decay,
-        h_k_all_r=h_k_all_r,
-        h_k_all_i=h_k_all_i,
-        dq=dq,
-        dlog_decay_ko=dlog_decay_ko,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        T=T,
-        Hkv=Hkv,
-        K=K,
-        M=M,
-        H=H,
         BT=BT,
         BK=BK,
         BM=BM,

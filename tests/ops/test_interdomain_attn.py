@@ -1239,13 +1239,17 @@ def test_fused_recurrent(B, T, H, Hkv, K, V, M, dtype, cu_seqlens, inplace_final
         pytest.param(1, 65, 4, 2, 48, None, False, id='m48-tot65-dense-gqa'),
         pytest.param(1, 15, 2, 2, 64, None, True, id='m64-tot15-dense-inplace'),
         pytest.param(16, 1, 4, 2, 64, None, False, id='m64-tot16-batched-gqa'),
+        pytest.param(2, 16, 4, 2, 64, None, False, id='m64-tot32-batched-gqa'),
+        pytest.param(1, 33, 4, 2, 64, [0, 11, 33], True, id='m64-tot33-varlen-inplace'),
         pytest.param(4, 16, 4, 2, 64, None, True, id='m64-tot64-batched-inplace'),
         pytest.param(1, 65, 4, 2, 64, [0, 2, 65], False, id='m64-tot65-varlen-gqa'),
         # 64 < M <= 128 across total in {15, 16, 64, 65}
         pytest.param(1, 15, 4, 2, 65, None, False, id='m65-tot15-dense-gqa'),
         pytest.param(1, 16, 4, 2, 65, [0, 3, 16], True, id='m65-tot16-varlen-inplace'),
         pytest.param(1, 15, 2, 2, 96, [0, 4, 15], True, id='m96-tot15-varlen-inplace'),
+        pytest.param(1, 16, 4, 2, 96, None, False, id='m96-tot16-dense-gqa'),
         pytest.param(1, 64, 4, 2, 96, None, False, id='m96-tot64-dense-gqa'),
+        pytest.param(1, 15, 4, 2, 97, [0, 5, 15], True, id='m97-tot15-varlen-inplace'),
         pytest.param(1, 15, 4, 2, 128, None, True, id='m128-tot15-dense-inplace'),
         pytest.param(1, 16, 4, 2, 128, None, False, id='m128-tot16-dense-gqa'),
         pytest.param(1, 65, 4, 2, 128, [0, 19, 65], True, id='m128-tot65-varlen-inplace'),
@@ -1311,7 +1315,11 @@ def test_fused_recurrent_readout_dispatch_boundaries(B, T, H, Hkv, M, cu_seqlens
 
 
 @_GPU_ONLY
-@pytest.mark.parametrize(('T', 'M'), [(64, 32), (64, 64), (65, 64)], ids=['T64-M32', 'T64-M64', 'T65-M64'])
+@pytest.mark.parametrize(
+    ('T', 'M'),
+    [(64, 32), (32, 64), (33, 64), (65, 64)],
+    ids=['T64-M32', 'T32-M64', 'T33-M64', 'T65-M64'],
+)
 def test_chunk_autograd_routing_no_grad(T, M):
     """Grad-enabled inputs under torch.no_grad() must match reference with no grad_fn."""
     torch.manual_seed(42)
