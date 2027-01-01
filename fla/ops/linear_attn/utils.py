@@ -39,7 +39,10 @@ class StatefulNormalizeFunction(torch.autograd.Function):
             # empty sequences retain their initial key sum
             z_state_out = torch.where(nonempty, z_state_out, z_init if z_init is not None else 0).contiguous()
         else:
-            z_state_out = (k_cum[:, :1] if reverse else k_cum[:, -1:]).contiguous()
+            z_state_out = k_cum[:, :1] if reverse else k_cum[:, -1:]
+            # For B=1 this slice is already contiguous but still retains the full prefix storage.
+            if k_cum.shape[1] > 1:
+                z_state_out = z_state_out.clone(memory_format=torch.contiguous_format)
 
         ctx.save_for_backward(o, q, k_cum, denom)
         ctx.scale = scale
