@@ -293,7 +293,6 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
             ctx.save_for_backward(cos, sin, cu_seqlens, seqlen_offsets)
             ctx.seqlen_offsets = None
         ctx.interleaved = interleaved
-        ctx.inplace = inplace
         ctx.chunk_indices = chunk_indices
         if inplace:
             ctx.mark_dirty(x)
@@ -308,7 +307,7 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
         else:
             cos, sin, cu_seqlens = ctx.saved_tensors
         # cloning avoids an invalid-device-context error in Triton 2.0.0.post1.
-        if not ctx.interleaved and not ctx.inplace:
+        if not ctx.interleaved:
             do = do.clone()
         dx = rotary_embedding_fwdbwd(
             x=do,
@@ -317,7 +316,7 @@ class RotaryEmbeddingFunction(torch.autograd.Function):
             seqlen_offsets=seqlen_offsets,
             cu_seqlens=cu_seqlens,
             interleaved=ctx.interleaved,
-            inplace=ctx.inplace,
+            inplace=False,
             conjugate=True,
             chunk_indices=ctx.chunk_indices,
         )
