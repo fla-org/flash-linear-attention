@@ -117,6 +117,19 @@ def test_deprecate_kwarg_can_raise_when_both_names_are_set():
         fn(old_value=1, new_value=2)
 
 
+def test_checkpoint_passes_use_reentrant_explicitly():
+    @utils.checkpoint
+    def square(x):
+        return x * x
+
+    x = torch.randn(4, requires_grad=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        square(x).sum().backward()
+
+    utils.assert_close('grad', 2 * x.detach(), x.grad, 1e-6)
+
+
 @pytest.mark.skipif(not utils.IS_NVIDIA, reason='The stack limit belongs to a CUDA context')
 def test_restore_cuda_stack_gives_back_what_a_candidate_grew():
     """A candidate that spills makes the driver grow every thread's stack; its benchmark must not leave it grown."""
