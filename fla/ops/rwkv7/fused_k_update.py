@@ -255,7 +255,7 @@ def k_update_fwd(
         BD = triton.next_power_of_2(D)
 
         def grid(meta):
-            return (triton.cdiv(D, meta['BD']) * NT, N)
+            return (triton.cdiv(D, meta['BD']) * NT, 1 if cu_seqlens is not None else N)
 
         k_update_fwd_kernel_long[grid](k, a, ka, out, cu_seqlens, chunk_idx, T, D, BD=BD, BT=BT)
 
@@ -302,7 +302,7 @@ def k_update_bwd(
         BD = triton.next_power_of_2(D)
 
         def grid(meta):
-            return (triton.cdiv(D, meta['BD']) * NT, N)
+            return (triton.cdiv(D, meta['BD']) * NT, 1 if cu_seqlens is not None else N)
 
         k_update_bwd_kernel_long[grid](grad_out, k, a, ka, dk, da, dka_tmp, cu_seqlens, chunk_idx, T, D, BD=BD, BT=BT)
 

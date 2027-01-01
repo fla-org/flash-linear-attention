@@ -385,6 +385,39 @@ def test_fused_k_update(
 
 
 @pytest.mark.parametrize(
+    ("cu_seqlens_list", "D", "dtype"),
+    [
+        pytest.param([0, 0, 600, 1000, 2048], 64, torch.bfloat16, id="long-varlen-bf16"),
+    ],
+)
+def test_fused_k_update_varlen(
+    cu_seqlens_list: list[int],
+    D: int,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    T = cu_seqlens_list[-1]
+    cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.int32, device=device)
+    k = torch.randn(1, T, D, dtype=dtype, device=device).uniform_(-4, 4).requires_grad_()
+    a = torch.randn(1, T, D, dtype=dtype, device=device).uniform_(-4, 4).requires_grad_()
+    ka = torch.randn(D, dtype=dtype, device=device).uniform_(-4, 4).requires_grad_()
+    do = torch.randn_like(k)
+
+    ref = k_update_ref(k.float(), a.float(), ka.float())
+    ref.backward(do)
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_da, a.grad = a.grad.clone(), None
+    ref_dka, ka.grad = ka.grad.clone(), None
+
+    tri = fused_k_rwkv7(k, a, ka, cu_seqlens=cu_seqlens)
+    tri.backward(do)
+    assert_close("  o", tri, ref, ratio=0.002)
+    assert_close(" dk", ref_dk, k.grad, ratio=0.002)
+    assert_close(" da", ref_da, a.grad, ratio=0.002)
+    assert_close("dka", ref_dka, ka.grad, ratio=0.002)
+
+
+@pytest.mark.parametrize(
     ("B", "T", "H", "K", "V", "dtype"),
     [
         pytest.param(4, 4096, 64, 64, 64, torch.bfloat16, id="default"),
