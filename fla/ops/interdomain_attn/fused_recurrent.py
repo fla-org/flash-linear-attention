@@ -422,6 +422,8 @@ def fused_recurrent_interdomain_attn(
     a_part_r = torch.empty((NK, B, T, H, M), device=q.device, dtype=torch.float32)
     a_part_i = torch.empty((NK, B, T, H, M), device=q.device, dtype=torch.float32)
 
+    if inplace_final_state:
+        torch.autograd.graph.increment_version(ht_k)
     fused_recurrent_interdomain_attn_k_kernel[(N * Hkv * NK * NM,)](
         q=q,
         k=k,
@@ -473,6 +475,8 @@ def fused_recurrent_interdomain_attn(
     else:
         o_part = torch.empty((NM, B, T, H, V), device=q.device, dtype=torch.float32)
 
+    if inplace_final_state:
+        torch.autograd.graph.increment_version(ht_v)
     fused_recurrent_interdomain_attn_v_kernel[(N * Hkv * NV * NM,)](
         v=v,
         beta_r=beta_r,
