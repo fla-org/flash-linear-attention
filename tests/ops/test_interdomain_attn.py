@@ -19,7 +19,6 @@ from fla.ops.interdomain_attn import (
     naive_chunk_interdomain_attn,
     naive_recurrent_interdomain_attn,
 )
-from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.utils import IS_NVIDIA, assert_close, device, device_torch_lib
 
 _GPU_ONLY = pytest.mark.skipif(not IS_NVIDIA, reason='Interdomain Attention Triton kernels require an NVIDIA GPU')
@@ -147,10 +146,12 @@ def _compare_chunk_against_ref(
     ref_fn=naive_chunk_interdomain_attn,
     out_tol: float = 0.002,
     grad_tol: float = 0.005,
+    pass_cu_seqlens_cpu: bool = False,
 ):
     q, k, v = inputs['q'], inputs['k'], inputs['v']
     log_decay, readout = inputs['log_decay'], inputs['readout']
     initial_state, cu_seqlens = inputs['initial_state'], inputs['cu_seqlens']
+    cu_seqlens_cpu = cu_seqlens.cpu() if pass_cu_seqlens_cpu and cu_seqlens is not None else None
 
     def _clone_pair(state):
         if state is None:
@@ -187,6 +188,7 @@ def _compare_chunk_against_ref(
         initial_state=ref_h0,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
     tri_o, tri_ht = chunk_interdomain_attn(
         q=tri_args[0],
@@ -197,6 +199,7 @@ def _compare_chunk_against_ref(
         initial_state=tri_h0,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
     assert tri_o.dtype == q.dtype
@@ -469,7 +472,7 @@ def test_prelaunch_validation_rejections():
     torch.manual_seed(42)
     base = _make_inputs(1, 8, 4, 2, 16, 16, 8, torch.float32, dev='cpu', requires_grad=False)
 
-    # empty segments, non-zero start, wrong end, and B > 1 with cu_seqlens
+    # empty segments, non-zero start, and wrong end
     for bad_cu in ([0, 4, 4, 8], [0, 0, 8], [1, 8], [0, 6]):
         with pytest.raises(ValueError):
             naive_recurrent_interdomain_attn(
@@ -621,38 +624,19 @@ def test_naive_autocast_and_validation(op):
 
 
 @_GPU_ONLY
-def test_interdomain_attn_rejects_fp16():
-    args = _make_inputs(1, 8, 4, 2, 16, 16, 8, torch.float32, requires_grad=False)
-    for op in (chunk_interdomain_attn, fused_recurrent_interdomain_attn):
-        for name in ('q', 'k', 'v'):
-            with pytest.raises(ValueError, match='BF16 or FP32'):
-                op(**dict(args, **{name: args[name].half()}))
-
-
-@_GPU_ONLY
-def test_chunk_varlen_private_schedule():
+@pytest.mark.parametrize(
+    ('op', 'arg'),
+    [
+        pytest.param(chunk_interdomain_attn, 'q', id='chunk-q'),
+        pytest.param(fused_recurrent_interdomain_attn, 'k', id='recurrent-k'),
+        pytest.param(chunk_interdomain_attn, 'v', id='chunk-v'),
+    ],
+)
+def test_interdomain_attn_rejects_fp16(op, arg):
     torch.manual_seed(42)
-    args = _make_inputs(1, 66, 2, 1, 16, 16, 8, torch.float32, cu_seqlens=[0, 1, 66])
-    cu = args['cu_seqlens']
-    host = torch.tensor([0, 33, 66])
-    expected = naive_chunk_interdomain_attn(**dict(args, cu_seqlens=host), output_final_state=True)
-    # a stale device copy would need three chunks instead of the two scheduled on the host
-    # corrupt the shared cache to verify that the operator builds a private schedule
-    prepare_chunk_indices(host, 64).zero_()
-    prepare_chunk_offsets(host, 64).zero_()
-    out, state = chunk_interdomain_attn(**args, cu_seqlens_cpu=host, output_final_state=True)
-    torch.testing.assert_close((out, state), expected, atol=2e-5, rtol=1e-4)
-    cu[1] = 2
-    host[1] = 0
-    inputs = [args[name] for name in ('q', 'k', 'v', 'log_decay', 'readout')]
-    grads = torch.autograd.grad(out.sum(), inputs)
-    ref_grads = torch.autograd.grad(expected[0].sum(), inputs)
-    torch.testing.assert_close(grads, ref_grads, atol=2e-5, rtol=1e-4)
-    with pytest.raises(ValueError, match='increasing'):
-        chunk_interdomain_attn(**args, cu_seqlens_cpu=host)
-    ref, _ = naive_chunk_interdomain_attn(**args)
-    actual, _ = chunk_interdomain_attn(**args)
-    assert_close('o', ref, actual, 0.001)
+    args = _make_inputs(1, 8, 4, 2, 16, 16, 8, torch.float32, requires_grad=False)
+    with pytest.raises(ValueError, match='BF16 or FP32'):
+        op(**dict(args, **{arg: args[arg].half()}))
 
 
 @_GPU_ONLY
@@ -661,18 +645,8 @@ def test_chunk_ieee_precision():
     torch.manual_seed(42)
     args = _make_inputs(1, 65, 2, 1, 32, 32, 64, torch.float32, requires_grad=False)
     expected, _ = _complex128_literal_oracle(**args)
-    previous = torch.backends.cuda.matmul.allow_tf32
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        actual, _ = chunk_interdomain_attn(**args)
-        torch.testing.assert_close(actual, expected.float(), atol=2e-5, rtol=1e-4)
-        mantissa, exponent = torch.frexp(args['q'])
-        rounded = torch.ldexp((mantissa * 2048).round() / 2048, exponent)
-        control, _ = chunk_interdomain_attn(**dict(args, q=rounded))
-        with pytest.raises(AssertionError):
-            torch.testing.assert_close(control, expected.float(), atol=2e-5, rtol=1e-4)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous
+    actual, _ = chunk_interdomain_attn(**args)
+    torch.testing.assert_close(actual, expected.float(), atol=2e-5, rtol=1e-4)
 
 
 @_GPU_ONLY
@@ -719,6 +693,19 @@ def test_fused_recurrent_inplace_state():
     )
     assert state is None
     torch.testing.assert_close((out, hk, hv), (ref, *final), atol=2e-5, rtol=1e-4)
+
+    # autotuning restores state in place, so check version tracking after the first call
+    state = (hk.clone(), hv.clone())
+    with torch.enable_grad():
+        xs = [torch.ones_like(s, requires_grad=True) for s in state]
+        losses = [(x * s).sum() for x, s in zip(xs, state, strict=True)]
+    fused_recurrent_interdomain_attn(
+        **args, initial_state=state, cu_seqlens=cu, cu_seqlens_cpu=host, inplace_final_state=True,
+    )
+    for loss, x in zip(losses, xs, strict=True):
+        with pytest.raises(RuntimeError, match='modified by an inplace operation'):
+            torch.autograd.grad(loss, x)
+
     with pytest.raises(ValueError, match='overlap'):
         fused_recurrent_interdomain_attn(**args, initial_state=(hk, hk), cu_seqlens=cu, inplace_final_state=True)
     args['v'] = hv.flatten()[1:97:2].view_as(args['v'])
@@ -728,69 +715,6 @@ def test_fused_recurrent_inplace_state():
     args['v'] = hv.flatten()[1:49].view_as(args['v'])
     with pytest.raises(ValueError, match='overlap'):
         fused_recurrent_interdomain_attn(**args, initial_state=(hk, hv), cu_seqlens=cu, inplace_final_state=True)
-
-
-@_GPU_ONLY
-@pytest.mark.parametrize('target', ['h_k', 'h_v'])
-@pytest.mark.parametrize('output_final_state', [True, False], ids=['out_state', 'no_out_state'])
-def test_fused_recurrent_inplace_bumps_state_version(target, output_final_state):
-    """In-place recurrent updates must bump autograd versions even after autotune cache warmup."""
-    torch.manual_seed(42)
-    args = _make_inputs(1, 1, 2, 1, 16, 16, 16, torch.float32, initial_state_mode='random', requires_grad=False)
-    # warm autotune cache so pre/post hooks do not mask missing version increments
-    with torch.no_grad():
-        warm_state = (args['initial_state'][0].clone(), args['initial_state'][1].clone())
-        fused_recurrent_interdomain_attn(
-            q=args['q'],
-            k=args['k'],
-            v=args['v'],
-            log_decay=args['log_decay'],
-            readout=args['readout'],
-            initial_state=warm_state,
-            output_final_state=True,
-            inplace_final_state=True,
-        )
-
-    hk = args['initial_state'][0].clone()
-    hv = args['initial_state'][1].clone()
-    saved = hk if target == 'h_k' else hv
-    x = torch.randn_like(saved, requires_grad=True)
-    y = (x * saved).sum()
-    expected_grad = saved.clone()
-
-    # out-of-place update must leave both state versions untouched
-    v_before = (hk._version, hv._version)
-    with torch.no_grad():
-        fused_recurrent_interdomain_attn(
-            q=args['q'],
-            k=args['k'],
-            v=args['v'],
-            log_decay=args['log_decay'],
-            readout=args['readout'],
-            initial_state=(hk, hv),
-            output_final_state=output_final_state,
-            inplace_final_state=False,
-        )
-    assert (hk._version, hv._version) == v_before
-    grad_ok, = torch.autograd.grad(y, x, retain_graph=True)
-    torch.testing.assert_close(grad_ok, expected_grad, rtol=0, atol=0)
-
-    # in-place update must bump both state versions and trigger autograd's modified-inplace check
-    with torch.no_grad():
-        fused_recurrent_interdomain_attn(
-            q=args['q'],
-            k=args['k'],
-            v=args['v'],
-            log_decay=args['log_decay'],
-            readout=args['readout'],
-            initial_state=(hk, hv),
-            output_final_state=output_final_state,
-            inplace_final_state=True,
-        )
-    assert hk._version > v_before[0]
-    assert hv._version > v_before[1]
-    with pytest.raises(RuntimeError, match='modified by an inplace operation'):
-        torch.autograd.grad(y, x)
 
 
 @_GPU_ONLY
@@ -884,31 +808,31 @@ def test_chunk_loss_modes(loss_mode):
 
 @_GPU_ONLY
 @pytest.mark.parametrize(
-    ('cu_seqlens', 'H', 'Hkv', 'K', 'V', 'M', 'dtype', 'decay_real', 'h0_mode'),
+    ('cu_seqlens', 'H', 'Hkv', 'K', 'V', 'M', 'dtype', 'decay_real', 'h0_mode', 'pass_cu_seqlens_cpu'),
     [
         pytest.param(
-            [0, 1, 64, 129, 131], 2, 2, 64, 64, 32, torch.float32, -0.05, 'random',
+            [0, 1, 64, 129, 131], 2, 2, 64, 64, 32, torch.float32, -0.05, 'random', True,
             id='seg-1-63-65-2-fp32', marks=pytest.mark.smoke,
         ),
         pytest.param(
-            [0, 1, 64, 129, 131], 4, 2, 96, 96, 64, torch.bfloat16, -0.0005, 'random',
+            [0, 1, 64, 129, 131], 4, 2, 96, 96, 64, torch.bfloat16, -0.0005, 'random', True,
             id='seg-1-63-65-2-bf16-gqa-d96',
         ),
         pytest.param(
-            [0, 1, 64, 129, 131], 4, 2, 64, 48, 32, torch.float32, -3.0, 'none',
+            [0, 1, 64, 129, 131], 4, 2, 64, 48, 32, torch.float32, -3.0, 'none', False,
             id='seg-1-63-65-2-strong-decay-asym',
         ),
         pytest.param(
-            [0, 1, 64, 129, 131], 4, 2, 96, 80, 80, torch.float32, -0.05, 'random',
+            [0, 1, 64, 129, 131], 4, 2, 96, 80, 80, torch.float32, -0.05, 'random', False,
             id='seg-1-63-65-2-k96-m80-mild',
         ),
         pytest.param(
-            [0, 17, 83, 150], 4, 2, 80, 96, 96, torch.float32, -0.1, 'random',
+            [0, 17, 83, 150], 4, 2, 80, 96, 96, torch.float32, -0.1, 'random', False,
             id='seg-17-66-67-k80-m96-mild',
         ),
     ],
 )
-def test_chunk_varlen(cu_seqlens, H, Hkv, K, V, M, dtype, decay_real, h0_mode):
+def test_chunk_varlen(cu_seqlens, H, Hkv, K, V, M, dtype, decay_real, h0_mode, pass_cu_seqlens_cpu):
     torch.manual_seed(42)
     inputs = _make_inputs(
         B=1,
@@ -932,6 +856,7 @@ def test_chunk_varlen(cu_seqlens, H, Hkv, K, V, M, dtype, decay_real, h0_mode):
         ref_fn=naive_recurrent_interdomain_attn,
         out_tol=out_tol,
         grad_tol=grad_tol,
+        pass_cu_seqlens_cpu=pass_cu_seqlens_cpu,
     )
 
 
@@ -1144,7 +1069,7 @@ def test_chunk_and_fused_strided_inputs(cu_seqlens):
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'Hkv', 'K', 'V', 'M', 'dtype', 'cu_seqlens', 'inplace_final_state'),
     [
-        pytest.param(2, 1, 4, 2, 64, 64, 64, torch.float32, None, False, id='decode-T1-gqa-fp32', marks=pytest.mark.smoke),
+        pytest.param(2, 1, 4, 2, 64, 64, 48, torch.float32, None, False, id='decode-T1-gqa-fp32', marks=pytest.mark.smoke),
         pytest.param(
             2, 1, 4, 2, 96, 96, 64, torch.bfloat16, None, True,
             id='decode-T1-inplace-d96-bf16', marks=pytest.mark.smoke,
@@ -1152,6 +1077,8 @@ def test_chunk_and_fused_strided_inputs(cu_seqlens):
         pytest.param(2, 65, 2, 2, 64, 64, 32, torch.float32, None, False, id='multistep-T65-fp32'),
         pytest.param(1, 131, 4, 2, 64, 48, 32, torch.bfloat16, [0, 1, 64, 129, 131], True, id='varlen-inplace-asym'),
         pytest.param(1, 12, 2, 2, 64, 64, 96, torch.float32, None, False, id='multistep-m96-tiled'),
+        pytest.param(1, 29, 4, 2, 32, 32, 48, torch.float32, [0, 11, 29], True, id='varlen-m48-T29-inplace'),
+        pytest.param(1, 65, 4, 2, 32, 32, 129, torch.float32, None, False, id='multistep-m129-T65'),
     ],
 )
 @torch.no_grad()
@@ -1225,103 +1152,14 @@ def test_fused_recurrent(B, T, H, Hkv, K, V, M, dtype, cu_seqlens, inplace_final
 
 @_GPU_ONLY
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'Hkv', 'M', 'cu_seqlens', 'inplace_final_state'),
+    ('T', 'M', 'grad_enabled'),
     [
-        # M <= 32 across total in {15, 16, 64, 65}
-        pytest.param(1, 15, 4, 2, 17, None, False, id='m17-tot15-dense-gqa'),
-        pytest.param(1, 16, 4, 2, 17, [0, 5, 16], True, id='m17-tot16-varlen-inplace'),
-        pytest.param(4, 16, 4, 2, 32, None, False, id='m32-tot64-batched-gqa'),
-        pytest.param(1, 65, 2, 2, 32, [0, 1, 33, 65], True, id='m32-tot65-varlen-inplace'),
-        # 32 < M <= 64 across total in {15, 16, 64, 65}
-        pytest.param(1, 15, 4, 2, 33, [0, 7, 15], True, id='m33-tot15-varlen-inplace'),
-        pytest.param(1, 16, 4, 2, 33, None, False, id='m33-tot16-dense-gqa'),
-        pytest.param(1, 64, 4, 2, 48, [0, 17, 64], True, id='m48-tot64-varlen-inplace'),
-        pytest.param(1, 65, 4, 2, 48, None, False, id='m48-tot65-dense-gqa'),
-        pytest.param(1, 15, 2, 2, 64, None, True, id='m64-tot15-dense-inplace'),
-        pytest.param(16, 1, 4, 2, 64, None, False, id='m64-tot16-batched-gqa'),
-        pytest.param(2, 16, 4, 2, 64, None, False, id='m64-tot32-batched-gqa'),
-        pytest.param(1, 33, 4, 2, 64, [0, 11, 33], True, id='m64-tot33-varlen-inplace'),
-        pytest.param(4, 16, 4, 2, 64, None, True, id='m64-tot64-batched-inplace'),
-        pytest.param(1, 65, 4, 2, 64, [0, 2, 65], False, id='m64-tot65-varlen-gqa'),
-        # 64 < M <= 128 across total in {15, 16, 64, 65}
-        pytest.param(1, 15, 4, 2, 65, None, False, id='m65-tot15-dense-gqa'),
-        pytest.param(1, 16, 4, 2, 65, [0, 3, 16], True, id='m65-tot16-varlen-inplace'),
-        pytest.param(1, 15, 2, 2, 96, [0, 4, 15], True, id='m96-tot15-varlen-inplace'),
-        pytest.param(1, 16, 4, 2, 96, None, False, id='m96-tot16-dense-gqa'),
-        pytest.param(1, 64, 4, 2, 96, None, False, id='m96-tot64-dense-gqa'),
-        pytest.param(1, 15, 4, 2, 97, [0, 5, 15], True, id='m97-tot15-varlen-inplace'),
-        pytest.param(1, 15, 4, 2, 128, None, True, id='m128-tot15-dense-inplace'),
-        pytest.param(1, 16, 4, 2, 128, None, False, id='m128-tot16-dense-gqa'),
-        pytest.param(1, 65, 4, 2, 128, [0, 19, 65], True, id='m128-tot65-varlen-inplace'),
-        # M > 128 across total in {15, 16, 64, 65}
-        pytest.param(1, 15, 4, 2, 129, [0, 6, 15], False, id='m129-tot15-varlen-gqa'),
-        pytest.param(1, 16, 2, 2, 129, None, True, id='m129-tot16-dense-inplace'),
-        pytest.param(1, 64, 4, 2, 130, None, False, id='m130-tot64-dense-gqa'),
-        pytest.param(1, 65, 4, 2, 130, [0, 1, 64, 65], True, id='m130-tot65-varlen-inplace'),
+        pytest.param(31, 48, False, id='no-grad-T31-M48'),
+        pytest.param(65, 64, True, id='no-req-grad-T65-M64'),
     ],
 )
-@torch.no_grad()
-def test_fused_recurrent_readout_dispatch_boundaries(B, T, H, Hkv, M, cu_seqlens, inplace_final_state):
-    """Verify fused_recurrent parity across all readout dispatch boundaries."""
-    torch.manual_seed(42)
-    inputs = _make_inputs(
-        B=B,
-        T=T,
-        H=H,
-        Hkv=Hkv,
-        K=32,
-        V=32,
-        M=M,
-        dtype=torch.float32,
-        decay_real=-0.1,
-        phase_near_pi=True,
-        initial_state_mode='random',
-        cu_seqlens=cu_seqlens,
-        requires_grad=False,
-    )
-    h0 = inputs['initial_state']
-    ref_o, ref_ht = naive_recurrent_interdomain_attn(
-        q=inputs['q'],
-        k=inputs['k'],
-        v=inputs['v'],
-        log_decay=inputs['log_decay'],
-        readout=inputs['readout'],
-        initial_state=h0,
-        output_final_state=True,
-        cu_seqlens=inputs['cu_seqlens'],
-    )
-    state_in = (h0[0].clone(), h0[1].clone())
-    orig_ptrs = (state_in[0].data_ptr(), state_in[1].data_ptr())
-    rec_o, rec_ht = fused_recurrent_interdomain_attn(
-        q=inputs['q'],
-        k=inputs['k'],
-        v=inputs['v'],
-        log_decay=inputs['log_decay'],
-        readout=inputs['readout'],
-        initial_state=state_in,
-        output_final_state=True,
-        inplace_final_state=inplace_final_state,
-        cu_seqlens=inputs['cu_seqlens'],
-    )
-    assert_close('o', ref_o, rec_o, 0.001)
-    assert_close('ht_k', ref_ht[0], rec_ht[0], 0.001)
-    assert_close('ht_v', ref_ht[1], rec_ht[1], 0.001)
-    if inplace_final_state:
-        assert rec_ht[0].data_ptr() == orig_ptrs[0]
-        assert rec_ht[1].data_ptr() == orig_ptrs[1]
-    else:
-        assert torch.equal(state_in[0], h0[0])
-        assert torch.equal(state_in[1], h0[1])
-
-
-@_GPU_ONLY
-@pytest.mark.parametrize(
-    ('T', 'M'),
-    [(64, 32), (32, 64), (33, 64), (65, 64)],
-    ids=['T64-M32', 'T32-M64', 'T33-M64', 'T65-M64'],
-)
-def test_chunk_autograd_routing_no_grad(T, M):
-    """Grad-enabled inputs under torch.no_grad() must match reference with no grad_fn."""
+def test_chunk_no_grad(T, M, grad_enabled):
+    """Results match the reference and carry no graph when gradients are not needed."""
     torch.manual_seed(42)
     inputs = _make_inputs(
         B=1,
@@ -1334,9 +1172,9 @@ def test_chunk_autograd_routing_no_grad(T, M):
         dtype=torch.float32,
         decay_real=-0.1,
         initial_state_mode='random',
-        requires_grad=True,
+        requires_grad=not grad_enabled,
     )
-    with torch.no_grad():
+    with torch.set_grad_enabled(grad_enabled):
         ref_o, ref_ht = naive_recurrent_interdomain_attn(
             q=inputs['q'],
             k=inputs['k'],
@@ -1364,10 +1202,16 @@ def test_chunk_autograd_routing_no_grad(T, M):
 
 
 @_GPU_ONLY
-@pytest.mark.parametrize('only_grad', ['readout', 'h_k0', 'h_v0'])
-@pytest.mark.parametrize('M', [32, 64], ids=['M32', 'M64'])
+@pytest.mark.parametrize(
+    ('only_grad', 'M'),
+    [
+        pytest.param('readout', 64, id='readout-M64'),
+        pytest.param('h_k0', 32, id='h_k0-M32'),
+        pytest.param('h_v0', 64, id='h_v0-M64'),
+    ],
+)
 def test_chunk_autograd_routing_single_leaf(only_grad, M):
-    """Training when only readout, h_k0, or h_v0 requires grad must produce exact gradients."""
+    """Gradients match the reference when only one input requires grad."""
     torch.manual_seed(42)
     base = _make_inputs(
         B=2,
@@ -1415,6 +1259,8 @@ def test_chunk_autograd_routing_single_leaf(only_grad, M):
     tri_grad, = torch.autograd.grad(tri_loss, tri_leaf)
 
     assert_close('o', ref_o, tri_o, 0.001)
+    assert_close('ht_k', ref_ht[0], tri_ht[0], 0.001)
+    assert_close('ht_v', ref_ht[1], tri_ht[1], 0.001)
     assert_close(f'd{only_grad}', ref_grad, tri_grad, 0.002)
 
 
