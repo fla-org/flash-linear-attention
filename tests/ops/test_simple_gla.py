@@ -7,7 +7,7 @@
 
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -18,7 +18,7 @@ from fla.ops.simple_gla.chunk import chunk_simple_gla
 from fla.ops.simple_gla.fused_chunk import fused_chunk_simple_gla
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
 from fla.ops.simple_gla.naive import naive_parallel_simple_gla, naive_recurrent_simple_gla
-from fla.ops.simple_gla.parallel import parallel_simple_gla
+from fla.ops.simple_gla.parallel import ParallelSimpleGLAFunction, parallel_simple_gla
 from fla.utils import IS_NPU, assert_close, device
 from tests.ops.base import ChunkOpTestBase
 
@@ -845,6 +845,35 @@ def test_parallel(
     assert_close('dv', ref_dv, tri_dv, 0.005)
     if USE_G:
         assert_close('dg', ref_dg, tri_dg, 0.015)
+
+
+@pytest.mark.skipif(IS_NPU, reason='Native Triton score tensor')
+@pytest.mark.parametrize('undefined_do', [False, True])
+def test_parallel_skips_score_gradient(undefined_do):
+    class StopGradient(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x
+
+        @staticmethod
+        def backward(ctx, grad):
+            return None
+
+    T, D = 129, 32
+    q = torch.ones(1, T, 1, D, device=device)
+    v = torch.ones_like(q, requires_grad=True)
+    op = ParallelSimpleGLAFunction
+    with patch.object(op, 'backward', wraps=op.backward) as backward:
+        o, attn = op.apply(q, q, v, None, 1 / D, True, None, None)
+        if undefined_do:
+            o = StopGradient.apply(o)
+        dv, = torch.autograd.grad(o, v, torch.ones_like(o))
+
+    assert not attn.requires_grad
+    assert backward.call_args.args[2] is None
+    # All causal scores are one, so the first value contributes to all T outputs.
+    expected = torch.arange(T, 0, -1, device=device, dtype=v.dtype).view(1, T, 1, 1)
+    torch.testing.assert_close(dv, torch.zeros_like(v) if undefined_do else expected.expand_as(v))
 
 
 @pytest.mark.parametrize('use_g', [True, False], ids=['with_g', 'no_g'])
