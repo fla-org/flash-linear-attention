@@ -195,6 +195,49 @@ def test_gate(
 
 
 @pytest.mark.parametrize(
+    ('T', 'D', 'lower_bound', 'dtype'),
+    [
+        pytest.param(2, 60, None, torch.bfloat16, id='T2-D60-softplus-bf16'),
+        pytest.param(2, 60, -5.0, torch.bfloat16, id='T2-D60-lowerbound-bf16'),
+        pytest.param(65, 60, None, torch.float32, id='T65-D60-softplus-fp32'),
+        pytest.param(65, 60, -5.0, torch.float32, id='T65-D60-lowerbound-fp32'),
+    ],
+)
+def test_gate_dt_bias_non_pow2_d(T: int, D: int, lower_bound: float | None, dtype: torch.dtype):
+    torch.manual_seed(42)
+    B, H = 1, 2
+    g = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    A_log = torch.log(torch.empty(1, 1, H, 1, dtype=torch.float32, device=device).uniform_(1, 16)).requires_grad_(True)
+    dt_bias = torch.randn(H * D, dtype=torch.float32, device=device)
+    # Poison the padded tail of head 0 (aliases head 1's bias slots in flat storage) to verify
+    # padded lanes stay masked to o_d < D and never leak into head 0's forward or dA reduction.
+    dt_bias[D:] = float('nan')
+    dt_bias.requires_grad_(True)
+    do = torch.randn(B, T, H, D, dtype=torch.float32, device=device)
+
+    naive_fn = (
+        (lambda **kw: naive_kda_lowerbound_gate(lower_bound=lower_bound, **kw))
+        if lower_bound is not None
+        else naive_kda_gate
+    )
+    ref = naive_fn(g=g, A_log=A_log, dt_bias=dt_bias)
+    ref_grads = torch.autograd.grad((ref * do).sum(), (g, A_log, dt_bias))
+
+    tri = fused_kda_gate(g=g, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound)
+    tri_grads = torch.autograd.grad((tri * do).sum(), (g, A_log, dt_bias))
+
+    assert torch.isfinite(tri[..., 0, :]).all()
+    assert torch.isfinite(tri_grads[0][..., 0, :]).all()
+    assert torch.isfinite(tri_grads[1][..., 0:1, :]).all()
+    assert torch.isfinite(tri_grads[2][:D]).all()
+
+    assert_close('o_head0', ref[..., 0, :], tri[..., 0, :], 1e-4)
+    assert_close('dg_head0', ref_grads[0][..., 0, :], tri_grads[0][..., 0, :], 1e-4)
+    assert_close('dA_head0', ref_grads[1][..., 0:1, :], tri_grads[1][..., 0:1, :], 1e-4)
+    assert_close('dbias_head0', ref_grads[2][:D], tri_grads[2][:D], 1e-4)
+
+
+@pytest.mark.parametrize(
     (
         'B',
         'T',

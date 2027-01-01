@@ -143,8 +143,7 @@ def kda_gate_fwd_kernel(
     # [BT, BD]
     b_g = tl.load(p_g, mask=m_g, other=0.0).to(tl.float32)
     if HAS_BIAS:
-        o_b = i_h * D + tl.arange(0, BD)
-        b_g = b_g + tl.load(dt_bias + o_b, mask=o_b < H * D, other=0.0).to(tl.float32)
+        b_g = b_g + tl.load(dt_bias + i_h * D + o_d, mask=o_d < D, other=0.0).to(tl.float32)
     if not USE_LOWER_BOUND:
         b_yg = -(exp(b_A) if HAS_A else b_A) * softplus(b_g)
     else:
@@ -213,8 +212,7 @@ def kda_gate_bwd_kernel(
     b_dyg = tl.load(p_dyg, mask=m_g, other=0.0).to(tl.float32)
 
     if HAS_BIAS:
-        o_b = i_h * D + tl.arange(0, BD)
-        b_g = b_g + tl.load(dt_bias + o_b, mask=o_b < H * D, other=0.0).to(tl.float32)
+        b_g = b_g + tl.load(dt_bias + i_h * D + o_d, mask=o_d < D, other=0.0).to(tl.float32)
 
     # [BT, BD]
     if not USE_LOWER_BOUND:
@@ -239,7 +237,7 @@ def kda_gate_bwd_kernel(
     if HAS_A:
         tl.store(dA + i_t * H + i_h, b_dA)
     if HAS_BIAS:
-        b_dbias = tl.sum(b_dg, 0)
+        b_dbias = tl.sum(tl.where(m_g, b_dg, 0.0), 0)
         tl.store(dbias + (i_t * H + i_h) * D + o_d, b_dbias, mask=o_d < D)
 
     if HAS_BETA:

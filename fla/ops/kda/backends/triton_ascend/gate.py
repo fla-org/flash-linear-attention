@@ -182,10 +182,8 @@ def kda_gate_fwd_kernel_npu(
     p_yg = yg + i_h * D + o_t[:, None] * (H * D) + o_i[None, :]
     b_g = tl.load(p_g, mask=m_p_g, other=0).to(tl.float32)
     if HAS_BIAS:
-        o_d = i_h * D + tl.arange(0, BD)
-        m_d = (o_d >= 0) & (o_d < (H * D))
-        p_b = dt_bias + o_d
-        b_g = b_g + tl.load(p_b, mask=m_d, other=0).to(tl.float32)
+        p_b = dt_bias + i_h * D + o_i
+        b_g = b_g + tl.load(p_b, mask=m_i, other=0).to(tl.float32)
     if not USE_LOWER_BOUND:
         b_yg = -(exp(b_A) if HAS_A else b_A) * softplus(b_g)
     else:
@@ -277,10 +275,8 @@ def kda_gate_bwd_kernel_npu(
     b_dyg = tl.load(p_dyg, mask=m_p_g, other=0).to(tl.float32)
 
     if HAS_BIAS:
-        o_d = i_h * D + tl.arange(0, BD)
-        m_d = (o_d >= 0) & (o_d < (H * D))
-        p_b = dt_bias + o_d
-        b_g = b_g + tl.load(p_b, mask=m_d, other=0).to(tl.float32)
+        p_b = dt_bias + i_h * D + o_i
+        b_g = b_g + tl.load(p_b, mask=m_i, other=0).to(tl.float32)
 
     if not USE_LOWER_BOUND:
         b_A = -(exp(b_A) if HAS_A else b_A)
@@ -302,8 +298,8 @@ def kda_gate_bwd_kernel_npu(
     if HAS_A:
         tl.store(dA + i_t * H + i_h, b_dA)
     if HAS_BIAS:
-        b_dbias = tl.sum(b_dg, 0)
-        tl.store(dbias + (i_t * H + i_h) * D + o_i, b_dbias, mask=o_i < D)
+        b_dbias = tl.sum(tl.where(m_p_g, b_dg, 0.0), 0)
+        tl.store(dbias + (i_t * H + i_h) * D + o_i, b_dbias, mask=m_i)
 
 
 def _launch_gate_bwd(
