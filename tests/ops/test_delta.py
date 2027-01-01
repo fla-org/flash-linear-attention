@@ -364,3 +364,18 @@ def test_fused_recurrent(
     assert torch.equal(ref, tri)
     assert torch.equal(ref_u, tri_u)
     assert torch.equal(ref_ht, state)
+
+    # Inference needs the output and state but no value residual.
+    y, u, ht = fused_recurrent_delta_rule_fwd(initial_state=h0, output_final_state=True, save_u=False, **kwargs)
+    assert u is None
+    assert torch.equal(y, ref)
+    assert torch.equal(ht, ref_ht)
+
+    for enabled in (True, False):
+        with torch.set_grad_enabled(enabled):
+            x = q.detach().requires_grad_(not enabled)
+            y, ht = fused_recurrent_delta_rule(
+                x, k, v, beta, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens,
+            )
+        assert torch.equal(y, ref)
+        assert torch.equal(ht, ref_ht)
