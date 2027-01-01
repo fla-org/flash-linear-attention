@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import json
+
 import pytest
 import torch
 from transformers import AutoModelForCausalLM
@@ -57,6 +59,25 @@ def test_generation(
     dtype: torch.dtype,
 ):
     check_generation(L, B, T, H, D, RWKV7Config, dtype)
+
+
+@pytest.mark.parametrize(('kwargs', 'expected'), [
+    pytest.param({'num_heads': 4}, (4, 128), id='num-heads'),
+    pytest.param({}, (8, 64), id='default'),
+    pytest.param({'head_dim': 64, 'num_heads': 4}, (8, 64), id='legacy-head-count'),
+])
+def test_head_dimensions(kwargs, expected, tmp_path):
+    torch.manual_seed(42)
+    config = RWKV7Config(hidden_size=512, num_hidden_layers=1, vocab_size=64, **kwargs)
+    assert (config.num_heads, config.head_dim) == expected
+
+    config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / 'config.json').read_text())
+    assert (saved['num_heads'], saved['head_dim']) == expected
+
+    restored = RWKV7Config.from_pretrained(tmp_path)
+    model = AutoModelForCausalLM.from_config(restored)
+    assert model.model.layers[0].attn.r_k.shape == expected
 
 
 def test_single_layer():
