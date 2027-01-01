@@ -650,3 +650,64 @@ def test_decode_noncontiguous_strides(dtype: torch.dtype, T_q: int, window_size:
 
         torch.testing.assert_close(out_strided, out_ref, rtol=0, atol=0)
         torch.testing.assert_close(lse_strided, lse_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HQ', 'K', 'V', 'window_size', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(1, 16, 1, 2, 32, 32, None, None, torch.float32, id='large-gap-dense-fp32'),
+        pytest.param(1, 16, 1, 2, 32, 32, 0, None, torch.bfloat16, id='empty-row-neg-sink-dense-bf16'),
+        pytest.param(1, 32, 1, 2, 32, 32, 0, [0, 16, 32], torch.bfloat16, id='empty-row-neg-sink-varlen-bf16'),
+    ],
+)
+def test_parallel_sink_bias_extreme_logits(B, T, H, HQ, K, V, window_size, cu_seqlens, dtype):
+    torch.manual_seed(42)
+    cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    if window_size == 0:
+        scale = 1.0
+        q = torch.randn((B, T, HQ, K), dtype=dtype, device=device)
+        k = torch.randn((B, T, H, K), dtype=dtype, device=device)
+        v = torch.randn((B, T, H, V), dtype=dtype, device=device)
+        g = log_decay(B, T, HQ, K, dtype=dtype)
+        sink_bias = torch.linspace(-100.0, -140.0, HQ, dtype=torch.float32, device=device)
+    else:
+        scale = 2.0
+        q = torch.full((B, T, HQ, K), -2.0, dtype=dtype, device=device)
+        k = torch.full((B, T, H, K), 2.0, dtype=dtype, device=device)
+        v = torch.randn((B, T, H, V), dtype=dtype, device=device)
+        g = log_decay(B, T, HQ, K, dtype=dtype)
+        sink_bias = torch.linspace(-120.0, -140.0, HQ, dtype=torch.float32, device=device)
+
+    q = q.requires_grad_(True)
+    k = k.requires_grad_(True)
+    v = v.requires_grad_(True)
+    sink_bias = sink_bias.requires_grad_(True)
+    do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
+
+    tri = parallel_wall_attn(q=q, k=k, v=v, g=g, scale=scale, window_size=window_size, cu_seqlens=cu, sink_bias=sink_bias)
+    tri_grads = torch.autograd.grad(tri, (q, k, v, sink_bias), do)
+
+    boundaries = [0, T] if cu_seqlens is None else cu_seqlens
+    refs = []
+    for bos, eos in zip(boundaries[:-1], boundaries[1:], strict=True):
+        refs.append(
+            naive_wall_attn(
+                q=q[:, bos:eos].float(),
+                k=k[:, bos:eos].float(),
+                v=v[:, bos:eos].float(),
+                g=g[:, bos:eos].float(),
+                scale=scale,
+                window_size=window_size,
+                sink_bias=sink_bias,
+            )
+        )
+    ref = torch.cat(refs, dim=1).to(dtype)
+    ref_grads = torch.autograd.grad(ref, (q, k, v, sink_bias), do)
+
+    assert torch.isfinite(tri).all()
+    assert_close('o', ref, tri, RTOL_FWD)
+    for name, r_g, t_g in zip(('dq', 'dk', 'dv', 'dsink'), ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(t_g).all(), name
+        assert_close(name, r_g, t_g, RTOL_GRAD)
+    if window_size == 0:
+        assert torch.all(tri == 0.0)
