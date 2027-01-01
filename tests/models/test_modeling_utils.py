@@ -123,6 +123,36 @@ def test_causal_lm_packed_loss(num_items, custom_criterion, cu_seqlens, make_mod
         torch.testing.assert_close(actual, reference)
 
 
+@pytest.mark.parametrize('linear', [False, True])
+@pytest.mark.parametrize('num_items', [5, torch.tensor(10)])
+def test_causal_lm_l2warp_item_count(linear, num_items, make_model, full_precision_matmul):
+    if linear and device_name == 'cpu':
+        pytest.skip('Fused linear cross entropy requires an accelerator.')
+    torch.manual_seed(42)
+    model = make_model(GLAConfig, use_l2warp=True, fuse_linear_cross_entropy=linear).to(device_name)
+    hidden = torch.ones(2, 4, 64, device=device_name, requires_grad=True)
+    labels = torch.zeros(2, 4, dtype=torch.long, device=device_name)
+    labels[0, 2] = -100
+    # A confident target isolates the injected gradient from the CE gradient.
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+        model.lm_head.weight[0].fill_(1.)
+
+    def gradients(items):
+        loss, _ = model._compute_logits_and_loss(hidden, labels=labels, num_items_in_batch=items)
+        return torch.autograd.grad(loss, (hidden, model.lm_head.weight))
+
+    reference = gradients(None)
+    actual = gradients(num_items)
+    assert torch.count_nonzero(reference[0]) > 0
+    for grad, expected in zip(actual, reference, strict=True):
+        torch.testing.assert_close(grad, expected * (5 / num_items), rtol=1e-5, atol=1e-8)
+
+    labels.fill_(-100)
+    for grad in gradients(num_items):
+        assert torch.count_nonzero(grad) == 0
+
+
 @pytest.mark.skipif(device_name == 'cpu', reason='Fused cross entropy requires an accelerator.')
 @pytest.mark.parametrize('linear', [False, True])
 @pytest.mark.parametrize('use_l2warp', [False, True])

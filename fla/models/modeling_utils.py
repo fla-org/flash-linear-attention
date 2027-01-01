@@ -139,12 +139,21 @@ class FLAPreTrainedModel(PreTrainedModel):
             shift_labels = torch.cat((labels[..., 1:], torch.full_like(labels[:, :1], criterion.ignore_index)), dim=1)
         else:
             shift_labels = shift_labels.to(hidden_states.device)
+        # L2Warp is already normalized over the input positions. On the summed CE
+        # path, weight its local mean by this microbatch's supervised count.
         if fuse_linear_cross_entropy:
+            if num_items_in_batch is not None and isinstance(criterion, FusedLinearCrossEntropyLoss) and criterion.use_l2warp:
+                count = shift_labels.ne(criterion.ignore_index).sum(dtype=torch.float32)
+                criterion.l2_penalty_factor = criterion.l2_penalty_factor * count
             loss = criterion(hidden_states, shift_labels, self.lm_head.weight, self.lm_head.bias)
         else:
             loss = criterion(logits.reshape(shift_labels.numel(), -1), shift_labels.reshape(-1))
             if use_l2warp:
-                loss = l2_warp(loss, logits)
+                if num_items_in_batch is None:
+                    loss = l2_warp(loss, logits)
+                else:
+                    count = shift_labels.ne(getattr(criterion, "ignore_index", -100)).sum(dtype=torch.float32)
+                    loss = l2_warp(loss, logits, 1e-4 * count)
         if num_items_in_batch is not None:
             if isinstance(num_items_in_batch, torch.Tensor):
                 num_items_in_batch = num_items_in_batch.to(loss.device)
