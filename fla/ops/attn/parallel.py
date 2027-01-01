@@ -168,14 +168,16 @@ def parallel_attn_fwd_kernel(
         b_mp = b_m
 
     if USE_SINK_BIAS:
-        # when a row has no valid key at all, b_m is still -inf here.
-        # use a finite pivot before merging the sink-bias mass so lse becomes
-        # the sink-bias logit instead of hitting the -inf + inf = NaN path.
-        b_m = tl.where(b_m == float('-inf'), 0., b_m)
-        # denominator-only sink-bias update (matches GPT-OSS / sglang):
-        # the bias logit augments the softmax normalizer without contributing
-        # to the value matmul.
-        b_acc += exp2(b_sink_bias - b_m)
+        # merge sink_bias into the online-softmax max so exp2 stays finite
+        # when b_sink_bias - b_m >= 128 or no valid keys exist (b_m == -inf)
+        b_mp = b_m
+        b_m = tl.maximum(b_m, b_sink_bias)
+        b_mw = tl.where(b_m == float('-inf'), 0., b_m)
+        b_r = exp2(b_mp - b_mw)
+        b_o = b_o * b_r[:, None]
+        # denominator-only sink-bias update: the bias logit augments the softmax
+        # normalizer without contributing to the value matmul
+        b_acc = b_acc * b_r + exp2(b_sink_bias - b_mw)
 
     b_o = b_o / b_acc[:, None]
     b_m += log2(b_acc)

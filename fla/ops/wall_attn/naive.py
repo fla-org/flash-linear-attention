@@ -70,12 +70,14 @@ def naive_wall_attn(
         scores = scores + c_hq.unsqueeze(-1) - c_hq.unsqueeze(-2)
 
     m = scores.amax(dim=-1, keepdim=True)
+    if sink_bias is not None:
+        sink_l2 = (sink_bias * RCP_LN2).view(1, HQ, 1, 1)
+        m = torch.maximum(m, sink_l2)
     m_stable = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     p = torch.exp2(scores - m_stable)
     den = p.sum(dim=-1)
     if sink_bias is not None:
-        sink_l2 = (sink_bias * RCP_LN2).view(1, HQ, 1)
-        den = den + torch.exp2(sink_l2 - m_stable.squeeze(-1))
+        den = den + torch.exp2(sink_l2.squeeze(-1) - m_stable.squeeze(-1))
     w = p / den.unsqueeze(-1)
     v_h = v.repeat_interleave(G, dim=2).permute(0, 2, 1, 3).float().contiguous()
     o = torch.matmul(w, v_h).transpose(1, 2).contiguous()

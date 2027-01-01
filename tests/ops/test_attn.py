@@ -15,6 +15,7 @@ from fla import backends
 from fla.ops.attn.decoding import attn_decoding_one_step
 from fla.ops.attn.naive import naive_attn_decoding, naive_parallel_attn
 from fla.ops.attn.parallel import parallel_attn, parallel_attn_bwd, parallel_attn_fwd
+from fla.ops.utils.constant import RCP_LN2
 from fla.utils import IS_NVIDIA_HOPPER, TRITON_ABOVE_3_4_0, assert_close, check_shared_mem, device
 
 
@@ -673,3 +674,96 @@ def test_parallel_attn_invalid_inputs():
         parallel_attn(q, k, v_bad_t)
     with pytest.raises(ValueError, match='window_size must be positive'):
         parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HQ', 'K', 'V', 'window_size', 'cu_seqlens', 'use_g', 'dtype'),
+    [
+        pytest.param(1, 16, 2, 4, 64, 64, None, None, False, torch.bfloat16, id='large-gap-dense-bf16'),
+        pytest.param(1, 16, 2, 4, 64, 64, None, None, True, torch.bfloat16, id='large-gap-gate-dense-bf16'),
+        pytest.param(1, 16, 2, 4, 64, 64, 0, None, False, torch.bfloat16, id='empty-row-neg-sink-dense-bf16'),
+        pytest.param(1, 32, 2, 4, 64, 64, 0, [0, 16, 32], True, torch.bfloat16, id='empty-row-neg-sink-varlen-bf16'),
+    ],
+)
+def test_parallel_sink_bias_extreme_logits(B, T, H, HQ, K, V, window_size, cu_seqlens, use_g, dtype):
+    torch.manual_seed(42)
+    cu = torch.tensor(cu_seqlens, dtype=torch.int32, device=device) if cu_seqlens is not None else None
+    scale = 1.0
+    if window_size == 0:
+        q = torch.randn((B, T, HQ, K), dtype=dtype, device=device)
+        k = torch.randn((B, T, H, K), dtype=dtype, device=device)
+        v = torch.randn((B, T, H, V), dtype=dtype, device=device)
+        g = torch.empty((B, T, HQ), dtype=dtype, device=device).uniform_(-0.1, -0.01) if use_g else None
+        sink_bias = torch.linspace(-100.0, -140.0, HQ, dtype=torch.float32, device=device)
+    elif use_g:
+        q = torch.randn((B, T, HQ, K), dtype=dtype, device=device) * 0.1
+        k = torch.randn((B, T, H, K), dtype=dtype, device=device) * 0.1
+        v = torch.randn((B, T, H, V), dtype=dtype, device=device)
+        g = torch.full((B, T, HQ), -10.0, dtype=dtype, device=device)
+        sink_bias = torch.linspace(5.0, 15.0, HQ, dtype=torch.float32, device=device)
+    else:
+        q = torch.full((B, T, HQ, K), -2.0, dtype=dtype, device=device)
+        k = torch.full((B, T, H, K), 2.0, dtype=dtype, device=device)
+        v = torch.randn((B, T, H, V), dtype=dtype, device=device)
+        g = None
+        sink_bias = torch.linspace(-120.0, -140.0, HQ, dtype=torch.float32, device=device)
+
+    q = q.requires_grad_(True)
+    k = k.requires_grad_(True)
+    v = v.requires_grad_(True)
+    sink_bias = sink_bias.requires_grad_(True)
+    g = g.requires_grad_(True) if g is not None else None
+    do = torch.randn((B, T, HQ, V), dtype=dtype, device=device)
+
+    inputs = (q, k, v, sink_bias) if g is None else (q, k, v, sink_bias, g)
+    names = ('dq', 'dk', 'dv', 'dsink') if g is None else ('dq', 'dk', 'dv', 'dsink', 'dg')
+    boundaries = [0, T] if cu_seqlens is None else cu_seqlens
+    refs = []
+    for bos, eos in zip(boundaries[:-1], boundaries[1:], strict=True):
+        o_i, _ = naive_parallel_attn(
+            q=q[:, bos:eos].float(),
+            k=k[:, bos:eos].float(),
+            v=v[:, bos:eos].float(),
+            g=g[:, bos:eos].float() if g is not None else None,
+            scale=scale,
+            window_size=window_size,
+            sink_bias=sink_bias,
+        )
+        refs.append(o_i)
+    ref = torch.cat(refs, dim=1).to(dtype)
+    ref_grads = torch.autograd.grad(ref, inputs, do)
+
+    tri = parallel_attn(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        scale=scale,
+        window_size=window_size,
+        cu_seqlens=cu,
+        sink_bias=sink_bias,
+    )
+    tri_grads = torch.autograd.grad(tri, inputs, do)
+
+    # pin the triton forward kernel lse check even when a secondary backend is installed
+    triton_fwd = inspect.unwrap(parallel_attn_fwd)
+    sink_bias_l2 = sink_bias.detach() * RCP_LN2
+    _, lse = triton_fwd(
+        q=q.detach(),
+        k=k.detach(),
+        v=v.detach(),
+        g_cumsum=g.detach() if g is not None else None,
+        sink_bias=sink_bias_l2,
+        scale=scale,
+        window_size=window_size,
+        cu_seqlens=cu,
+    )
+    assert torch.isfinite(tri).all()
+    assert torch.isfinite(lse).all()
+    assert_close('o', ref, tri, 0.01)
+    for name, r_g, t_g in zip(names, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(t_g).all(), name
+        assert_close(name, r_g, t_g, 0.02)
+    if window_size == 0 or not use_g:
+        expected_lse = sink_bias_l2.view(1, 1, HQ).expand(B, T, HQ)
+        assert_close('lse', expected_lse, lse, 1e-4)
