@@ -200,3 +200,83 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
     assert_close('ht', ref_ht, cold_ht, ratio=1e-3)
     assert_close('dh', ref_dh, cold_dh, ratio=1e-3)
     assert_close('dh0', ref_dh0, cold_dh0, ratio=1e-3)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HQ', 'K', 'V', 'state_v_first', 'cu_seqlens', 'state_heads'),
+    [
+        pytest.param(2, 64, 2, 6, 32, 32, False, None, 'kv', id='dense-gqa-kv-state'),
+        pytest.param(2, 48, 1, 4, 32, 32, True, None, 'kv', id='dense-mqa-vfirst'),
+        pytest.param(1, 80, 2, 4, 32, 32, False, [0, 32, 32, 80], 'kv', id='varlen-gqa-empty-seg'),
+        pytest.param(2, 48, 2, 4, 32, 32, False, None, 'hq', id='dense-gqa-hq-state'),
+    ],
+)
+def test_chunk_bwd_dh_gqa(
+    B: int,
+    T: int,
+    H: int,
+    HQ: int,
+    K: int,
+    V: int,
+    state_v_first: bool,
+    cu_seqlens: list[int] | None,
+    state_heads: str,
+):
+    torch.manual_seed(42)
+    NG = HQ // H
+    cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    N = B if cu is None else len(cu_seqlens) - 1
+    state_shape = (V, K) if state_v_first else (K, V)
+    n_state_heads = H if state_heads == 'kv' else HQ
+
+    q = torch.randn(B, T, HQ, K, device=device, dtype=torch.bfloat16) * 0.1
+    k = torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16) * 0.1
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.bfloat16) * 0.1
+    do = torch.randn(B, T, HQ, V, device=device, dtype=torch.bfloat16) * 0.1
+    g = -torch.rand(B, T, H, device=device, dtype=torch.float32) * 0.1
+    h0 = torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+    dht = torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+    scale = K ** -0.5
+
+    tri_dh, tri_dh0 = chunk_bwd_dh_ref(
+        q=q,
+        k=k,
+        v=v,
+        do=do,
+        h0=h0,
+        dht=dht,
+        scale=scale,
+        g=g,
+        state_v_first=state_v_first,
+        cu_seqlens=cu,
+        chunk_size=16,
+        states_in_fp32=True,
+    )
+
+    # Reference via expanded HQ=H path (NG=1): per-KV-head dht enters slot 0 only,
+    # and per-KV-head dh0 sums over the NG query heads sharing each KV head.
+    if state_heads == 'kv':
+        dht_exp = dht.new_zeros(N, HQ, *state_shape)
+        dht_exp[:, ::NG] = dht
+        h0_exp = h0.repeat_interleave(NG, dim=1)
+    else:
+        dht_exp, h0_exp = dht, h0
+
+    ref_dh, ref_dh0_hq = chunk_bwd_dh_ref(
+        q=q,
+        k=k.repeat_interleave(NG, dim=2),
+        v=v.repeat_interleave(NG, dim=2),
+        do=do,
+        h0=h0_exp,
+        dht=dht_exp,
+        scale=scale,
+        g=g.repeat_interleave(NG, dim=2),
+        state_v_first=state_v_first,
+        cu_seqlens=cu,
+        chunk_size=16,
+        states_in_fp32=True,
+    )
+    ref_dh0 = ref_dh0_hq.view(N, H, NG, *state_shape).sum(dim=2) if state_heads == 'kv' else ref_dh0_hq
+
+    assert_close('dh', ref_dh, tri_dh, ratio=1e-3)
+    assert_close('dh0', ref_dh0, tri_dh0, ratio=1e-3)

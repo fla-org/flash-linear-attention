@@ -246,7 +246,7 @@ def chunk_bwd_kernel_dh(
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
         i_s = i_t_int64 // (BS // BT)
-        o_dh = ((boh + i_s) * H + i_h).to(tl.int64) * K*V
+        o_dh = ((boh + i_s) * HQ + i_hq).to(tl.int64) * K * V
         if STATE_V_FIRST:
             p_dh = dh + o_dh + o_v[:, None] * K + o_k[None, :]
             m_dh = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -407,9 +407,19 @@ def chunk_bwd_dh(
     # `state_v_first` stores the states in V-first `[V, K]` layout instead of `[K, V]`
     state_shape = (V, K) if state_v_first else (K, V)
     dh = k.new_empty(B, NS, HQ, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
-    dh0 = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
+    reduce_dh0 = NG > 1 and h0 is not None and h0.shape[1] == H
+    if reduce_dh0:
+        dh0_hq = k.new_empty(N, HQ, *state_shape, dtype=torch.float)
+    else:
+        dh0_hq = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
+    if NG > 1 and dht is not None and dht.shape[1] == H:
+        # place per-KV-head dht on the first query head of each group so summing across NG counts dht once
+        dht_hq = dht.new_zeros(N, HQ, *state_shape)
+        dht_hq[:, ::NG] = dht
+    else:
+        dht_hq = dht
 
-    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * H,)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * HQ,)
     chunk_bwd_kernel_dh[grid](
         q=q,
         g=g,
@@ -418,8 +428,8 @@ def chunk_bwd_dh(
         gv=gv,
         do=do,
         dh=dh,
-        dht=dht,
-        dh0=dh0,
+        dht=dht_hq,
+        dh0=dh0_hq,
         cu_seqlens=cu_seqlens,
         split_offsets=split_offsets,
         scale=scale,
@@ -437,4 +447,5 @@ def chunk_bwd_dh(
         USE_GV=gv is not None,
         STATE_V_FIRST=state_v_first,
     )
+    dh0 = dh0_hq.view(N, H, NG, *state_shape).sum(dim=2) if reduce_dh0 else dh0_hq
     return dh, dh0
