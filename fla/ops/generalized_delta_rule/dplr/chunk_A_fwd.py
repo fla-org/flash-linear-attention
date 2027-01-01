@@ -183,6 +183,7 @@ def chunk_dplr_fwd_A_kernel_intra_tensorcore(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     GATHER_SUPPORTED: tl.constexpr,
+    ANCHOR_SHIFT: tl.constexpr,
 ):
     i_t, i_b, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
@@ -219,15 +220,10 @@ def chunk_dplr_fwd_A_kernel_intra_tensorcore(
     b_gi_val = tl.load(p_gi, mask=m_kb, other=0.0).to(tl.float32)
     b_ge_val = tl.load(p_ge, mask=m_kb, other=0.0).to(tl.float32)
 
-    # Calculate the index of the middle element of the valid part of the chunk
-    valid_len = min(T_len - i_t * BT, BT)
-    mid_idx = valid_len // 2
-
-    # Load the offset vector from Global Memory
-    # p_offset points to gi[i_t*BT + mid_idx, :]
+    # a first-row anchor keeps earlier outputs independent of later gates
     m_k = tl.arange(0, BK) < K
-    p_offset = gi + offset_base + (i_t * BT + mid_idx) * H * K + tl.arange(0, BK)
-    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32)
+    p_offset = gi + offset_base + (i_t * BT) * H * K + tl.arange(0, BK)
+    b_offset = tl.load(p_offset, mask=m_k, other=0.0).to(tl.float32) - ANCHOR_SHIFT
 
     # Apply offset to gate values
     # These operations broadcast [BK] to [BT, BK]
@@ -326,6 +322,7 @@ def chunk_dplr_fwd_intra(
     safe_gate: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    lower_bound: float | None = None,
 ):
     B, T, H, K = k.shape
     BT = chunk_size
@@ -346,8 +343,11 @@ def chunk_dplr_fwd_intra(
     kg = torch.empty_like(k, dtype=q.dtype)
     ag = torch.empty_like(a, dtype=q.dtype)
     bg = torch.empty_like(b, dtype=q.dtype)
+    extra_kwargs = {}
     if safe_gate:
+        from fla.ops.generalized_delta_rule.dplr.chunk import safe_gate_anchor_shift
         chunk_dplr_fwd_A_kernel_intra_func = chunk_dplr_fwd_A_kernel_intra_tensorcore
+        extra_kwargs['ANCHOR_SHIFT'] = safe_gate_anchor_shift(lower_bound, BT)
     else:
         chunk_dplr_fwd_A_kernel_intra_func = chunk_dplr_fwd_A_kernel_intra_sub_intra
     chunk_dplr_fwd_A_kernel_intra_func[grid](
@@ -375,5 +375,6 @@ def chunk_dplr_fwd_intra(
         BC=BT,
         BK=BK,
         GATHER_SUPPORTED=IS_GATHER_SUPPORTED,
+        **extra_kwargs,
     )
     return Aab, Aqk, Aak, Aqb, qg, kg, ag, bg

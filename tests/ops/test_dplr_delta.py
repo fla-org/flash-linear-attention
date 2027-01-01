@@ -653,3 +653,76 @@ def test_chunk_bwd_o_gate_reduction_fp32(dtype: torch.dtype):
     assert_close('dk', dk_ref.reshape(B, T, H, K).float().to(device), dk, 0.006)
     assert_close('dw', dw_ref, dw, 0.006)
     assert_close('db', db_ref.reshape(B, T, H, K).float().to(device), db, 0.006)
+
+
+@pytest.mark.parametrize(
+    ('T', 'P', 'H', 'K', 'chunk_size', 'lower_bound', 'cu_seqlens', 'dtype'),
+    [
+        pytest.param(256, 200, 2, 64, 64, -0.6065306597126334, None, torch.bfloat16, id='T256-P200-BT64-bound-dense-bf16'),
+        pytest.param(256, 200, 2, 64, 64, -0.6065306597126334, None, torch.float32, id='T256-P200-BT64-bound-dense-fp32'),
+        pytest.param(300, 250, 2, 64, 64, -0.6065306597126334, [0, 100, 300], torch.bfloat16,
+                     id='T300-P250-BT64-bound-varlen-bf16'),
+        pytest.param(100, 70, 2, 64, 16, None, None, torch.bfloat16, id='T100-P70-BT16-nobound-dense-bf16'),
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_safe_gate_causality(
+    T: int,
+    P: int,
+    H: int,
+    K: int,
+    chunk_size: int,
+    lower_bound: float | None,
+    cu_seqlens: list[int] | None,
+    dtype: torch.dtype,
+):
+    """Future gates must leave prefix outputs and prefix-loss gradients unchanged."""
+    torch.manual_seed(42)
+    bound = -0.6065306597126334 if lower_bound is None else lower_bound
+    shape = (1, T, H, K)
+    q = torch.randn(shape, dtype=dtype)
+    k = torch.randn(shape, dtype=dtype)
+    v = torch.randn(shape, dtype=dtype)
+    u = F.normalize(torch.randn(shape, dtype=torch.float), dim=-1)
+    a = (-u).to(dtype)
+    b = (u * torch.sigmoid(torch.randn(shape))).to(dtype)
+    gk = bound * torch.sigmoid(torch.randn(shape))
+    q, k, v, a, b, gk = map(lambda x: x.to(device).requires_grad_(True), (q, k, v, a, b, gk))
+    cu_seqlens_t = torch.tensor(cu_seqlens, dtype=torch.int64, device=device) if cu_seqlens is not None else None
+    do = torch.randn(1, P, H, K, device=device)
+
+    # strongest allowed decay after the prefix: the old midpoint anchor moved the most
+    gk_edited = gk.detach().clone()
+    gk_edited[:, P:] = bound
+    assert not torch.equal(gk[:, P:], gk_edited[:, P:])
+
+    outputs, grads = [], []
+    for gk_i in (gk, gk_edited.requires_grad_(True)):
+        o, _ = chunk_dplr_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            gk=gk_i,
+            scale=1.0,
+            cu_seqlens=cu_seqlens_t,
+            safe_gate=True,
+            lower_bound=lower_bound,
+            chunk_size=chunk_size,
+        )
+        prefix = o[:, :P]
+        outputs.append(prefix.detach())
+        dq, dk, dv, da, db, dgk = torch.autograd.grad((prefix.float() * do).sum(), (q, k, v, a, b, gk_i))
+        grads.append({'dq': dq, 'dk': dk, 'dv': dv, 'da': da, 'db': db, 'dgk': dgk})
+
+    ref, tri = outputs
+    assert torch.isfinite(ref).all() and torch.isfinite(tri).all()
+    assert torch.equal(ref, tri), 'future gates changed prefix outputs'
+    for name in grads[0]:
+        ref_grad, tri_grad = grads[0][name][:, :P], grads[1][name][:, :P]
+        assert torch.isfinite(ref_grad).all() and torch.isfinite(tri_grad).all(), name
+        assert torch.equal(ref_grad, tri_grad), f'future gates changed {name} from a prefix-only loss'
