@@ -29,6 +29,7 @@
 
 ## News
 
+- [2026-12] ⚡ Add ParaTTT implementation to `fla` ([paper](https://arxiv.org/abs/2610.38255)) — parallelizing test-time training layers with deep MLP memories via iterative refinement of the inner-loop gradient trajectory.
 - [2026-11] 🔀 Add [dynamic short convolution](fla/modules/dynamic_conv) to `fla` ([paper](https://arxiv.org/abs/2606.03825)).
 - [2026-11] 🧱 Add [HC, mHC, and iHC](fla/ops/hc) implementations to `fla` ([paper](https://arxiv.org/abs/2409.19606)).
 - [2026-10] 🧠 Add Gated Slot Attention 2 (GSA2) implementation to `fla` ([paper](https://arxiv.org/abs/2610.02816)).
@@ -132,6 +133,7 @@
 | 2026 | Gated Slot Attention 2        | [Gated Slot Attention-2: Two-Sided Associative Memory Correction in Linear Attention](https://arxiv.org/abs/2610.02816)                       | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/models/gsa2)                    |
 | 2026 | IsoKDN                        | [Kalman Delta Networks: Uncertainty-aware Associative Memory](https://arxiv.org/abs/2609.07816)                                               | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/iso_kdn)                    |
 | 2026 | MemoryAttention               | [Memory Attention](https://arxiv.org/abs/2609.28399)                                                                                         | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/models/memory_attn)             |
+| 2026 | ParaTTT                       | [ParaTTT: Parallelizing Test-Time Training Layers with Deep Memories](https://arxiv.org/abs/2610.38255)                                      | [code](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/parattt)                    |
 
 ## Installation
 

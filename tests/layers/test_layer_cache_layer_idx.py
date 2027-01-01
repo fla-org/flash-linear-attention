@@ -27,6 +27,7 @@ from fla.layers.mamba2 import Mamba2
 from fla.layers.mesa_net import MesaNet
 from fla.layers.mom import MomAttention
 from fla.layers.multiscale_retention import MultiScaleRetention
+from fla.layers.parattt import ParaTTT
 from fla.layers.raven import Raven
 from fla.layers.rodimus import RodimusAttention
 from fla.layers.rwkv6 import RWKV6Attention
@@ -168,6 +169,11 @@ CACHE_REQUIRES_LAYER_IDX_CASES = [
         lambda: GatedDeltaNet(hidden_size=16, num_heads=4),
         torch.randn(1, 2, 16),
         id="gated_deltanet",
+    ),
+    pytest.param(
+        lambda: ParaTTT(hidden_size=16, num_heads=4, head_dim=16),
+        torch.randn(1, 2, 16),
+        id="parattt",
     ),
     pytest.param(
         lambda: DeltaNet(hidden_size=16, num_heads=4),
