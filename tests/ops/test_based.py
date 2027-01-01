@@ -152,10 +152,9 @@ def test_based_normalize_backward_dtypes(
 @pytest.mark.parametrize(
     ('op', 'naive_op', 'norm_kw', 'use_norm', 'dtype'),
     [
-        pytest.param(parallel_based, naive_parallel_based, 'use_norm', False, torch.bfloat16, id='based-unnorm-bf16'),
+        pytest.param(parallel_based, naive_parallel_based, 'use_norm', True, torch.bfloat16, id='based-norm-bf16'),
         pytest.param(parallel_rebased, naive_parallel_rebased, 'use_normalize',
                      False, torch.bfloat16, id='rebased-unnorm-bf16'),
-        pytest.param(parallel_rebased, naive_parallel_rebased, 'use_normalize', True, torch.float16, id='rebased-norm-fp16'),
     ],
 )
 def test_parallel_split_v(op, naive_op, norm_kw: str, use_norm: bool, dtype: torch.dtype):

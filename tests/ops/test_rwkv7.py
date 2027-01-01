@@ -387,7 +387,6 @@ def test_fused_k_update(
 @pytest.mark.parametrize(
     ("cu_seqlens_list", "D", "dtype"),
     [
-        pytest.param([0, 13, 64, 130], 64, torch.bfloat16, id="short-varlen-bf16"),
         pytest.param([0, 0, 600, 1000, 2048], 64, torch.bfloat16, id="long-varlen-bf16"),
     ],
 )

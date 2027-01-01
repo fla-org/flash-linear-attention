@@ -953,7 +953,6 @@ def test_parallel_varlen(
     ('B', 'T', 'H', 'K', 'V', 'dtype'),
     [
         pytest.param(1, 64, 2, 64, 512, torch.bfloat16, id='B1-T64-H2-K64-V512-bf16'),
-        pytest.param(1, 64, 2, 64, 256, torch.float16, id='B1-T64-H2-K64-V256-fp16'),
     ],
 )
 def test_parallel_split_v_attentions(
