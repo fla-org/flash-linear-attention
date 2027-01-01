@@ -648,6 +648,7 @@ def test_chunk_invalid_args():
             (2, 1, 2, 4, 64, 64, 1.0, 1.0, 0.0, True, False, True, True, True, False, False, True, 64, torch.bfloat16),
             (2, 64, 4, 4, 16, 16, 0.25, 1 / 16, 0.0, True, True, True, False, False, False, False, False, 64, torch.float32),
             (2, 65, 2, 4, 64, 128, 0.1, 1.0, 0.0, True, True, True, True, False, False, False, False, 64, torch.bfloat16),
+            (2, 65, 2, 4, 64, 128, 0.1, 1.0, 0.0, True, True, True, True, False, False, True, False, 64, torch.bfloat16),
             # short-tail mod-64 (1 <= T % 64 <= 15) K=V=128 bf16 cases (#2219)
             (1, 79, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),
             (1, 712, 4, 4, 128, 128, 0.1, 1.0, 0.0, False, True, True, False, False, False, False, False, 64, torch.bfloat16),

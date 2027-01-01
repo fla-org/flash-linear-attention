@@ -88,6 +88,11 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
     )
 
+    # Only the saved-intermediate backward needs w. Both paths have consumed u.
+    del u
+    if not disable_recompute:
+        del w
+
     if cp_context is not None:
         initial_state = compress_h0(initial_state, context=cp_context)
 
