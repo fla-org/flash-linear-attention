@@ -158,7 +158,12 @@ def chunk_fwd_kernel_o(
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
+    # keep scale in fp32 outside the dot for non-fp16 so an overwritten state row cancels;
+    # fp16 still pre-scales b_A in fp32 to avoid overflow before the downcast
+    if b_v.dtype == tl.float16:
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
+    else:
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
