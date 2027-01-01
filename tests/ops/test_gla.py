@@ -450,3 +450,61 @@ def test_chunk_masked_tail():
     assert_close('ht', ref[1], out[1], 0.005)
     for name, expected, actual in zip(('dq', 'dk', 'dv', 'dg', 'dh0'), ref_grads, out_grads):
         assert_close(name, expected, actual, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'dtype', 'run_bwd'),
+    [
+        pytest.param(2048, 32, 32, 32, 32, torch.bfloat16, True, id='B2048-T32-H32-K32-V32-bf16-fwdbwd'),
+        pytest.param(2048, 16, 32, 272, 16, torch.bfloat16, False, id='B2048-T16-H32-K272-V16-bf16-split-fwd'),
+    ],
+)
+@pytest.mark.skipif(
+    device_platform == 'intel',
+    reason='Intel Triton Failure',
+)
+def test_chunk_large_bh_grid(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    dtype: torch.dtype,
+    run_bwd: bool,
+):
+    """B * H >= 65536 must launch cleanly without hitting CUDA's 65535 gridY/gridZ limit."""
+    torch.manual_seed(42)
+    os.environ['TRITON_F32_DEFAULT'] = 'ieee'
+
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=run_bwd)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=run_bwd)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device, requires_grad=run_bwd)
+    g = F.logsigmoid(torch.randn((B, T, H, K), dtype=dtype, device=device)).detach().requires_grad_(run_bwd)
+
+    if run_bwd:
+        do = torch.randn_like(v)
+        tri, _ = chunk_gla(q=q, k=k, v=v, g=g)
+        (tri * do).sum().backward()
+        tri_dq, tri_dk, tri_dv, tri_dg = q.grad, k.grad, v.grad, g.grad
+    else:
+        with torch.no_grad():
+            tri, _ = chunk_gla(q=q, k=k, v=v, g=g)
+
+    # Verify both leading and trailing batch slices past the 65535 head boundary against fused_recurrent_gla.
+    for sl in (slice(0, 2), slice(B - 2, B)):
+        q_s = q.detach()[sl].clone().requires_grad_(run_bwd)
+        k_s = k.detach()[sl].clone().requires_grad_(run_bwd)
+        v_s = v.detach()[sl].clone().requires_grad_(run_bwd)
+        g_s = g.detach()[sl].clone().requires_grad_(run_bwd)
+        if run_bwd:
+            ref_s, _ = fused_recurrent_gla(q=q_s, k=k_s, v=v_s, gk=g_s)
+            (ref_s * do[sl]).sum().backward()
+            assert_close('o', ref_s, tri[sl], 0.005)
+            assert_close('dq', q_s.grad, tri_dq[sl], 0.005)
+            assert_close('dk', k_s.grad, tri_dk[sl], 0.005)
+            assert_close('dv', v_s.grad, tri_dv[sl], 0.005)
+            assert_close('dg', g_s.grad, tri_dg[sl], 0.005)
+        else:
+            with torch.no_grad():
+                ref_s, _ = fused_recurrent_gla(q=q_s, k=k_s, v=v_s, gk=g_s)
+            assert_close('o', ref_s, tri[sl], 0.005)
