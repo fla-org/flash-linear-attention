@@ -129,7 +129,7 @@ def _build_chunk_bwd_dqkwg_kernel(
                 s_dw_out[_i, _j] = T.cast(-b_dw[_i, _j], _dtype)
             T.sync_threads()
             for _i, _j in T.Parallel(BT, BK):
-                if (i_t_local * BT + _i) < T_seq:
+                if (i_t_local * BT + _i) < T_seq and k_off + _j < K:
                     dw[i_b, t_s + _i, i_h, k_off + _j] = s_dw_out[_i, _j]
 
         s_q = T.alloc_shared((BT, BK), _dtype)
@@ -199,14 +199,14 @@ def _build_chunk_bwd_dqkwg_kernel(
             T.copy(f_out, s_out)
             T.sync_threads()
             for _i, _j in T.Parallel(BT, BK):
-                if (i_t_local * BT + _i) < T_seq:
+                if (i_t_local * BT + _i) < T_seq and k_off + _j < K:
                     dq[i_b, t_s + _i, i_h, k_off + _j] = s_out[_i, _j]
             for _i, _j in T.Parallel(BT, BK):
                 f_out[_i, _j] = T.cast(b_dk[_i, _j], _dtype)
             T.copy(f_out, s_out)
             T.sync_threads()
             for _i, _j in T.Parallel(BT, BK):
-                if (i_t_local * BT + _i) < T_seq:
+                if (i_t_local * BT + _i) < T_seq and k_off + _j < K:
                     dk[i_b, t_s + _i, i_h, k_off + _j] = s_out[_i, _j]
 
             for _i in T.Parallel(BT):
