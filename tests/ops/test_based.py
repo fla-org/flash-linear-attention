@@ -11,6 +11,8 @@ import torch
 from fla.ops.based import fused_chunk_based, parallel_based
 from fla.ops.based.naive import naive_parallel_based
 from fla.ops.based.normalize import BasedNormalizeFunction
+from fla.ops.rebased import parallel_rebased
+from fla.ops.rebased.naive import naive_parallel_rebased
 from fla.utils import assert_close, device
 
 
@@ -145,3 +147,34 @@ def test_based_normalize_backward_dtypes(
     assert_close('y', y_ref, y, tol)
     assert_close('do', o_ref.grad, o.grad, tol)
     assert_close('dz', z_ref.grad, z.grad, tol)
+
+
+@pytest.mark.parametrize(
+    ('op', 'naive_op', 'norm_kw', 'use_norm', 'dtype'),
+    [
+        pytest.param(parallel_based, naive_parallel_based, 'use_norm', False, torch.bfloat16, id='based-unnorm-bf16'),
+        pytest.param(parallel_rebased, naive_parallel_rebased, 'use_normalize',
+                     False, torch.bfloat16, id='rebased-unnorm-bf16'),
+        pytest.param(parallel_rebased, naive_parallel_rebased, 'use_normalize', True, torch.float16, id='rebased-norm-fp16'),
+    ],
+)
+def test_parallel_split_v(op, naive_op, norm_kw: str, use_norm: bool, dtype: torch.dtype):
+    torch.manual_seed(42)
+    B, T, H, K, V = 1, 65, 2, 16, 256
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device, requires_grad=True)
+    do = torch.randn_like(v)
+
+    ref = naive_op(*(x.float().transpose(1, 2) for x in (q, k, v)), use_norm=use_norm).transpose(1, 2)
+    ref.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+
+    tri = op(q, k, v, **{norm_kw: use_norm})
+    tri.backward(do)
+    assert_close(f'{op.__name__} o', ref, tri, 0.005)
+    assert_close(f'{op.__name__} dq', ref_dq, q.grad, 0.005)
+    assert_close(f'{op.__name__} dk', ref_dk, k.grad, 0.005)
+    assert_close(f'{op.__name__} dv', ref_dv, v.grad, 0.005)

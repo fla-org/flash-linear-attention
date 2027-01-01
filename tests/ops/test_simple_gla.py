@@ -950,6 +950,45 @@ def test_parallel_varlen(
 
 
 @pytest.mark.parametrize(
+    ('B', 'T', 'H', 'K', 'V', 'dtype'),
+    [
+        pytest.param(1, 64, 2, 64, 512, torch.bfloat16, id='B1-T64-H2-K64-V512-bf16'),
+        pytest.param(1, 64, 2, 64, 256, torch.float16, id='B1-T64-H2-K64-V256-fp16'),
+    ],
+)
+def test_parallel_split_v_attentions(
+    B: int,
+    T: int,
+    H: int,
+    K: int,
+    V: int,
+    dtype: torch.dtype,
+):
+    torch.manual_seed(42)
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_(True)
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_(True)
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_(True)
+    g = F.logsigmoid(torch.randn((B, T, H), dtype=dtype, device=device)).requires_grad_(True)
+    do = torch.randn_like(v)
+
+    ref_o, ref_attn = naive_parallel_simple_gla(q=q, k=k, v=v, g=g)
+    ref_o.backward(do)
+    ref_dq, q.grad = q.grad.clone(), None
+    ref_dk, k.grad = k.grad.clone(), None
+    ref_dv, v.grad = v.grad.clone(), None
+    ref_dg, g.grad = g.grad.clone(), None
+
+    tri_o, tri_attn = parallel_simple_gla(q=q, k=k, v=v, g=g, output_attentions=True)
+    tri_o.backward(do)
+    assert_close('o', ref_o, tri_o, 0.005)
+    assert_close('A', ref_attn, tri_attn, 0.005)
+    assert_close('dq', ref_dq, q.grad, 0.005)
+    assert_close('dk', ref_dk, k.grad, 0.005)
+    assert_close('dv', ref_dv, v.grad, 0.005)
+    assert_close('dg', ref_dg, g.grad, 0.015)
+
+
+@pytest.mark.parametrize(
     ('vary_A', 'dtype'),
     [
         pytest.param(True, torch.float, id=f'vary_A{True}-dtype{torch.float}'),
