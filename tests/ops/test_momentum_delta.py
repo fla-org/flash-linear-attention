@@ -461,3 +461,119 @@ def test_fused_recurrent(
     assert tri_ht.data_ptr() == state.data_ptr()
     assert torch.equal(ref, tri)
     assert torch.equal(ref_ht, state)
+
+
+@pytest.mark.parametrize('op_name', ['fused_recurrent', 'chunk'])
+@pytest.mark.parametrize(
+    ('has_S', 'has_M'),
+    [
+        pytest.param(False, True, id='M-only'),
+        pytest.param(True, False, id='S-only'),
+        pytest.param(True, True, id='S-and-M'),
+    ],
+)
+def test_partial_initial_state_grad(op_name: str, has_S: bool, has_M: bool):
+    torch.manual_seed(42)
+    B, T, H, D = 1, 64, 2, 16
+    dtype = torch.bfloat16
+    q = F.normalize(torch.randn(B, T, H, D, dtype=dtype, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=dtype, device=device), dim=-1)
+    p = F.normalize(torch.randn(B, T, H, D, dtype=dtype, device=device), dim=-1)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device)
+    log_alpha = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    log_mu = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=dtype, device=device)
+    eta = torch.rand(B, T, H, dtype=dtype, device=device) + 0.5
+    do = torch.randn_like(v)
+
+    init_S_base = torch.randn(B, H, D, D, dtype=torch.float32, device=device) if has_S else None
+    init_M_base = torch.randn(B, H, D, D, dtype=torch.float32, device=device) if has_M else None
+    dS = torch.randn_like(init_S_base) if has_S else None
+    dM = torch.randn_like(init_M_base) if has_M else None
+
+    ref_S = init_S_base.clone().requires_grad_(True) if has_S else None
+    ref_M = init_M_base.clone().requires_grad_(True) if has_M else None
+    if op_name == 'fused_recurrent':
+        ref_o, ref_ht = recurrent_momentum_delta_rule_ref(
+            q=q.float(), k=k.float(), v=v.float(), p=p.float(),
+            log_alpha=log_alpha, log_mu=log_mu, beta=beta.float(), eta=eta.float(),
+            scale=D ** -0.5, initial_S=ref_S, initial_M=ref_M, output_final_state=True,
+        )
+        loss = (ref_o * do.float()).sum()
+        if has_S:
+            loss = loss + (ref_ht[0] * dS).sum()
+        if has_M:
+            loss = loss + (ref_ht[1] * dM).sum()
+        loss.backward()
+        op = fused_recurrent_momentum_delta_rule
+    else:
+        ref_o, ref_ht = chunk_momentum_delta_rule_ref(
+            q=q, k=k, v=v, p=p,
+            log_alpha=log_alpha, log_mu=log_mu, beta=beta, eta=eta,
+            scale=D ** -0.5, initial_S=ref_S, initial_M=ref_M, output_final_state=True, chunk_size=16,
+        )
+        loss = (ref_o * do).sum()
+        if has_S:
+            loss = loss + (ref_ht[0] * dS).sum()
+        if has_M:
+            loss = loss + (ref_ht[1] * dM).sum()
+        loss.backward()
+        op = chunk_momentum_delta_rule
+
+    tri_S = init_S_base.clone().requires_grad_(True) if has_S else None
+    tri_M = init_M_base.clone().requires_grad_(True) if has_M else None
+    op_kwargs = dict(
+        q=q, k=k, v=v, p=p, log_alpha=log_alpha, log_mu=log_mu, beta=beta, eta=eta,
+        scale=D ** -0.5, initial_state=(tri_S, tri_M), output_final_state=True,
+        use_qk_l2norm_in_kernel=False, use_p_times_alpha=False,
+    )
+    if op_name == 'chunk':
+        op_kwargs['chunk_size'] = 16
+    tri_o, tri_ht = op(**op_kwargs)
+    tri_loss = (tri_o * do).sum()
+    if has_S:
+        tri_loss = tri_loss + (tri_ht[0] * dS).sum()
+    if has_M:
+        tri_loss = tri_loss + (tri_ht[1] * dM).sum()
+    tri_loss.backward()
+
+    assert_close('o', ref_o.to(dtype), tri_o, 0.008)
+    if has_S:
+        assert tri_S.grad is not None
+        assert_close('dS', ref_S.grad, tri_S.grad, 0.01)
+    else:
+        assert tri_S is None
+    if has_M:
+        assert tri_M.grad is not None
+        assert torch.isfinite(tri_M.grad).all()
+        assert tri_M.grad.abs().max().item() > 0
+        assert_close('dM', ref_M.grad, tri_M.grad, 0.01)
+    else:
+        assert tri_M is None
+
+
+def test_fused_recurrent_inplace_partial_initial_state():
+    torch.manual_seed(42)
+    B, T, H, D = 2, 8, 2, 16
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=device)
+    log_alpha = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    log_mu = -0.1 * F.softplus(torch.randn(B, T, H, dtype=torch.float32, device=device))
+    beta = torch.rand(B, T, H, dtype=torch.bfloat16, device=device).sigmoid()
+    init_M = torch.randn(B, H, D, D, dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        ref_o, ref_ht = fused_recurrent_momentum_delta_rule(
+            q=q, k=k, v=v, log_alpha=log_alpha, log_mu=log_mu, beta=beta,
+            initial_state=(None, init_M.clone()), output_final_state=True,
+        )
+        state = [None, init_M.clone()]
+        tri_o, tri_ht = fused_recurrent_momentum_delta_rule(
+            q=q, k=k, v=v, log_alpha=log_alpha, log_mu=log_mu, beta=beta,
+            initial_state=state, inplace_final_state=True,
+        )
+    assert torch.equal(ref_o, tri_o)
+    assert state[0] is None
+    assert tri_ht is state
+    assert torch.equal(ref_ht[1], state[1])
