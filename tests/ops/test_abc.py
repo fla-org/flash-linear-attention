@@ -99,6 +99,8 @@ def test_chunk_abc_initial_state(B: int, T: int, H: int, D: int, M: int):
         pytest.param(70, torch.bfloat16, 12.0, id='T70-bf16-shift12'),
         pytest.param(70, torch.bfloat16, 100.0, id='T70-bf16-shift100'),
         pytest.param(85, torch.float32, 100.0, id='T85-fp32-shift100'),
+        pytest.param(1, torch.float32, -100.0, id='T1-fp32-shift-100'),
+        pytest.param(17, torch.float32, -100.0, id='T17-fp32-shift-100'),
     ],
 )
 def test_chunk_abc_partial_last_chunk_large_logits(T: int, dtype: torch.dtype, s_shift: float):

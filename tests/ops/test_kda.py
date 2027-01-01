@@ -112,6 +112,25 @@ def test_naive_chunk(
     assert_close('ht', ref_ht, tri_ht, 0.005)
 
 
+def test_naive_chunk_strong_decay_backward():
+    torch.manual_seed(42)
+    q, k = (F.normalize(torch.randn(1, 64, 1, 16, device=device), dim=-1) for _ in range(2))
+    v = torch.randn_like(q)
+    g = torch.full_like(q, -2.0)
+    beta = torch.rand(1, 64, 1, device=device)
+    h0 = torch.randn(1, 1, 16, 16, device=device)
+    inputs = tuple(t.requires_grad_() for t in (q, k, v, g, beta, h0))
+    grads = (torch.randn_like(v), torch.randn_like(h0))
+
+    ref = naive_recurrent_kda(q, k, v, g, beta, initial_state=h0, output_final_state=True)
+    out = naive_chunk_kda(q, k, v, g, beta, initial_state=h0, output_final_state=True)
+    ref_grads = torch.autograd.grad(ref, inputs, grads)
+    out_grads = torch.autograd.grad(out, inputs, grads)
+    names = ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'db', 'dh0')
+    for name, expected, actual in zip(names, (*ref, *ref_grads), (*out, *out_grads)):
+        assert_close(name, expected, actual, 0.005)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'has_A_log', 'has_dt_bias', 'lower_bound', 'gate_scale', 'grad_scale', 'dtype'),
     [
@@ -1006,6 +1025,8 @@ def test_chunk_causality(T: int, P: int, H: int, D: int, use_gate_in_kernel: boo
             (2, 4, 64, 64, 0.0, True, True, True, False, True, False, [0, 1], 64, torch.bfloat16),
             (2, 2, 60, 60, 0.0, True, True, False, False, True, False, [0, 17, 50, 115, 115], 64, torch.bfloat16),
             (4, 4, 60, 60, 0.5, False, False, False, False, False, False, [0, 15, 80, 145], 64, torch.bfloat16),
+            (2, 2, 128, 128, 0.0, True, True, True, False, True, True, [0, 65, 193, 256], 64, torch.bfloat16),
+            (2, 2, 128, 128, 0.0, True, False, False, False, False, False, [0, 37, 101, 197], 64, torch.bfloat16),
         ]
     ],
 )

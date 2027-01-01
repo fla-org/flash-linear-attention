@@ -64,13 +64,20 @@ def test_chunk(
     assert_close("o", ref, out, 0.004)
 
 
-@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
-@pytest.mark.parametrize(("G", "H"), [(1, 1), (2, 4), (4, 4)], ids=["G1-H1", "G2-H4", "G4-H4"])
+@pytest.mark.parametrize(
+    ("varlen", "prefix_lengths", "G", "H"),
+    [
+        pytest.param(False, [64, 64], 1, 1, id="dense-aligned"),
+        pytest.param(False, [70, 70], 2, 4, id="dense-partial"),
+        pytest.param(True, [64, 128], 4, 4, id="varlen-aligned"),
+        pytest.param(True, [64, 70, 75, 128], 2, 4, id="varlen-mixed"),
+        pytest.param(True, [63, 65], 1, 1, id="varlen-tile-edges"),
+    ],
+)
 @pytest.mark.skipif(device_platform == "intel", reason="Intel Triton Failure")
-def test_chunk_initial_state(varlen: bool, G: int, H: int):
+def test_chunk_initial_state(varlen: bool, prefix_lengths: list[int], G: int, H: int):
     torch.manual_seed(42)
     K, V, L = 64, 32, 15
-    prefix_lengths = [64, 70, 75, 128] if varlen else [64, 64]
     sequences = [
         (
             torch.randn(1, length + 1, G, K, dtype=torch.float32, device=device),
@@ -96,6 +103,15 @@ def test_chunk_initial_state(varlen: bool, G: int, H: int):
         output_final_state=True,
         cu_seqlens=prefix_cu_seqlens,
     )
+    torch.testing.assert_close(state.offsets, state.offsets.new_tensor(prefix_lengths))
+    # The next continuation adds the entire cached tile, including its zero tail.
+    for index, prev in enumerate((state.q_prev, state.k_prev, state.v_prev, state.g_prev, state.level_scales_prev)):
+        expected_tile = torch.zeros_like(prev)
+        for i, length in enumerate(prefix_lengths):
+            remainder = length % 64
+            expected_tile[i, :remainder] = sequences[i][index][0, length - remainder:length]
+        torch.testing.assert_close(prev, expected_tile, atol=0, rtol=0)
+
     suffix, _ = chunk_log_linear_attn(
         *new_tokens,
         initial_state=state,

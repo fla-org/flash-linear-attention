@@ -187,6 +187,31 @@ def test_grpo_loss_with_old_logps_gradient_direction(logp: float, ref_logp: floa
     torch.testing.assert_close(ref_logps.grad, torch.zeros_like(ref_logps))
 
 
+@pytest.mark.parametrize("loss_fn", [grpo_loss_torch, fused_grpo_loss])
+@pytest.mark.parametrize("save_kl", [False, True])
+def test_grpo_disabled_kl_overflow(loss_fn, save_kl: bool):
+    logits = torch.zeros(2, 2, 2, device=device)
+    logits[:, 0, 0] = -100.0
+    logits.requires_grad_()
+    ref_logp = torch.full((2, 1), -1.0, device=device, requires_grad=True)
+    input_ids = torch.zeros(2, 1, dtype=torch.long, device=device)
+    advantages = torch.tensor([1.0, -1.0], device=device)
+
+    loss = loss_fn(logits, ref_logp, input_ids, advantages, beta=0.0, save_kl=save_kl)
+    if save_kl:
+        loss, kl = loss
+        assert torch.isposinf(kl).all()
+    loss.sum().backward()
+
+    expected_grad = torch.zeros_like(logits)
+    expected_grad[:, 0, 0] = -advantages
+    expected_grad[:, 0, 1] = advantages
+    torch.testing.assert_close(loss, -advantages[:, None])
+    torch.testing.assert_close(logits.grad, expected_grad)
+    if loss_fn is grpo_loss_torch:
+        torch.testing.assert_close(ref_logp.grad, torch.zeros_like(ref_logp))
+
+
 @pytest.mark.parametrize("upstream", ["main", "kl", "combined"])
 def test_fused_grpo_kl_backward(upstream: str):
     device_torch_lib.manual_seed(42)
