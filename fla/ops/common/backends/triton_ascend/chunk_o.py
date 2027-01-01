@@ -199,25 +199,6 @@ def _get_hdh_tiles(K: int, V: int) -> tuple[int, int]:
     return 16, 16
 
 
-def _get_hdh_flat_slab(
-    K: int,
-    V: int,
-    hdh_bk: int,
-    hdh_bv: int,
-    ub_capacity_bytes: int | None = None,
-) -> int:
-    """Select a flat contiguous slab size for ``chunk_dg_bwd_kernel_hdh`` when it beats 2D tiles."""
-    capacity = get_ub_manager().ub_capacity_bytes if ub_capacity_bytes is None else ub_capacity_bytes
-    ub_budget = int(capacity * 0.75)
-    hdh_bs = min(4096, triton.next_power_of_2(K * V))
-    # Budget sources, casts, product, accumulator and reduction scratch.
-    while hdh_bs > hdh_bk * hdh_bv and (
-        K * V % hdh_bs or 24 * hdh_bs + 4096 > ub_budget
-    ):
-        hdh_bs //= 2
-    return hdh_bs if hdh_bs > hdh_bk * hdh_bv else 0
-
-
 def _varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
     if torch.npu.is_current_stream_capturing():
         return [(chunk_indices, True)]
@@ -1943,7 +1924,15 @@ def chunk_bwd_dqkwg_npu(
         dg = dg.sum(0)
         if use_full:
             hdh_bk, hdh_bv = _get_hdh_tiles(K=K, V=V)
-            hdh_bs = _get_hdh_flat_slab(K=K, V=V, hdh_bk=hdh_bk, hdh_bv=hdh_bv)
+            hdh_bs = min(4096, triton.next_power_of_2(K * V))
+            ub_budget = int(get_ub_manager().ub_capacity_bytes * 0.75)
+            # Budget sources, casts, product, accumulator and reduction scratch.
+            while hdh_bs > hdh_bk * hdh_bv and (
+                K * V % hdh_bs or 24 * hdh_bs + 4096 > ub_budget
+            ):
+                hdh_bs //= 2
+            if hdh_bs <= hdh_bk * hdh_bv:
+                hdh_bs = 0
             num_vec = get_npu_properties()["num_vectorcore"]
             chunk_dg_bwd_kernel_hdh[(num_vec,)](
                 h=h,

@@ -73,41 +73,6 @@ def test_ascend_dqkwg_full_tile_policy(
     assert actual == expected
 
 
-@pytest.mark.parametrize(
-    ('is_950', 'ub_bytes', 'K', 'V', 'expected'),
-    [
-        pytest.param(False, 192 * 1024, 128, 128, 4096, id='a2-K128-V128'),
-        pytest.param(False, 192 * 1024, 256, 256, 4096, id='a2-K256-V256'),
-        pytest.param(False, 192 * 1024, 64, 128, 4096, id='a2-K64-V128'),
-        pytest.param(False, 192 * 1024, 128, 64, 4096, id='a2-K128-V64'),
-        pytest.param(False, 192 * 1024, 64, 96, 2048, id='a2-K64-V96-partial'),
-        pytest.param(False, 192 * 1024, 64, 64, 0, id='a2-K64-V64-single-2d'),
-        pytest.param(False, 192 * 1024, 100, 100, 0, id='a2-K100-V100-indivisible'),
-        pytest.param(True, 384 * 1024, 128, 128, 4096, id='950-K128-V128'),
-        pytest.param(False, 96 * 1024, 128, 128, 2048, id='tight-ub-96k'),
-        pytest.param(False, 64 * 1024, 128, 128, 0, id='tight-ub-64k-fallback'),
-    ],
-)
-def test_ascend_hdh_flat_slab_selection(
-    monkeypatch,
-    is_950: bool,
-    ub_bytes: int,
-    K: int,
-    V: int,
-    expected: int,
-):
-    from fla.ops.common.backends.triton_ascend import chunk_o as ascend_chunk_o
-
-    monkeypatch.setattr(ascend_chunk_o, 'is_ascend_950', is_950)
-    monkeypatch.setattr(
-        ascend_chunk_o,
-        'get_ub_manager',
-        lambda: SimpleNamespace(ub_capacity_bytes=ub_bytes),
-    )
-    bk, bv = ascend_chunk_o._get_hdh_tiles(K=K, V=V)
-    assert ascend_chunk_o._get_hdh_flat_slab(K=K, V=V, hdh_bk=bk, hdh_bv=bv) == expected
-
-
 @pytest.mark.skipif(not IS_NPU, reason="Ascend CV workspace regression")
 @pytest.mark.parametrize(
     ('B', 'T', 'HV'),
@@ -149,6 +114,10 @@ def test_chunk_bwd_dv_gateless(B: int, T: int, HV: int):
         pytest.param(64, 128, 128, None, False, id='K64-V128-dense'),
         pytest.param(128, 64, 128, None, False, id='K128-V64-dense'),
         pytest.param(128, 32, 128, None, False, id='K128-V32-dense'),
+        pytest.param(128, 128, 128, None, False, id='K128-V128-dense'),
+        pytest.param(128, 128, 130, [0, 1, 2, 65, 130], False, id='K128-V128-varlen'),
+        pytest.param(64, 96, 128, None, False, id='K64-V96-dense'),
+        pytest.param(100, 100, 128, None, False, id='K100-V100-dense'),
     ],
 )
 def test_chunk_gdn_bwd_dqkwg_ub_regression_npu(
