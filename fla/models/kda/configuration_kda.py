@@ -50,6 +50,7 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
         use_l2warp: bool = False,
         vocab_size: int = 32000,
         attnres_block_size: int | None = None,
+        recompute_activations: bool = False,
         **kwargs,
     ):
         self.attn_mode = attn_mode
@@ -74,6 +75,7 @@ class KDAConfig(AttentionConfigBase, PreTrainedConfig):
         self.fuse_norm = fuse_norm
         self.fuse_swiglu = fuse_swiglu
         self.fuse_cross_entropy = fuse_cross_entropy
+        self.recompute_activations = recompute_activations
         self.use_l2warp = use_l2warp
         self.vocab_size = vocab_size
         self.allow_neg_eigval = allow_neg_eigval
