@@ -72,13 +72,13 @@ def fused_recurrent_slstm_fwd_kernel(
     b_h = tl.zeros([BD], dtype=tl.float32)
     b_c = tl.zeros([BD], dtype=tl.float32)
     b_n = tl.zeros([BD], dtype=tl.float32)
-    b_m = tl.zeros([BD], dtype=tl.float32)
+    b_m = tl.full([BD], float('-inf'), dtype=tl.float32)
     if USE_INITIAL_STATE:
         o_s = i_nh * D + o_d
         b_h += tl.load(h0 + o_s, mask=m_d, other=0.).to(tl.float32)
         b_c += tl.load(c0 + o_s, mask=m_d, other=0.).to(tl.float32)
         b_n += tl.load(n0 + o_s, mask=m_d, other=0.).to(tl.float32)
-        b_m += tl.load(m0 + o_s, mask=m_d, other=0.).to(tl.float32)
+        b_m = tl.load(m0 + o_s, mask=m_d, other=0.).to(tl.float32)
 
     for i_t in range(0, T):
         # [4, H, D] gates of token t, and [H, D] states
@@ -190,7 +190,7 @@ def fused_recurrent_slstm_bwd_kernel(
         else:
             b_c_prev = tl.zeros([BD], dtype=tl.float32)
             b_n_prev = tl.zeros([BD], dtype=tl.float32)
-            b_m_prev = tl.zeros([BD], dtype=tl.float32)
+            b_m_prev = tl.full([BD], float('-inf'), dtype=tl.float32)
 
         b_dh += tl.load(dy + o_s, mask=m_d, other=0.).to(tl.float32)
         b_o = tl.sigmoid(b_ro)
