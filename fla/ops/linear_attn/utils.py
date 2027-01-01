@@ -23,7 +23,10 @@ class StatefulNormalizeFunction(torch.autograd.Function):
         if z_init is not None:
             if cu_seqlens is not None:
                 seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.long)
-                z_init_b = z_init.squeeze(1).repeat_interleave(seq_lens, dim=0).unsqueeze(0)
+                # The packed token count is known. Inferring it from device lengths would synchronize during graph capture.
+                z_init_b = z_init.squeeze(1).repeat_interleave(
+                    seq_lens, dim=0, output_size=k_cum.shape[1],
+                ).unsqueeze(0)
             else:
                 z_init_b = z_init
             k_cum = k_cum + z_init_b.to(torch.float32)
@@ -82,7 +85,7 @@ class StatefulNormalizeFunction(torch.autograd.Function):
             if cu_seqlens is not None:
                 seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.long)
                 seg_id = torch.repeat_interleave(
-                    torch.arange(seq_lens.numel(), device=dk_cum.device), seq_lens,
+                    torch.arange(seq_lens.numel(), device=dk_cum.device), seq_lens, output_size=dk_cum.shape[1],
                 )
                 flat = dk_cum[0]
                 dz_init = torch.zeros(
