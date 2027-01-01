@@ -16,6 +16,28 @@ from fla.ops.gsa.naive import naive_recurrent_gsa
 from fla.utils import assert_close, check_shared_mem, device, device_platform
 
 
+@pytest.mark.parametrize('checkpoint_level', [0, 1, 2], ids=['save-all', 'recompute-gates', 'recompute-states'])
+@pytest.mark.skipif(device_platform == 'intel', reason='Intel Triton Failure')
+def test_chunk_fp32_gate_gradient(checkpoint_level: int):
+    # Opposing gradients for a shared gate differ by less than one BF16 step.
+    q = torch.zeros(2, 17, 1, 64, device=device, dtype=torch.bfloat16)
+    s = torch.zeros(2, 17, 1, 32, device=device, dtype=torch.bfloat16)
+    g = torch.zeros(1, 17, 1, 32, device=device, dtype=torch.float32, requires_grad=True)
+    hk0 = torch.ones(2, 1, 64, 32, device=device, dtype=torch.float32)
+    hv0 = torch.zeros(2, 1, 32, 64, device=device, dtype=torch.float32)
+    _, (hk, _) = chunk_gsa(
+        q, q, q, s, g.expand_as(s),
+        initial_state=(hk0, hv0),
+        output_final_state=True,
+        checkpoint_level=checkpoint_level,
+    )
+    loss = hk[0].sum() - (1 - 2 ** -10) * hk[1].sum()
+    dg, = torch.autograd.grad(loss, g)
+
+    # With zero updates and unit decay, each gate affects all 64 rows of hk.
+    torch.testing.assert_close(dg, torch.full_like(g, 64 * 2 ** -10), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'V', 'M', 'gate_logit_normalizer', 'dtype', 'state_v_first'),
     [
