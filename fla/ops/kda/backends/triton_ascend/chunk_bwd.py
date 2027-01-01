@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
+from fla.modules.norm.triton_ascend.l2norm import _l2norm_bwd_from_input
 from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     _pad_recurrence_tokens,
     _restore_gate_gradient,
@@ -24,6 +25,7 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_kv_dma_mask,
 )
 from fla.ops.kda.backends.triton_ascend.wy_tail import wy_tail_only
+from fla.ops.kda.chunk import _get_qk_l2norm_bwd_from_input
 from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
 from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
@@ -52,6 +54,11 @@ BWD_MEM_MULT = 10.0
 SAFETY_MARGIN = 0.80
 FALLBACK_TILE = 16
 MAX_TILE = 128
+
+
+@register(_get_qk_l2norm_bwd_from_input, backend=TritonAscendBackend)
+def _get_qk_l2norm_bwd_from_input_npu():
+    return _l2norm_bwd_from_input
 
 
 def get_dav_bv(BT: int, V: int) -> int:

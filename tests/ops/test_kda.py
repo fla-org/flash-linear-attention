@@ -931,6 +931,55 @@ def test_chunk(
         assert_close('dbias', ref_dbias, tri_dbias, 0.008)
 
 
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason='requires Ascend L2Norm dispatch')
+@pytest.mark.parametrize(
+    ('disable_recompute', 'state_scale', 'frozen'),
+    [
+        pytest.param(False, 0., None, id='recompute-parallel'),
+        pytest.param(True, 2.**-14, None, id='saved-near-parallel'),
+        pytest.param(False, 0., 'k', id='recompute-frozen-k'),
+        pytest.param(True, 0., 'q', id='saved-frozen-q'),
+    ],
+)
+def test_chunk_qk_l2norm_backward(disable_recompute: bool, state_scale: float, frozen: str | None):
+    """Preserve the radial gradient and small tangent components carried by FP32 upstream gradients."""
+    torch.manual_seed(42)
+    # an inference tensor can supply the other projection's gradient but cannot be saved for backward.
+    with torch.inference_mode(frozen == 'q'):
+        q = torch.full((1, 1, 1, 64), 0.0056625, dtype=torch.bfloat16, device=device, requires_grad=frozen != 'q')
+    with torch.inference_mode(frozen == 'k'):
+        k = torch.full_like(q, 0.0056625, requires_grad=frozen != 'k')
+    h0 = torch.full((1, 1, 64, 64), state_scale, dtype=torch.float32)
+    h0[:, :, 32:] *= -1
+    o, _ = chunk_kda(
+        q=q,
+        k=k,
+        v=torch.ones_like(q),
+        g=torch.zeros_like(q, dtype=torch.float32),
+        beta=torch.full_like(q[..., 0], 0.5),
+        initial_state=h0.to(device),
+        use_qk_l2norm_in_kernel=True,
+        disable_recompute=disable_recompute,
+    )
+    o.sum().backward()
+
+    # both normalized vectors round to 1/8 and are orthogonal to each column of h0.
+    # the state adds sum_v(h0) / 8 to the query gradient and -beta times that to the key gradient.
+    eps = 1e-6
+    rstd = (q.detach().cpu().double().square().sum(-1, keepdim=True) + eps).rsqrt()
+    radial = 0.5 * eps * rstd**3
+    tangent = h0.double().sum(-1).unsqueeze(1) * rstd / 8
+    assert_close('o', torch.full_like(o, 1 / 16), o, 0.005)
+    for name, ref, x in [('dq', radial + tangent, q), ('dk', radial - 0.5 * tangent, k)]:
+        if not x.requires_grad:
+            continue
+        assert x.grad.dtype == x.dtype
+        actual = x.grad.cpu().double()
+        assert_close(name, ref, actual, 0.005)
+        # a small component can disappear even when the row norm passes.
+        assert ((actual - ref).abs() < 0.005 * ref.abs()).all()
+
+
 @pytest.mark.parametrize(
     ('T', 'P', 'H', 'D', 'use_gate_in_kernel', 'chunk_size'),
     [

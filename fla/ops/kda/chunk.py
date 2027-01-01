@@ -8,6 +8,7 @@
 # related files are modified and supported by the Moonshot AI Team
 
 import warnings
+from collections.abc import Callable
 
 import torch
 
@@ -19,6 +20,12 @@ from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
 from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
+
+
+@dispatch
+def _get_qk_l2norm_bwd_from_input() -> Callable | None:
+    """Select an input-based backward at forward time. By default KDA consumes the normalized Q/K directly."""
+    return None
 
 
 class ChunkKDAFunction(torch.autograd.Function):
@@ -54,7 +61,12 @@ class ChunkKDAFunction(torch.autograd.Function):
         max_num_seqs: int | None = None,
     ):
         q_rstd, k_rstd = None, None
+        q_input, k_input = None, None
+        ctx.qk_l2norm_bwd = _get_qk_l2norm_bwd_from_input() if use_qk_l2norm_in_kernel else None
         if use_qk_l2norm_in_kernel:
+            if ctx.qk_l2norm_bwd is not None:
+                q_input = q if ctx.needs_input_grad[0] else None
+                k_input = k if ctx.needs_input_grad[1] else None
             q, q_rstd = l2norm_fwd(q)
             k, k_rstd = l2norm_fwd(k)
 
@@ -116,11 +128,16 @@ class ChunkKDAFunction(torch.autograd.Function):
         if return_intermediate_states:
             return o.type_as(q), final_state, h
 
+        if ctx.qk_l2norm_bwd is not None:
+            q_rstd = q_rstd if disable_recompute and q_input is not None else None
+            k_rstd = k_rstd if disable_recompute and k_input is not None else None
         ctx.save_for_backward(
-            q,
+            None if q_input is not None and not disable_recompute else q,
             q_rstd,
-            k,
+            None if k_input is not None and not disable_recompute else k,
             k_rstd,
+            q_input,
+            k_input,
             v,
             g_cumsum,
             g_input,
@@ -160,11 +177,16 @@ class ChunkKDAFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
-        (q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
+        (q, q_rstd, k, k_rstd, q_input, k_input, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
          w, u, qg, kg, v_new, h,
          initial_state, cu_seqlens, chunk_indices, chunk_offsets) = (
             ctx.saved_tensors
         )
+
+        if q is None:
+            q, q_rstd = l2norm_fwd(q_input)
+        if k is None:
+            k, k_rstd = l2norm_fwd(k_input)
 
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
@@ -181,8 +203,8 @@ class ChunkKDAFunction(torch.autograd.Function):
             g_org=g_input if ctx.use_gate_in_kernel else None,
             A_log=A_log,
             dt_bias=dt_bias,
-            q_rstd=q_rstd if ctx.use_qk_l2norm_in_kernel else None,
-            k_rstd=k_rstd if ctx.use_qk_l2norm_in_kernel else None,
+            q_rstd=q_rstd if ctx.qk_l2norm_bwd is None else None,
+            k_rstd=k_rstd if ctx.qk_l2norm_bwd is None else None,
             w=w,
             u=u,
             qg=qg,
@@ -202,6 +224,11 @@ class ChunkKDAFunction(torch.autograd.Function):
             use_graph=ctx.use_graph,
             output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
         )
+        # consume the reduced gradients before the final cast to the input dtype.
+        if q_input is not None:
+            dq = ctx.qk_l2norm_bwd(x=q_input, rstd=q_rstd, dy=dq)
+        if k_input is not None:
+            dk = ctx.qk_l2norm_bwd(x=k_input, rstd=k_rstd, dy=dk)
         if ctx.use_beta_sigmoid_in_kernel:
             db = fused_beta_sigmoid_bwd(x=beta_raw, dy=db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
 

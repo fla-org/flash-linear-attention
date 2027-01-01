@@ -273,6 +273,31 @@ def l2norm_bwd_npu(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: f
     return dx.view(y_shape_og)
 
 
+def _l2norm_bwd_from_input(x: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    x, rstd, dy = x.contiguous(), rstd.contiguous(), dy.contiguous()
+    T, D = rstd.numel(), x.shape[-1]
+    BD, BT = _get_l2norm_tiles(D=D, is_forward=False, from_input=True)
+    NT = triton.cdiv(T, BT)
+    dx = torch.empty_like(x)
+    # Unrolling can break fusion or overflow UB on A5 (https://github.com/fla-org/flash-linear-attention/pull/2138).
+    unroll = not (is_ascend_950 and BD > 4096)
+    for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
+        l2norm_bwd_kernel_from_input[(nt_len,)](
+            x=x,
+            rstd=rstd,
+            dy=dy,
+            dx=dx,
+            eps=eps,
+            T=T,
+            T_OFFSET=nt_off,
+            D=D,
+            BD=BD,
+            BT=BT,
+            UNROLL=unroll,
+        )
+    return dx
+
+
 class _L2NormFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
@@ -288,27 +313,8 @@ class _L2NormFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, dy):
-        x, rstd = (t.contiguous() for t in ctx.saved_tensors)
-        T, D = rstd.numel(), x.shape[-1]
-        BD, BT = _get_l2norm_tiles(D=D, is_forward=False, from_input=True)
-        NT = triton.cdiv(T, BT)
-        dx = torch.empty_like(x)
-        # Unrolling can break fusion or overflow UB on A5 (https://github.com/fla-org/flash-linear-attention/pull/2138).
-        unroll = not (is_ascend_950 and BD > 4096)
-        for nt_off, nt_len in iter_axis_launch_chunks(axis_size=NT, other_grid_product=1, max_grid=ASCEND_MAX_GRID_DIM):
-            l2norm_bwd_kernel_from_input[(nt_len,)](
-                x=x,
-                rstd=rstd,
-                dy=dy,
-                dx=dx,
-                eps=ctx.eps,
-                T=T,
-                T_OFFSET=nt_off,
-                D=D,
-                BD=BD,
-                BT=BT,
-                UNROLL=unroll,
-            )
+        x, rstd = ctx.saved_tensors
+        dx = _l2norm_bwd_from_input(x=x, rstd=rstd, dy=dy, eps=ctx.eps)
         return dx, None, None
 
 
