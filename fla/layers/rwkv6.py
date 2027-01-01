@@ -27,6 +27,34 @@ if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
 
 
+def _rwkv6_token_shift(
+    x: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None,
+    cache: torch.Tensor | None,
+    output_cache: bool,
+    time_shift: nn.ZeroPad2d,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if not output_cache:
+        return token_shift(x, cu_seqlens), None
+
+    if cu_seqlens is not None:
+        # The packed batch has one row, but each logical sequence owns a shift state.
+        if cache is not None and cache.shape[0] != len(cu_seqlens) - 1:
+            raise ValueError("Expected one RWKV6 shift state per packed sequence.")
+        return token_shift(x, cu_seqlens, cache=cache, output_cache=True)
+
+    if cache is None:
+        delta = token_shift(x)
+    elif x.shape[1] == 1:
+        delta = cache.unsqueeze(1) - x
+    else:
+        shifted = time_shift(x)
+        shifted[:, 0] = cache
+        delta = shifted - x
+    last = x[:, -1]
+    return delta, last.clone() if x.shape[1] > 1 else last
+
+
 class RWKV6Attention(nn.Module):
 
     def __init__(
@@ -141,15 +169,12 @@ class RWKV6Attention(nn.Module):
         if attention_mask is not None:
             hidden_states = hidden_states.mul(attention_mask[:, -hidden_states.shape[-2]:, None])
 
-        if hidden_states.shape[1] == 1 and last_state is not None:
-            shifted = last_state['conv_state'].unsqueeze(1)
-            delta = shifted - hidden_states
-        elif last_state is None:
-            delta = token_shift(hidden_states, cu_seqlens)
-        else:
-            shifted = self.time_shift(hidden_states)
-            shifted[:, 0] = last_state['conv_state']
-            delta = shifted - hidden_states
+        delta, conv_state = _rwkv6_token_shift(
+            hidden_states, cu_seqlens,
+            cache=last_state['conv_state'] if last_state is not None else None,
+            output_cache=past_key_values is not None,
+            time_shift=self.time_shift,
+        )
 
         x = self.x_proj[0](hidden_states, delta, cu_seqlens).view(batch_size, seq_len, -1, self.proj_low_rank_dim)
         x = torch.einsum('b t n r, h n r-> b t n h', self.x_proj[1](x), self.x_proj[2].weight.view(hidden_size, 5, -1))
@@ -198,9 +223,6 @@ class RWKV6Attention(nn.Module):
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
 
-        conv_state = hidden_states[:, -1]
-        if past_key_values is not None and seq_len > 1:
-            conv_state = conv_state.clone()
         update_layer_cache(
             self,
             past_key_values,
