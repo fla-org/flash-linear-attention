@@ -45,7 +45,7 @@ class TritonAscendMomentumDeltaRuleBackend(BaseBackend):
         beta: torch.Tensor | None = None,
         eta: torch.Tensor | None = None,
         scale: float | None = None,
-        initial_state: torch.Tensor | None = None,
+        initial_state: tuple[torch.Tensor | None, ...] | list[torch.Tensor | None] | torch.Tensor | None = None,
         output_final_state: bool = False,
         cu_seqlens: torch.LongTensor | None = None,
         use_qk_l2norm_in_kernel: bool = True,
@@ -58,6 +58,8 @@ class TritonAscendMomentumDeltaRuleBackend(BaseBackend):
             return False, "variable-length `cu_seqlens` not supported by the NPU override"
         if k.shape[-1] > 256:
             return False, "K > 256 not supported by the NPU chunk kernels"
+        if isinstance(initial_state, (tuple, list)) and (initial_state[0] is None) != (initial_state[1] is None):
+            return False, "partial initial_state is not supported in NPU chunk kernel"
         return True, None
 
     def chunk_momentum_delta_rule(self, *args, **kwargs):

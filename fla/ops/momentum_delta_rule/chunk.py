@@ -68,7 +68,9 @@ class ChunkMomentumDeltaRuleFunction(torch.autograd.Function):
             if eta_r is not None:
                 differentiable_inputs += (eta_r,)
             if initial_S_r is not None:
-                differentiable_inputs += (initial_S_r, initial_M_r)
+                differentiable_inputs += (initial_S_r,)
+            if initial_M_r is not None:
+                differentiable_inputs += (initial_M_r,)
             grads = torch.autograd.grad(
                 (o, final_state[0], final_state[1]), differentiable_inputs,
                 grad_outputs=(
@@ -79,9 +81,21 @@ class ChunkMomentumDeltaRuleFunction(torch.autograd.Function):
                 retain_graph=False, allow_unused=True,
             )
         dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta = grads[:7]
-        deta = grads[7] if eta is not None else None
-        state_offset = 8 if eta is not None else 7
-        ds0, dm0 = (grads[state_offset:state_offset + 2] if initial_S is not None else (None, None))
+        next_idx = 7
+        if eta is not None:
+            deta = grads[next_idx]
+            next_idx += 1
+        else:
+            deta = None
+        if initial_S is not None:
+            ds0 = grads[next_idx]
+            next_idx += 1
+        else:
+            ds0 = None
+        if initial_M is not None:
+            dm0 = grads[next_idx]
+        else:
+            dm0 = None
         if ctx.use_qk_l2norm_in_kernel:
             if dq is not None:
                 dq = l2norm_bwd(q, q_rstd, dq.contiguous())
