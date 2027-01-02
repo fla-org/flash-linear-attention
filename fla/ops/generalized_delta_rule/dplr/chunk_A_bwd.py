@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2, gather, unflatten_program_id
 from fla.utils import IS_AMD, IS_GATHER_SUPPORTED, autotune_cache_kwargs, check_shared_mem, maxnreg_kwargs
@@ -474,6 +475,7 @@ def chunk_dplr_bwd_dgk_kernel(
     tl.store(p_dgk_output, b_dgk_cumsum.to(p_dgk_output.dtype.element_ty), mask=m_kk)
 
 
+@dispatch
 def chunk_dplr_bwd_dqk_intra(
     q: torch.Tensor,
     k: torch.Tensor,

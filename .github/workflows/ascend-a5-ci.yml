@@ -222,6 +222,7 @@ jobs:
             tests/ops/test_comba.py \
             tests/ops/test_based.py \
             tests/ops/test_deltaformer.py \
+            tests/ops/test_dplr_delta.py \
             tests/ops/test_forgetting_attn.py \
             tests/ops/test_gated_oja_rule2.py \
             tests/ops/test_gla.py \
