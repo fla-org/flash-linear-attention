@@ -317,7 +317,6 @@ def chunk_dplr_bwd_kernel_dv(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
 
-@dispatch
 def chunk_dplr_bwd_dv(
     A_qk: torch.Tensor,
     kg: torch.Tensor,

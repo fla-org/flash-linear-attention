@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -9,10 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.backends import TritonAscendBackend, register
-from fla.ops.generalized_delta_rule.dplr.wy_fast_bwd import chunk_dplr_bwd_wy
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import IS_ASCEND_950, autotune_cache_kwargs, check_shared_mem
+from fla.utils import autotune_cache_kwargs, check_shared_mem
 
 
 @triton.heuristics({
@@ -122,13 +120,6 @@ def prepare_wy_repr_bwd_kernel(
     tl.store(p_dAab, b_dA_ab_inv, mask=m_dA)
 
 
-def chunk_dplr_bwd_wy_verifier(A_ab_inv: torch.Tensor, *args, **kwargs) -> tuple[bool, str | None]:
-    if not IS_ASCEND_950 or A_ab_inv.device.type != 'npu':
-        return False, 'requires an Ascend 950 tensor'
-    return True, None
-
-
-@register(chunk_dplr_bwd_wy, backend=TritonAscendBackend, verifier=chunk_dplr_bwd_wy_verifier)
 def chunk_dplr_bwd_wy_npu(
     A_ab_inv: torch.Tensor,
     A_ak: torch.Tensor,

@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -9,11 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.backends import TritonAscendBackend, register
-from fla.ops.generalized_delta_rule.dplr.chunk_h_fwd import chunk_dplr_fwd_h
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2, unflatten_program_id
-from fla.utils import IS_ASCEND_950, autotune_cache_kwargs, check_shared_mem
+from fla.utils import autotune_cache_kwargs, check_shared_mem
 
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16, 32]
 
@@ -118,13 +116,6 @@ def chunk_dplr_fwd_kernel_h(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty, fp_downcast_rounding="rtne"), mask=m_h)
 
 
-def chunk_dplr_fwd_h_verifier(kg: torch.Tensor, *args, **kwargs) -> tuple[bool, str | None]:
-    if not IS_ASCEND_950 or kg.device.type != 'npu':
-        return False, 'requires an Ascend 950 tensor'
-    return True, None
-
-
-@register(chunk_dplr_fwd_h, backend=TritonAscendBackend, verifier=chunk_dplr_fwd_h_verifier)
 def chunk_dplr_fwd_h_npu(
     kg: torch.Tensor,
     v: torch.Tensor,

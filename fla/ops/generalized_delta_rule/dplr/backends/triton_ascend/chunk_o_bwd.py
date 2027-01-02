@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -10,9 +10,9 @@ import triton
 import triton.language as tl
 
 from fla.backends import TritonAscendBackend, register
-from fla.ops.generalized_delta_rule.dplr.chunk_o_bwd import chunk_dplr_bwd_dv, chunk_dplr_bwd_o
+from fla.ops.generalized_delta_rule.dplr.chunk_o_bwd import chunk_dplr_bwd_o, chunk_dplr_bwd_o_kernel
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.op import exp2, unflatten_program_id
+from fla.ops.utils.op import unflatten_program_id
 from fla.utils import IS_ASCEND_950, autotune_cache_kwargs, check_shared_mem
 
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16, 32]
@@ -105,13 +105,6 @@ def chunk_dplr_bwd_kernel_dv(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
 
-def chunk_dplr_bwd_dv_verifier(A_qk: torch.Tensor, *args, **kwargs) -> tuple[bool, str | None]:
-    if not IS_ASCEND_950 or A_qk.device.type != 'npu':
-        return False, 'requires an Ascend 950 tensor'
-    return True, None
-
-
-@register(chunk_dplr_bwd_dv, backend=TritonAscendBackend, verifier=chunk_dplr_bwd_dv_verifier)
 def chunk_dplr_bwd_dv_npu(
     A_qk: torch.Tensor,
     kg: torch.Tensor,
@@ -146,139 +139,6 @@ def chunk_dplr_bwd_dv_npu(
         BT=BT,
     )
     return dv
-
-
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in NUM_WARPS_AUTOTUNE
-        for num_stages in [2, 3, 4]
-    ],
-    key=['BT', 'BK', 'BV'],
-    **autotune_cache_kwargs,
-)
-@triton.jit
-def chunk_dplr_bwd_o_kernel(
-    v,
-    v_new,
-    h,
-    do,
-    dh,
-    dk,
-    db,
-    w,
-    dq,
-    dv,
-    dw,
-    gk,
-    dgk_last,
-    k,
-    b,
-    cu_seqlens,
-    chunk_indices,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-
-    if IS_VARLEN:
-        i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
-        NT = tl.cdiv(T, BT)
-    else:
-        NT = tl.cdiv(T, BT)
-        i_tg = i_b * NT + i_t
-        bos, eos = i_b * T, i_b * T + T
-
-    v += (bos * H + i_h) * V
-    v_new += (bos * H + i_h) * V
-    do += (bos * H + i_h) * V
-    h += (i_tg * H + i_h) * K * V
-    dh += (i_tg * H + i_h) * K * V
-    dk += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    db += (bos * H + i_h) * K
-    b += (bos * H + i_h) * K
-    dw += (bos * H + i_h) * K
-    dv += (bos * H + i_h) * V
-    dq += (bos * H + i_h) * K
-    w += (bos * H + i_h) * K
-
-    dgk_last += (i_tg * H + i_h) * K
-    gk += (bos * H + i_h) * K
-
-    stride_qk = H*K
-    stride_vo = H*V
-
-    o_t = i_t * BT + tl.arange(0, BT)
-    o_k = i_k * BK + tl.arange(0, BK)
-    m_t = o_t < T
-    b_dq = tl.zeros([BT, BK], dtype=tl.float32)
-    b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-    b_dw = tl.zeros([BT, BK], dtype=tl.float32)
-    b_db = tl.zeros([BT, BK], dtype=tl.float32)
-    b_dgk_last = tl.zeros([BK], dtype=tl.float32)
-
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_v = m_t[:, None] & (o_v[None, :] < V)
-        m_hv = (o_v[:, None] < V) & (o_k[None, :] < K)
-        p_v = v + o_t[:, None] * stride_vo + o_v[None, :]
-        p_v_new = v_new + o_t[:, None] * stride_vo + o_v[None, :]
-        p_do = do + o_t[:, None] * stride_vo + o_v[None, :]
-        p_h = h + o_v[:, None] + o_k[None, :] * V
-        p_dh = dh + o_v[:, None] + o_k[None, :] * V
-        # [BT, BV]
-        b_v = tl.load(p_v, mask=m_v, other=0.0)
-        b_v_new = tl.load(p_v_new, mask=m_v, other=0.0)
-        b_do = tl.load(p_do, mask=m_v, other=0.0)
-        # [BV, BK]
-        b_h = tl.load(p_h, mask=m_hv, other=0.0)
-        b_dh = tl.load(p_dh, mask=m_hv, other=0.0)
-        b_dgk_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
-
-        # [BT, BV] @ [BV, BK] -> [BT, BK]
-        b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-        b_dk = tl.dot(b_v, b_dh.to(b_v.dtype), b_dk)
-        b_db = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_db)
-        p_dv = dv + o_t[:, None] * stride_vo + o_v[None, :]
-        b_dv = tl.load(p_dv, mask=m_v, other=0.0)
-        b_dw = tl.dot(b_dv.to(b_v.dtype), b_h.to(b_v.dtype), b_dw)
-
-    m_k = (i_k*BK+tl.arange(0, BK)) < K
-    last_idx = min(i_t * BT + BT, T) - 1
-    b_gk_last = tl.load(gk + last_idx * stride_qk + i_k*BK + tl.arange(0, BK), mask=m_k, other=float('-inf'))
-    b_dgk_last *= exp2(b_gk_last)
-    m_kk = m_t[:, None] & m_k[None, :]
-    p_k = k + o_t[:, None] * stride_qk + o_k[None, :]
-    p_b = b + o_t[:, None] * stride_qk + o_k[None, :]
-    b_k = tl.load(p_k, mask=m_kk, other=0.0)
-    b_b = tl.load(p_b, mask=m_kk, other=0.0)
-    b_dgk_last += tl.sum(b_k * b_dk, axis=0)
-    b_dgk_last += tl.sum(b_b * b_db, axis=0)
-    tl.store(dgk_last + tl.arange(0, BK) + i_k * BK, b_dgk_last, mask=m_k)
-
-    p_dw = dw + o_t[:, None] * stride_qk + o_k[None, :]
-    p_dk = dk + o_t[:, None] * stride_qk + o_k[None, :]
-    p_db = db + o_t[:, None] * stride_qk + o_k[None, :]
-    p_dq = dq + o_t[:, None] * stride_qk + o_k[None, :]
-    tl.store(p_dw, b_dw.to(p_dw.dtype.element_ty), mask=m_kk)
-    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_kk)
-    tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_kk)
-    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_kk)
 
 
 def chunk_dplr_bwd_o_verifier(k: torch.Tensor, *args, **kwargs) -> tuple[bool, str | None]:
