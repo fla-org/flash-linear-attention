@@ -14,6 +14,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_dqkg
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
+from fla.utils import IS_NVIDIA
 
 
 def chunk_gated_delta_rule_bwd(
@@ -55,16 +56,37 @@ def chunk_gated_delta_rule_bwd(
     if cp_context is not None:
         initial_state = expand_h0(initial_state, context=cp_context)
 
-    if h is None:
+    # recomputed h and dh stay internal to backward; V-first [V, K] avoids SMEM transpose
+    # bank conflicts in bwd_wy_dqkg on NVIDIA GPUs without changing public state layouts
+    use_internal_v_first = (
+        not state_v_first
+        and h is None
+        and cp_context is None
+        and IS_NVIDIA
+    )
+    bwd_state_v_first = True if use_internal_v_first else state_v_first
+    initial_state_bwd = (
+        initial_state.transpose(-1, -2).contiguous()
+        if (use_internal_v_first and initial_state is not None)
+        else initial_state
+    )
+    dht_bwd = (
+        dht.transpose(-1, -2).contiguous()
+        if (use_internal_v_first and dht is not None)
+        else dht
+    )
+
+    recomputed_h = h is None
+    if recomputed_h:
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,
             u=u,
             g=g,
-            initial_state=initial_state,
+            initial_state=initial_state_bwd,
             output_final_state=False,
             chunk_size=chunk_size,
-            state_v_first=state_v_first,
+            state_v_first=bwd_state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
@@ -81,7 +103,7 @@ def chunk_gated_delta_rule_bwd(
     )
 
     if cp_context is not None:
-        dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+        dht_bwd, initial_state_bwd = chunk_gated_delta_rule_bwd_dhu_pre_process(
             q=q,
             k=k,
             w=w,
@@ -89,10 +111,10 @@ def chunk_gated_delta_rule_bwd(
             dv=dv,
             g=g,
             scale=scale,
-            state_v_first=state_v_first,
+            state_v_first=bwd_state_v_first,
             cu_seqlens=cu_seqlens,
-            dht=dht,
-            initial_state=initial_state,
+            dht=dht_bwd,
+            initial_state=initial_state_bwd,
             context=cp_context,
             chunk_size=chunk_size,
         )
@@ -104,14 +126,16 @@ def chunk_gated_delta_rule_bwd(
         do=do,
         dv=dv,
         g=g,
-        h0=initial_state,
-        dht=dht,
+        h0=initial_state_bwd,
+        dht=dht_bwd,
         scale=scale,
-        state_v_first=state_v_first,
+        state_v_first=bwd_state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    if use_internal_v_first and dh0 is not None:
+        dh0 = dh0.transpose(-1, -2).contiguous()
     del w
     dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_wy_dqkg(
         q=q,
@@ -126,11 +150,14 @@ def chunk_gated_delta_rule_bwd(
         dh=dh,
         dv=dv,
         scale=scale,
-        state_v_first=state_v_first,
+        state_v_first=bwd_state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del dh
+    if recomputed_h:
+        del h, v_new
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_input,

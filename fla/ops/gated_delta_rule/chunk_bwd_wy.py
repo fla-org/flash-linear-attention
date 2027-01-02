@@ -79,7 +79,13 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
         if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
     key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V', 'USE_G'],
-    prune_configs_by={'early_config_prune': prune_wy_bwd_configs},
+    prune_configs_by={
+        'early_config_prune': lambda configs, nargs, **kwargs: [
+            c for c in prune_wy_bwd_configs(configs, nargs, **kwargs)
+            if not (check_shared_mem('ampere') and c.num_warps == 2 and (c.kwargs['BK'] >= 64 or c.kwargs['BV'] >= 128))
+            if not (check_shared_mem('ampere') and c.kwargs['BV'] == 128 and c.num_stages == 4)
+        ],
+    },
     restore_value=['dv'],
     **autotune_cache_kwargs,
 )
