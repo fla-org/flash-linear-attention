@@ -67,6 +67,7 @@ class FLACPContext:
     is_first_by_part: tuple[bool, bool] | None = None
     is_last_by_part: tuple[bool, bool] | None = None
     pre_num_conv_tokens_by_part: tuple[int, int] | None = None
+    cache_local_transition: bool = False
 
     def __init__(
         self,
@@ -90,6 +91,7 @@ class FLACPContext:
         is_first_by_part: tuple[bool, bool] | None = None,
         is_last_by_part: tuple[bool, bool] | None = None,
         pre_num_conv_tokens_by_part: tuple[int, int] | None = None,
+        cache_local_transition: bool = False,
         **kwargs,
     ):
         _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -104,6 +106,9 @@ class FLACPContext:
         self.pre_num_conv_tokens = pre_num_conv_tokens
         self.pre_num_ranks_dev = pre_num_ranks_dev
         self.post_num_ranks_dev = post_num_ranks_dev
+        if cache_local_transition and layout != 'contiguous':
+            raise NotImplementedError("Local transition caching requires contiguous CP.")
+        self.cache_local_transition = cache_local_transition
         self.layout = layout
         self.part_len = part_len
         self.front_num_seqs = front_num_seqs
@@ -181,6 +186,7 @@ def get_cp_cu_seqlens(
     conv1d_kernel_size: int | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    cache_local_transition: bool = False,
     **kwargs,
 ) -> FLACPContext:
     _validate_cp_kwargs(use_tf32x3_affine_chain=use_tf32x3_affine_chain, **kwargs)
@@ -217,6 +223,7 @@ def get_cp_cu_seqlens(
         )
         return FLACPContext(
             group=group,
+            cache_local_transition=cache_local_transition,
             cu_seqlens=cu_seqlens_local.to(device=cu_seqlens.device, non_blocking=True),
             cu_seqlens_cpu=cu_seqlens_local,
             is_last_rank=is_last_rank,
@@ -264,6 +271,7 @@ def get_cp_cu_seqlens(
         cu_seqlens_cpu=cu_seqlens_local,
         conv1d_kernel_size=conv1d_kernel_size,
         layout='zigzag',
+        cache_local_transition=cache_local_transition,
         part_len=part_len,
         front_num_seqs=len(cu_seqlens_front) - 1,
         pre_num_ranks_by_part=(front_pre_num_ranks, back_pre_num_ranks),
@@ -281,6 +289,7 @@ def build_cp_context(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_tf32x3_affine_chain: bool = True,
     layout: str = 'contiguous',
+    cache_local_transition: bool = False,
     **kwargs,
 ) -> FLACPContext:
     """Build sequence partitions and rank metadata for a CP process group.
@@ -300,6 +309,9 @@ def build_cp_context(
             Partition layout. Default: 'contiguous'. Each rank receives one interval in contiguous mode.
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
+        cache_local_transition (bool, Optional):
+            Ascend KDA/GDN only. Reuse a matching local forward transition in backward.
+            Requires contiguous eager CP. Default: `False`.
 
     Returns:
         FLACPContext:
@@ -312,5 +324,6 @@ def build_cp_context(
         conv1d_kernel_size=conv1d_kernel_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+        cache_local_transition=cache_local_transition,
         **kwargs,
     )

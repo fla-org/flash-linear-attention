@@ -812,10 +812,16 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_local_transition: bool = False,
+) -> torch.Tensor | None | tuple[torch.Tensor | None, torch.Tensor | None]:
     """Forward pre-process for CP on NPU."""
     if context is None or context.group is None:
-        return initial_state
+        return (initial_state, None) if return_local_transition else initial_state
+    if context.cache_local_transition:
+        if use_graph or context.layout != 'contiguous':
+            raise NotImplementedError("Local transition caching requires eager contiguous CP.")
+        if not return_local_transition:
+            raise NotImplementedError("Local transition caching requires the KDA or GDN autograd integration.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
@@ -962,6 +968,13 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
             rank,
             use_graph,
         )
+    if return_local_transition:
+        # Forward exports the last document and backward consumes the first.
+        # Clone the transition so the saved tensor does not retain the state columns.
+        local_transition = None
+        if context.cache_local_transition and N == 1 and not context.is_first_rank and not context.is_last_rank:
+            local_transition = hm[..., V:].clone(memory_format=torch.contiguous_format)
+        return initial_state, local_transition
     return initial_state
 
 
@@ -983,7 +996,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     context: FLACPContext | None = None,
     chunk_size: int = 64,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    local_transition: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Backward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return dht, initial_state
@@ -1004,8 +1018,18 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     g = _contig_gate(g, HV)
     block_size = _get_block_size(K, V)
 
-    def launch_bwd(dhm_part, cu_win):
-        nv_chunks = triton.cdiv(V, block_size) + triton.cdiv(K, block_size)
+    if local_transition is not None:
+        if (not context.cache_local_transition or use_graph or context.layout != 'contiguous'
+                or N != 1 or context.is_first_rank or context.is_last_rank):
+            raise ValueError("Cached local M requires the same forward/backward document window.")
+        if (local_transition.shape != (HV, K, K) or local_transition.dtype != torch.float32
+                or local_transition.device != q.device):
+            raise ValueError("Cached local M must be FP32 [HV, K, K] on the input device.")
+
+    def launch_bwd(dhm_part, cu_win, compute_transition=True):
+        nv_chunks = triton.cdiv(V, block_size)
+        if compute_transition:
+            nv_chunks += triton.cdiv(K, block_size)
         _launch_preprocess_kernel(
             pre_process_bwd_kernel_merged_npu,
             nv_chunks=nv_chunks,
@@ -1102,7 +1126,12 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     # graph mode always launches: a first rank's dhm is never read, but the all-gather
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_first_rank:
-        launch_bwd(dhm, cu_seqlens[:2])
+        # The first document ends at the first local reset or the global end.
+        # Its reverse transition multiplies a zero terminal gradient.
+        head_ends_here = context.cache_local_transition and not use_graph and (N > 1 or context.is_last_rank)
+        launch_bwd(dhm, cu_seqlens[:2], compute_transition=local_transition is None and not head_ends_here)
+        if local_transition is not None:
+            dhm[..., V:].copy_(local_transition.transpose(-1, -2))
 
     ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
 

@@ -38,9 +38,12 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext | None = None,
     use_graph: bool = False,
-) -> torch.Tensor | None:
+    return_local_transition: bool = False,
+) -> torch.Tensor | None | tuple[torch.Tensor | None, torch.Tensor | None]:
     if context is None or context.group is None:
-        return initial_state
+        return (initial_state, None) if return_local_transition else initial_state
+    if context.cache_local_transition or return_local_transition:
+        raise NotImplementedError("Local transition caching requires the Ascend KDA or GDN backend.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
@@ -156,9 +159,12 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     context: FLACPContext | None = None,
     chunk_size: int = 64,
     use_graph: bool = False,
+    local_transition: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if context is None or context.group is None:
         return dht, initial_state
+    if context.cache_local_transition or local_transition is not None:
+        raise NotImplementedError("Local transition caching requires the Ascend KDA or GDN backend.")
     assert dht is None, "When enable CP, the provided dht must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)

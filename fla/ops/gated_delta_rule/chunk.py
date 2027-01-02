@@ -70,7 +70,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             )
         elif cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-        g, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
+        g, o, A, final_state, initial_state, g_input, h, w, v_new, local_transition = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -115,6 +115,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w,
             v_new,
             h,
+            local_transition,
         )
         ctx.scale = scale
         ctx.chunk_size = chunk_size
@@ -156,6 +157,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w,
             v_new,
             h,
+            local_transition,
         ) = ctx.saved_tensors
         dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
             q=q,
@@ -180,6 +182,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w=w,
             v_new=v_new,
             h=h,
+            local_transition=local_transition,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
