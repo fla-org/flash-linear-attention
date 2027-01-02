@@ -76,6 +76,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -84,7 +85,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_c, i_bh, i_t = unflatten_program_id(NC * NC, B * H)
     i_b, i_h = i_bh // H, i_bh % H
     i_i, i_j = i_c // NC, i_c % NC
     if IS_VARLEN:
@@ -157,14 +158,16 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
     BK: tl.constexpr,
+    NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_i, i_bh, i_t = unflatten_program_id(NC, B * H)
     i_b, i_h = i_bh // H, i_bh % H
     i_j = i_i
     if IS_VARLEN:
@@ -241,19 +244,18 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_tc = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_kc, i_bh, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC, B * H)
     i_b, i_h = i_bh // H, i_bh % H
-    i_t, i_i = (i_tc // NC).to(tl.int64), i_tc % NC
+    i_k, i_i = i_kc // NC, i_kc % NC
     i_j = i_i
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        all = T
+        all = tl.cast(T, tl.int64)
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
-        all = B * T
+        all = tl.cast(B, tl.int64) * T
 
     if i_t * BT + i_i * BC >= T:
         return
@@ -315,19 +317,20 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
     H: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
+    NC: tl.constexpr,
     NK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_c, i_bh, i_t = unflatten_program_id(NC, B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        all = T
+        all = tl.cast(T, tl.int64)
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
-        all = B * T
+        all = tl.cast(B, tl.int64) * T
 
     if i_t * BT + i_c * BC >= T:
         return
@@ -371,6 +374,7 @@ def chunk_gla_fwd_kernel_o(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -382,8 +386,7 @@ def chunk_gla_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_v, i_bh, i_t = unflatten_program_id(tl.cdiv(V, BV), B * HV)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -477,6 +480,7 @@ def chunk_gla_bwd_kernel_intra(
     cu_seqlens,
     chunk_indices,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
@@ -485,8 +489,7 @@ def chunk_gla_bwd_kernel_intra(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_kc, i_bh, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC, B * H)
     i_b, i_h = i_bh // H, i_bh % H
     i_k, i_i = i_kc // NC, i_kc % NC
     if IS_VARLEN:
@@ -624,13 +627,14 @@ def chunk_gla_bwd_kernel_dA(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_bh, i_t = unflatten_program_id(B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -688,6 +692,7 @@ def chunk_gla_bwd_kernel_dv(
     cu_seqlens,
     chunk_indices,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -697,8 +702,7 @@ def chunk_gla_bwd_kernel_dv(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
 ):
-    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_v, i_bh, i_t = unflatten_program_id(tl.cdiv(V, BV), B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -789,6 +793,7 @@ def chunk_gla_bwd_kernel_inter(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -798,8 +803,7 @@ def chunk_gla_bwd_kernel_inter(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
 ):
-    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_bh, i_t = unflatten_program_id(tl.cdiv(K, BK), B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -912,7 +916,7 @@ def chunk_gla_fwd_intra_gk(
     NC = triton.cdiv(BT, BC)
 
     A = q.new_empty(B, T, H, BT, dtype=torch.float)
-    grid = (NT, NC * NC, B * H)
+    grid = (NC * NC * B * H * NT,)
     chunk_gla_fwd_A_kernel_intra_sub_inter[grid](
         q=q,
         k=k,
@@ -922,6 +926,7 @@ def chunk_gla_fwd_intra_gk(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        B=B,
         H=H,
         K=K,
         BT=BT,
@@ -929,7 +934,7 @@ def chunk_gla_fwd_intra_gk(
         NC=NC,
     )
 
-    grid = (NT, NC, B * H)
+    grid = (NC * B * H * NT,)
     # load the entire [BC, K] blocks into SRAM at once
     if K <= 256:
         BK = max(triton.next_power_of_2(K), 16)
@@ -942,11 +947,13 @@ def chunk_gla_fwd_intra_gk(
             chunk_indices=chunk_indices,
             scale=scale,
             T=T,
+            B=B,
             H=H,
             K=K,
             BT=BT,
             BC=BC,
             BK=BK,
+            NC=NC,
         )
     # split then merge
     else:
@@ -954,7 +961,7 @@ def chunk_gla_fwd_intra_gk(
         NK = triton.cdiv(K, BK)
         A_intra = q.new_empty(NK, B, T, H, BC, dtype=torch.float)
 
-        grid = (NK * NT * NC, B * H)
+        grid = (NK * NC * B * H * NT,)
         chunk_gla_fwd_A_kernel_intra_sub_intra_split[grid](
             q=q,
             k=k,
@@ -973,7 +980,7 @@ def chunk_gla_fwd_intra_gk(
             NC=NC,
         )
 
-        grid = (NT, NC, B * H)
+        grid = (NC * B * H * NT,)
         chunk_gla_fwd_A_kernel_intra_sub_intra_merge[grid](
             A=A_intra,
             A2=A,
@@ -984,6 +991,7 @@ def chunk_gla_fwd_intra_gk(
             H=H,
             BT=BT,
             BC=BC,
+            NC=NC,
             NK=NK,
         )
     return A
@@ -1013,7 +1021,7 @@ def chunk_gla_fwd_o_gk(
     # varlen calls keep zeros: vllm pads v, and the graph path skips padding chunks;
     # otherwise the kernel writes every element of o
     o = torch.zeros_like(v) if cu_seqlens is not None else torch.empty_like(v)
-    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * B * HV * NT,)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
         v=v,
@@ -1025,6 +1033,7 @@ def chunk_gla_fwd_o_gk(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        B=B,
         H=H,
         HV=HV,
         K=K,
@@ -1054,7 +1063,7 @@ def chunk_gla_bwd_dA(
     BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
-    grid = (NT, B * H)
+    grid = (B * H * NT,)
     chunk_gla_bwd_kernel_dA[grid](
         v=v,
         do=do,
@@ -1063,6 +1072,7 @@ def chunk_gla_bwd_dA(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        B=B,
         H=H,
         V=V,
         BT=BT,
@@ -1091,7 +1101,7 @@ def chunk_gla_bwd_dv(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dv = torch.empty_like(do)
-    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * B * H * NT,)
     chunk_gla_bwd_kernel_dv[grid](
         k=k,
         g=g,
@@ -1102,6 +1112,7 @@ def chunk_gla_bwd_dv(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
+        B=B,
         H=H,
         K=K,
         V=V,
@@ -1134,7 +1145,7 @@ def chunk_gla_bwd_dqk_intra(
 
     dq = torch.empty_like(q, dtype=torch.float)
     dk = torch.empty_like(k, dtype=torch.float)
-    grid = (NK * NC * NT, B * H)
+    grid = (NK * NC * B * H * NT,)
     chunk_gla_bwd_kernel_intra[grid](
         q=q,
         k=k,
@@ -1145,6 +1156,7 @@ def chunk_gla_bwd_dqk_intra(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
+        B=B,
         H=H,
         K=K,
         BT=BT,
@@ -1182,7 +1194,7 @@ def chunk_gla_bwd_dqkg(
     dg = torch.empty_like(g)
     dq2 = torch.empty_like(dq)
     dk2 = torch.empty_like(dk)
-    def grid(meta): return (triton.cdiv(K, meta['BK']) * NT, B * H)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * B * H * NT,)
     chunk_gla_bwd_kernel_inter[grid](
         q=q,
         k=k,
@@ -1200,6 +1212,7 @@ def chunk_gla_bwd_dqkg(
         chunk_indices=chunk_indices,
         scale=scale,
         T=T,
+        B=B,
         H=H,
         K=K,
         V=V,
