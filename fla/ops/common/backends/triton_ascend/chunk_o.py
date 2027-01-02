@@ -26,6 +26,9 @@ from fla.ops.utils.index import ensure_cu_seqlens_cpu, partition_chunk_indices_f
 from fla.ops.utils.op import exp2
 from fla.ops.utils.triton_ascend.addressing import chunk_token_rows, clamp_token_rows, mload, mstore
 from fla.utils import (
+    IS_ASCEND_950PR,
+    TRITON_ASCEND_ABOVE_3_2_2,
+    TRITON_ASCEND_ABOVE_3_2_2_POST2,
     ascend_compile_kwargs,
     ascend_disable_dynamiccv,
     autotune_cache_kwargs,
@@ -2137,6 +2140,13 @@ def chunk_bwd_dv_npu(
     if not fp32_gamma:
         # cap CV workspace slots without disabling multibuffering (triton-ascend#3972)
         compile_kwargs.pop('multibuffer', None)
+    if (
+        IS_ASCEND_950PR and g_gamma is not None
+        and TRITON_ASCEND_ABOVE_3_2_2 and not TRITON_ASCEND_ABOVE_3_2_2_POST2
+    ):
+        # automatic sub-block binding miscompiles scalar gates on 3.2.2; post2 passes the reproducer.
+        # https://github.com/triton-lang/triton-ascend/issues/3692
+        compile_kwargs['enable_auto_bind_sub_block'] = False
     if grid[0] * grid[1] > ASCEND_LAUNCH_BLOCK_BUDGET:
         launch_grid_chunked(
             kernel=chunk_bwd_kernel_dv_npu,
