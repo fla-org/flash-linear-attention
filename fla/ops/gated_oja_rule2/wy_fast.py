@@ -107,12 +107,12 @@ def oja2_fwd_kernel_wy(
 
 
 @triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
+        for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
     key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
@@ -176,11 +176,11 @@ def oja2_bwd_kernel_wy(
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_bg = tl.load(p_bg, mask=m_tv, other=0.0)
         b_gv_exp = exp(tl.load(p_gv, mask=m_tv, other=0.0))
-        b_vbg = b_bg * b_v * b_gv_exp
         b_dw = tl.load(p_dw, mask=m_tv, other=0.0)
 
-        b_dA = tl.dot(b_dw, tl.trans(b_vbg).to(b_dw.dtype), b_dA)
+        b_dA = tl.dot(b_dw, tl.trans(b_bg * b_v * b_gv_exp).to(b_dw.dtype), b_dA)
         b_dvbg = tl.dot(b_A, b_dw.to(b_A.dtype))
+        b_vbg = b_bg * b_v * b_gv_exp
         b_dv = b_dvbg * b_bg * b_gv_exp
         b_dbg = b_dvbg * b_v * b_gv_exp
         b_dgv = b_dvbg * b_vbg
