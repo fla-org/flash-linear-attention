@@ -101,7 +101,9 @@ def chunk_oja2_fwd_kernel_kkt(
                 b_gn = tl.load(g + row_start * (H * K) + ok, mask=mk, other=0.0)
                 b_gi = tl.load(g + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
                 b_bi = tl.load(b + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-                b_ki = (b_bi * tl.load(k + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)).to(k.dtype.element_ty)
+                b_ki = (
+                    b_bi * tl.load(k + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
+                ).to(k.dtype.element_ty)
                 b_kt = tl.load(k + ok[:, None] + o_j[None, :] * (H * K), mask=m_jk_i, other=0.0) * exp(
                     b_gn[:, None] - tl.load(g + ok[:, None] + o_j[None, :] * (H * K), mask=m_jk_i, other=0.0)
                 )
@@ -118,7 +120,11 @@ def chunk_oja2_fwd_kernel_kkt(
             b_kj = tl.load(p_kj, mask=m_k, other=0.0).to(tl.float32)
             b_gj = tl.load(p_gj, mask=m_k, other=0.0).to(tl.float32)
             m_gt = (o_c > j) & m_r
-            b_Aj = tl.where(m_gt, tl.sum(b_kf * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_g - b_gj[None, :], 0.0)), 1), 0.0)
+            b_Aj = tl.where(
+                m_gt,
+                tl.sum(b_kf * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_g - b_gj[None, :], 0.0)), 1),
+                0.0,
+            )
             b_A_diag = tl.where(o_c[None, :] == j, b_Aj[:, None], b_A_diag)
             p_kj += H * K
             p_gj += H * K
@@ -137,7 +143,11 @@ def chunk_oja2_fwd_kernel_kkt(
                 b_kj = tl.load(pkj, mask=mk, other=0.0).to(tl.float32)
                 b_gj = tl.load(pgj, mask=mk, other=0.0).to(tl.float32)
                 m_gt = (o_c > j) & m_r
-                b_Aj = tl.where(m_gt, tl.sum(b_ki * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_gi - b_gj[None, :], 0.0)), 1), 0.0)
+                b_Aj = tl.where(
+                    m_gt,
+                    tl.sum(b_ki * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_gi - b_gj[None, :], 0.0)), 1),
+                    0.0,
+                )
                 b_A_diag = tl.where(o_c[None, :] == j, b_A_diag + b_Aj[:, None], b_A_diag)
                 pkj += H * K
                 pgj += H * K
