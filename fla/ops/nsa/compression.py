@@ -229,8 +229,7 @@ def parallel_nsa_compression_bwd_kernel_dq(
         b_dp = tl.dot(b_do, b_v)
         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
         # [G, BC] @ [BC, BK] -> [G, BK]
-        b_dq = tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k), b_dq)
-    b_dq *= scale
+        b_dq = tl.dot((b_ds * scale).to(b_k.dtype), tl.trans(b_k), b_dq)
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_q)
 
 

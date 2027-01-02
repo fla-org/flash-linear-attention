@@ -673,3 +673,28 @@ def test_parallel_attn_invalid_inputs():
         parallel_attn(q, k, v_bad_t)
     with pytest.raises(ValueError, match='window_size must be positive'):
         parallel_attn(q, k, torch.randn((2, 16, 2, 64), dtype=torch.bfloat16, device=device), window_size=0)
+
+
+def test_parallel_attn_bds_pre_scale_no_fp16_overflow():
+    from fla.ops.attn.naive import naive_parallel_attn
+    from fla.ops.attn.parallel import parallel_attn
+
+    B, T, H, K, V = 1, 16, 1, 128, 128
+    q = torch.full((B, T, H, K), 0.5, device=device, dtype=torch.float16)
+    k = torch.full((B, T, H, K), 0.5, device=device, dtype=torch.float16)
+    v = torch.zeros(B, T, H, V, device=device, dtype=torch.float16)
+    v[0, 0], v[0, 1] = 32.0, -32.0
+    do = torch.full((B, T, H, V), 32.0, device=device, dtype=torch.float16)
+
+    q_t, k_t, v_t = [t.clone().requires_grad_(True) for t in (q, k, v)]
+    o_t = parallel_attn(q_t, k_t, v_t)
+    (o_t[0] if isinstance(o_t, tuple) else o_t).backward(do)
+
+    q_r, k_r, v_r = [t.float().clone().requires_grad_(True) for t in (q, k, v)]
+    o_r = naive_parallel_attn(q_r, k_r, v_r)
+    (o_r[0] if isinstance(o_r, tuple) else o_r).backward(do.float())
+
+    assert torch.isfinite(q_t.grad).all()
+    assert torch.isfinite(k_t.grad).all()
+    assert_close("dq", q_r.grad, q_t.grad, 1e-2)
+    assert_close("dk", k_r.grad, k_t.grad, 1e-2)

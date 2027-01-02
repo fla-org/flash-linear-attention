@@ -275,10 +275,10 @@ def parallel_stickbreaking_attn_bwd_kernel_dq(
         # see README.md for the logit gradient formula
         b_delta = b_delta_acc[:, None] + _stickbreaking_attn_exclusive_cumsum(b_x=b_pdp, AXIS=1)
         b_ds = tl.where(m_s, exp2(b_log_om_beta) * b_pdp - exp2(b_s + b_log_om_beta) * b_delta, 0.)
-        b_dq += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k))
+        b_dq += tl.dot((b_ds * scale).to(b_k.dtype), tl.trans(b_k))
         b_delta_acc += tl.sum(b_pdp, 1)
 
-    tl.store(p_dq, (b_dq * scale).to(p_dq.dtype.element_ty), mask=m_q[:, None] & (o_d[None, :] < K))
+    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_q[:, None] & (o_d[None, :] < K))
 
 
 @triton.heuristics({'IS_VARLEN': lambda args: args['cu_seqlens'] is not None})
@@ -379,9 +379,9 @@ def parallel_stickbreaking_attn_bwd_kernel_dkv(
             # [BS, BV]
             b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
             # [BS, BK]
-            b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
+            b_dk = tl.dot((b_ds * scale).to(b_q.dtype), b_q, b_dk)
 
-    tl.store(p_dk, (b_dk * scale).to(p_dk.dtype.element_ty), mask=m_k[:, None] & (o_d[None, :] < K))
+    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k[:, None] & (o_d[None, :] < K))
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_k[:, None] & (o_v[None, :] < V))
 
 

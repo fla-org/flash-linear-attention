@@ -306,7 +306,7 @@ def parallel_attn_bwd_kernel_dq(
         b_dp = tl.dot(b_do, b_v)
         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dq = tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k), b_dq)
+        b_dq = tl.dot((b_ds * scale).to(b_k.dtype), tl.trans(b_k), b_dq)
         if USE_G:
             b_dg += tl.sum(b_ds, 1)
 
@@ -340,11 +340,10 @@ def parallel_attn_bwd_kernel_dq(
         b_dp = tl.dot(b_do, b_v)
         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dq = tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k), b_dq)
+        b_dq = tl.dot((b_ds * scale).to(b_k.dtype), tl.trans(b_k), b_dq)
         if USE_G:
             b_dg += tl.sum(b_ds, 1)
 
-    b_dq *= scale
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_q[:, None] & (o_d[None, :] < K))
     if USE_G:
         p_dg = dg_cumsum + bos * HQ + i_hq + o_q * HQ
@@ -461,7 +460,7 @@ def parallel_attn_bwd_kernel_dkv(
         # [BT, BS]
         b_ds = b_p * (b_dp - b_delta[None, :])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
+        b_dk = tl.dot((b_ds * scale).to(b_q.dtype), b_q, b_dk)
         if USE_G:
             b_dg -= tl.sum(b_ds, 1)
 
@@ -503,11 +502,10 @@ def parallel_attn_bwd_kernel_dkv(
         # [BT, BS]
         b_ds = b_p * (b_dp - b_delta[None, :])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
+        b_dk = tl.dot((b_ds * scale).to(b_q.dtype), b_q, b_dk)
         if USE_G:
             b_dg -= tl.sum(b_ds, 1)
 
-    b_dk = b_dk * scale
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k[:, None] & (o_d[None, :] < K))
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_k[:, None] & (o_v[None, :] < V))
     if USE_G:

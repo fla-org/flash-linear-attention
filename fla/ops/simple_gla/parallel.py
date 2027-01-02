@@ -226,7 +226,7 @@ def parallel_simple_gla_bwd_kernel_dq(
             if i_s > 0:
                 b_dq *= exp2(b_gn - b_gp)
         # [BT, BS] @ [BS, BK] = [BT, BK]
-        b_dq = tl.dot(b_ds.to(b_v.dtype), b_k, b_dq)
+        b_dq = tl.dot((b_ds * scale).to(b_v.dtype), b_k, b_dq)
 
     if USE_G:
         # [BT,]
@@ -253,9 +253,7 @@ def parallel_simple_gla_bwd_kernel_dq(
         m_s = (o_q[:, None] >= o_k[None, :]) & (m_q[:, None] & m_k[None, :])
         b_ds = tl.where(m_s, b_ds, 0)
         # [BT, BK]
-        b_dq = tl.dot(b_ds.to(b_k.dtype), b_k, b_dq)
-
-    b_dq *= scale
+        b_dq = tl.dot((b_ds * scale).to(b_k.dtype), b_k, b_dq)
     p_dq = dq + o_q[:, None] * (H*K) + o_kk[None, :]
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
     if USE_G:
@@ -334,9 +332,9 @@ def parallel_simple_gla_bwd_kernel_dkv(
                 b_ds *= b_gqn[None, :]
                 b_s *= b_gqn[None, :]
         # [BT, BK]
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
+        b_dk = tl.dot((b_ds * scale).to(b_q.dtype), b_q, b_dk)
         # [BT, BV]
-        b_dv = tl.dot(b_s.to(b_do.dtype), b_do, b_dv)
+        b_dv = tl.dot((b_s * scale).to(b_do.dtype), b_do, b_dv)
 
     if USE_G:
         b_gn = tl.load(g + (min(i_t * BT + BT, T) - 1) * H)
@@ -369,10 +367,8 @@ def parallel_simple_gla_bwd_kernel_dkv(
         b_s = tl.where(m_s, b_s, 0)
         b_ds = tl.where(m_s, b_ds, 0)
         # [BT, BK]
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
-        b_dv = tl.dot(b_s.to(b_do.dtype), b_do, b_dv)
-    b_dk *= scale
-    b_dv *= scale
+        b_dk = tl.dot((b_ds * scale).to(b_q.dtype), b_q, b_dk)
+        b_dv = tl.dot((b_s * scale).to(b_do.dtype), b_do, b_dv)
     p_dk = dk + o_k[:, None] * (H*K) + o_kk[None, :]
     p_dv = dv + o_k[:, None] * (H*V) + o_vv[None, :]
     tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_kk)
