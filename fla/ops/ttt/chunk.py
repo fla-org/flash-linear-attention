@@ -161,6 +161,7 @@ def chunk_ttt_linear_fwd_kernel_o(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -169,8 +170,7 @@ def chunk_ttt_linear_fwd_kernel_o(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_v, i_bh, i_t = unflatten_program_id(tl.cdiv(V, BV), B * H)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -370,6 +370,7 @@ def chunk_ttt_linear_bwd_kernel_dv_local(
     chunk_indices,
     scale,
     T,
+    B: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -378,7 +379,7 @@ def chunk_ttt_linear_bwd_kernel_dv_local(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_bh, i_t = unflatten_program_id(B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -635,8 +636,7 @@ def chunk_bwd_kernel_dqke(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
-    i_bh = tl.program_id(1).to(tl.int64)
+    i_k, i_bh, i_t = unflatten_program_id(tl.cdiv(K, BK), B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -826,7 +826,7 @@ def chunk_ttt_linear_fwd_o(
 
     o = torch.empty_like(v)
 
-    grid = (NV * NT, B * H)
+    grid = (NV * B * H * NT,)
     chunk_ttt_linear_fwd_kernel_o[grid](
         q,
         k,
@@ -839,6 +839,7 @@ def chunk_ttt_linear_fwd_o(
         chunk_indices,
         scale,
         T=T,
+        B=B,
         H=H,
         K=K,
         V=V,
@@ -936,7 +937,7 @@ def chunk_ttt_linear_bwd_dv_local(
     BV = min(max(triton.next_power_of_2(V), 16), 128)
 
     dv = torch.empty_like(do)
-    grid = (NT, B * H)
+    grid = (B * H * NT,)
     chunk_ttt_linear_bwd_kernel_dv_local[grid](
         q,
         k,
@@ -947,6 +948,7 @@ def chunk_ttt_linear_bwd_dv_local(
         chunk_indices,
         scale,
         T=T,
+        B=B,
         H=H,
         K=K,
         V=V,
@@ -1183,7 +1185,7 @@ def chunk_ttt_linear_bwd_dqke(
     dq = torch.empty_like(q)
     dk = torch.empty_like(k)
     de = torch.empty_like(eta)
-    grid = (NK * NT, B * H)
+    grid = (NK * B * H * NT,)
 
     chunk_bwd_kernel_dqke[grid](
         q=q,
