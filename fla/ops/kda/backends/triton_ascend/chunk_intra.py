@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -972,7 +972,8 @@ def chunk_kda_bwd_kernel_intra_npu(
                         b_dAkk_j = mload(p_dAkk + o_dA_c + j, m_row, MASK_DMA)
                         b_kj = mload(p_k + i_ti * (H * K) + j * (H * K) + o_k, m_k, MASK_DMA).to(tl.float32)
                         b_gkj = mload(p_g + i_ti * (HV * K) + j * (HV * K) + o_k, m_k, MASK_DMA).to(tl.float32)
-                        m_i = o_i[:, None] > j
+                        # Keep both strict triangles in this form so Triton-Ascend can lower them to range slices.
+                        m_i = o_i[:, None] >= (j + 1)
                         b_gqk = exp2(b_g - b_gkj[None, :])
                         b_dq2 += tl.where(m_i, b_dAqk_j[:, None] * b_kj[None, :] * b_gqk, 0.)
                         b_dk2 += tl.where(m_i, b_dAkk_j[:, None] * b_kj[None, :] * b_gqk, 0.)
@@ -1065,7 +1066,7 @@ def chunk_kda_bwd_kernel_intra_npu(
                         b_kbj = mload(p_k + i_ti * (H * K) + j * (H * K) + o_k, m_k,
                                       MASK_DMA).to(tl.float32) * tl.load(p_beta + (i_ti + j) * HV)
                         b_gkj = mload(p_g + i_ti * (HV * K) + j * (HV * K) + o_k, m_k, MASK_DMA).to(tl.float32)
-                        m_i = o_i[:, None] < j
+                        m_i = (o_i[:, None] + 1) <= j
                         b_gkq = exp2(b_gkj[None, :] - b_g)
                         b_dkt += tl.where(m_i, b_dAqk_j[:, None] * b_qj[None, :] * b_gkq, 0.)
                         b_dkt += tl.where(m_i, b_dAkk_j[:, None] * b_kbj[None, :] * b_gkq, 0.)
