@@ -107,7 +107,7 @@ def prepare_precond_wy_repr_bwd_finalize_k_npu(
             tl.store(db + (bos * HV + i_h) + o_t * HV, b_db.to(db.dtype.element_ty), mask=m_t)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT_OFFSET', 'BH_OFFSET'])
 def prepare_precond_wy_repr_bwd_finalize_a2_dg_npu(
     k, k_precond, beta, dA_out, dg,
     cu_seqlens, chunk_indices, T,
@@ -115,7 +115,7 @@ def prepare_precond_wy_repr_bwd_finalize_a2_dg_npu(
     BT: tl.constexpr, BK: tl.constexpr,
     IS_VARLEN: tl.constexpr, BETA_T_CONTIG: tl.constexpr, DG_T_CONTIG: tl.constexpr,
     SAFE_TAIL: tl.constexpr,
-    NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    NT_OFFSET, BH_OFFSET,
 ):
     """Fuse A_asymm = (beta * k) @ k_precond^T with dg += row(dA*A) - col(dA*A)."""
     i_t = tl.cast(tl.program_id(0), tl.int64) + NT_OFFSET
