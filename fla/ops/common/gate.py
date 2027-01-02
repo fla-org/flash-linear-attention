@@ -294,6 +294,7 @@ def chunk_gate_cumsum_fwd_vector_kernel(
         for num_warps in [1, 2, 4, 8]
     ],
     key=['H', 'BT', 'IS_VARLEN', 'REVERSE', 'USE_LOWER_BOUND'],
+    reset_to_zero=['dA', 'dbias'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -324,19 +325,13 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
     i_bh, i_t = unflatten_program_id(B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_tg = i_t
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
         if USE_GRAPH and i_n < 0:
-            if USE_A:
-                tl.store(dA + i_tg * H + i_h, 0.0)
-            if USE_BIAS:
-                tl.store(dbias + i_tg * H + i_h, 0.0)
             return
         i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
-        i_tg = i_b * tl.cdiv(T, BT) + i_t
         bos, eos = i_b * T, i_b * T + T
 
     if REVERSE:
@@ -378,9 +373,9 @@ def chunk_gate_cumsum_bwd_scalar_kernel(
 
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_t)
     if USE_A:
-        tl.store(dA + i_tg * H + i_h, b_dA)
+        tl.atomic_add(dA + i_h, b_dA)
     if USE_BIAS:
-        tl.store(dbias + i_tg * H + i_h, tl.sum(b_dg, 0))
+        tl.atomic_add(dbias + i_h, tl.sum(b_dg, 0))
 
 
 @triton.heuristics({
@@ -633,16 +628,20 @@ def chunk_gate_cumsum_bwd(
         return dg_out, dA, dbias
 
     if dg.ndim == 3:
-        dA = dg.new_empty(B * NT, H, dtype=torch.float32) if A_log is not None else None
-        dbias = dg.new_empty(B * NT, H, dtype=torch.float32) if dt_bias is not None else None
+        if A_log is not None and dt_bias is not None:
+            dAb = torch.zeros((2, H), dtype=torch.float32, device=dg.device)
+            dA_buf, dbias_buf = dAb[0], dAb[1]
+        else:
+            dA_buf = torch.zeros((H,), dtype=torch.float32, device=dg.device) if A_log is not None else None
+            dbias_buf = torch.zeros((H,), dtype=torch.float32, device=dg.device) if dt_bias is not None else None
         chunk_gate_cumsum_bwd_scalar_kernel[(B * H * NT,)](
             dyg=dg,
             g=g,
             A_log=A_log,
             dt_bias=dt_bias,
             dg=dg_out,
-            dA=dA,
-            dbias=dbias,
+            dA=dA_buf,
+            dbias=dbias_buf,
             scale=scale,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
@@ -654,6 +653,9 @@ def chunk_gate_cumsum_bwd(
             REVERSE=reverse,
             USE_GRAPH=use_graph,
         )
+        dA = dA_buf.view_as(A_log).type_as(A_log) if A_log is not None else None
+        dbias = dbias_buf.view_as(dt_bias).to(dt_bias) if dt_bias is not None else None
+        return dg_out, dA, dbias
     else:
         S = dg.shape[3]
         # BS=16 keeps register pressure low at num_warps=1 while staying 32B-sector aligned
