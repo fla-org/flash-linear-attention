@@ -12,7 +12,9 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
-from fla.utils import autotune_cache_kwargs, check_shared_mem
+from fla.utils import autotune_cache_kwargs, is_nvidia_hopper
+
+_KKT_FWD_STAGES = [2, 3, 4] if is_nvidia_hopper else [1, 2, 3]
 
 
 @triton.heuristics({
@@ -21,8 +23,8 @@ from fla.utils import autotune_cache_kwargs, check_shared_mem
 @fla_cache_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4, 8]
-        for num_stages in [1, 2, 3]
+        for num_warps in [1, 2, 4, 8]
+        for num_stages in _KKT_FWD_STAGES
     ],
     key=['H', 'K', 'BT', 'BK', 'IS_VARLEN'],
     **autotune_cache_kwargs,
@@ -42,7 +44,6 @@ def chunk_oja2_fwd_kernel_kkt(
     BC: tl.constexpr,
     BK: tl.constexpr,
     NC: tl.constexpr,
-    SINGLE_K: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
@@ -64,59 +65,46 @@ def chunk_oja2_fwd_kernel_kkt(
     A += (bos * H + i_h) * BT
 
     o_c = tl.arange(0, BC).to(tl.int64)
-    o_k = tl.arange(0, BK).to(tl.int64)
     o_r = row_start + o_c
     m_r = o_r < T
-    m_k = o_k < K
-    m_rk = m_r[:, None] & m_k[None, :]
-    p_k = k + o_r[:, None] * (H * K) + o_k[None, :]
-    p_g = g + o_r[:, None] * (H * K) + o_k[None, :]
-    p_b = b + o_r[:, None] * (H * K) + o_k[None, :]
 
-    b_g = tl.load(p_g, mask=m_rk, other=0.0)
-    b_k = (tl.load(p_b, mask=m_rk, other=0.0) * tl.load(p_k, mask=m_rk, other=0.0)).to(k.dtype.element_ty)
-
-    # Strictly lower off-diagonal blocks [i_i, 0..i_i-1]
+    # Strictly lower off-diagonal blocks [i_i, 0..i_i-1]: accumulate across K in BK<=64 tiles directly into A
     for i_j in range(0, i_i):
         o_j = i_t * BT + i_j * BC + o_c
         m_j = o_j < T
-        m_jk = m_k[:, None] & m_j[None, :]
-        p_kt = k + o_k[:, None] + o_j[None, :] * (H * K)
-        p_gk = g + o_k[:, None] + o_j[None, :] * (H * K)
         o_Aj = i_j * BC + o_c
         m_Aj = m_r[:, None] & (o_Aj[None, :] < BT)
         p_A = A + o_r[:, None] * (H * BT) + o_Aj[None, :]
-        if SINGLE_K:
+        b_A = tl.zeros([BC, BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+            m_k = o_k < K
+            m_rk = m_r[:, None] & m_k[None, :]
+            m_jk = m_k[:, None] & m_j[None, :]
             b_gn = tl.load(g + row_start * (H * K) + o_k, mask=m_k, other=0.0)
-            b_kt = tl.load(p_kt, mask=m_jk, other=0.0) * exp(b_gn[:, None] - tl.load(p_gk, mask=m_jk, other=0.0))
-            b_A = tl.dot(b_k * exp(b_g - b_gn[None, :]), b_kt)
-            tl.store(p_A, b_A.to(A.dtype.element_ty), mask=m_Aj)
-        else:
-            b_A = tl.zeros([BC, BC], dtype=tl.float32)
-            for i_k in range(tl.cdiv(K, BK)):
-                ok = i_k * BK + o_k
-                mk = ok < K
-                m_rk_i = m_r[:, None] & mk[None, :]
-                m_jk_i = mk[:, None] & m_j[None, :]
-                b_gn = tl.load(g + row_start * (H * K) + ok, mask=mk, other=0.0)
-                b_gi = tl.load(g + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-                b_bi = tl.load(b + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-                b_ki = (
-                    b_bi * tl.load(k + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-                ).to(k.dtype.element_ty)
-                b_kt = tl.load(k + ok[:, None] + o_j[None, :] * (H * K), mask=m_jk_i, other=0.0) * exp(
-                    b_gn[:, None] - tl.load(g + ok[:, None] + o_j[None, :] * (H * K), mask=m_jk_i, other=0.0)
-                )
-                b_A = tl.dot(b_ki * exp(b_gi - b_gn[None, :]), b_kt, b_A)
-            tl.store(p_A, b_A.to(A.dtype.element_ty), mask=m_Aj)
+            b_g = tl.load(g + o_r[:, None] * (H * K) + o_k[None, :], mask=m_rk, other=0.0)
+            b_k = (tl.load(b + o_r[:, None] * (H * K) + o_k[None, :], mask=m_rk, other=0.0)
+                   * tl.load(k + o_r[:, None] * (H * K) + o_k[None, :], mask=m_rk, other=0.0)).to(k.dtype.element_ty)
+            b_kt = tl.load(k + o_k[:, None] + o_j[None, :] * (H * K), mask=m_jk, other=0.0)
+            b_gk = tl.load(g + o_k[:, None] + o_j[None, :] * (H * K), mask=m_jk, other=0.0)
+            b_A = tl.dot(b_k * exp(b_g - b_gn[None, :]), b_kt * exp(b_gn[:, None] - b_gk), b_A)
+        tl.store(p_A, b_A.to(A.dtype.element_ty), mask=m_Aj)
 
-    # Diagonal block [i_i, i_i]: reuse b_k and b_g already in registers when SINGLE_K
-    p_kj = k + row_start * (H * K) + o_k
-    p_gj = g + row_start * (H * K) + o_k
-    if SINGLE_K:
-        b_A_diag = tl.zeros([BC, BC], dtype=tl.float32)
-        b_kf = b_k.to(tl.float32)
-        for j in range(0, min(BC, T - row_start)):
+    # Diagonal block [i_i, i_i]: stream K in BK<=64 tiles so register/SMEM footprint stays constant for large K
+    b_A_diag = tl.zeros([BC, BC], dtype=tl.float32)
+    n_j = min(BC, T - row_start)
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+        m_k = o_k < K
+        m_rk = m_r[:, None] & m_k[None, :]
+        p_k = k + o_r[:, None] * (H * K) + o_k[None, :]
+        p_g = g + o_r[:, None] * (H * K) + o_k[None, :]
+        p_b = b + o_r[:, None] * (H * K) + o_k[None, :]
+        b_kf = (tl.load(p_b, mask=m_rk, other=0.0) * tl.load(p_k, mask=m_rk, other=0.0)).to(tl.float32)
+        b_g = tl.load(p_g, mask=m_rk, other=0.0)
+        p_kj = k + row_start * (H * K) + o_k
+        p_gj = g + row_start * (H * K) + o_k
+        for j in range(0, n_j):
             b_kj = tl.load(p_kj, mask=m_k, other=0.0).to(tl.float32)
             b_gj = tl.load(p_gj, mask=m_k, other=0.0).to(tl.float32)
             m_gt = (o_c > j) & m_r
@@ -125,32 +113,9 @@ def chunk_oja2_fwd_kernel_kkt(
                 tl.sum(b_kf * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_g - b_gj[None, :], 0.0)), 1),
                 0.0,
             )
-            b_A_diag = tl.where(o_c[None, :] == j, b_Aj[:, None], b_A_diag)
+            b_A_diag = tl.where(o_c[None, :] == j, b_A_diag + b_Aj[:, None], b_A_diag)
             p_kj += H * K
             p_gj += H * K
-    else:
-        b_A_diag = tl.zeros([BC, BC], dtype=tl.float32)
-        for i_k in range(tl.cdiv(K, BK)):
-            ok = i_k * BK + o_k
-            mk = ok < K
-            m_rk_i = m_r[:, None] & mk[None, :]
-            b_gi = tl.load(g + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-            b_bi = tl.load(b + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)
-            b_ki = (b_bi * tl.load(k + o_r[:, None] * (H * K) + ok[None, :], mask=m_rk_i, other=0.0)).to(tl.float32)
-            pkj = k + row_start * (H * K) + ok
-            pgj = g + row_start * (H * K) + ok
-            for j in range(0, min(BC, T - row_start)):
-                b_kj = tl.load(pkj, mask=mk, other=0.0).to(tl.float32)
-                b_gj = tl.load(pgj, mask=mk, other=0.0).to(tl.float32)
-                m_gt = (o_c > j) & m_r
-                b_Aj = tl.where(
-                    m_gt,
-                    tl.sum(b_ki * b_kj[None, :] * exp(tl.where(m_gt[:, None], b_gi - b_gj[None, :], 0.0)), 1),
-                    0.0,
-                )
-                b_A_diag = tl.where(o_c[None, :] == j, b_A_diag + b_Aj[:, None], b_A_diag)
-                pkj += H * K
-                pgj += H * K
 
     o_Ad = i_i * BC + o_c
     p_Ad = A + o_r[:, None] * (H * BT) + o_Ad[None, :]
@@ -384,9 +349,8 @@ def chunk_oja2_kkt_fwd(
 
     BC = min(16, BT)
     NC = triton.cdiv(BT, BC)
-    max_bk = 128 if check_shared_mem('ada') else 64
-    BK = min(max(triton.next_power_of_2(K), 16), max_bk)
-    A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
+    BK = min(max(triton.next_power_of_2(K), 16), 64)
+    A = torch.empty((B, T, H, BT), device=k.device, dtype=output_dtype)
     grid = (NT, NC, B * H)
     chunk_oja2_fwd_kernel_kkt[grid](
         k=k,
@@ -402,7 +366,6 @@ def chunk_oja2_kkt_fwd(
         BC=BC,
         BK=BK,
         NC=NC,
-        SINGLE_K=triton.cdiv(K, BK) == 1,
     )
     return A
 

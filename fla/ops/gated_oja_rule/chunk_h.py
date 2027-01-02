@@ -19,12 +19,15 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 
 def _prune_fwd_h_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    is_hopper = check_shared_mem('hopper')
+    if check_shared_mem('hopper'):
+        return configs
     v_is_fp32 = args['v'].dtype == torch.float32 or args['w'].dtype == torch.float32
     if args['V'] > 128:
-        max_bk = 32 if is_hopper else 16
-        return [c for c in configs if (c.num_stages == 1 and c.kwargs['BK'] <= max_bk) or (not v_is_fp32 and c.kwargs['BK'] <= max_bk and c.num_stages <= 2)]
-    if args['V'] > 64 and not is_hopper and v_is_fp32:
+        return [
+            c for c in configs
+            if (c.num_stages == 1 and c.kwargs['BK'] <= 16) or (not v_is_fp32 and c.kwargs['BK'] <= 16 and c.num_stages <= 2)
+        ]
+    if args['V'] > 64 and v_is_fp32:
         return [c for c in configs if c.num_stages == 1 or (c.kwargs['BK'] <= 32 and c.num_stages == 2)]
     return configs
 
@@ -33,13 +36,37 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     is_hopper = check_shared_mem('hopper')
     if args['V'] > 128:
-        # four fp32 state tiles exceed shared memory when software-pipelined
-        max_bk = 32 if is_hopper else 16
-        return [config for config in configs if config.num_stages == 1 and config.kwargs['BK'] <= max_bk]
-    if args['V'] > 64 and not is_hopper:
+        if is_hopper:
+            if args['vg'].dtype == torch.float32:
+                return [config for config in configs if config.num_stages == 1 and config.kwargs['BK'] <= 32]
+        else:
+            # four fp32 state tiles exceed Ada/Ampere shared memory (101 KB) when pipelined
+            return [config for config in configs if config.num_stages == 1 and config.kwargs['BK'] <= 16]
+    elif args['V'] > 64 and not is_hopper:
         # two fp32 state tiles + pipelined operands exceed Ada/Ampere shared memory (101 KB on SM89)
         return [config for config in configs if config.num_stages == 1 or (config.kwargs['BK'] <= 16 and config.num_stages == 2)]
     return [config for config in configs if config.num_stages > 1]
+
+
+_FWD_H_NUM_STAGES = [2, 3, 4] if is_nvidia_hopper else [1, 2, 3, 4]
+_FWD_H_BKS = [32, 64] if is_nvidia_hopper else [32, 64, 16]
+_BWD_DHU_CONFIGS = [
+    triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
+    for num_warps in [2, 4]
+    for num_stages in [4, 3, 2]
+    for BK in [64, 32]
+] + (
+    []
+    if is_nvidia_hopper
+    else [
+        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=1)
+        for num_warps in [2, 4]
+        for BK in [64, 32, 16]
+    ] + [
+        triton.Config({'BK': 16}, num_warps=num_warps, num_stages=2)
+        for num_warps in [2, 4]
+    ]
+)
 
 
 @triton.heuristics({
@@ -53,14 +80,10 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]
-        for num_stages in [2, 3, 4]
-        for BK in [32, 64]
-    ] + [
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=1)
-        for num_warps in [2, 4]
-        for BK in [32, 16]
+        for num_stages in _FWD_H_NUM_STAGES
+        for BK in _FWD_H_BKS
     ],
-    key=['H', 'K', 'V', 'BT', 'DISABLE_PIPELINING'],
+    key=['H', 'K', 'V', 'BT'],
     prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
 )
@@ -289,19 +312,7 @@ def chunk_oja_fwd_h(
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.autotune(
-    configs=[
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [4, 3, 2]
-        for BK in [64, 32]
-    ] + [
-        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=1)
-        for num_warps in [2, 4]
-        for BK in [64, 32, 16]
-    ] + [
-        triton.Config({'BK': 16}, num_warps=num_warps, num_stages=2)
-        for num_warps in [2, 4]
-    ],
+    configs=_BWD_DHU_CONFIGS,
     key=['H', 'K', 'V', 'BT', 'USE_GV'],
     prune_configs_by={'early_config_prune': _prune_bwd_dhu_configs},
     **autotune_cache_kwargs,
