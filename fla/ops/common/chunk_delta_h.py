@@ -563,16 +563,22 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         tl.store(p_dv2, b_dv.to(p_dv.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
         # Update dh
         b_dv = -b_dv.to(w.dtype.element_ty)
+        if USE_G:
+            # scale do once instead of each K-slab of q to accumulate b_dh in-place
+            b_do_g = b_do * (b_g_exp * scale)[:, None]
         p_q = q + o_k1[:, None] + o_t[None, :] * (H*K)
         p_w = w + o_k1[:, None] + o_t[None, :] * (HV*K)
         b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         if USE_G:
             b_dh1 *= bg_last_exp
-            b_q = b_q * b_g_exp[None, :]
         if USE_GK:
             b_dh1 *= exp2(b_gk_last1)[:, None]
-        b_dh1 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh1)
+        if USE_G:
+            b_dh1 = tl.dot(b_q.to(b_do_g.dtype), b_do_g, b_dh1)
+            b_dh1 = tl.dot(b_w, b_dv, b_dh1)
+        else:
+            b_dh1 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh1)
         if K > 64:
             p_q = q + o_k2[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k2[:, None] + o_t[None, :] * (HV*K)
@@ -580,10 +586,13 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_w = tl.load(p_w, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             if USE_G:
                 b_dh2 *= bg_last_exp
-                b_q = b_q * b_g_exp[None, :]
             if USE_GK:
                 b_dh2 *= exp2(b_gk_last2)[:, None]
-            b_dh2 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh2)
+            if USE_G:
+                b_dh2 = tl.dot(b_q.to(b_do_g.dtype), b_do_g, b_dh2)
+                b_dh2 = tl.dot(b_w, b_dv, b_dh2)
+            else:
+                b_dh2 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh2)
         if K > 128:
             p_q = q + o_k3[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k3[:, None] + o_t[None, :] * (HV*K)
@@ -591,10 +600,13 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_w = tl.load(p_w, mask=m_k3[:, None] & m_t[None, :], other=0.0)
             if USE_G:
                 b_dh3 *= bg_last_exp
-                b_q = b_q * b_g_exp[None, :]
             if USE_GK:
                 b_dh3 *= exp2(b_gk_last3)[:, None]
-            b_dh3 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh3)
+            if USE_G:
+                b_dh3 = tl.dot(b_q.to(b_do_g.dtype), b_do_g, b_dh3)
+                b_dh3 = tl.dot(b_w, b_dv, b_dh3)
+            else:
+                b_dh3 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh3)
         if K > 192:
             p_q = q + o_k4[:, None] + o_t[None, :] * (H*K)
             p_w = w + o_k4[:, None] + o_t[None, :] * (HV*K)
@@ -602,10 +614,13 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             b_w = tl.load(p_w, mask=m_k4[:, None] & m_t[None, :], other=0.0)
             if USE_G:
                 b_dh4 *= bg_last_exp
-                b_q = b_q * b_g_exp[None, :]
             if USE_GK:
                 b_dh4 *= exp2(b_gk_last4)[:, None]
-            b_dh4 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh4)
+            if USE_G:
+                b_dh4 = tl.dot(b_q.to(b_do_g.dtype), b_do_g, b_dh4)
+                b_dh4 = tl.dot(b_w, b_dv, b_dh4)
+            else:
+                b_dh4 = tl.dot(b_q, b_do.to(b_q.dtype)) * scale + tl.dot(b_w, b_dv, b_dh4)
 
     if USE_INITIAL_STATE:
         if STATE_V_FIRST:
