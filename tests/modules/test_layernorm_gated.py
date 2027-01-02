@@ -25,6 +25,24 @@ from fla.modules.norm.layernorm_gated import layernorm_fn
 from fla.utils import IS_NPU, IS_NVIDIA_BLACKWELL, assert_close, device
 
 
+@pytest.mark.parametrize('BS', [29, 65])
+def test_gated_norm_backward_split_bounds(BS):
+    T, D = 128, 64
+    x = torch.ones(T, D, device=device)
+    w = torch.ones(D, device=device)
+    rstd = torch.ones(T, device=device)
+    dx, dg, y, dresidual_in = (torch.full_like(x, torch.nan) for _ in range(4))
+
+    # Launch only the first split: a full grid would hide overlapping stores.
+    fused_norm_gate.layer_norm_gated_bwd_kernel[(1,)](
+        x, x, w, None, y, x, dx, dg, torch.empty_like(w), None, None, dresidual_in, None, rstd,
+        T, BS, D=D, BD=D, NB=1, ACTIVATION='sigmoid', IS_RMS_NORM=True, STORE_DRESIDUAL=True,
+    )
+    for out in (dx, dg, y, dresidual_in):
+        assert torch.isfinite(out[:BS]).all()
+        assert torch.isnan(out[BS:]).all()
+
+
 @pytest.mark.parametrize(
     ('B', 'H', 'T', 'D', 'elementwise_affine', 'activation', 'bias', 'dtype', 'g_dtype'),
     [
