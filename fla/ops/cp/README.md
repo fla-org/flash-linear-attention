@@ -374,6 +374,23 @@ $$\mathbf{S}_r = \mathbf{M}_{r-1} (\mathbf{M}_{r-2} (\cdots \mathbf{S}_{\text{ex
 > [!IMPORTANT]
 > The $\mathbf{M}$ chain multiply must stay in **fp32** to avoid accumulated precision loss. In bf16, repeatedly casting fp32 accumulators back to bf16 between iterations causes significant error growth over many chunks.
 
+### Reuse a local transition on Ascend
+
+For eager KDA and GDN with contiguous partitions, set
+`build_cp_context(..., cache_local_transition=True)` on every rank. The default is
+`False`. When one document continues across both ends of a partition, forward
+saves that partition's FP32 transition M. Backward computes the local gradient
+contribution G and writes Mᵀ into the existing reverse summary. The two orders
+of floating-point matrix multiplication can differ in rounding.
+
+When the first local document ends on this rank, its terminal gradient is
+zero, so only G is needed. This also covers partitions where the first and
+last documents differ.
+
+Both AllGathers keep their original payload sizes. Each eligible rank retains
+one `[HV, K, K]` matrix per live autograd invocation (6 MiB at HV=96, K=128).
+The CP context can be shared across layers without sharing their matrices.
+
 ---
 
 ## Initial State Memory Optimization

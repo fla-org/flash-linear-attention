@@ -21,6 +21,7 @@ from torch.distributed.distributed_c10d import _get_default_store
 with contextlib.suppress(ImportError):
     import torch_npu  # noqa: F401
 
+from fla import backends
 from fla.ops.cp import build_cp_context
 from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
@@ -250,6 +251,7 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    cache_local_transition: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -266,6 +268,11 @@ def _run_chunk(
         safe_gate=safe_gate,
         lower_bound=lower_bound,
     )
+
+    if cache_local_transition:
+        # Keep the transition nonzero over a full partition.
+        g_global.mul_(1e-4)
+        beta_global.mul_(.01)
 
     cu_seqlens_list = [0] + torch.cumsum(torch.tensor(lengths), 0).tolist()
     cu_seqlens_global = torch.tensor(cu_seqlens_list, device=device, dtype=torch.long)
@@ -292,6 +299,7 @@ def _run_chunk(
         cu_seqlens=cu_seqlens_global,
         group=dist.group.WORLD,
         layout=layout,
+        cache_local_transition=cache_local_transition,
         **({'use_tf32x3_affine_chain': use_tf32x3_affine_chain} if use_tf32x3_affine_chain is not None else {}),
     )
 
@@ -398,4 +406,18 @@ def test_chunk(
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason="requires Ascend CP")
+def test_local_transition(run_distributed):
+    # Only rank 2 carries the same document across both partition boundaries.
+    run_distributed(
+        worker=_run_chunk,
+        world_size=4,
+        lengths=[513, 1535],
+        H=2,
+        D=128,
+        dtype=torch.bfloat16,
+        cache_local_transition=True,
     )

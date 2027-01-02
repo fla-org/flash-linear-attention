@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from fla import backends
 from fla.ops.cp import build_cp_context
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
@@ -188,3 +189,42 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         Hq=Hq,
         disable_recompute=True,
     )
+
+
+def _run_local_transition(rank, world_size):
+    # Weak decay keeps the transition nonzero through an entire rank.
+    # Compare against the same CP partition to isolate the reverse transition.
+    torch.manual_seed(42 + rank)
+    q, k, v = torch.randn(3, 1, 512, 2, 128, device=device, dtype=torch.bfloat16).unbind()
+    q, k = (F.normalize(t.float(), dim=-1).to(v.dtype) for t in (q, k))
+    g = F.logsigmoid(torch.randn(v.shape[:-1], device=device)) * 1e-4
+    beta = torch.rand_like(g) * .01
+    inputs = tuple(t.requires_grad_() for t in (q, k, v, g, beta))
+    do = torch.randn_like(v)
+    offsets = torch.tensor([0, 513, 512 * world_size], device=device)
+
+    def run(cache):
+        cp = build_cp_context(offsets, group=dist.group.WORLD, cache_local_transition=cache)
+        matrices = []
+
+        def pack(t):
+            if t.shape == (2, 128, 128) and t.dtype == torch.float32:
+                matrices.append(t.untyped_storage().nbytes())
+            return t.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            out, _ = chunk_gated_delta_rule(*inputs, cp_context=cp)
+        return out.detach(), torch.autograd.grad(out, inputs, do), matrices
+
+    output, reference, baseline = run(False)
+    actual, grads, saved = run(True)
+    # Rank 1 changes documents, rank 3 ends the second one. Only rank 2 needs M.
+    assert baseline == [] and saved == ([2 * 128 * 128 * 4] if rank == 2 else [])
+    assert torch.equal(output, actual)
+    for name, ref, grad in zip(('dq', 'dk', 'dv', 'dg', 'dbeta'), reference, grads):
+        assert_close(name, ref.float(), grad.float(), ratio=3e-3, err_atol=0)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason="requires Ascend CP")
+def test_local_transition(run_distributed):
+    run_distributed(worker=_run_local_transition, world_size=4)
