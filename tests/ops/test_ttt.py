@@ -318,3 +318,77 @@ def test_chunk_varlen(
     assert_close("  o", ref, tri, 0.005)
     assert_close(" ht", ref_ht, tri_ht, 0.005)
     assert_close("hbt", ref_hbt, tri_hbt, 0.005)
+
+
+def test_chunk_large_bh_grid():
+    torch.manual_seed(42)
+    B, T, H, D, scale, chunk_size, dtype = 2048, 32, 32, 32, 0.1, 16, torch.bfloat16
+    eta_base = 5e-3
+    q = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    k = F.normalize(torch.randn(B, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1).to(dtype).requires_grad_(True)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=device).requires_grad_(True)
+    w = torch.randn(H, D, dtype=dtype, device=device).requires_grad_(True)
+    b = torch.randn(H, D, dtype=dtype, device=device).requires_grad_(True)
+    eta = (torch.randn(B, T, H, 1, dtype=dtype, device=device) * eta_base).detach().requires_grad_(True)
+    h0 = torch.randn(B, H, D, D, dtype=torch.float32, device=device).requires_grad_(True)
+    hb0 = torch.randn(B, H, 1, D, dtype=torch.float32, device=device).requires_grad_(True)
+    do = torch.rand_like(v)
+    dht = torch.rand_like(h0)
+    dhbt = torch.rand_like(hb0)
+
+    tri, tri_ht, tri_hbt = chunk_ttt_linear(
+        q,
+        k,
+        v,
+        w,
+        b,
+        eta,
+        scale=scale,
+        output_final_state=True,
+        initial_state=h0,
+        initial_state_bias=hb0,
+        chunk_size=chunk_size,
+    )
+    ((tri * do).sum() + (tri_ht * dht).sum() + (tri_hbt * dhbt).sum()).backward()
+    tri_dq, tri_dk, tri_dv = q.grad.detach(), k.grad.detach(), v.grad.detach()
+    tri_dw, tri_db, tri_deta = w.grad.detach(), b.grad.detach(), eta.grad.detach()
+    tri_dh0, tri_dhb0 = h0.grad.detach(), hb0.grad.detach()
+    tri, tri_ht, tri_hbt = tri.detach(), tri_ht.detach(), tri_hbt.detach()
+
+    assert torch.isfinite(tri_dw).all()
+    assert torch.isfinite(tri_db).all()
+
+    for sl in (slice(None, 2), slice(-2, None)):
+        q_s = q.detach()[sl].clone().requires_grad_(True)
+        k_s = k.detach()[sl].clone().requires_grad_(True)
+        v_s = v.detach()[sl].clone().requires_grad_(True)
+        w_s = w.detach().clone().requires_grad_(True)
+        b_s = b.detach().clone().requires_grad_(True)
+        eta_s = eta.detach()[sl].clone().requires_grad_(True)
+        h0_s = h0.detach()[sl].clone().requires_grad_(True)
+        hb0_s = hb0.detach()[sl].clone().requires_grad_(True)
+        ref, ref_ht, ref_hbt = chunk_ttt_linear_ref(
+            q_s,
+            k_s,
+            v_s,
+            w_s,
+            b_s,
+            eta_s,
+            scale=scale,
+            mini_batch_size=chunk_size,
+            output_final_state=True,
+            initial_state=h0_s,
+            initial_state_bias=hb0_s,
+        )
+        ((ref * do[sl]).sum() + (ref_ht * dht[sl]).sum() + (ref_hbt * dhbt[sl]).sum()).backward()
+
+        assert_close("   o", ref, tri[sl], 0.005)
+        assert_close("  ht", ref_ht, tri_ht[sl], 0.005)
+        assert_close(" hbt", ref_hbt, tri_hbt[sl], 0.005)
+        assert_close("  dq", q_s.grad, tri_dq[sl], 0.005)
+        assert_close("  dk", k_s.grad, tri_dk[sl], 0.010)
+        assert_close("  dv", v_s.grad, tri_dv[sl], 0.007)
+        assert_close("  de", eta_s.grad, tri_deta[sl], 0.030)
+        assert_close(" de0", eta_s.grad[:, :14, :, :], tri_deta[sl][:, :14, :, :], 0.010)
+        assert_close(" dh0", h0_s.grad, tri_dh0[sl], 0.007)
+        assert_close("dhb0", hb0_s.grad, tri_dhb0[sl], 0.005)
