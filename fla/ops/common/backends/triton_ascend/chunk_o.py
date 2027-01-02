@@ -1924,17 +1924,15 @@ def chunk_bwd_dqkwg_npu(
         dg = dg.sum(0)
         if use_full:
             hdh_bk, hdh_bv = _get_hdh_tiles(K=K, V=V)
-            hdh_bs = 0
-            if is_ascend_950:
-                hdh_bs = min(4096, triton.next_power_of_2(K * V))
-                ub_budget = int(get_ub_manager().ub_capacity_bytes * 0.75)
-                # Budget sources, casts, product, accumulator and reduction scratch.
-                while hdh_bs > hdh_bk * hdh_bv and (
-                    K * V % hdh_bs or 24 * hdh_bs + 4096 > ub_budget
-                ):
-                    hdh_bs //= 2
-                if hdh_bs <= hdh_bk * hdh_bv:
-                    hdh_bs = 0
+            hdh_bs = min(4096, triton.next_power_of_2(K * V))
+            ub_budget = int(get_ub_manager().ub_capacity_bytes * 0.75)
+            # Budget sources, casts, product, accumulator and reduction scratch.
+            while hdh_bs > hdh_bk * hdh_bv and (
+                K * V % hdh_bs or 24 * hdh_bs + 4096 > ub_budget
+            ):
+                hdh_bs //= 2
+            if hdh_bs <= hdh_bk * hdh_bv:
+                hdh_bs = 0
             num_vec = get_npu_properties()["num_vectorcore"]
             chunk_dg_bwd_kernel_hdh[(num_vec,)](
                 h=h,
