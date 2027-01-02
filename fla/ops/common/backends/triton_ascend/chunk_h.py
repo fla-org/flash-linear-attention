@@ -292,7 +292,7 @@ def chunk_h_bwd_kernel(
             chunk_start, chunk_end = n_full - 1, -1
         for i_t in range(chunk_start, chunk_end, -1):
             i_s = i_t // (BS // BT)
-            o_dh = ((boh + i_s) * H + i_h) * K * V
+            o_dh = ((boh + i_s) * HQ + i_hq) * K * V
             if STATE_V_FIRST:
                 p_dh = dh + o_dh + o_v[:, None].to(tl.int64) * K + o_k[None, :]
                 m_dh = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -568,12 +568,22 @@ def chunk_bwd_dh_npu(
     if is_ascend_950 and in_dtype in (torch.float16, torch.bfloat16) and gk is None and gv is None:
         q, do = q.float(), do.float()
 
+    NG = HQ // H
+    if h0 is not None and dht is not None:
+        assert h0.shape[1] == dht.shape[1], (
+            f"h0 and dht must have the same number of heads, got {h0.shape[1]} and {dht.shape[1]}"
+        )
+    state_heads = h0.shape[1] if h0 is not None else (dht.shape[1] if dht is not None else H)
+    assert state_heads in (H, HQ), f"Expected state heads {H} or {HQ}, got {state_heads}"
+    reduce_gqa = NG > 1 and state_heads == H
+    out_heads = H if reduce_gqa else HQ
+
     # packed varlen: run the equal-length kernel per sequence for complete state stores
     if cu_seqlens is not None:
         assert B == 1, "NPU varlen chunk_bwd_dh expects packed batch B=1"
         N, NS, segments = _packed_varlen_split_segments(cu_seqlens, BS)
         state_shape = (V, K) if state_v_first else (K, V)
-        dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
+        dh = k.new_zeros(B, NS, out_heads, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
             if eos <= bos or n_i <= 0:
@@ -604,11 +614,20 @@ def chunk_bwd_dh_npu(
         return dh, dh0
 
     N, NS = B, triton.cdiv(T, BS)
-    NG = HQ // H
 
     state_shape = (V, K) if state_v_first else (K, V)
-    dh = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
-    dh0 = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
+    dh_dtype = torch.float if states_in_fp32 else in_dtype
+    dh_hq = k.new_zeros(B, NS, HQ, *state_shape, dtype=torch.float if reduce_gqa else dh_dtype)
+    if reduce_gqa:
+        dh0_hq = k.new_zeros(N, HQ, *state_shape, dtype=torch.float) if h0 is not None else None
+        if dht is not None:
+            dht_hq = dht.new_zeros(N, HQ, *state_shape)
+            dht_hq[:, ::NG] = dht
+        else:
+            dht_hq = None
+    else:
+        dh0_hq = torch.zeros_like(h0, dtype=torch.float) if h0 is not None else None
+        dht_hq = dht
 
     use_portable_lowering = _use_portable_lowering()
     gamma_only = g_gamma is not None and g is None and gk is None and gv is None
@@ -638,9 +657,9 @@ def chunk_bwd_dh_npu(
             gk=gk,
             gv=gv,
             do=do,
-            dh=dh,
-            dht=dht,
-            dh0=dh0,
+            dh=dh_hq,
+            dht=dht_hq,
+            dh0=dh0_hq,
             scale=scale,
             T=T,
             HQ=HQ,
@@ -665,4 +684,9 @@ def chunk_bwd_dh_npu(
             NH_OFFSET=0,
         ),
     )
+    if reduce_gqa:
+        dh = dh_hq.view(B, NS, H, NG, *state_shape).sum(dim=3).to(dh_dtype)
+        dh0 = dh0_hq.view(N, H, NG, *state_shape).sum(dim=2) if dh0_hq is not None else None
+    else:
+        dh, dh0 = dh_hq, dh0_hq
     return dh, dh0

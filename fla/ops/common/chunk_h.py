@@ -246,7 +246,7 @@ def chunk_bwd_kernel_dh(
     for i_t in range(NT - 1, -1, -1):
         i_t_int64 = i_t.to(tl.int64)
         i_s = i_t_int64 // (BS // BT)
-        o_dh = ((boh + i_s) * H + i_h).to(tl.int64) * K*V
+        o_dh = ((boh + i_s) * HQ + i_hq).to(tl.int64) * K * V
         if STATE_V_FIRST:
             p_dh = dh + o_dh + o_v[:, None] * K + o_k[None, :]
             m_dh = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -406,10 +406,29 @@ def chunk_bwd_dh(
 
     # `state_v_first` stores the states in V-first `[V, K]` layout instead of `[K, V]`
     state_shape = (V, K) if state_v_first else (K, V)
-    dh = k.new_empty(B, NS, HQ, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
-    dh0 = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
+    if h0 is not None and dht is not None:
+        assert h0.shape[1] == dht.shape[1], (
+            f"h0 and dht must have the same number of heads, got {h0.shape[1]} and {dht.shape[1]}"
+        )
+    state_heads = h0.shape[1] if h0 is not None else (dht.shape[1] if dht is not None else H)
+    assert state_heads in (H, HQ), f"Expected state heads {H} or {HQ}, got {state_heads}"
+    reduce_gqa = NG > 1 and state_heads == H
 
-    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * H,)
+    dh_dtype = k.dtype if not states_in_fp32 else torch.float
+    dh_hq = k.new_empty(B, NS, HQ, *state_shape, dtype=torch.float if reduce_gqa else dh_dtype)
+    if reduce_gqa:
+        dh0_hq = k.new_empty(N, HQ, *state_shape, dtype=torch.float) if h0 is not None else None
+        if dht is not None:
+            # place per-KV-head dht on the first query head of each group so reducing across NG counts dht once
+            dht_hq = dht.new_zeros(N, HQ, *state_shape)
+            dht_hq[:, ::NG] = dht
+        else:
+            dht_hq = None
+    else:
+        dh0_hq = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
+        dht_hq = dht
+
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * HQ,)
     chunk_bwd_kernel_dh[grid](
         q=q,
         g=g,
@@ -417,9 +436,9 @@ def chunk_bwd_dh(
         gk=gk,
         gv=gv,
         do=do,
-        dh=dh,
-        dht=dht,
-        dh0=dh0,
+        dh=dh_hq,
+        dht=dht_hq,
+        dh0=dh0_hq,
         cu_seqlens=cu_seqlens,
         split_offsets=split_offsets,
         scale=scale,
@@ -437,4 +456,9 @@ def chunk_bwd_dh(
         USE_GV=gv is not None,
         STATE_V_FIRST=state_v_first,
     )
+    if reduce_gqa:
+        dh = dh_hq.view(B, NS, H, NG, *state_shape).sum(dim=3).to(dh_dtype)
+        dh0 = dh0_hq.view(N, H, NG, *state_shape).sum(dim=2) if dh0_hq is not None else None
+    else:
+        dh, dh0 = dh_hq, dh0_hq
     return dh, dh0

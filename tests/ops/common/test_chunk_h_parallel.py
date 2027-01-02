@@ -200,3 +200,168 @@ def test_chunk_h_parallel_cold_autotune_matches_sequential(
     assert_close('ht', ref_ht, cold_ht, ratio=1e-3)
     assert_close('dh', ref_dh, cold_dh, ratio=1e-3)
     assert_close('dh0', ref_dh0, cold_dh0, ratio=1e-3)
+
+
+def _naive_chunk_bwd_dh(
+    q: torch.Tensor,
+    do: torch.Tensor,
+    g: torch.Tensor,
+    dht: torch.Tensor | None,
+    scale: float,
+    chunk_size: int,
+    state_v_first: bool,
+    cu_seqlens: list[int] | None,
+    state_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent fp32 reference for chunk_bwd_dh supporting GQA (HQ >= H)."""
+    B, T, HQ, K = q.shape
+    V = do.shape[-1]
+    H = g.shape[2]
+    NG = HQ // H
+    BT = chunk_size
+    state_shape = (V, K) if state_v_first else (K, V)
+
+    q_f = q.float()
+    do_f = do.float()
+    g_f = g.float()
+    dht_f = dht.float() if dht is not None else None
+
+    if cu_seqlens is None:
+        segments = [(b, 0, T) for b in range(B)]
+        ns_per_seq = [(T + BT - 1) // BT] * B
+        total_ns = ns_per_seq[0]
+        dh = torch.zeros(B, total_ns, state_heads, *state_shape, dtype=torch.float32, device=q.device)
+    else:
+        segments = [(0, cu_seqlens[i], cu_seqlens[i + 1]) for i in range(len(cu_seqlens) - 1)]
+        ns_per_seq = [(eos - bos + BT - 1) // BT for _, bos, eos in segments]
+        total_ns = sum(ns_per_seq)
+        dh = torch.zeros(1, total_ns, state_heads, *state_shape, dtype=torch.float32, device=q.device)
+
+    N = len(segments)
+    dh0 = torch.zeros(N, state_heads, *state_shape, dtype=torch.float32, device=q.device)
+    boh = 0
+    for i_n, (b_idx, bos, eos) in enumerate(segments):
+        nt = ns_per_seq[i_n]
+        b_dh = (
+            dht_f[i_n].clone()
+            if dht_f is not None
+            else torch.zeros(state_heads, *state_shape, dtype=torch.float32, device=q.device)
+        )
+        if state_v_first:
+            b_dh = b_dh.transpose(-1, -2).contiguous()
+        for i_t in range(nt - 1, -1, -1):
+            stored = b_dh.transpose(-1, -2) if state_v_first else b_dh
+            if cu_seqlens is None:
+                dh[b_idx, i_t] = stored
+            else:
+                dh[0, boh + i_t] = stored
+            t0 = bos + i_t * BT
+            t1 = min(t0 + BT, eos)
+            q_c = q_f[b_idx, t0:t1] * scale  # [L, HQ, K]
+            do_c = do_f[b_idx, t0:t1]  # [L, HQ, V]
+            g_c = g_f[b_idx, t0:t1]  # [L, H]
+            g_last = g_f[b_idx, t1 - 1]  # [H]
+            q_g = q_c * torch.exp2(g_c.repeat_interleave(NG, dim=1))[:, :, None]
+            contrib_hq = torch.einsum('lhk,lhv->hkv', q_g, do_c)  # [HQ, K, V]
+            if state_heads == H and NG > 1:
+                decay = torch.exp2(g_last)[:, None, None]
+                b_dh = b_dh * decay + contrib_hq.view(H, NG, K, V).sum(dim=1)
+            else:
+                decay = torch.exp2(g_last.repeat_interleave(NG))[:, None, None]
+                b_dh = b_dh * decay + contrib_hq
+        dh0[i_n] = b_dh.transpose(-1, -2) if state_v_first else b_dh
+        boh += nt
+    return dh, dh0
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HQ', 'K', 'V', 'state_v_first', 'cu_seqlens', 'state_heads', 'with_h0'),
+    [
+        pytest.param(2, 64, 2, 6, 32, 32, False, None, 'kv', True, id='dense-gqa-kv-state'),
+        pytest.param(2, 48, 1, 4, 32, 32, True, None, 'kv', True, id='dense-mqa-vfirst'),
+        pytest.param(1, 80, 2, 4, 32, 32, False, [0, 32, 32, 80], 'kv', True, id='varlen-gqa-empty-seg'),
+        pytest.param(2, 48, 2, 4, 32, 32, False, None, 'kv', False, id='dense-gqa-no-h0'),
+        pytest.param(2, 48, 2, 4, 32, 32, False, None, 'hq', True, id='dense-gqa-hq-state'),
+    ],
+)
+def test_chunk_bwd_dh_gqa(
+    B: int,
+    T: int,
+    H: int,
+    HQ: int,
+    K: int,
+    V: int,
+    state_v_first: bool,
+    cu_seqlens: list[int] | None,
+    state_heads: str,
+    with_h0: bool,
+):
+    torch.manual_seed(42)
+    cu = torch.tensor(cu_seqlens, dtype=torch.long, device=device) if cu_seqlens is not None else None
+    N = B if cu is None else len(cu_seqlens) - 1
+    state_shape = (V, K) if state_v_first else (K, V)
+    n_state_heads = H if state_heads == 'kv' else HQ
+
+    q = torch.randn(B, T, HQ, K, device=device, dtype=torch.bfloat16) * 0.1
+    k = torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16) * 0.1
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.bfloat16) * 0.1
+    do = torch.randn(B, T, HQ, V, device=device, dtype=torch.bfloat16) * 0.1
+    g = -torch.rand(B, T, H, device=device, dtype=torch.float32) * 0.1
+    h0 = (
+        torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+        if with_h0
+        else None
+    )
+    dht = torch.randn(N, n_state_heads, *state_shape, device=device, dtype=torch.float32) * 0.1
+    scale = K ** -0.5
+
+    tri_dh, tri_dh0 = chunk_bwd_dh_ref(
+        q=q,
+        k=k,
+        v=v,
+        do=do,
+        h0=h0,
+        dht=dht,
+        scale=scale,
+        g=g,
+        state_v_first=state_v_first,
+        cu_seqlens=cu,
+        chunk_size=16,
+        states_in_fp32=True,
+    )
+    ref_dh, ref_dh0 = _naive_chunk_bwd_dh(
+        q=q,
+        do=do,
+        g=g,
+        dht=dht,
+        scale=scale,
+        chunk_size=16,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        state_heads=n_state_heads,
+    )
+
+    assert tri_dh.shape == ref_dh.shape
+    assert_close('dh', ref_dh, tri_dh, ratio=1e-3)
+    if with_h0:
+        assert tri_dh0 is not None and tri_dh0.shape == ref_dh0.shape
+        assert_close('dh0', ref_dh0, tri_dh0, ratio=1e-3)
+    else:
+        assert tri_dh0 is None
+
+    if state_heads == 'hq':
+        with pytest.raises(AssertionError, match='same number of heads'):
+            chunk_bwd_dh_ref(
+                q=q,
+                k=k,
+                v=v,
+                do=do,
+                h0=h0[:, :H].contiguous(),
+                dht=dht,
+                scale=scale,
+                g=g,
+                state_v_first=state_v_first,
+                cu_seqlens=cu,
+                chunk_size=16,
+                states_in_fp32=True,
+            )
