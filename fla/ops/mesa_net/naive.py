@@ -78,7 +78,9 @@ def naive_mesa_net_CG(q, k, v, g, lamb, beta, chunk_size, max_CG_iteration=30, h
 
     g_chunk = g_chunk.cumsum(dim=-1)
 
-    pairwise_decay = (g_chunk[..., None] - g_chunk[..., None, :]).exp().tril() * beta_chunk[..., None, :]
+    # Mask before exp so future-token differences cannot overflow to inf and
+    # leave 0 * inf = NaN in backward.
+    pairwise_decay = (g_chunk[..., None] - g_chunk[..., None, :]).tril().exp().tril() * beta_chunk[..., None, :]
 
     num_chunks = q_chunk.shape[2]
 
