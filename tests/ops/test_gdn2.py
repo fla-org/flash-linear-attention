@@ -247,6 +247,32 @@ def test_fused_recurrent(
         assert tri_ht is None
 
 
+@pytest.mark.parametrize('dt_bias_shape', ['HV', 'H', 'HV*K+1'])
+def test_fused_recurrent_dt_bias_shape(dt_bias_shape: str):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V = 2, 16, 2, 4, 64, 32
+    q = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, K, dtype=torch.float32, device=device), dim=-1)
+    v = torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
+    g = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    b = torch.rand(B, T, HV, K, dtype=torch.float32, device=device)
+    w = torch.rand(B, T, HV, V, dtype=torch.float32, device=device)
+    A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1, 16))
+    numel = {'HV': HV, 'H': H, 'HV*K+1': HV * K + 1}[dt_bias_shape]
+    with pytest.raises(ValueError, match=r'`dt_bias` is expected to have shape `\[HV \* K\]`'):
+        fused_recurrent_gdn2(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            b=b,
+            w=w,
+            A_log=A_log,
+            dt_bias=torch.randn(numel, dtype=torch.float32, device=device),
+            use_gate_in_kernel=True,
+        )
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     ('H', 'HV', 'K', 'V', 'inplace_final_state', 'state_v_first', 'cu_seqlens', 'has_out', 'dtype'),

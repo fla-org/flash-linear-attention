@@ -456,6 +456,11 @@ def fused_recurrent_gdn2(
     )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if use_gate_in_kernel and dt_bias is not None and dt_bias.numel() != v.shape[2] * k.shape[-1]:
+        raise ValueError(
+            f"`dt_bias` is expected to have shape `[HV * K]` = [{v.shape[2] * k.shape[-1]}], "
+            f"got {list(dt_bias.shape)}.",
+        )
 
     o, final_state = fused_recurrent_gdn2_fwd(
         q=q,
