@@ -17,12 +17,28 @@ BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 
 
+def _prune_fwd_h_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    is_hopper = check_shared_mem('hopper')
+    v_is_fp32 = args['v'].dtype == torch.float32 or args['w'].dtype == torch.float32
+    if args['V'] > 128:
+        max_bk = 32 if is_hopper else 16
+        return [c for c in configs if (c.num_stages == 1 and c.kwargs['BK'] <= max_bk) or (not v_is_fp32 and c.kwargs['BK'] <= max_bk and c.num_stages <= 2)]
+    if args['V'] > 64 and not is_hopper and v_is_fp32:
+        return [c for c in configs if c.num_stages == 1 or (c.kwargs['BK'] <= 32 and c.num_stages == 2)]
+    return configs
+
+
 def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    if args['V'] > 128 and args['vg'].dtype == torch.float32:
+    is_hopper = check_shared_mem('hopper')
+    if args['V'] > 128:
         # four fp32 state tiles exceed shared memory when software-pipelined
-        max_bk = 32 if check_shared_mem('hopper') else 16
+        max_bk = 32 if is_hopper else 16
         return [config for config in configs if config.num_stages == 1 and config.kwargs['BK'] <= max_bk]
+    if args['V'] > 64 and not is_hopper:
+        # two fp32 state tiles + pipelined operands exceed Ada/Ampere shared memory (101 KB on SM89)
+        return [config for config in configs if config.num_stages == 1 or (config.kwargs['BK'] <= 16 and config.num_stages == 2)]
     return [config for config in configs if config.num_stages > 1]
 
 
@@ -39,8 +55,13 @@ def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
         for num_warps in [2, 4]
         for num_stages in [2, 3, 4]
         for BK in [32, 64]
+    ] + [
+        triton.Config({'BK': BK}, num_warps=num_warps, num_stages=1)
+        for num_warps in [2, 4]
+        for BK in [32, 16]
     ],
-    key=['H', 'K', 'V', 'BT'],
+    key=['H', 'K', 'V', 'BT', 'DISABLE_PIPELINING'],
+    prune_configs_by={'early_config_prune': _prune_fwd_h_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -276,9 +297,12 @@ def chunk_oja_fwd_h(
     ] + [
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=1)
         for num_warps in [2, 4]
-        for BK in [32, 16]
+        for BK in [64, 32, 16]
+    ] + [
+        triton.Config({'BK': 16}, num_warps=num_warps, num_stages=2)
+        for num_warps in [2, 4]
     ],
-    key=['H', 'K', 'V', 'BT', 'BK', 'USE_GV'],
+    key=['H', 'K', 'V', 'BT', 'USE_GV'],
     prune_configs_by={'early_config_prune': _prune_bwd_dhu_configs},
     **autotune_cache_kwargs,
 )
@@ -416,6 +440,7 @@ def chunk_oja_bwd_kernel_dhu_blockdim64(
 
         p_q = q + o_k[:, None] + o_t[None, :] * stride_k  # [BK, BT]
         b_q = tl.load(p_q, mask=(o_k[:, None] < K) & m_t[None, :], other=0.0)
+        b_dk_t = tl.trans(b_dk).to(w.dtype.element_ty)
 
         if V > 0:
             p_do = do + o_t[:, None] * stride_v + o_v1[None, :]  # [BT, BV]
@@ -428,8 +453,7 @@ def chunk_oja_bwd_kernel_dhu_blockdim64(
                 b_gv_last1 = tl.load(gv + last_idx.to(tl.int64) * H*V + o_v1, mask=(o_v1 < V), other=0.)
                 b_dh1 *= exp(b_gv_last1[None, :])
                 b_do *= exp(b_gv)
-            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - \
-                tl.dot(tl.trans(b_dk).to(b_w.dtype), b_w)  # [BK, BT] @ [BT, BV] - [BK, BT] @ [BT, BV]
+            b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_dk_t, b_w)
 
         if V > 64:
             p_do = do + o_t[:, None] * stride_v + (64 + o_v1)[None, :]
@@ -443,7 +467,7 @@ def chunk_oja_bwd_kernel_dhu_blockdim64(
                 b_gv_last2 = tl.load(gv + last_idx.to(tl.int64) * H*V + o_v2, mask=(o_v2 < V), other=0.)
                 b_dh2 *= exp(b_gv_last2[None, :])
                 b_do *= exp(b_gv)
-            b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(tl.trans(b_dk).to(b_w.dtype), b_w)
+            b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_dk_t, b_w)
 
         if V > 128:
             p_do = do + o_t[:, None] * stride_v + (128 + o_v1)[None, :]
@@ -457,7 +481,7 @@ def chunk_oja_bwd_kernel_dhu_blockdim64(
                 b_gv_last3 = tl.load(gv + last_idx.to(tl.int64) * H*V + o_v3, mask=(o_v3 < V), other=0.)
                 b_dh3 *= exp(b_gv_last3[None, :])
                 b_do *= exp(b_gv)
-            b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(tl.trans(b_dk).to(b_w.dtype), b_w)
+            b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_dk_t, b_w)
 
         if V > 192:
             p_do = do + o_t[:, None] * stride_v + (192 + o_v1)[None, :]
@@ -471,7 +495,7 @@ def chunk_oja_bwd_kernel_dhu_blockdim64(
                 b_gv_last4 = tl.load(gv + last_idx.to(tl.int64) * H*V + o_v4, mask=(o_v4 < V), other=0.)
                 b_dh4 *= exp(b_gv_last4[None, :])
                 b_do *= exp(b_gv)
-            b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(tl.trans(b_dk).to(b_w.dtype), b_w)
+            b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_dk_t, b_w)
 
     if USE_INITIAL_STATE:
         p_dh0 = dh0 + o_k[:, None] * V + o_v1[None, :]
