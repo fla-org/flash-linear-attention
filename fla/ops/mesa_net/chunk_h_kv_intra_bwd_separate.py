@@ -237,7 +237,7 @@ def chunk_mesa_net_h_kv_bwd_intra_kernel_dq(
 
     b_ds = tl.dot(b_do, tl.trans(b_v)) * b_m
     b_g_exp_q = exp2(b_g)
-    b_dq = tl.dot(b_do, b_h.to(b_do.dtype)) * b_g_exp_q[:, None]
+    b_dq = tl.dot(b_do.to(b_h.dtype), b_h) * b_g_exp_q[:, None]
     b_dg = tl.sum(b_dq * b_q, axis=1) + tl.load(p_dg_prev, mask=m_t, other=0.0)
     b_dq = tl.dot(b_ds.to(b_k.dtype), b_k, b_dq)
 

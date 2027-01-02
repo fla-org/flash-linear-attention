@@ -520,3 +520,48 @@ def test_cached_packed_zero_length_continuation(monkeypatch):
             actual_cache[0]['recurrent_state'],
         ):
             assert_close(name, expected_state, actual_state[i:i+1], 0.02)
+
+
+def test_chunk_mesa_net_bf16_h_kv_no_fp16_overflow():
+    from fla.ops.mesa_net import chunk_mesa_net
+    from fla.ops.mesa_net.chunk_h_kv_intra_bwd_separate import (
+        chunk_mesa_net_h_kv_bwd_intra_separate_fn,
+    )
+
+    B, T, H, K, V = 1, 64, 2, 64, 64
+    h_val = 65536.0
+    q = torch.full((B, T, H, K), 0.015625, device=device, dtype=torch.float16, requires_grad=True)
+    k = torch.zeros(B, T, H, K, device=device, dtype=torch.float16, requires_grad=True)
+    v = torch.zeros(B, T, H, V, device=device, dtype=torch.float16, requires_grad=True)
+    g = torch.zeros(B, T, H, device=device, dtype=torch.float32, requires_grad=True)
+    beta = torch.zeros(B, T, H, device=device, dtype=torch.float16, requires_grad=True)
+    lamb = torch.ones(H, K, device=device, dtype=torch.float32, requires_grad=True)
+    h_kk = torch.zeros(B, H, K, K, device=device, dtype=torch.float32)
+    h_kv = torch.eye(K, V, device=device, dtype=torch.float32).expand(B, H, K, V).contiguous() * h_val
+    do = torch.zeros(B, T, H, V, device=device, dtype=torch.float16)
+    do[:, 0] = 0.015625
+
+    o, _, _ = chunk_mesa_net(q, k, v, g, beta, lamb, h_kk_init=h_kk, h_kv_init=h_kv)
+    o.backward(do)
+    assert torch.isfinite(q.grad).all()
+    assert torch.isfinite(g.grad).all()
+    assert torch.allclose(q.grad[0, 0, 0, :4].float(), torch.full((4,), 1024.0, device=device), atol=1.0, rtol=1e-2)
+    assert torch.allclose(g.grad[0, 0].float(), torch.full((2,), 1023.5, device=device), atol=2.0, rtol=1e-2)
+
+    # Also exercise the separate dq/dg backward kernel with BF16 h_kv == 65536.0.
+    h_kv_bf16 = torch.eye(K, V, device=device, dtype=torch.bfloat16).expand(B, 1, H, K, V).contiguous() * h_val
+    dh_kv = torch.zeros(B, 1, H, K, V, device=device, dtype=torch.float16)
+    dq_sep, _, _, dg_sep = chunk_mesa_net_h_kv_bwd_intra_separate_fn(
+        q_star=q.detach(),
+        k=k.detach(),
+        v=v.detach(),
+        beta=beta.detach(),
+        h_kv=h_kv_bf16,
+        dh_kv=dh_kv,
+        g=g.detach(),
+        do=do,
+        cu_seqlens=None,
+    )
+    assert torch.isfinite(dq_sep).all()
+    assert torch.isfinite(dg_sep).all()
+    assert torch.allclose(dq_sep[0, 0, 0, :4].float(), torch.full((4,), 1024.0, device=device), atol=1.0, rtol=1e-2)
