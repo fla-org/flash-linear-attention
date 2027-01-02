@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from fla.ops.cp import build_cp_context
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import gather_global, grouped_cp_kwargs, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -30,6 +30,7 @@ def _run_chunk(
     state_v_first: bool = False,
     Hq: int | None = None,
     disable_recompute: bool = False,
+    inter_group_method: str | None = None,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -101,7 +102,9 @@ def _run_chunk(
 
     dist.barrier()
 
-    context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
+    context = build_cp_context(
+        cu_seqlens_global, group=dist.group.WORLD, **grouped_cp_kwargs(world_size, inter_group_method),
+    )
 
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
     k_local = shard_tensor(k_global, rank=rank, world_size=world_size).clone().detach().requires_grad_(True)
@@ -187,4 +190,20 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         state_v_first=state_v_first,
         Hq=Hq,
         disable_recompute=True,
+    )
+
+
+@pytest.mark.skipif(not IS_NPU, reason="requires Ascend")
+@pytest.mark.parametrize('method', ['all_gather', 'recursive_doubling'])
+def test_grouped_chunk(run_distributed, method):
+    run_distributed(
+        worker=_run_chunk,
+        world_size=4,
+        H=4,
+        D=128,
+        lengths=[385, 2930, 781],
+        dtype=torch.bfloat16,
+        Hq=2,
+        state_v_first=True,
+        inter_group_method=method,
     )

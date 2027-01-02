@@ -26,6 +26,29 @@ cp_context = build_cp_context(
 )
 ```
 
+### Grouped state exchange on Ascend
+
+For contiguous KDA and Gated DeltaNet training, callers can supply two process groups to distribute only the affine summaries. For example, on two hosts with four consecutive ranks per host, create the groups once during setup.
+
+```python
+from torch.distributed.device_mesh import init_device_mesh
+
+mesh = init_device_mesh("npu", (2, 4))
+cp_context = build_cp_context(
+    cu_seqlens_global,
+    group=dist.group.WORLD,
+    summary_groups=(mesh.get_group(1), mesh.get_group(0)),
+    inter_group_method="recursive_doubling",
+)
+```
+
+The first group holds consecutive CP ranks. AllToAll assigns a contiguous range of value heads to each member. The second group connects members at the same position in each local group, in sequence order. Each owner computes the state entering its group, scans local intervals and returns their entries with a second AllToAll. Tokens and local attention heads stay on their original ranks. All CP ranks must supply the same topology and method. The caller owns both groups.
+
+- `recursive_doubling` exchanges ordered summaries at distances 1, 2, 4 and so on. Each round extends the exclusive entry directly. A real document boundary cuts the corresponding dependency.
+- `all_gather` (the default between groups) collects the group exits and merges only the predecessors of the current document. All owners of the same head shard participate if any document crosses a group boundary.
+
+Backward reverses the document order and uses the backward summaries. Packed inputs can receive for one document and send for another. Grouped exchange requires the Triton Ascend backend and contiguous, non-graph execution. Omitting `summary_groups` keeps the original flat AllGather.
+
 ### Causal Conv1d
 
 ```python

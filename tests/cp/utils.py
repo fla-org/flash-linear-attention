@@ -15,6 +15,14 @@ import torch.distributed as dist
 from fla.utils import device_torch_lib
 
 
+def grouped_cp_kwargs(world_size: int, method: str | None) -> dict:
+    if method is None:
+        return {}
+    from torch.distributed.device_mesh import init_device_mesh
+    mesh = init_device_mesh('npu', (world_size // 2, 2))
+    return dict(summary_groups=(mesh.get_group(1), mesh.get_group(0)), inter_group_method=method)
+
+
 def shard_tensor(tensor: torch.Tensor, rank: int, world_size: int, layout: str = 'contiguous') -> torch.Tensor:
     """Select one rank's tokens without changing their dtype or gradient ownership."""
     parts = world_size * (2 if layout == 'zigzag' else 1)
