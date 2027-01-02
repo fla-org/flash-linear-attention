@@ -242,7 +242,7 @@ def layer_norm_gated_bwd_kernel(
 
     for i_t in range(i_s * BS, i_s * BS + BS, BT):
         o_t = (i_t + tl.arange(0, BT)).to(tl.int64)
-        m_t = o_t < T
+        m_t = o_t < min((i_s + 1) * BS, T)
         m_x = m_t[:, None] & m_d[None, :]
         p_x = x + o_t[:, None] * D + o_d[None, :]
         p_g = g + o_t[:, None] * D + o_d[None, :]
@@ -284,10 +284,6 @@ def layer_norm_gated_bwd_kernel(
         b_dy = b_dy * b_gate
         b_wdy = b_dy
 
-        if HAS_WEIGHT or HAS_BIAS:
-            # when BT > BS, a tile may span into the next program's range;
-            # mask to this program's upper bound to avoid double-counting dw/db.
-            m_t = (i_t + tl.arange(0, BT)) < min(i_s * BS + BS, T)
         if HAS_WEIGHT:
             b_wdy = b_dy * b_w
             b_dw += tl.where(m_t[:, None], b_dy * b_xhat, 0.0)

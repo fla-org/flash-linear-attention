@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright (c) 2023-2027, Songlin Yang, Yu Zhang, Zhiyuan Li
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
@@ -662,6 +662,7 @@ def test_chunk_invalid_args():
         pytest.param(*test, id='B{}-T{}-H{}-K{}-safe_gate{}-chunk_size{}'.format(*test))
         for test in [
             (1, 64, 1, 128, False, 64 if IS_NPU else 16),
+            (1, 65, 2, 128, False, 64 if IS_NPU else 16),
             (2, 40, 2, 48, False, 32 if IS_NPU else 16),
             (1, 33, 2, 64, True, 64 if IS_NPU else 16),
             (2, 40, 2, 48, True, 32 if IS_NPU else 16),
