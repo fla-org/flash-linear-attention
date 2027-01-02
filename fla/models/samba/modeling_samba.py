@@ -52,6 +52,7 @@ class SambaBlock(GradientCheckpointingLayer):
                 hidden_size=config.hidden_size,
                 state_size=config.state_size,
                 conv_kernel=config.conv_kernel,
+                use_conv_bias=config.use_conv_bias,
                 intermediate_size=config.intermediate_size,
                 dt_rank=config.time_step_rank,
                 use_bias=config.use_bias,
