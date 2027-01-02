@@ -139,8 +139,21 @@ class Parallax(nn.Module):
         seqlen_offset, max_seqlen = 0, q_len
         if past_key_values is not None:
             seqlen_offset = past_key_values.get_seq_length(self.layer_idx)
+            if cu_seqlens is not None and seqlen_offset > 0:
+                raise ValueError("cu_seqlens should not be provided when past_key_values has content")
+            last_state = get_layer_cache(self, past_key_values) if seqlen_offset > 0 else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             max_seqlen = q_len + seqlen_offset
             if cu_seqlens is None and attention_mask is not None:
+                # The first query needs up to window_size - 1 old keys, even for a multi-token chunk.
+                prefix = cached_attn_state[0].shape[1] if cached_attn_state is not None else 0
+                if self.window_size is not None:
+                    prefix = min(prefix, self.window_size - 1)
+                if attention_mask.shape[-1] < prefix + q_len:
+                    raise ValueError(
+                        f"attention_mask length ({attention_mask.shape[-1]}) must cover "
+                        f"cached KV length ({prefix + q_len})."
+                    )
                 # account for left-padding when indexing rotary positions
                 seqlen_offset = seqlen_offset + prepare_lens_from_mask(attention_mask) - attention_mask.shape[-1]
         if self.max_position_embeddings is not None:
@@ -150,10 +163,7 @@ class Parallax(nn.Module):
         r, _ = self.rotary(r, r, seqlen_offset=seqlen_offset, max_seqlen=max_seqlen, cu_seqlens=cu_seqlens)
 
         if past_key_values is not None:
-            cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
             attn_state = (k.flatten(-2, -1), v.flatten(-2, -1))
-            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
-            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
                 attn_state=attn_state,
                 layer_idx=self.layer_idx,
@@ -169,15 +179,10 @@ class Parallax(nn.Module):
             elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
-            if cache_has_content or cu_seqlens is None:
+            if cu_seqlens is None:
                 # left-padding: the first `kv_len - valid_len` cached keys are padding.
                 cache_start = None
-                if cu_seqlens is None and attention_mask is not None:
-                    if attention_mask.shape[-1] < k.shape[1]:
-                        raise ValueError(
-                            f"attention_mask length ({attention_mask.shape[-1]}) must cover "
-                            f"cached KV length ({k.shape[1]})."
-                        )
+                if attention_mask is not None:
                     attention_mask = attention_mask[:, -k.shape[1]:]
                     cache_start = (k.shape[1] - attention_mask.sum(-1)).to(torch.int32)
                 # single-token step -> optimized vector decode; chunked prefill -> tile kernel

@@ -137,11 +137,12 @@ def test_left_padded_sliding_window_chunked_continuation(dtype: torch.dtype, q_l
         assert_close(f"b{b} step3", ref_full[:, -1:], out3[b:b+1], tol)
 
 
+@pytest.mark.parametrize("q_len", [1, 4, 20])
 @torch.no_grad()
-def test_short_attention_mask_raises_value_error():
+def test_short_attention_mask_raises_value_error(q_len: int):
     """Passing an attention_mask shorter than cached KV length must fail explicitly."""
     torch.manual_seed(42)
-    B, T_prefill, q_len, H, D, W = 2, 20, 4, 2, 64, 16
+    B, T_prefill, H, D, W = 2, 20, 2, 64, 16
     layer = Parallax(
         hidden_size=H * D,
         num_heads=H,
@@ -154,6 +155,30 @@ def test_short_attention_mask_raises_value_error():
     cache = Cache()
     layer(hidden_states=chunk1, past_key_values=cache, use_cache=True)
 
-    short_mask = torch.ones((B, q_len), device=device, dtype=torch.long)
+    cached = tuple(t.clone() for t in cache[0]["attn_state"])
+    mask = torch.ones((B, W + q_len - 1), device=device, dtype=torch.long)
+    short_mask = mask[:, :-1]
     with pytest.raises(ValueError, match="attention_mask length"):
         layer(hidden_states=chunk2, attention_mask=short_mask, past_key_values=cache, use_cache=True)
+
+    assert cache.get_seq_length(0) == T_prefill
+    for before, after in zip(cached, cache[0]["attn_state"], strict=True):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+    actual, _, _ = layer(hidden_states=chunk2, attention_mask=mask, past_key_values=cache, use_cache=True)
+    expected, _, _ = layer(hidden_states=torch.cat([chunk1, chunk2], dim=1))
+    assert_close("retry", expected[:, -q_len:], actual, 0.005)
+
+
+@torch.no_grad()
+def test_parallax_rejects_packed_continuation_before_cache_update():
+    torch.manual_seed(42)
+    layer = Parallax(hidden_size=128, num_heads=2, layer_idx=0).to(device=device, dtype=torch.bfloat16).eval()
+    x = torch.randn(1, 16, 128, device=device, dtype=torch.bfloat16)
+    cu_seqlens = torch.tensor([0, 7, 16], device=device, dtype=torch.int32)
+    cache = Cache()
+    layer(hidden_states=x, past_key_values=cache, use_cache=True, cu_seqlens=cu_seqlens)
+
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        layer(hidden_states=x, past_key_values=cache, use_cache=True, cu_seqlens=cu_seqlens)
+    assert cache.get_seq_length(0) == x.shape[1]
