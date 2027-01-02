@@ -482,14 +482,8 @@ class MomAttention(nn.Module):
         routing_weights, selected_memories = torch.topk(scores, self.topk, dim=-1)  # (bsz, seq, topk)
         routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
         routing_weights = routing_weights.to(hidden_states.dtype)  # we cast back to the input dtype
-        routing_weights_full = torch.zeros(
-            routing_weights.shape[0],
-            routing_weights.shape[1],
-            self.num_memories,
-            dtype=routing_weights.dtype,
-            device=routing_weights.device,
-        ).scatter(-1, selected_memories, routing_weights)
-        routing_mask = routing_weights_full.bool().int()
+        # Packing sorts every selected slot, even when its weight rounds to zero.
+        routing_mask = torch.zeros_like(scores, dtype=torch.int32).scatter_(-1, selected_memories, 1)
 
         # if self.use_output_gate:
         #     o_g = self.g_proj(hidden_states)
