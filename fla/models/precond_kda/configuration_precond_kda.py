@@ -7,8 +7,10 @@
 
 from transformers.configuration_utils import PreTrainedConfig
 
+from fla.models.configuration_utils import AttentionConfig, AttentionConfigBase
 
-class PrecondKDAConfig(PreTrainedConfig):
+
+class PrecondKDAConfig(AttentionConfigBase, PreTrainedConfig):
     model_type = 'precond_kda'
     keys_to_ignore_at_inference = ['past_key_values']
 
@@ -31,7 +33,7 @@ class PrecondKDAConfig(PreTrainedConfig):
         hidden_act: str = "swish",
         num_hidden_layers: int = 24,
         norm_eps: float = 1e-6,
-        attn: dict | None = None,
+        attn: AttentionConfig = None,
         use_cache: bool = True,
         pad_token_id: int | None = None,
         bos_token_id: int = 1,
@@ -88,18 +90,6 @@ class PrecondKDAConfig(PreTrainedConfig):
 
         if safe_gate and lower_bound is None:
             raise ValueError("`lower_bound` must be specified when `safe_gate=True` (recommended: -5).")
-
-        if attn is not None:
-            if not isinstance(attn, dict):
-                raise ValueError("attn must be a dictionary")
-            if 'layers' not in attn:
-                raise ValueError("Layer indices must be provided to initialize hybrid attention layers")
-            if 'num_heads' not in attn:
-                raise ValueError("Number of heads must be provided to initialize hybrid attention layers")
-            attn['num_kv_heads'] = attn.get('num_kv_heads', attn['num_heads'])
-            attn['qkv_bias'] = attn.get('qkv_bias', False)
-            attn['window_size'] = attn.get('window_size', None)
-            attn['rope_theta'] = attn.get('rope_theta', 10000.)
 
         super().__init__(
             pad_token_id=pad_token_id,

@@ -17,11 +17,10 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import logging
 
-from fla.layers.attn import Attention
 from fla.layers.precond_gated_deltanet import PrecondGatedDeltaNet
 from fla.models.cache_utils import Cache
 from fla.models.generation_utils import FLAGenerationMixin
-from fla.models.modeling_utils import FLAForCausalLM, FLAPreTrainedModel
+from fla.models.modeling_utils import FLAForCausalLM, FLAPreTrainedModel, get_attention
 from fla.models.precond_gated_deltanet.configuration_precond_gated_deltanet import PrecondGatedDeltaNetConfig
 from fla.modules import GatedMLP as PrecondGatedDeltaNetMLP
 from fla.modules import RMSNorm
@@ -42,18 +41,8 @@ class PrecondGatedDeltaNetBlock(GradientCheckpointingLayer):
         self.layer_idx = layer_idx
 
         self.attn_norm = (RMSNorm if config.fuse_norm else nn.RMSNorm)(config.hidden_size, eps=config.norm_eps)
-        if config.attn is not None and layer_idx in config.attn['layers']:
-            self.attn = Attention(
-                hidden_size=config.hidden_size,
-                num_heads=config.attn['num_heads'],
-                num_kv_heads=config.attn['num_kv_heads'],
-                qkv_bias=config.attn['qkv_bias'],
-                window_size=config.attn['window_size'],
-                rope_theta=config.attn['rope_theta'],
-                max_position_embeddings=config.max_position_embeddings,
-                layer_idx=layer_idx,
-            )
-        else:
+        self.attn = get_attention(config=config, layer_idx=layer_idx)
+        if self.attn is None:
             self.attn = PrecondGatedDeltaNet(
                 mode=config.attn_mode,
                 hidden_size=config.hidden_size,

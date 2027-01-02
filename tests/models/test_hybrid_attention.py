@@ -17,6 +17,8 @@ from fla.layers.gated_deltanet import GatedDeltaNet
 from fla.layers.gla import GatedLinearAttention
 from fla.layers.kda import KimiDeltaAttention
 from fla.layers.mamba import Mamba
+from fla.layers.precond_gated_deltanet import PrecondGatedDeltaNet
+from fla.layers.precond_kda import PrecondKDA
 from fla.models import (
     ABCConfig,
     CombaConfig,
@@ -35,6 +37,8 @@ from fla.models import (
     LinearAttentionConfig,
     MesaNetConfig,
     MomConfig,
+    PrecondGatedDeltaNetConfig,
+    PrecondKDAConfig,
     RavenConfig,
     RetNetConfig,
     RodimusConfig,
@@ -46,6 +50,8 @@ from fla.models.configuration_utils import get_attention_spec, parse_attention_c
 from fla.models.gated_deltanet.modeling_gated_deltanet import GatedDeltaNetBlock
 from fla.models.gla.modeling_gla import GLABlock, GLAForCausalLM
 from fla.models.kda.modeling_kda import KDABlock
+from fla.models.precond_gated_deltanet.modeling_precond_gated_deltanet import PrecondGatedDeltaNetBlock
+from fla.models.precond_kda.modeling_precond_kda import PrecondKDABlock
 from fla.models.samba.modeling_samba import SambaBlock
 from fla.utils import assert_close, device, device_platform, device_torch_lib
 
@@ -67,6 +73,8 @@ CONFIG_CLASSES = (
     LinearAttentionConfig,
     MesaNetConfig,
     MomConfig,
+    PrecondGatedDeltaNetConfig,
+    PrecondKDAConfig,
     RavenConfig,
     RetNetConfig,
     RodimusConfig,
@@ -468,6 +476,22 @@ REPRESENTATIVE_BLOCKS = [
         {'state_size': 4, 'expand': 2, 'hidden_ratio': 2},
         id='samba',
     ),
+    pytest.param(
+        PrecondGatedDeltaNetConfig,
+        PrecondGatedDeltaNetBlock,
+        'attn',
+        PrecondGatedDeltaNet,
+        {'num_heads': 4, 'head_dim': 8, 'expand_v': 1., 'hidden_ratio': 2},
+        id='precond-gated-deltanet',
+    ),
+    pytest.param(
+        PrecondKDAConfig,
+        PrecondKDABlock,
+        'attn',
+        PrecondKDA,
+        {'num_heads': 4, 'head_dim': 8, 'expand_v': 1., 'hidden_ratio': 2},
+        id='precond-kda',
+    ),
 ]
 
 
@@ -573,6 +597,35 @@ def test_old_dictionary_model_block_construction(
     assert attention.qkv_bias is True
     assert attention.window_size == 8
     assert attention.rope_theta == 20000.
+
+
+@pytest.mark.parametrize(
+    ('config_class', 'block_class', 'mixer_attr', 'native_class', 'config_kwargs'),
+    REPRESENTATIVE_BLOCKS,
+)
+def test_optional_attention_fields_reach_block(
+    allow_attention_construction,
+    config_class,
+    block_class,
+    mixer_attr,
+    native_class,
+    config_kwargs,
+):
+    config = config_class(
+        hidden_size=32,
+        num_hidden_layers=2,
+        attn={'layers': [1], 'num_heads': 4, 'rotary_dim': 4, 'o_bias': True},
+        fuse_norm=False,
+        fuse_swiglu=False,
+        fuse_cross_entropy=False,
+        vocab_size=64,
+        **config_kwargs,
+    )
+    attention = getattr(block_class(config, 1), mixer_attr)
+
+    assert isinstance(attention, Attention)
+    assert attention.rotary_dim == 4
+    assert attention.o_proj.bias is not None
 
 
 def _tiny_gla_config(attn):
