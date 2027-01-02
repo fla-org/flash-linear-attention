@@ -111,6 +111,21 @@ class TritonAscendBackend(BaseBackend):
         return IS_NPU
 
 
+class AscendCBackend(BaseBackend):
+    """Opt-in Ascend C backend backed by a source-built ``fla_npu`` provider."""
+
+    backend_type = 'ascendc'
+    package_name = 'fla_npu'
+    env_var = 'FLA_ASCENDC'
+    default_enable = False
+    priority = -1
+
+    @classmethod
+    def is_available(cls) -> bool:
+        from fla.utils import IS_NPU
+        return IS_NPU and super().is_available()
+
+
 class TileLangBackend(BaseBackend):
     """Shared availability and selection policy for TileLang implementations."""
 

@@ -72,6 +72,32 @@ The `[npu]` extra pins `torch==2.10.0`, `torch_npu==2.10.0.post7`, `torchvision=
 and `triton-ascend==3.6.0` (CANN 9.1.0 stack tested on A2). Install
 `triton-ascend` with `--extra-index-url` as shown above.
 
+### Optional Ascend C backend (source build, A2/A3)
+
+The optional Ascend C provider (`fla_npu`, currently targeting Ascend A2/A3: `ascend910b` / `ascend910_93`)
+is pinned as an opt-in git submodule (`update = none`) at `third_party/flash-linear-attention-npu`
+(`6f7ea1c6d08fe6589fe491fe4d07a8b73ba3ef1c`).
+
+The Ascend C source build and runtime tests are currently verified on the **CANN 9.3.0 / PyTorch 2.9** stack
+(the CANN 9.1.0 / PyTorch 2.10 `[npu]` stack above has not yet been separately verified for building `fla_npu`):
+
+```sh
+# 1. activate CANN 9.3.0 and install the tested Ascend C Python stack
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+pip install torch==2.9.0 torch_npu==2.9.0.post9
+pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
+# omit [npu] so base runtime dependencies (einops, transformers, ...) install without changing Torch/Triton
+pip install -e .
+
+# 2. initialize the opt-in submodule and build fla_npu from source
+# (because .gitmodules sets update = none, pass --checkout on init and after pulling gitlink updates)
+git submodule update --init --checkout third_party/flash-linear-attention-npu
+python scripts/build_ascendc.py --soc ascend910_93  # or ascend910b
+```
+
+Enable the Ascend C backend explicitly at runtime with `FLA_ASCENDC=1` (or per-domain
+switches `FLA_KDA_ASCENDC=1`, `FLA_CP_ASCENDC=1`, `FLA_GRAPH_ASCENDC=1`).
+
 ## From source
 
 ```sh
