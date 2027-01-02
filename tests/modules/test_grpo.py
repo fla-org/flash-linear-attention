@@ -325,6 +325,45 @@ def test_fused_grpos(B: int, T: int, V: int, dtype: torch.dtype, inplace: bool, 
         assert_close(" dlogits", gold_logits.grad, logits.grad, 3e-3)
 
 
+@pytest.mark.parametrize("V", [65536, 128256])
+@pytest.mark.parametrize("masked, beta, inplace, save_kl", [
+    (False, 0.0, False, False),
+    (True, 0.0, True, True),
+    (True, 0.04, True, False),
+    (False, 0.04, False, True),
+])
+def test_fused_grpo_large_vocab(V: int, masked: bool, beta: float, inplace: bool, save_kl: bool):
+    device_torch_lib.manual_seed(42)
+    B, T = 2, 5
+    logits = torch.randn(B, T + 1, V, device=device, dtype=torch.bfloat16, requires_grad=True)
+    ref_logits = logits.detach().float().requires_grad_()
+    input_ids = torch.randint(0, V, (B, T + 3), device=device)
+    input_ids[:, -1] = V - 1
+    ref_logp = torch.randn(B, T, device=device) - 11
+    advantages = torch.randn(B, device=device)
+    mask = torch.ones(B, T, device=device, dtype=torch.int32) if masked else None
+    if masked:
+        mask[0, 1] = 0
+
+    args = (ref_logp, input_ids, advantages, beta, mask, save_kl)
+    loss = fused_grpo_loss(logits, *args, inplace=inplace)
+    ref_loss = grpo_loss_torch(ref_logits, *args)
+    if save_kl:
+        loss, kl = loss
+        ref_loss, ref_kl = ref_loss
+        assert (kl - ref_kl).abs().max() <= 2e-3
+    assert (loss - ref_loss).abs().max() < 1e-3
+    dloss = torch.randn_like(loss)
+    if save_kl:
+        dkl = torch.randn_like(kl)
+        torch.autograd.backward((loss, kl), (dloss, dkl))
+        torch.autograd.backward((ref_loss, ref_kl), (dloss, dkl))
+    else:
+        loss.backward(dloss)
+        ref_loss.backward(dloss)
+    assert_close("dlogits", ref_logits.grad, logits.grad, 3e-3)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("pattern", ["leading_neginf_block", "single_finite_tail"])
 @pytest.mark.parametrize("inplace", [False, True])
