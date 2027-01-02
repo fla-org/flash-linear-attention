@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
+from fla.modules.norm.layernorm import _norm_bwd_inputs
 from fla.utils import autotune_cache_kwargs, get_multiprocessor_count, input_guard
 
 
@@ -203,6 +204,7 @@ def layer_norm_gated_fwd_kernel_row(
 @triton.jit(do_not_specialize=['T', 'NB'])
 def layer_norm_gated_bwd_kernel(
     x,
+    residual,
     g,
     w,
     b,
@@ -251,6 +253,9 @@ def layer_norm_gated_bwd_kernel(
         p_dg = dg + o_t[:, None] * D + o_d[None, :]
         # [BT, BD]
         b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+        if residual is not None:
+            p_res = residual + o_t[:, None] * D + o_d[None, :]
+            b_x += tl.load(p_res, mask=m_x, other=0.0).to(tl.float32)
         b_g = tl.load(p_g, mask=m_x, other=0.0).to(tl.float32)
         b_dy = tl.load(p_dy, mask=m_x, other=0.0).to(tl.float32)
 
@@ -330,6 +335,7 @@ def layer_norm_gated_bwd_kernel(
 @triton.jit(do_not_specialize=['T'])
 def layer_norm_gated_bwd_kernel_row(
     x,
+    residual,
     g,
     w,
     b,
@@ -379,6 +385,8 @@ def layer_norm_gated_bwd_kernel_row(
     for i_t in range(i_s * BS, min(i_s * BS + BS, T)):
 
         b_x = tl.load(x + o_d, mask=mask, other=0).to(tl.float32)
+        if residual is not None:
+            b_x += tl.load(residual + i_t * D + o_d, mask=mask, other=0).to(tl.float32)
         b_g = tl.load(g + o_d, mask=mask, other=0).to(tl.float32)
         b_dy = tl.load(dy + o_d, mask=mask, other=0).to(tl.float32)
 
@@ -543,9 +551,12 @@ def layer_norm_gated_bwd(
     is_rms_norm: bool = False,
     x_dtype: torch.dtype | None = None,
     recompute_output: bool = False,
+    residual: torch.Tensor | None = None,
 ):
     T, D = x.shape
     assert dy.shape == (T, D)
+    if residual is not None:
+        assert residual.shape == (T, D)
     if dresidual is not None:
         assert dresidual.shape == (T, D)
     if weight is not None:
@@ -555,7 +566,8 @@ def layer_norm_gated_bwd(
 
     dx = torch.empty_like(x) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
     dg = torch.empty_like(g)
-    dresidual_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
+    res = residual if residual is not None else x
+    dresidual_in = torch.empty_like(res) if has_residual and dx.dtype != res.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -583,6 +595,7 @@ def layer_norm_gated_bwd(
 
         layer_norm_gated_bwd_kernel[grid](
             x=x,
+            residual=residual,
             g=g,
             w=weight,
             b=bias,
@@ -608,6 +621,7 @@ def layer_norm_gated_bwd(
     else:
         layer_norm_gated_bwd_kernel_row[grid](
             x=x,
+            residual=residual,
             g=g,
             w=weight,
             b=bias,
@@ -632,7 +646,7 @@ def layer_norm_gated_bwd(
     dw = dw.sum(0).to(weight.dtype) if weight is not None else None
     db = db.sum(0).to(bias.dtype) if bias is not None else None
     # reuse dx when the residual gradient has the same dtype.
-    if has_residual and dx.dtype == x.dtype:
+    if has_residual and dresidual_in is None:
         dresidual_in = dx
     return (dx, dg, dw, db, dresidual_in) if not recompute_output else (dx, dg, dw, db, dresidual_in, y)
 
@@ -673,7 +687,8 @@ class LayerNormGatedFunction(torch.autograd.Function):
             residual_dtype=residual_dtype,
             is_rms_norm=is_rms_norm,
         )
-        ctx.save_for_backward(residual_out, g, weight, bias, mean, rstd)
+        inputs = _norm_bwd_inputs(x, residual, residual_out)
+        ctx.save_for_backward(*inputs, g, weight, bias, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.g_shape_og = g_shape_og
         ctx.activation = activation
@@ -688,7 +703,7 @@ class LayerNormGatedFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, dy, *args):
-        x, g, weight, bias, mean, rstd = ctx.saved_tensors
+        x, residual, g, weight, bias, mean, rstd = ctx.saved_tensors
         dy = dy.reshape(-1, dy.shape[-1])
         assert dy.shape == x.shape
         if ctx.prenorm:
@@ -700,6 +715,7 @@ class LayerNormGatedFunction(torch.autograd.Function):
         dx, dg, dw, db, dres_in = layer_norm_gated_bwd(
             dy=dy,
             x=x,
+            residual=residual,
             g=g,
             weight=weight,
             bias=bias,
@@ -796,7 +812,8 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
         y_cast = y_linear.to(compute_dtype) if y_linear.dtype != compute_dtype else y_linear
         out = F.linear(y_cast, w_cast, b_cast).reshape(out_shape)
         # save raw parameter references so FSDP2 does not pin cast copies across forward/backward
-        ctx.save_for_backward(residual_out, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd)
+        inputs = _norm_bwd_inputs(x, residual, residual_out)
+        ctx.save_for_backward(*inputs, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd)
         ctx.x_shape_og = x_shape_og
         ctx.g_shape_og = g_shape_og
         ctx.activation = activation
@@ -810,7 +827,7 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, dout, *args):
-        x, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd = ctx.saved_tensors
+        x, residual, g, norm_weight, norm_bias, linear_weight, linear_bias, mean, rstd = ctx.saved_tensors
         dout = dout.reshape(-1, dout.shape[-1])
         in_features = linear_weight.shape[1]
 
@@ -833,6 +850,7 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
             bwd_out = layer_norm_gated_bwd(
                 dy=dy,
                 x=x,
+                residual=residual,
                 g=g,
                 weight=norm_weight,
                 bias=norm_bias,
@@ -853,6 +871,7 @@ class LayerNormGatedLinearFunction(torch.autograd.Function):
         elif need_dlinear_weight:
             y, _, _, _ = layer_norm_gated_fwd(
                 x=x,
+                residual=residual,
                 g=g,
                 weight=norm_weight,
                 bias=norm_bias,
