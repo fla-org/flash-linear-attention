@@ -298,3 +298,36 @@ def test_rotary_inplace_marks_dirty():
         y = rotary_embedding(x, cos, sin, inplace=True)
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             y.sum().backward()
+
+
+@pytest.mark.parametrize(
+    ("interleaved", "dtype"),
+    [
+        pytest.param(False, torch.float32, id="non_interleaved-fp32"),
+        pytest.param(False, torch.bfloat16, id="non_interleaved-bf16"),
+        pytest.param(True, torch.float32, id="interleaved-fp32"),
+        pytest.param(True, torch.bfloat16, id="interleaved-bf16"),
+    ],
+)
+def test_rotary_inplace_backward_does_not_mutate_grad_output(interleaved: bool, dtype: torch.dtype):
+    torch.manual_seed(42)
+    B, T, H, D = 2, 128, 4, 64
+    x = torch.randn(B, T, H, D, device=device, dtype=dtype, requires_grad=True)
+    cos = torch.cos(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(dtype)
+    sin = torch.sin(torch.randn(T, D // 2, device=device, dtype=torch.float32)).to(dtype)
+
+    y = rotary_embedding(x.clone(), cos, sin, interleaved=interleaved, inplace=True)
+    do = torch.randn_like(y)
+    do_orig = do.clone()
+
+    dx1 = torch.autograd.grad(y, x, do, retain_graph=True)[0]
+    assert torch.equal(do, do_orig)
+    assert dx1.data_ptr() != do.data_ptr()
+
+    dx2 = torch.autograd.grad(y, x, do, retain_graph=True)[0]
+    assert torch.equal(do, do_orig)
+    assert torch.equal(dx1, dx2)
+
+    ref_y = rotary_embedding_ref(x.float(), cos.float(), sin.float(), interleaved=interleaved).to(dtype)
+    ref_dx = torch.autograd.grad(ref_y, x, do_orig)[0]
+    assert_close("dx", ref_dx, dx1, ratio=1e-5)
