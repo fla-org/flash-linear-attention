@@ -15,7 +15,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, expm1, log
-from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autotune_cache_kwargs, input_guard
+from fla.utils import IS_AMD, IS_INTEL, IS_NPU, IS_NVIDIA, autotune_cache_kwargs, get_device_capability, input_guard
 
 NUM_WARPS_AUTOTUNE = [4, 8, 16] if IS_AMD else [4, 8, 16, 32]
 # single-stage pipelining avoids Intel/XPU correctness failures with cold memory.
@@ -107,15 +107,6 @@ def grpo_fwd_kernel(
             tl.store(loss_ptr+M, 0.0)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({},  num_warps=NUM_WARPS, num_stages=NUM_STAGES)
-        for NUM_WARPS in [32]
-        for NUM_STAGES in [4]
-    ],
-    key=['B', 'N'],
-    **autotune_cache_kwargs,
-)
 @triton.jit
 def grpo_bwd_kernel(
     dloss_ptr,
@@ -246,7 +237,11 @@ class GrpoLoss(torch.autograd.Function):
 
         # B, L_ADD_1, N
         dlogits = logits if inplace else torch.empty_like(logits)
-        BN = min(65536, triton.next_power_of_2(N))
+        # The 65536-column tile spills registers on SM86.
+        if N > 32768 and IS_NVIDIA and logits.dtype == torch.bfloat16 and get_device_capability(logits.device.index) == (8, 6):
+            BN, num_warps, num_stages = 4096, 4, 1
+        else:
+            BN, num_warps, num_stages = min(65536, triton.next_power_of_2(N)), 32, 4
 
         grpo_bwd_kernel[(M,)](
             dloss_ptr=dloss,
@@ -264,6 +259,8 @@ class GrpoLoss(torch.autograd.Function):
             L=L,
             start_idx=input_ids_start_index,
             BLOCK_SIZE=BN,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         # the final token has no loss contribution, so its gradient is zero.
         dlogits[:, -1, :].fill_(0.0)
