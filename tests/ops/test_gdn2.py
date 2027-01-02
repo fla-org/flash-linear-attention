@@ -1429,3 +1429,24 @@ def test_triton_ascend_backend(monkeypatch):
             'chunk_gdn2_bwd_wy_dqkg',
             'chunk_gate_cumsum_bwd',
         } <= set(calls)
+
+
+def test_naive_chunk_strong_decay_backward():
+    torch.manual_seed(42)
+    q, k = (F.normalize(torch.randn(1, 64, 1, 16, device=device), dim=-1) for _ in range(2))
+    v = torch.randn_like(q)
+    g = torch.full_like(q, -2.0)
+    b = torch.rand_like(q)
+    w = torch.rand_like(v)
+    h0 = torch.randn(1, 1, 16, 16, device=device)
+    inputs = tuple(t.requires_grad_() for t in (q, k, v, g, b, w, h0))
+    grads = (torch.randn_like(v), torch.randn_like(h0))
+
+    ref = naive_recurrent_gdn2(*inputs[:6], initial_state=inputs[6], output_final_state=True)
+    out = naive_chunk_gdn2(*inputs[:6], initial_state=inputs[6], output_final_state=True, chunk_size=64)
+    ref_grads = torch.autograd.grad(ref, inputs, grads)
+    out_grads = torch.autograd.grad(out, inputs, grads)
+    names = ('o', 'ht', 'dq', 'dk', 'dv', 'dg', 'db', 'dw', 'dh0')
+    for name, expected, actual in zip(names, (*ref, *ref_grads), (*out, *out_grads)):
+        assert torch.isfinite(actual).all(), f"{name} contains non-finite values"
+        assert_close(name, expected, actual, 0.005)

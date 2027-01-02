@@ -179,12 +179,14 @@ def naive_chunk_gdn2(
 
     # Strictly lower-triangular gated kk score matrix used by the WY inverse.
     # Each (i, j) entry has decay factor exp(g_cum[i] - g_cum[j]).
-    decay_ij = (g_cum.unsqueeze(-2) - g_cum.unsqueeze(-3))            # [B, H, NT, BT, BT, K]
-    decay_ij_exp = decay_ij.exp()
+    # Mask before exp so future-token differences cannot overflow to inf and
+    # leave 0 * inf = NaN in backward.
     tril_mask = torch.tril(
         torch.ones(BT, BT, device=q.device, dtype=torch.bool),
         diagonal=-1,
     )
+    decay_ij = (g_cum.unsqueeze(-2) - g_cum.unsqueeze(-3))            # [B, H, NT, BT, BT, K]
+    decay_ij_exp = decay_ij.masked_fill(~tril_mask[..., None], 0.0).exp()
     # The strictly lower-triangular K^T K product, decay-weighted, b-modulated.
     # The contraction is along the K axis of k and (b * k).
     bk = b * k                                                       # [B, H, NT, BT, K]
@@ -210,11 +212,13 @@ def naive_chunk_gdn2(
 
     # Output path: causal intra-chunk QK^T (with decay) times v_new, plus
     # the contribution from the carried state.
-    decay_qk = (g_cum.unsqueeze(-2) - g_cum.unsqueeze(-3)).exp()      # [B, H, NT, BT, BT, K]
     causal_mask = torch.tril(
         torch.ones(BT, BT, device=q.device, dtype=torch.bool),
         diagonal=0,
     )
+    decay_qk = (g_cum.unsqueeze(-2) - g_cum.unsqueeze(-3)).masked_fill(
+        ~causal_mask[..., None], 0.0
+    ).exp()                                                           # [B, H, NT, BT, BT, K]
 
     S = torch.zeros(B, H, K, V, device=v.device, dtype=torch.float32)
     if initial_state is not None:

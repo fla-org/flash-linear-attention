@@ -16,6 +16,7 @@ from fla.layers import mesa_net
 from fla.layers.mesa_net import MesaNet
 from fla.models.cache_utils import Cache
 from fla.ops.mesa_net import chunk_mesa_net, mesa_net_decoding_one_step, naive_mesa_net_decoding_one_step, naive_mesa_net_exact
+from fla.ops.mesa_net.naive import naive_mesa_net_CG
 from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device, device_platform
 
 
@@ -520,3 +521,23 @@ def test_cached_packed_zero_length_continuation(monkeypatch):
             actual_cache[0]['recurrent_state'],
         ):
             assert_close(name, expected_state, actual_state[i:i+1], 0.02)
+
+
+def test_naive_cg_strong_decay_backward():
+    torch.manual_seed(42)
+    q, k = (F.normalize(torch.randn(1, 64, 1, 8, device=device), dim=-1) for _ in range(2))
+    v = torch.randn_like(q)
+    g = torch.full((1, 64, 1), -2.0, device=device)
+    lamb = torch.rand(1, 8, device=device) + 0.5
+    beta = torch.rand(1, 64, 1, device=device)
+    inputs = tuple(t.requires_grad_() for t in (q, k, v, g, lamb, beta))
+
+    ref = naive_mesa_net_exact(*inputs)
+    out = naive_mesa_net_CG(*inputs, chunk_size=64, max_CG_iteration=30)
+    grads = tuple(torch.randn_like(t) for t in ref)
+    ref_grads = torch.autograd.grad(ref, inputs, grads)
+    out_grads = torch.autograd.grad(out, inputs, grads)
+    names = ('o', 'h_kk', 'h_kv', 'dq', 'dk', 'dv', 'dg', 'dlamb', 'dbeta')
+    for name, expected, actual in zip(names, (*ref, *ref_grads), (*out, *out_grads)):
+        assert torch.isfinite(actual).all(), f"{name} contains non-finite values"
+        assert_close(name, expected, actual, 0.02)
