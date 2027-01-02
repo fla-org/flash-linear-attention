@@ -37,6 +37,7 @@ from fla.ops.gated_delta_rule.backends.triton_ascend.chunk_fwd_wy import (
     prepare_beta_input,
     prepare_gate_input,
 )
+from fla.ops.gated_delta_rule.chunk_bwd import _split_wy_backward
 from fla.ops.gated_delta_rule.chunk_bwd_wy import (
     chunk_gated_delta_rule_bwd_wy,
     chunk_gated_delta_rule_bwd_wy_dqkg,
@@ -702,8 +703,8 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
     dA_mid = torch.empty_like(A, dtype=torch.float32)
-    # dot2 is the last reader of each independent full dA_mid tile.
-    dA_out = dA_mid if fuse_g else torch.empty_like(A, dtype=torch.float32)
+    # Dot1 finishes reading dA_scr before dot2. Fused dot2 also supports in-place tiles.
+    dA_out = dA_mid if fuse_g else dA_scr
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
     mask_time = time_axis_needs_mask(T, BT, cu_seqlens)
@@ -748,8 +749,11 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             **core_base,
         ),
     )
+    # Fused gate backward reuses dA_mid, leaving room for double buffering.
+    dot_options = ascend_compile_kwargs(workspace_multibuffer=2 if fuse_g else 1)
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_mask_dot1_npu,
+        compile_kwargs=dot_options,
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -763,6 +767,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     )
     launch_wy_kernel(
         chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu,
+        compile_kwargs=dot_options,
         NT=NT,
         bh_total=B * HV,
         kernel_kwargs=dict(
@@ -777,9 +782,11 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             **base,
         ),
     )
+    del dA_scr, dA_mid
     if use_g and not fuse_g:
         launch_wy_kernel(
             chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu,
+            compile_kwargs=ascend_compile_kwargs(),
             NT=NT,
             bh_total=B * HV,
             kernel_kwargs=dict(
@@ -857,6 +864,50 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     return dk, dv, db, dg
 
 
+def _state_grads(q, k, v_new, g, h, do, dh, dv, scale, state_v_first, cu_seqlens, chunk_size, chunk_indices):
+    B, T, _, K = k.shape
+    HV = v_new.shape[2]
+    return chunk_bwd_dqkwg(
+        q=q,
+        k=k,
+        v=v_new,
+        do=do,
+        h=h,
+        dh=dh,
+        w=k.new_empty(B, T, HV, K),
+        g=g,
+        dv=dv,
+        scale=scale,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+    )
+
+
+def _wy_grads(k, v, g, beta, A, dw, dv, dk, dg, cu_seqlens, chunk_indices):
+    dk2, dv2, db, dg2 = chunk_gated_delta_rule_bwd_wy(
+        k=k,
+        v=v,
+        beta=beta,
+        A=A,
+        dw=dw,
+        du=dv,
+        g=g,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    dk.add_(dk2)
+    if dg is not None:
+        dg.add_(dg2)
+    return dk, dv2, db, dg
+
+
+@register(_split_wy_backward, backend=TritonAscendBackend)
+def _split_wy_backward_npu():
+    return _state_grads, _wy_grads
+
+
 @register(chunk_gated_delta_rule_bwd_wy_dqkg, backend=TritonAscendBackend)
 def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
     q: torch.Tensor,
@@ -876,36 +927,6 @@ def chunk_gated_delta_rule_bwd_wy_dqkg_npu(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    B, T, _, K = k.shape
-    HV = v.shape[2]
-    dq, dk, dw, dg = chunk_bwd_dqkwg(
-        q=q,
-        k=k,
-        v=v_new,
-        do=do,
-        h=h,
-        dh=dh,
-        w=k.new_empty(B, T, HV, K),
-        g=g,
-        dv=dv,
-        scale=scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
-    dk2, dv2, db, dg2 = chunk_gated_delta_rule_bwd_wy(
-        k=k,
-        v=v,
-        beta=beta,
-        A=A,
-        dw=dw,
-        du=dv,
-        g=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-    dk.add_(dk2)
-    if dg is not None:
-        dg.add_(dg2)
-    return dq, dk, dv2, db, dg
+    dq, dk, dw, dg = _state_grads(q, k, v_new, g, h, do, dh, dv, scale, state_v_first, cu_seqlens, chunk_size, chunk_indices)
+    dk, dv, db, dg = _wy_grads(k, v, g, beta, A, dw, dv, dk, dg, cu_seqlens, chunk_indices)
+    return dq, dk, dv, db, dg
