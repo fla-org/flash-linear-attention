@@ -121,7 +121,7 @@ $$\boldsymbol{o}_t = \mathbf{S}_t^\top \boldsymbol{q}_t$$
 
 ### KDA — Per-Dim Gate
 
-KDA extends GDN with a per-dimension gate, giving finer control over which features to retain or forget. From Eq. 1 in the Kimi-k1.5 report:
+KDA extends GDN with a per-dimension gate, giving finer control over which features to retain or forget. From Eq. 1 in the Kimi Linear paper:
 
 $$\mathbf{S}_t = (\mathbf{I} - \beta_t \boldsymbol{k}_t \boldsymbol{k}_t^\top) \mathrm{Diag}(\alpha_t) \mathbf{S}_{t-1} + \beta_t \boldsymbol{k}_t \boldsymbol{v}_t^\top$$
 
@@ -129,7 +129,7 @@ $$\boldsymbol{o}_t = \mathbf{S}_t^\top \boldsymbol{q}_t$$
 
 ### Chunkwise Formulation
 
-For efficiency, we process tokens in chunks using the WY representation (Eq. 7 in the report), which computes auxiliary matrices $\mathbf{W}, \mathbf{U}$ for each chunk. The inter-chunk state recurrence (Eq. 8) becomes:
+For efficiency, we process tokens in chunks using the WY representation (Eq. 7 in the Kimi Linear paper), which computes auxiliary matrices $\mathbf{W}, \mathbf{U}$ for each chunk. The inter-chunk state recurrence (Eq. 8) becomes:
 
 $$\mathbf{S}_{[t+1]} = \mathrm{Diag}(\gamma^C_{[t]}) \mathbf{S}_{[t]} + (\boldsymbol{\Gamma}^{i \to C}_{[t]} \odot \mathbf{K}_{[t]})^\top (\mathbf{U}_{[t]} - \mathbf{W}_{[t]} \mathbf{S}_{[t]})$$
 
