@@ -371,13 +371,13 @@ def chunk_kda(
         >>> from einops import rearrange
         >>> from fla.ops.kda import chunk_kda
         # inputs with equal lengths (no GVA, HV == H)
-        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
+        >>> B, T, H, K, V = 4, 2048, 4, 128, 128
         >>> q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device='cuda')
         >>> v = torch.randn(B, T, H, V, dtype=torch.bfloat16, device='cuda')
         >>> beta = torch.rand(B, T, H, dtype=torch.bfloat16, device='cuda')
         >>> g = torch.rand(B, T, H, K, dtype=torch.bfloat16, device='cuda')
-        >>> h0 = torch.randn(B, H, K, V, dtype=torch.bfloat16, device='cuda')
+        >>> h0 = torch.randn(B, H, K, V, dtype=torch.float32, device='cuda')
         >>> A_log = torch.randn(H, dtype=torch.float32, device='cuda')
         >>> dt_bias = torch.randn(H * K, dtype=torch.float32, device='cuda')
         >>> o, ht = chunk_kda(
@@ -399,7 +399,7 @@ def chunk_kda(
         >>> v = torch.randn(B, T, HV, V, dtype=torch.bfloat16, device='cuda')
         >>> g = torch.rand(B, T, HV, K, dtype=torch.bfloat16, device='cuda')
         >>> beta = torch.rand(B, T, HV, dtype=torch.bfloat16, device='cuda')
-        >>> h0 = torch.randn(B, HV, K, V, dtype=torch.bfloat16, device='cuda')
+        >>> h0 = torch.randn(B, HV, K, V, dtype=torch.float32, device='cuda')
         >>> A_log = torch.randn(HV, dtype=torch.float32, device='cuda')
         >>> dt_bias = torch.randn(HV * K, dtype=torch.float32, device='cuda')
         >>> o, ht = chunk_kda(
