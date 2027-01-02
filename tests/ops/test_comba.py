@@ -258,6 +258,7 @@ def test_chunk(
         (4, 4, 64, 0, [0, 256, 500, 1000], torch.bfloat16),
         (4, 4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.bfloat16),
         (2, 8, 64, 0, [0, 256, 500, 1000], torch.bfloat16),
+        (4, 4, 32, 0, [0, 256, 500, 1000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

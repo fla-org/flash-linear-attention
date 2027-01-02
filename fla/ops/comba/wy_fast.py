@@ -11,7 +11,13 @@ import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, check_shared_mem
+from fla.utils import (
+    IS_NVIDIA_HOPPER,
+    TRITON_ABOVE_3_6_0,
+    TRITON_ABOVE_3_8_0,
+    autotune_cache_kwargs,
+    check_shared_mem,
+)
 
 
 @triton.heuristics({
@@ -148,6 +154,14 @@ def chunk_scaled_dot_comba_pkt_fwd(
     return A
 
 
+def _prune_wy_bwd_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_6_0 and not TRITON_ABOVE_3_8_0 and args['BK'] <= 32:
+        # avoid a Hopper ptxas WGMMA miscompile: https://github.com/triton-lang/triton/issues/11366
+        configs = [c for c in configs if c.num_warps != 4]
+    return configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -158,6 +172,7 @@ def chunk_scaled_dot_comba_pkt_fwd(
         for num_stages in [2, 3, 4]
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
+    prune_configs_by={'early_config_prune': _prune_wy_bwd_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
