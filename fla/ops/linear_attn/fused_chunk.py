@@ -21,7 +21,7 @@ def fused_chunk_linear_attn(
     output_final_state: bool = False,
     normalize: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None]:
     r"""
     Args:
         q (torch.Tensor):
@@ -85,5 +85,5 @@ def fused_chunk_linear_attn(
     )
     if normalize:
         o, z_state = normalize_with_z_state(o, q, k, scale, z_init, reverse=False, cu_seqlens=cu_seqlens)
-        return o.to(out_dtype), (final_state, z_state)
+        return o.to(out_dtype), (final_state, z_state) if output_final_state else None
     return o, final_state

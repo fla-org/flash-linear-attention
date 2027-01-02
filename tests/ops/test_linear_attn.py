@@ -294,7 +294,8 @@ def test_normalize_grad(fn, B: int, T: int, H: int, D: int):
     ref_dk, k.grad = k.grad.clone(), None
     ref_dv, v.grad = v.grad.clone(), None
 
-    tri, _ = fn(q=q, k=k, v=v, normalize=True)
+    tri, state = fn(q=q, k=k, v=v, normalize=True)
+    assert state is None
     (tri * do).sum().backward()
     tri_dq, q.grad = q.grad.clone(), None
     tri_dk, k.grad = k.grad.clone(), None
@@ -338,10 +339,11 @@ def test_normalize_zinit_grad(fn, B: int, T: int, split: int, H: int, D: int):
         q=q[:, :split], k=k[:, :split], v=v[:, :split],
         output_final_state=True, normalize=True,
     )
-    o_b, _ = fn(
+    o_b, state_b = fn(
         q=q[:, split:], k=k[:, split:], v=v[:, split:],
-        initial_state=state_a, normalize=True,
+        initial_state=state_a, output_final_state=False, normalize=True,
     )
+    assert state_b is None
     o_split = torch.cat([o_a, o_b], dim=1)
     (o_split * do).sum().backward()
     split_dq, q.grad = q.grad.clone(), None
