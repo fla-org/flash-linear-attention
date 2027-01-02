@@ -479,6 +479,19 @@ register_op(OpConfig(
 ))
 
 register_op(OpConfig(
+    name='chunk_hda',
+    import_path='fla.ops.hda',
+    inputs={
+        **_simple_qkv,
+        'g': TensorSpec(shape_BTHD, transform=logsigmoid),
+        'beta': TensorSpec(shape_BTH, transform=sigmoid_transform),
+    },
+    category='gate_beta',
+    dim_constraints={'D': [64, 128]},
+    test_file='tests/ops/test_hda.py',
+))
+
+register_op(OpConfig(
     name='chunk_kda',
     import_path='fla.ops.kda',
     inputs={
@@ -511,6 +524,22 @@ _recurrent_kda_shapes = {
     'B8_T4_H16_D128': {'B': 8, 'T': 4, 'H': 16, 'D': 128},
     'B2_T16_H4_D64': {'B': 2, 'T': 16, 'H': 4, 'D': 64},
 }
+
+register_op(OpConfig(
+    name='fused_recurrent_hda',
+    import_path='fla.ops.hda',
+    inputs={
+        **{name: TensorSpec(shape_BTHD, requires_grad=False) for name in ('q', 'k', 'v')},
+        'g': TensorSpec(shape_BTHD, requires_grad=False, transform=logsigmoid),
+        'beta': TensorSpec(shape_BTH, requires_grad=False, transform=sigmoid_transform),
+    },
+    extra_kwargs={'output_final_state': True},
+    skip_backward=True,
+    default_shapes=_recurrent_kda_shapes,
+    category='gate_beta',
+    dim_constraints={'D': [64, 128]},
+    test_file='tests/ops/test_hda.py',
+))
 
 for _name, _packed in (('fused_recurrent_kda', False), ('fused_recurrent_kda_varlen', True)):
     register_op(OpConfig(
