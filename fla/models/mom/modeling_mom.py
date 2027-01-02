@@ -231,7 +231,7 @@ class MomBlock(GradientCheckpointingLayer):
         else:
             residual = hidden_states
             hidden_states = self.attn_norm(hidden_states)
-        hidden_states, attentions, past_key_values, router_logits = self.attn(
+        attn_outputs = self.attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
@@ -239,6 +239,8 @@ class MomBlock(GradientCheckpointingLayer):
             output_attentions=output_attentions,
             **kwargs,
         )
+        hidden_states, attentions, past_key_values = attn_outputs[:3]
+        router_logits = attn_outputs[3] if len(attn_outputs) == 4 else None
 
         if self.use_attnres:
             # accumulate attn output into the running `prefix_sum`
@@ -410,7 +412,8 @@ class MomModel(MomPreTrainedModel):
 
             if output_attentions:
                 all_attns += (attentions,)
-            all_router_logits += (router_logits,)
+            if router_logits is not None:
+                all_router_logits += (router_logits,)
 
         if self.use_attnres:
             # top-level attnres aggregation; `self.norm` is folded into the
@@ -493,7 +496,7 @@ class MomForCausalLM(MomPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGene
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
+            return_dict=True,
             **kwargs,
         )
 
@@ -509,12 +512,14 @@ class MomForCausalLM(MomPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGene
         )
 
         aux_loss = None
-        if labels is not None:
+        if labels is not None and outputs.router_logits:
             aux_loss = load_balancing_loss_func(outputs.router_logits, self.num_memories, self.topk, attention_mask)
             loss = loss + aux_loss.to(loss.device) * self.aux_loss_scale
 
         if not return_dict:
-            output = (logits,) + outputs[1:]
+            # Keep router logits available for the loss without changing the public tuple.
+            state = (outputs.past_key_values, outputs.hidden_states, outputs.attentions)
+            output = (logits,) + tuple(value for value in state if value is not None)
             return (loss,) + output if loss is not None else output
 
         return MomCausalLMOutputWithPast(
