@@ -35,7 +35,7 @@ def test_parallel(
     scale: float,
 ):
     torch.manual_seed(42)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     if not check_shared_mem('hopper') and D > 128:
         # maybe we can enable this test on Triton 3.3.0
         pytest.skip("Skipping test because global shared memory is not available")
@@ -93,7 +93,7 @@ def test_parallel_varlen(
     torch.manual_seed(42)
     T = cu_seqlens[-1]
     cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-    dtype = torch.float16
+    dtype = torch.bfloat16
     # seq-first required for inputs with variable lengths
     q = torch.randn((1, T, HQ, D), dtype=dtype, device=device).requires_grad_()
     k = torch.randn((1, T, H, D), dtype=dtype, device=device).requires_grad_()
@@ -158,7 +158,7 @@ def test_parallel_swa(
     if not check_shared_mem('hopper') and D > 128:
         pytest.skip("Skipping test because global shared memory is not available")
 
-    dtype = torch.float16
+    dtype = torch.bfloat16
     q = torch.randn((B, T, HQ, D), dtype=dtype, device=device).requires_grad_(True)
     k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)
     v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_(True)

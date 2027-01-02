@@ -1210,6 +1210,7 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
     SKIP_UNUSED: tl.constexpr = False,
     INLINE_G: tl.constexpr = False,
     FP32_DOT: tl.constexpr = False,
+    DEFER_STORES: tl.constexpr = False,
 ):
     """Update K-first states for aligned dense sequences with one K slab."""
     core_id = tl.program_id(0)
@@ -1261,15 +1262,20 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
             o_i = tl.arange(0, BK)
             o_v = v_start + tl.arange(0, BV)
             p_h1 = h_base + o_i[:, None] * V + o_v[None, :]
-            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty))
-
+            # Keep the original live ranges on 910; deferred stores are a 950 optimization.
+            if not DEFER_STORES:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty))
             row_base = tl.cast(i_t, tl.int64) * BT
             rows = tl.arange(0, BT)
             b_w = _dense_chunk_load(w_base, row_base, rows[:, None], o_i[None, :], T,
                                     stride_w, BT, RAGGED)
             if FP32_DOT:
                 b_w = b_w.to(tl.float32)
+            # Issue the cube dot before the GM store. Both consume this state, and a
+            # leading store occupies MTE3 ahead of the L1 copy that unblocks the dot.
             b_v = tl.dot(b_w, b_h1.to(b_w.dtype))
+            if DEFER_STORES:
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty))
 
             if USE_G:
                 if INLINE_G:
@@ -1287,8 +1293,12 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
             if RAGGED:
                 b_v = tl.where((row_base + rows < T)[:, None], b_v, 0)
             if SAVE_NEW_VALUE:
-                _dense_chunk_store(v_new_base, row_base, rows[:, None], o_v[None, :],
-                                   b_v.to(v_new.dtype.element_ty), T, stride_v, BT, RAGGED)
+                if DEFER_STORES:
+                    # On 950, defer the unscaled residual store until after the dot.
+                    b_v_out = b_v
+                else:
+                    _dense_chunk_store(v_new_base, row_base, rows[:, None], o_v[None, :],
+                                       b_v.to(v_new.dtype.element_ty), T, stride_v, BT, RAGGED)
 
             if USE_G:
                 b_v = b_v * b_g_ratio[:, None]
@@ -1311,6 +1321,9 @@ def chunk_gated_delta_rule_h_fwd_kernel_single_slab(
             if FP32_DOT:
                 b_k = b_k.to(tl.float32)
             b_h1 = tl.dot(b_k, b_v, b_h1)
+            if SAVE_NEW_VALUE and DEFER_STORES:
+                _dense_chunk_store(v_new_base, row_base, rows[:, None], o_v[None, :],
+                                   b_v_out.to(v_new.dtype.element_ty), T, stride_v, BT, RAGGED)
 
         if SKIP_UNUSED and not STORE_FINAL_STATE:
             o_i = tl.arange(0, BK)
@@ -1478,7 +1491,18 @@ def chunk_gated_delta_rule_fwd_h_npu(
             state_v_first=state_v_first, g=g, gk=gk, cu_seqlens=cu_seqlens,
         )
     dense_tail = tail_tiles is not None
-    BK, BV = tail_tiles if dense_tail else _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
+    if dense_tail:
+        BK, BV = tail_tiles
+    elif (
+        masked and cu_seqlens is not None and not state_v_first and not is_ascend_950
+        and BT == 64 and K == V == 128 and gk is not None and g is None
+        and k.dtype == w.dtype == u.dtype == torch.bfloat16
+        and get_ub_manager().ub_capacity_bytes >= 192 * 1024
+    ):
+        # A single K slab fits masked key-gated chunks at BV=64. BV=128 overflows a 192 KiB UB.
+        BK, BV = 128, 64
+    else:
+        BK, BV = _select_fwd_h_tiles(K, V, state_v_first, masked=masked)
     # Partial K/V tiles take the masked DMA path. That path keeps a second image
     # of the state plus the w/v operands: BK=128/BV=128 asks for 230528 B against
     # 192 KiB. Zero-pad onto the tile already chosen so the unmasked kernel runs
@@ -1566,8 +1590,12 @@ def chunk_gated_delta_rule_fwd_h_npu(
                 **kwargs, "gk": gk, "RAGGED": dense_tail,
                 "SKIP_UNUSED": is_ascend_950 and not dense_tail, "INLINE_G": inline_g,
                 "FP32_DOT": not is_ascend_950,
+                "DEFER_STORES": is_ascend_950,
             },
             **_FWD_H_COMPILE,
+            # The recurrent dots are fixpipe-bound on the cube/vector handshake.
+            # DynamicCV pipelines that handshake; the default launch turns it off.
+            **({"enable_dynamic_cv_pipeline": True} if is_ascend_950 else {}),
         )
     else:
         _launch_core_grid(
@@ -1639,6 +1667,7 @@ def chunk_gated_delta_rule_h_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
     SKIP_LAST_STATE: tl.constexpr = False,
+    SPLIT_VARLEN_TAIL: tl.constexpr = False,
 ):
     tl.static_assert(not SKIP_LAST_STATE or (K <= BK and not IS_VARLEN and not MASK_DMA and not USE_INITIAL_STATE))
     core_id = tl.program_id(0)
@@ -1790,8 +1819,10 @@ def chunk_gated_delta_rule_h_bwd_kernel(
             DH_CS: tl.constexpr = HV * K * V
             dh_chunk = dh_base + (NT - 1).to(tl.int64) * DH_CS
 
-            for phase in tl.static_range(1 if IS_VARLEN else (3 if SKIP_LAST_STATE else 2)):
-                if IS_VARLEN:
+            # In reverse order only the first chunk can require a time mask.
+            SINGLE_PHASE: tl.constexpr = IS_VARLEN and not SPLIT_VARLEN_TAIL
+            for phase in tl.static_range(1 if SINGLE_PHASE else (3 if SKIP_LAST_STATE else 2)):
+                if SINGLE_PHASE:
                     chunk_start, chunk_end = NT - 1, -1
                 elif phase == 0:
                     chunk_start, chunk_end = NT - 1, T // BT - 1
@@ -2313,8 +2344,19 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
     # overlap deadlocks when the sequence is ragged or packed, and the device
     # sync then times out. Aligned dense launches keep the flag.
     compile_opts = dict(_DHU_COMPILE)
+    split_varlen_tail = (
+        not is_ascend_950 and not use_graph and not state_v_first and cu_seqlens is not None
+        and masked and K == V == 128 and BT == 64 and q.dtype == torch.bfloat16
+        and (gate_inline != (gk is not None))
+    )
     if state_v_first and (masked or cu_seqlens is not None):
         compile_opts["unit_flag"] = False
+    if (
+        is_ascend_950 and not mask_dma and cu_seqlens is None
+        and K >= BV and (g is None or gk is None)
+    ):
+        # Packed/masked loops, dual gates and narrow-K/wide-V tiles lack a consistent DynamicCV win.
+        compile_opts["enable_dynamic_cv_pipeline"] = True
     _launch_core_grid(
         kernel=chunk_gated_delta_rule_h_bwd_kernel,
         task_num=N * HV * triton.cdiv(V, BV),
@@ -2353,6 +2395,7 @@ def chunk_gated_delta_rule_bwd_dhu_npu(
             "STATE_V_FIRST": state_v_first,
             "IS_VARLEN": cu_seqlens is not None,
             "MASK_DMA": mask_dma,
+            "SPLIT_VARLEN_TAIL": split_varlen_tail,
             "SKIP_LAST_STATE": is_ascend_950 and BK == K == 256 and BT == 64 and not masked
             and h0 is None and gk is None and cu_seqlens is None,
         },

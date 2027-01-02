@@ -190,7 +190,19 @@ def token_shift_fwd(
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
     y = torch.empty_like(x)
-    cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype) if output_cache else None
+    cache_out = None
+    if output_cache:
+        if cu_seqlens is None:
+            if T == 0:
+                # a batch without tokens launches no chunk, so the cache passes through unchanged
+                cache_out = cache.to(x.dtype, copy=True) if cache is not None else x.new_zeros(N, D)
+            else:
+                cache_out = torch.empty((N, D), device=x.device, dtype=x.dtype)
+        elif cache is not None:
+            # an empty sequence launches no chunk, so its cache passes through unchanged
+            cache_out = cache.to(x.dtype, copy=True)
+        else:
+            cache_out = x.new_zeros(N, D)
 
     def grid(meta) -> tuple[int, ...]:
         return (triton.cdiv(D, meta['BD']), NT, B)
@@ -226,7 +238,19 @@ def token_shift_bwd(
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
     dx = torch.empty_like(dy)
-    dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype) if output_dcache else None
+    dcache = None
+    if output_dcache:
+        if cu_seqlens is None:
+            if T == 0:
+                # a batch without tokens launches no chunk, so the cache gradient passes through unchanged
+                dcache = dcache_out.to(dy.dtype, copy=True) if dcache_out is not None else dy.new_zeros(N, D)
+            else:
+                dcache = torch.empty((N, D), device=dy.device, dtype=dy.dtype)
+        elif dcache_out is not None:
+            # an empty sequence passes its cache straight to cache_out
+            dcache = dcache_out.to(dy.dtype, copy=True)
+        else:
+            dcache = dy.new_zeros(N, D)
 
     def grid(meta) -> tuple[int, ...]:
         return (triton.cdiv(D, meta['BD']), NT, B)

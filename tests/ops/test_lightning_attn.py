@@ -18,7 +18,7 @@ from fla.utils import assert_close, device
         pytest.param(*test, id="B{}-T{}-H{}-K{}-{}-chunk{}".format(*test))
         for chunk_size in [16, 32, 64]
         for test in [
-            (1, 64, 2, 64, torch.float16, chunk_size),
+            (1, 64, 2, 64, torch.bfloat16, chunk_size),
         ]
     ],
 )

@@ -122,12 +122,14 @@ def naive_chunk_kda(
     # note that diagonal is masked.
     mask = torch.triu(torch.ones(BT, BT, dtype=torch.bool, device=q.device), diagonal=0)
 
-    # Akk uses k (expanded to HV) and g (per value head)
+    # Mask before exp in both products. Future-token differences can overflow
+    # even when their scores are masked later, leaving 0 * inf in backward.
     A = torch.zeros(*g.shape[:-1], BT, dtype=torch.float, device=q.device)
     for i in range(BT):
         k_i = k[..., i, :]
         g_i = g[..., i:i+1, :]
-        A[..., i] = torch.einsum('... c d, ... d -> ... c', k * (g - g_i).exp(), k_i)
+        decay = (g - g_i).masked_fill(mask[:, i, None], 0).exp()
+        A[..., i] = torch.einsum('... c d, ... d -> ... c', k * decay, k_i)
     A = A * beta[..., None]
 
     A = -A.masked_fill(mask, 0)
@@ -155,7 +157,8 @@ def naive_chunk_kda(
         for j in range(BT):
             k_j = k[:, :, i, j]
             g_j = g[:, :, i, j:j+1, :]
-            Aqk[..., j] = torch.einsum('... c d, ... d -> ... c', q_i * (g_i - g_j).exp(), k_j)
+            decay = (g_i - g_j).masked_fill(mask[:, j, None], 0).exp()
+            Aqk[..., j] = torch.einsum('... c d, ... d -> ... c', q_i * decay, k_j)
         Aqk = Aqk.masked_fill(mask, 0)
         v_i = u_i - w_i @ S
         o[:, :, i] = (q_i * g_i.exp()) @ S + Aqk @ v_i

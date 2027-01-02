@@ -60,7 +60,7 @@ _DV_FULL_BV_CANDIDATES = (128, 64, 32, 16)
 _UB_BYTES = 196608
 
 
-def _get_bk(K: int, BC: int) -> int:
+def _get_bk(K: int, BC: int, max_block: int = _MAX_BK) -> int:
     return compute_row_tile_block_size(
         row_dim=BC,
         fixed_dim=K,
@@ -69,7 +69,7 @@ def _get_bk(K: int, BC: int) -> int:
         safety_margin=_SAFETY_MARGIN,
         fallback=_FALLBACK_BK,
         min_block=16,
-        max_block=min(_MAX_BK, triton.next_power_of_2(K)),
+        max_block=min(max_block, triton.next_power_of_2(K)),
     )
 
 
@@ -152,6 +152,11 @@ def _get_dqkwg_full_tiles(
     for BK in _FULL_BT_BK_CANDIDATES:
         if k_cap < BK:
             continue
+        if not is_ascend_950 and BT >= 64:
+            # avoid single-trip K/V loop collapse on 192 KiB cores, which reverts sub-block
+            # binding and overflows UB when BK >= 32 (K <= BK) or BK >= 64 with V <= 64.
+            if (BK >= 32 and K <= BK) or (BK >= 64 and V <= 64):
+                continue
         for BV in _FULL_BT_BV_CANDIDATES:
             if v_cap < BV:
                 continue
@@ -455,8 +460,17 @@ def chunk_fwd_o_npu(
         BV //= 2
     NV = triton.cdiv(V, BV)
     num_core = get_npu_properties()["num_aicore"]
-    # Autotuning BK=128 on masked varlen tiles overflows UB (~280 KiB). Pick tiles like bwd.
-    BK = _get_bk(K=K, BC=BT)
+    # wider aligned tiles reduce repeated K-loop loads; masked launches retain the smaller UB footprint.
+    wide_key_tiles = (
+        is_ascend_950
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and cu_seqlens is None
+        and BT == 64
+        and T % BT == 0
+        and K % 128 == 0
+        and V % 128 == 0
+    )
+    BK = _get_bk(K=K, BC=BT, max_block=128 if wide_key_tiles else _MAX_BK)
     if g is not None:
         g = g.transpose(1, 2).contiguous()
     for pass_indices, time_tail in passes:
@@ -1316,6 +1330,7 @@ def chunk_dg_bwd_kernel_hdh(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     MASK_DMA: tl.constexpr,
+    BS: tl.constexpr = 0,
 ):
     """Compute the final-token gate contribution from h and dh on vector cores.
 
@@ -1350,36 +1365,50 @@ def chunk_dg_bwd_kernel_hdh(
             g_base = g + bos * HV + i_h
             b_g_last = tl.load(g_base + tl.cast(last_idx, tl.int64) * HV).to(tl.float32)
 
-        if STATE_V_FIRST:
-            b_acc = tl.zeros((BV, BK), tl.float32)
-        else:
-            b_acc = tl.zeros((BK, BV), tl.float32)
-        for i_k in range(tl.cdiv(K, BK)):
-            for i_v in range(tl.cdiv(V, BV)):
-                if STATE_V_FIRST:
-                    o_v = i_v * BV + tl.arange(0, BV)
-                    m_v = (o_v >= 0) & (o_v < V)
-                    o_k = i_k * BK + tl.arange(0, BK)
-                    m_k = (o_k >= 0) & (o_k < K)
-                    m_p_h = m_v[:, None] & m_k[None, :]
-                    p_h = h_ptr + o_v[:, None] * K + o_k[None, :]
-                    p_dh = dh_ptr + o_v[:, None] * K + o_k[None, :]
+        if BS:
+            # Both state layouts are contiguous; flat slabs avoid strided row DMA.
+            b_acc = tl.zeros((BS,), tl.float32)
+            for i_s in range(tl.cdiv(K * V, BS)):
+                o_s = i_s * BS + tl.arange(0, BS)
+                if (K * V) % BS:
+                    b_h = tl.load(h_ptr + o_s, o_s < K * V, other=0).to(tl.float32)
+                    b_dh = tl.load(dh_ptr + o_s, o_s < K * V, other=0).to(tl.float32)
                 else:
-                    o_v = i_v * BV + tl.arange(0, BV)
-                    m_v = (o_v >= 0) & (o_v < V)
-                    o_k = i_k * BK + tl.arange(0, BK)
-                    m_k = (o_k >= 0) & (o_k < K)
-                    # Sum is layout-invariant; load the V-contiguous [BK, BV] tile.
-                    m_p_h = m_k[:, None] & m_v[None, :]
-                    p_h = h_ptr + o_k[:, None] * V + o_v[None, :]
-                    p_dh = dh_ptr + o_k[:, None] * V + o_v[None, :]
-                b_h = mload(p_h, m_p_h, MASK_DMA).to(tl.float32)
-                b_dh = mload(p_dh, m_p_h, MASK_DMA).to(tl.float32)
-                if MASK_DMA:
-                    b_h = tl.where(m_p_h, b_h, 0)
-                    b_dh = tl.where(m_p_h, b_dh, 0)
+                    b_h = tl.load(h_ptr + o_s).to(tl.float32)
+                    b_dh = tl.load(dh_ptr + o_s).to(tl.float32)
                 b_acc += b_h * b_dh
-        acc = tl.sum(b_acc)
+            acc = tl.sum(b_acc, 0)
+        else:
+            if STATE_V_FIRST:
+                b_acc = tl.zeros((BV, BK), tl.float32)
+            else:
+                b_acc = tl.zeros((BK, BV), tl.float32)
+            for i_k in range(tl.cdiv(K, BK)):
+                for i_v in range(tl.cdiv(V, BV)):
+                    if STATE_V_FIRST:
+                        o_v = i_v * BV + tl.arange(0, BV)
+                        m_v = (o_v >= 0) & (o_v < V)
+                        o_k = i_k * BK + tl.arange(0, BK)
+                        m_k = (o_k >= 0) & (o_k < K)
+                        m_p_h = m_v[:, None] & m_k[None, :]
+                        p_h = h_ptr + o_v[:, None] * K + o_k[None, :]
+                        p_dh = dh_ptr + o_v[:, None] * K + o_k[None, :]
+                    else:
+                        o_v = i_v * BV + tl.arange(0, BV)
+                        m_v = (o_v >= 0) & (o_v < V)
+                        o_k = i_k * BK + tl.arange(0, BK)
+                        m_k = (o_k >= 0) & (o_k < K)
+                        # Sum is layout-invariant; load the V-contiguous [BK, BV] tile.
+                        m_p_h = m_k[:, None] & m_v[None, :]
+                        p_h = h_ptr + o_k[:, None] * V + o_v[None, :]
+                        p_dh = dh_ptr + o_k[:, None] * V + o_v[None, :]
+                    b_h = mload(p_h, m_p_h, MASK_DMA).to(tl.float32)
+                    b_dh = mload(p_dh, m_p_h, MASK_DMA).to(tl.float32)
+                    if MASK_DMA:
+                        b_h = tl.where(m_p_h, b_h, 0)
+                        b_dh = tl.where(m_p_h, b_dh, 0)
+                    b_acc += b_h * b_dh
+            acc = tl.sum(b_acc)
 
         dg_ptr = dg + bos * HV + i_h
         p_last = dg_ptr + tl.cast(last_idx, tl.int64) * HV
@@ -1898,6 +1927,17 @@ def chunk_bwd_dqkwg_npu(
         dg = dg.sum(0)
         if use_full:
             hdh_bk, hdh_bv = _get_hdh_tiles(K=K, V=V)
+            hdh_bs = 0
+            if is_ascend_950:
+                hdh_bs = min(4096, triton.next_power_of_2(K * V))
+                ub_budget = int(get_ub_manager().ub_capacity_bytes * 0.75)
+                # Budget sources, casts, product, accumulator and reduction scratch.
+                while hdh_bs > hdh_bk * hdh_bv and (
+                    K * V % hdh_bs or 24 * hdh_bs + 4096 > ub_budget
+                ):
+                    hdh_bs //= 2
+                if hdh_bs <= hdh_bk * hdh_bv:
+                    hdh_bs = 0
             num_vec = get_npu_properties()["num_vectorcore"]
             chunk_dg_bwd_kernel_hdh[(num_vec,)](
                 h=h,
@@ -1916,6 +1956,7 @@ def chunk_bwd_dqkwg_npu(
                 BT=BT,
                 BK=hdh_bk,
                 BV=hdh_bv,
+                BS=hdh_bs,
                 G_T_CONTIG=g_t_contig,
                 STATE_V_FIRST=state_v_first,
                 IS_VARLEN=cu_seqlens is not None,
@@ -2094,8 +2135,11 @@ def chunk_bwd_dv_npu(
         PID_OFFSET=0,
         BH_OFFSET=0,
     )
-    compile_kwargs = ascend_compile_kwargs(
-        blacklist_auto_blockify=True) if g_gamma is not None and q.dtype == torch.float32 else {}
+    fp32_gamma = g_gamma is not None and q.dtype == torch.float32
+    compile_kwargs = ascend_compile_kwargs(blacklist_auto_blockify=fp32_gamma)
+    if not fp32_gamma:
+        # cap CV workspace slots without disabling multibuffering (triton-ascend#3972)
+        compile_kwargs.pop('multibuffer', None)
     if (
         IS_ASCEND_950PR and g_gamma is not None
         and TRITON_ASCEND_ABOVE_3_2_2 and not TRITON_ASCEND_ABOVE_3_2_2_POST2

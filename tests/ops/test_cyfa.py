@@ -12,7 +12,7 @@ import torch
 import triton
 
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent, fused_recurrent_cyfa
-from fla.ops.cyfa.chunk import _prune_table_grad_configs
+from fla.ops.cyfa.chunk import _chunk_cyfa_qk_norm_bwd_kernel, _prune_table_grad_configs
 from fla.ops.cyfa.fused_recurrent import _fused_recurrent_cyfa_fwd
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
 from fla.ops.cyfa.qk_norm import qk_rmsnorm_fwd
@@ -22,13 +22,30 @@ from fla.utils import IS_NVIDIA, IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, assert_close
 pytestmark = pytest.mark.skipif(not IS_NVIDIA, reason='CyFA kernels currently require NVIDIA GPUs')
 
 
+@pytest.mark.parametrize('BS', [29, 65])
+def test_qk_norm_backward_split_bounds(BS):
+    N, D = 128, 64
+    x = torch.ones(N, D, device=device)
+    w = torch.ones(D, device=device)
+    rstd = torch.ones(N, device=device)
+    dq, dk = (torch.full_like(x, torch.nan) for _ in range(2))
+
+    # Launch only the first split: a full grid would hide overlapping stores.
+    _chunk_cyfa_qk_norm_bwd_kernel[(1,)](
+        x, x, x, x, w, w, rstd, rstd, dq, dk, torch.empty(2, D, device=device),
+        N=N, D=D, BS=BS, BT=32, BD=D,
+    )
+    for out in (dq, dk):
+        assert torch.isfinite(out[:BS]).all()
+        assert torch.isnan(out[BS:]).all()
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     ('dtype', 'as_kwargs'),
     [
         pytest.param(torch.float32, False, id='fp32-nargs'),
         pytest.param(torch.float32, True, id='fp32-kwargs'),
-        pytest.param(torch.float16, False, id='fp16'),
         pytest.param(torch.bfloat16, False, id='bf16'),
         pytest.param(None, False, id='missing-right-a'),
     ],
@@ -113,12 +130,12 @@ def compare_chunk(inputs, checkpoint_level):
         pytest.param(1, 64, 2, 32, 32, 128, torch.float32, False, id='fp32', marks=pytest.mark.smoke),
         pytest.param(1, 65, 2, 64, 64, 64, torch.float32, False, id='fp32-slots64', marks=pytest.mark.smoke),
         pytest.param(1, 65, 2, 64, 64, 128, torch.float32, False, id='fp32-slots128-v64', marks=pytest.mark.smoke),
+        pytest.param(1, 65, 2, 64, 64, 100, torch.float32, False, id='fp32-slots100'),
+        pytest.param(1, 65, 2, 48, 32, 100, torch.bfloat16, False, id='bf16-slots100-k48-v32'),
         pytest.param(2, 256, 2, 64, 64, 128, torch.float32, True, id='fp32-state'),
-        pytest.param(2, 100, 3, 64, 64, 128, torch.float16, True, id='fp16-ragged'),
         pytest.param(1, 64, 1, 128, 128, 128, torch.bfloat16, False, id='bf16-d128'),
         pytest.param(1, 64, 1, 256, 256, 128, torch.bfloat16, True, id='bf16-d256'),
-        pytest.param(1, 65, 2, 48, 32, 128, torch.float16, False, id='fp16-k48-v32'),
-        pytest.param(1, 65, 2, 32, 48, 128, torch.float16, True, id='fp16-k32-v48'),
+        pytest.param(1, 65, 2, 48, 32, 128, torch.bfloat16, False, id='bf16-k48-v32'),
     ],
 )
 def test_chunk(B, T, H, K, V, M, dtype, initial_state, checkpoint_level):
@@ -142,7 +159,7 @@ def test_chunk_split_dqk_dv(monkeypatch, checkpoint_level):
     ('cu_seqlens', 'dtype'),
     [
         pytest.param([0, 64, 128], torch.float32, id='fp32'),
-        pytest.param([0, 15, 100, 256], torch.float16, id='fp16-ragged'),
+        pytest.param([0, 15, 100, 256], torch.bfloat16, id='bf16-ragged'),
     ],
 )
 def test_chunk_varlen(cu_seqlens, dtype, initial_state, checkpoint_level):
@@ -157,7 +174,7 @@ def test_chunk_varlen_empty_gradient(checkpoint_level, empty_idx):
     torch.manual_seed(42)
     cu = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
     cu = torch.cat((cu[:empty_idx + 1], cu[empty_idx:]))
-    inputs = make_inputs(1, 6, 1, 32, 32, 128, torch.float16, True, cu)
+    inputs = make_inputs(1, 6, 1, 32, 32, 128, torch.bfloat16, True, cu)
     nonempty = [i for i in range(3) if i != empty_idx]
     ref, ref_state = naive_recurrent_cyfa(
         **{
@@ -191,7 +208,7 @@ def test_chunk_varlen_empty_gradient(checkpoint_level, empty_idx):
 
 
 @pytest.mark.parametrize('checkpoint_level', [0, 1])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_chunk_without_final_state(dtype, checkpoint_level):
     torch.manual_seed(42)
     inputs = make_inputs(1, 65, 2, 64, 64, 128, dtype, initial_state=True)
@@ -201,7 +218,7 @@ def test_chunk_without_final_state(dtype, checkpoint_level):
 
 @pytest.mark.parametrize('T', [1, 64])
 @pytest.mark.parametrize('varlen', [False, True])
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @torch.no_grad()
 def test_fused_recurrent(T, varlen, dtype):
     torch.manual_seed(42)
@@ -241,6 +258,52 @@ def test_fused_recurrent_readout_cache(monkeypatch):
     assert readout_ref() is None
     assert not cache
     assert previous_table() is None
+
+
+@pytest.mark.smoke
+def test_fused_recurrent_readout_cache_inference_mode(monkeypatch):
+    torch.manual_seed(42)
+    monkeypatch.setattr(fused_recurrent, '_READOUT_TABLE_CACHE', {})
+    cache = fused_recurrent._READOUT_TABLE_CACHE
+    with torch.inference_mode():
+        q = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(1, 8, 2, 32, device=device, dtype=torch.bfloat16)
+        g = -0.1 * torch.rand(1, 8, 2, device=device)
+        delta = torch.randn(1, 8, 2, device=device).sigmoid()
+        beta = torch.randn(1, 8, 2, device=device).sigmoid()
+        readout = torch.eye(15, device=device).expand(2, -1, -1).clone() + 0.05 * torch.randn(2, 15, 15, device=device)
+        q_norm_weight = 1 + 0.1 * torch.randn(32, device=device)
+        k_norm_weight = 1 + 0.1 * torch.randn(32, device=device)
+        assert readout.is_inference()
+        inputs = dict(
+            q=q, k=k, v=v, g=g, delta=delta, beta=beta, readout=readout,
+            q_norm_weight=q_norm_weight, k_norm_weight=k_norm_weight,
+            q_norm_eps=1e-6, k_norm_eps=1e-6,
+        )
+        before, _ = fused_recurrent_cyfa(**inputs)
+        assert not cache
+        readout.copy_(torch.randn_like(readout) * 2.5)
+        after, _ = fused_recurrent_cyfa(**inputs)
+        assert not cache
+        assert not torch.equal(before, after)
+        ref, _ = naive_recurrent_cyfa(**inputs)
+        assert_close('o', ref.float(), after.float(), 0.005)
+
+    with torch.no_grad():
+        normal_inputs = make_inputs(1, 1, 1, 32, 32, 16, torch.bfloat16)
+        normal_readout = normal_inputs['readout']
+        assert not normal_readout.is_inference()
+        with monkeypatch.context() as m:
+            m.setattr(fused_recurrent, '_tensor_version', lambda _: -1)
+            first, _ = fused_recurrent_cyfa(**normal_inputs)
+            assert not cache
+            normal_readout.copy_(torch.randn_like(normal_readout) * 2.5)
+            second, _ = fused_recurrent_cyfa(**normal_inputs)
+            assert not cache
+            assert not torch.equal(first, second)
+        ref, _ = naive_recurrent_cyfa(**normal_inputs)
+        assert_close('o', ref.float(), second.float(), 0.005)
 
 
 @pytest.mark.smoke

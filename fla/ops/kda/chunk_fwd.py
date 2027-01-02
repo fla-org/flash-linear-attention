@@ -205,6 +205,9 @@ def chunk_kda_fwd(
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
         )
+        u = None
+        if not disable_recompute:
+            w, qg, kg = None, None, None
 
         o = chunk_gla_fwd_o_gk(
             q=q,

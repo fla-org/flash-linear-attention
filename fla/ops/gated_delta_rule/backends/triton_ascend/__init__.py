@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.ops.gated_delta_rule.backends.triton_ascend import (  # noqa: F401
+    chunk,
     chunk_bwd_wy,
     chunk_fwd_intra,
     chunk_fwd_wy,

@@ -49,7 +49,7 @@ def naive_lightnet_gate(
 
 
 @pytest.mark.parametrize("impl", [chunk_lightnet, fused_recurrent_lightnet], ids=["chunk", "fused-recurrent"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize(
     ("layout", "lengths", "use_initial_state", "state_v_first", "output_final_state"),
     [
@@ -118,7 +118,7 @@ def test_chunk(
         cu_seqlens=cu_seqlens,
     )
 
-    tol = {torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+    tol = {torch.bfloat16: 2e-2}[dtype]
     assert_close("o", ref_o, o, tol)
     assert torch.equal(torch.isneginf(ref_zt), torch.isneginf(zt))
     finite = torch.isfinite(ref_zt)

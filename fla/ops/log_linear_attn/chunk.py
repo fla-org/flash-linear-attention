@@ -220,7 +220,7 @@ def chunkwise_fwd_kernel(
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_o = tl.zeros((BT, BV), dtype=tl.float32)
         if MIN_LEVEL == 0:
-            b_o = tl.dot(b_s, b_v, b_o)
+            b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o)
 
         chunk_index = (
             first_chunk_index + i_t
@@ -230,62 +230,62 @@ def chunkwise_fwd_kernel(
             if chunk_index & 1:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 1 and MAX_LEVEL >= 1:
             if chunk_index & 2:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 1
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 1) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 2 and MAX_LEVEL >= 2:
             if chunk_index & 4:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 2
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 2) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 3 and MAX_LEVEL >= 3:
             if chunk_index & 8:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 3
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 3) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 4 and MAX_LEVEL >= 4:
             if chunk_index & 16:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 4
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 4) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 5 and MAX_LEVEL >= 5:
             if chunk_index & 32:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 5
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 5) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 6 and MAX_LEVEL >= 6:
             if chunk_index & 64:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 6
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 6) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 7 and MAX_LEVEL >= 7:
             if chunk_index & 128:  # 8192 - 16384
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 7
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 7) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 8 and MAX_LEVEL >= 8:
             if chunk_index & 256:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 8
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 8) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 9 and MAX_LEVEL >= 9:
             if chunk_index & 512:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 9
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 9) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 10 and MAX_LEVEL >= 10:
             if chunk_index & 1024:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 10
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 10) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 11 and MAX_LEVEL >= 11:
             if chunk_index & 2048:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 11
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 11) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
 
         tl.store(p_o, (b_o * SCALE).to(p_o.dtype.element_ty), mask=m_ov)
 
@@ -495,7 +495,8 @@ def copy_input_kernel(
 
     NT = tl.cdiv(T, BT)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     for i_t in range(NT):
@@ -591,7 +592,8 @@ def copy_last_chunk_kernel(
 
     seq_offset = (T // BT) * BT
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     o_t = seq_offset.to(tl.int64) + o_i
@@ -766,7 +768,8 @@ def chunkwise_bwd_kernel_hdqgl(
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    b_h = tl.zeros([V, K], dtype=tl.float32)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    b_h = tl.zeros([V, BK], dtype=tl.float32)
     chunk_start = i_interval * (2 << ell)
     chunk_end = tl.minimum(chunk_start + (2 << ell), tl.cdiv(T, BT))
     # each interval inherits only the preceding reset-and-decay boundary.
@@ -776,7 +779,7 @@ def chunkwise_bwd_kernel_hdqgl(
 
     num_intra_levels = (tl.log2(float(BT))).to(tl.int32) + 1
 
-    o_k = tl.arange(0, K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -818,7 +821,7 @@ def chunkwise_bwd_kernel_hdqgl(
                 p_dg, b_dg.to(p_dg.dtype.element_ty) + b_dg_old, mask=m_t,
             )
             if ((i_t + 1) & (1 << ell)) == 0:
-                b_h = tl.zeros([V, K], dtype=tl.float32)
+                b_h = tl.zeros([V, BK], dtype=tl.float32)
 
         last_idx = min((i_t + 1) * BT, T) - 1
         b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
@@ -883,7 +886,8 @@ def chunkwise_bwd_kernel_dkg(
     o_t = i_t * BT + o_i
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
@@ -964,7 +968,8 @@ def chunkwise_bwd_kernel_dv(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
@@ -1051,7 +1056,8 @@ def chunkwise_bwd_kernel_diag(
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_t = i_t * BT + o_i
     m_t = o_t < T
@@ -1176,15 +1182,33 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         original_cu_seqlens = cu_seqlens
         original_T = T
 
+        # Only a partial tile has to be replayed. Read its size together with
+        # the length needed to select the number of hierarchy levels.
+        replay_tokens = 0
+        input_tokens = T
         if cu_seqlens is None:
-            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
+            offset = 0
+            if offsets is not None:
+                if offsets.numel() == 1:
+                    offset = offsets.item()
+                else:
+                    min_offset, offset = torch.stack(torch.aminmax(offsets)).tolist()
+                    assert min_offset == offset
+                replay_tokens = offset % BT
+            max_sequence_length = T + offset
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
             sequence_lengths = torch.diff(cu_seqlens)
-            if offsets is not None:
-                sequence_lengths = sequence_lengths + offsets
-            max_sequence_length = sequence_lengths.max().item()
+            if offsets is None:
+                max_sequence_length = sequence_lengths.max().item()
+            else:
+                extra = torch.cumsum(offsets % BT, dim=0)
+                max_sequence_length, replay_tokens, input_tokens = torch.stack(
+                    ((sequence_lengths + offsets).max(), extra[-1], cu_seqlens[-1]),
+                ).tolist()
+                if replay_tokens:
+                    cu_seqlens = cu_seqlens + F.pad(extra, (1, 0))
             B = len(cu_seqlens) - 1
         NT = ceil_div(max_sequence_length, BT)
         MAX_LEVEL = ceil_log(NT, 2) - 1
@@ -1205,18 +1229,16 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             device=v.device,
         )
 
-        if initial_state is not None:
-            if cu_seqlens is not None:
-                cu_seqlens = cu_seqlens + F.pad(torch.cumsum(offsets % BT, dim=0), (1, 0))
-            else:
-                assert (offsets == offsets[0]).all()
-                T += offsets[0].item() % BT
-            S1 = cu_seqlens[-1] if cu_seqlens is not None else T
-            q_new = torch.zeros((S0, S1, G, K), dtype=q.dtype, device=q.device)
-            k_new = torch.zeros((S0, S1, G, K), dtype=k.dtype, device=k.device)
-            v_new = torch.zeros((S0, S1, H, V), dtype=v.dtype, device=v.device)
-            g_new = torch.zeros((S0, S1, H), dtype=g.dtype, device=g.device)
-            level_scales_new = torch.zeros((S0, S1, H, L), dtype=level_scales.dtype, device=level_scales.device)
+        if replay_tokens:
+            S1 = input_tokens + replay_tokens
+            if cu_seqlens is None:
+                T = S1
+            # copy_input_kernel writes both the replayed prefix and every new row.
+            q_new = q.new_empty((S0, S1, G, K))
+            k_new = k.new_empty((S0, S1, G, K))
+            v_new = v.new_empty((S0, S1, H, V))
+            g_new = g.new_empty((S0, S1, H))
+            level_scales_new = level_scales.new_empty((S0, S1, H, L))
 
             copy_input_kernel[(B * H,)](
                 q=q,
@@ -1306,11 +1328,12 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         ctx.scale = scale
 
         if output_final_state:
-            q_prev = torch.zeros((B, BT, G, K), dtype=q.dtype, device=q.device)
-            k_prev = torch.zeros((B, BT, G, K), dtype=k.dtype, device=k.device)
-            v_prev = torch.zeros((B, BT, H, V), dtype=v.dtype, device=v.device)
-            g_prev = torch.zeros((B, BT, H), dtype=g.dtype, device=g.device)
-            level_scales_prev = torch.zeros((B, BT, H, L), dtype=level_scales.dtype, device=level_scales.device)
+            # The copy writes all BT rows, including zeros past the last token.
+            q_prev = q.new_empty((B, BT, G, K))
+            k_prev = k.new_empty((B, BT, G, K))
+            v_prev = v.new_empty((B, BT, H, V))
+            g_prev = g.new_empty((B, BT, H))
+            level_scales_prev = level_scales.new_empty((B, BT, H, L))
 
             copy_last_chunk_kernel[(B * H,)](
                 q=q,

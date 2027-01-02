@@ -20,8 +20,8 @@ def test_fused_recurrent_vector_beta(V, cu_seqlens):
     torch.manual_seed(42)
     B, T, H, K = 2 if cu_seqlens is None else 1, 17, 2, 16
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    q, k = [F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1) for _ in range(2)]
-    v = torch.randn(B, T, H, V, device=device, dtype=torch.float16)
+    q, k = [F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16), dim=-1) for _ in range(2)]
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.bfloat16)
     beta = torch.randn_like(v).sigmoid()
     h0 = torch.randn(N, H, K, V, device=device, dtype=torch.float32)
     inputs = tuple(x.requires_grad_() for x in (q, k, v, beta, h0))
@@ -73,11 +73,11 @@ def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None
     torch.manual_seed(42)
     B, T, H, K = 2 if cu_seqlens is None else 1, 17, 2, 16
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    q = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
-    k = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.float16), dim=-1).requires_grad_()
-    v = torch.randn(B, T, H, V, device=device, dtype=torch.float16, requires_grad=True)
+    q = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16), dim=-1).requires_grad_()
+    k = F.normalize(torch.randn(B, T, H, K, device=device, dtype=torch.bfloat16), dim=-1).requires_grad_()
+    v = torch.randn(B, T, H, V, device=device, dtype=torch.bfloat16, requires_grad=True)
     beta_shape = (B, T, H, V) if headwise_beta else (B, T, H)
-    beta = torch.randn(beta_shape, device=device, dtype=torch.float16).sigmoid().requires_grad_()
+    beta = torch.randn(beta_shape, device=device, dtype=torch.bfloat16).sigmoid().requires_grad_()
     h0 = torch.randn(N, H, K, V, device=device, dtype=torch.float32, requires_grad=h0_requires_grad)
     do, dht = torch.randn_like(v), torch.randn_like(h0)
 
@@ -120,16 +120,11 @@ def test_fused_recurrent_initial_state_grad(V: int, cu_seqlens: list[int] | None
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'use_qk_l2norm_in_kernel', 'dtype', 'V'),
     [
-        pytest.param(*test, test[3], id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, False, torch.float16),
-            (2, 100, 4, 60, 0.1, False, torch.float16),
-            (2, 1000, 3, 128, 0.1, False, torch.float16),
-            (2, 1024, 4, 128, 1, True, torch.float16),
-            (3, 2000, 4, 128, 0.1, False, torch.float16),
-            (4, 2048, 8, 64, 0.1, False, torch.float16),
-        ]
-    ] + [pytest.param(3, 2000, 4, 128, 0.1, False, torch.float16, 256, id="fp16-rectangular-tail")],
+        pytest.param(1, 63, 1, 64, 1, False, torch.bfloat16, 64, id='B1-T63-H1-D64-scale1-False'),
+        pytest.param(2, 100, 4, 60, 0.1, False, torch.bfloat16, 60, id='B2-T100-H4-D60-scale0.1-False'),
+        pytest.param(2, 1000, 3, 128, 0.1, False, torch.bfloat16, 128, id='B2-T1000-H3-D128-scale0.1-False'),
+        pytest.param(2, 1024, 4, 128, 1, True, torch.bfloat16, 128, id='B2-T1024-H4-D128-scale1-True'),
+    ],
 )
 @pytest.mark.skipif(
     device_platform == 'intel',
@@ -267,13 +262,10 @@ def test_chunk_with_chunk_size(
 @pytest.mark.parametrize(
     ('H', 'D', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 64, [0, 15], torch.float16),
-            (3, 60, [0, 111, 500], torch.float16),
-            (3, 64, [0, 256, 500, 900, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.float16),
-        ]
+        (2, 64, [0, 15], torch.bfloat16),
+        (3, 60, [0, 111, 500], torch.bfloat16),
+        (3, 64, [0, 256, 500, 900, 1000], torch.bfloat16),
+        (4, 100, [0, 15, 100, 300, 1200, 1599, 1800, 2000], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

@@ -60,6 +60,7 @@ def chunk_oja2_fwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, u, vg
     _, o = chunk_oja_fwd_o(
         q=q,
         k=k_new,

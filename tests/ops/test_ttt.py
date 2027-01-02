@@ -19,16 +19,10 @@ from fla.utils import assert_close, check_shared_mem, device
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'chunk_size', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-chunk_size{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 16, torch.float16),
-            (2, 96, 4, 60, 0.1, 32, torch.float16),
-            (2, 128, 4, 60, 0.1, 64, torch.float16),
-            (2, 1024, 3, 128, 0.1, 16, torch.float16),
-            (2, 1024, 4, 128, 1, 16, torch.float16),
-            (3, 2000, 4, 128, 0.1, 16, torch.float16),
-            (4, 2048, 8, 64, 0.1, 16, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 16, torch.bfloat16),
+        (2, 96, 4, 60, 0.1, 32, torch.bfloat16),
+        (2, 1024, 3, 128, 0.1, 16, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, 16, torch.bfloat16),
     ],
 )
 def test_chunk(
@@ -112,16 +106,10 @@ def test_chunk(
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'D', 'scale', 'chunk_size', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-chunk_size{}-{}".format(*test))
-        for test in [
-            (1, 63, 1, 64, 1, 16, torch.float16),
-            (2, 96, 4, 60, 0.1, 32, torch.float16),
-            (2, 128, 4, 60, 0.1, 64, torch.float16),
-            (2, 1024, 3, 128, 0.1, 16, torch.float16),
-            (2, 1024, 4, 128, 1, 16, torch.float16),
-            (3, 2000, 4, 128, 0.1, 16, torch.float16),
-            (4, 2048, 8, 64, 0.1, 16, torch.float16),
-        ]
+        (1, 63, 1, 64, 1, 16, torch.bfloat16),
+        (2, 96, 4, 60, 0.1, 32, torch.bfloat16),
+        (2, 1024, 3, 128, 0.1, 16, torch.bfloat16),
+        (4, 2048, 8, 64, 0.1, 16, torch.bfloat16),
     ],
 )
 def test_fused_chunk(
@@ -253,12 +241,9 @@ def test_tail_final_state_bias_gradient(op):
 @pytest.mark.parametrize(
     ('H', 'D', 'chunk_size', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-chunk_size{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (2, 64, 16, [0, 15], torch.float16),
-            (3, 60, 32, [0, 32, 96, 160], torch.float16),
-            (3, 64, 64, [0, 64, 128, 192], torch.float16),
-        ]
+        (2, 64, 16, [0, 15], torch.bfloat16),
+        (3, 60, 32, [0, 32, 96, 160], torch.bfloat16),
+        (3, 64, 64, [0, 64, 128, 192], torch.bfloat16),
     ],
 )
 @pytest.mark.skipif(

@@ -30,6 +30,7 @@ from fla.utils import (
     TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     check_shared_mem,
+    get_device_arch,
 )
 
 if os.environ.get('FLA_TRIL_PRECISION') is not None:
@@ -58,10 +59,21 @@ def prune_inter_solve_configs(configs, nargs, **kwargs):
     min_bv = min(c.kwargs['BV'] for c in configs)
     max_bk = max(min_bk, triton.next_power_of_2(args['K']))
     max_bv = max(min_bv, triton.next_power_of_2(args['V']))
-    return [
+    filtered = [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
     ]
+    if IS_AMD and get_device_arch().startswith('gfx11') and not TRITON_ABOVE_3_6_0:
+        # On ROCm gfx11* with Triton < 3.6, 32x32 tiles with num_warps > 2
+        # (where BK/BV are the N dimensions of the w/u tl.dot loops and M is BC=32)
+        # corrupt masked tail chunks (1 <= T % 64 <= 15) in early-exit loops (#2219).
+        safe = [
+            c for c in filtered
+            if not (c.kwargs['BK'] == 32 and c.kwargs['BV'] == 32 and c.num_warps > 2)
+        ]
+        if safe:
+            filtered = safe
+    return filtered
 
 
 @triton.heuristics({
@@ -231,9 +243,10 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
         for num_stages in [1, 2, 3]
         if not (num_stages == 1 and not (BK == 64 and BV == 64 and num_warps == 2))
     ] + ([
-        # RDNA3 has 256 VGPRs per thread: single-stage 32x32 tiles are the ones that do not spill
+        # RDNA3 has 256 VGPRs per thread: single-stage 32x32 tiles are the ones that do not spill.
+        # On gfx11* with Triton < 3.6, replace failing num_warps in (4, 8) with num_warps=2 (#2219).
         triton.Config({'BK': 32, 'BV': 32}, num_warps=num_warps, num_stages=1)
-        for num_warps in [4, 8]
+        for num_warps in ([2] if (get_device_arch().startswith('gfx11') and not TRITON_ABOVE_3_6_0) else [4, 8])
     ] if IS_AMD else []),
     key=['H', 'HV', 'K', 'V', 'BT', 'USE_G'],
     prune_configs_by={'early_config_prune': prune_inter_solve_configs},

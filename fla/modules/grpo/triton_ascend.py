@@ -70,9 +70,14 @@ def grpo_fwd_kernel(
             logits = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
             m_ij = tl.max(logits)
             new_m_i = tl.maximum(m_i, m_ij)
-            l_i = l_i * exp(m_i - new_m_i) + tl.sum(exp(logits - new_m_i))
+            new_m_safe = tl.where(new_m_i == -float("inf"), 0.0, new_m_i)
+            l_i = tl.where(
+                new_m_i == -float("inf"),
+                0.0,
+                l_i * exp(m_i - new_m_safe) + tl.sum(exp(logits - new_m_safe)),
+            )
             m_i = new_m_i
-        lse = log(l_i) + m_i
+        lse = tl.where(m_i == -float("inf"), -float("inf"), log(l_i) + m_i)
 
         idx = tl.load(input_ids_ptr)
         x = tl.load(logits_ptr + idx).to(tl.float32)
@@ -80,13 +85,16 @@ def grpo_fwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
         diff = ref_logp - logp
-        kl = expm1(diff) - diff
-        loss = kl * beta - advantage
+        loss = -advantage
+        if save_kl or beta != 0:
+            kl = expm1(diff) - diff
+            if beta != 0:
+                loss = kl * beta - advantage
+            if save_kl:
+                tl.store(loss_ptr + M, kl.to(loss_ptr.dtype.element_ty))
 
         tl.store(loss_ptr, loss.to(loss_ptr.dtype.element_ty))
         tl.store(lse_ptr, lse.to(lse_ptr.dtype.element_ty))
-        if save_kl:
-            tl.store(loss_ptr + M, kl.to(loss_ptr.dtype.element_ty))
     else:
         tl.store(loss_ptr, 0.0)
         if save_kl:
@@ -137,10 +145,14 @@ def grpo_bwd_kernel(
         ref_logp = tl.load(ref_logp_ptr)
         logp = x - lse
 
-        dlogp = (beta * (-expm1(ref_logp - logp)) - advantage) * dloss
-        if save_kl:
-            dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32)
-            dlogp += -expm1(ref_logp - logp) * dkl
+        dlogp = -advantage * dloss
+        dkl = tl.load(dloss_ptr + tl.cast(B, tl.int64) * L).to(tl.float32) if save_kl else 0.0
+        if beta != 0 or dkl != 0:
+            neg_expm1 = -expm1(ref_logp - logp)
+            if beta != 0:
+                dlogp = (beta * neg_expm1 - advantage) * dloss
+            if dkl != 0:
+                dlogp += neg_expm1 * dkl
 
         for start_n in tl.range(0, N, BLOCK_SIZE):
             cols = start_n + base_cols

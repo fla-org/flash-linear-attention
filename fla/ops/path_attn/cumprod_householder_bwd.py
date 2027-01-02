@@ -94,7 +94,11 @@ def chunk_cumprod_householder_bwd_kernel(
 
         b_dh = b_dhc - tl.dot(tl.trans(b_hc), b_dhc.to(b_hc.dtype))
         b_dw2 = tl.dot(b_w1, b_dh.to(b_w1.dtype))
-        b_dw1 = tl.dot(b_w2, tl.trans(b_dh.to(b_w2.dtype)))
+        if b_w2.dtype == tl.float32:
+            # reuse untransposed b_dh via (b_dh @ b_w2^T)^T to avoid a duplicate [BK, BK] fp32 SMEM tile
+            b_dw1 = tl.trans(tl.dot(b_dh, tl.trans(b_w2)))
+        else:
+            b_dw1 = tl.dot(b_w2, tl.trans(b_dh.to(b_w2.dtype)))
 
         p_dw1 = dw1 + o_k[:, None] * (HQ*K) + o_d[None, :]
         p_dw2 = dw2 + o_k[:, None] * (HQ*K) + o_d[None, :]
@@ -149,6 +153,6 @@ def chunk_cumprod_householder_bwd_fn(
         T=T, S=S,
         # SY (2025/07/08): I don't know why when K == 128 if I set num_warps=4 the result would be completely wrong
         num_warps=8 if K == 128 else 4,
-        num_stages=2 if check_shared_mem('ampere') else 1,
+        num_stages=2 if (check_shared_mem('ampere') and not (w1.dtype == torch.float32 and K == 128)) else 1,
     )
     return dw1, dw2, dk_new
