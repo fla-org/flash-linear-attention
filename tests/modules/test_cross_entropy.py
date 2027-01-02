@@ -318,7 +318,6 @@ def test_fused_cross_entropy(
             True,
             dtype,
             id=f'T{T}-V{V}-confident_target-{num_chunks=}-{reduction}-{dtype}',
-            marks=pytest.mark.skipif(IS_NPU, reason="Covers the default Triton GPU kernels"),
         )
         for (T, V), num_chunks, reduction, dtype in product(
             ((128, 128), (63, 4103), (63, 65539)),

@@ -181,6 +181,7 @@ class L2NormFunction(torch.autograd.Function):
         return dx, None, None
 
 
+@dispatch
 def l2norm(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None) -> torch.Tensor:
     return L2NormFunction.apply(x, eps, output_dtype)
 

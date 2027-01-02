@@ -137,10 +137,8 @@ def _chunk_cyfa_qk_norm_bwd_kernel(
 
     for i_n in range(i_s * BS, i_s * BS + BS, BT):
         o_n = i_n + tl.arange(0, BT)
-        m_n = o_n < N
-        m_acc = o_n < min((i_s + 1) * BS, N)
+        m_n = o_n < min((i_s + 1) * BS, N)
         mask = m_n[:, None] & m_d[None, :]
-        acc_mask = m_acc[:, None] & m_d[None, :]
         o_n_local = tl.arange(0, BT)
         offsets = o_n_local[:, None] * D + o_d[None, :]
 
@@ -152,7 +150,7 @@ def _chunk_cyfa_qk_norm_bwd_kernel(
         b_q_proj = tl.sum(b_q_hat * b_q_wdy, axis=1) / D
         b_dq = (b_q_wdy - b_q_hat * b_q_proj[:, None]) * b_q_rstd[:, None]
         tl.store((dq + i_n * D) + offsets, b_dq.to(dq.dtype.element_ty), mask=mask)
-        b_dq_weight += tl.where(acc_mask, b_dq_out * b_q_hat, 0.0)
+        b_dq_weight += tl.where(mask, b_dq_out * b_q_hat, 0.0)
 
         b_k = tl.load((k + i_n * D) + offsets, mask=mask, other=0.0).to(tl.float32)
         b_dk_out = tl.load((dk_out + i_n * D) + offsets, mask=mask, other=0.0).to(tl.float32)
@@ -162,7 +160,7 @@ def _chunk_cyfa_qk_norm_bwd_kernel(
         b_k_proj = tl.sum(b_k_hat * b_k_wdy, axis=1) / D
         b_dk = (b_k_wdy - b_k_hat * b_k_proj[:, None]) * b_k_rstd[:, None]
         tl.store((dk + i_n * D) + offsets, b_dk.to(dk.dtype.element_ty), mask=mask)
-        b_dk_weight += tl.where(acc_mask, b_dk_out * b_k_hat, 0.0)
+        b_dk_weight += tl.where(mask, b_dk_out * b_k_hat, 0.0)
 
     partial_offset = i_s * D + o_d
     tl.store(dweight + partial_offset, tl.sum(b_dq_weight, axis=0), mask=m_d)

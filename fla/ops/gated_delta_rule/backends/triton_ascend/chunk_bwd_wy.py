@@ -44,6 +44,7 @@ from fla.ops.gated_delta_rule.chunk_bwd_wy import (
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, ascend_disable_dynamiccv
+from fla.utils.ascend_ub_manager import get_npu_properties, get_ub_manager
 
 # finalize_k / a2 keep a conservative 4.5x slab (BK=256 overflows 192KB UB);
 # kv reuses K/V slabs in-place so 2.25x allows BK=BV=256 to compile.
@@ -276,6 +277,7 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     HV: tl.constexpr, BT: tl.constexpr,
     IS_VARLEN: tl.constexpr, MASK_DMA: tl.constexpr,
     NT_OFFSET: tl.constexpr, BH_OFFSET: tl.constexpr,
+    g=None, USE_G: tl.constexpr = False, G_T_CONTIG: tl.constexpr = False,
 ):
     i_t = tl.program_id(0) + NT_OFFSET
     i_bh = tl.program_id(1) + BH_OFFSET
@@ -316,6 +318,17 @@ def chunk_gated_delta_rule_bwd_kernel_wy_da_dot2_npu(
     b_outT = tl.dot(b_dAT, b_AT, allow_tf32=False)
     m_T = (o_i[None, :] > o_i[:, None]) & (m_t[:, None] & m_t[None, :])
     b_outT = tl.where(m_T, -b_outT, 0)
+    if USE_G:
+        tl.static_assert(not IS_VARLEN and not MASK_DMA)
+        if G_T_CONTIG:
+            g_ptr = get_gate_base(g, bos, i_b, i_h, T, HV, False)
+            p_g = get_row_ptr(g_ptr, row_base, o_t, True, HV, True)
+        else:
+            p_g = add_token_rows(g + (bos * HV + i_h), row_base, o_t, HV, True)
+        b_g = tl.load(p_g).to(tl.float32)
+        # the accumulator is transposed, so the gate difference follows its column/row order.
+        b_prod = b_outT * exp2(b_g[None, :] - b_g[:, None])
+        b_outT = tl.where(b_prod == b_prod, b_prod, 0.0)
     if MASK_DMA:
         tl.store(p_out, b_outT.to(dA_out.dtype.element_ty), mask=m_t[:, None])
     else:
@@ -655,6 +668,21 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     fin_max = 64 if mask_time else MAX_TILE_BWD
     BK_FIN = get_wy_block_size(BT, K, PREPARE_BWD_K_MEM_MULT, fin_max)
     use_g = g is not None
+    fuse_g = use_g and not is_varlen and not mask_time and BT == 64 and B > 0 and T > 0 and HV > 0
+    task_num = NT * B * HV
+    mask_fin = need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
+    # Budget square intermediates, six FP32 slabs and CV scratch; smaller chunks
+    # still reserve C64-sized handoff slabs. Leave headroom for compiler temporaries.
+    pipeline_ub_bytes = 4 * (2 * BT * BT + 6 * max(BT, 64) * BK_FIN) + 8192
+    finalize_compile_kwargs = ascend_disable_dynamiccv()
+    if (
+        'enable_dynamic_cv_pipeline' in finalize_compile_kwargs
+        and not is_varlen and not mask_fin
+        and task_num >= 32 * get_npu_properties()['num_aicore']
+        and pipeline_ub_bytes <= 0.95 * get_ub_manager().ub_capacity_bytes
+    ):
+        # Overlap strict-FP32 dot/Fixpipe handoffs across the long task loop.
+        finalize_compile_kwargs['enable_dynamic_cv_pipeline'] = True
 
     dk = k.new_empty(B, T, HV, K)
     dv = torch.empty_like(v)
@@ -674,10 +702,10 @@ def chunk_gated_delta_rule_bwd_wy_npu(
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
     dA_mid = torch.empty_like(A, dtype=torch.float32)
-    dA_out = torch.empty_like(A, dtype=torch.float32)
+    # dot2 is the last reader of each independent full dA_mid tile.
+    dA_out = dA_mid if fuse_g else torch.empty_like(A, dtype=torch.float32)
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
-    mask_fin = need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
     mask_time = time_axis_needs_mask(T, BT, cu_seqlens)
     base = dict(
         cu_seqlens=cu_seqlens,
@@ -687,7 +715,6 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         IS_VARLEN=is_varlen,
     )
     core_base = dict(B=B, **base)
-    task_num = NT * B * HV
     launch_wy_core_grid(
         chunk_gated_delta_rule_bwd_kernel_wy_kv_npu,
         task_num=task_num,
@@ -742,12 +769,15 @@ def chunk_gated_delta_rule_bwd_wy_npu(
             A=A,
             dA_mid=dA_mid,
             dA_out=dA_out,
+            g=g_gate if fuse_g else None,
+            USE_G=fuse_g,
+            G_T_CONTIG=g_t_contig if fuse_g else False,
             HV=HV,
             MASK_DMA=mask_time,
             **base,
         ),
     )
-    if use_g:
+    if use_g and not fuse_g:
         launch_wy_kernel(
             chunk_gated_delta_rule_bwd_kernel_wy_da_gate_npu,
             NT=NT,
@@ -765,7 +795,7 @@ def chunk_gated_delta_rule_bwd_wy_npu(
         chunk_gated_delta_rule_bwd_kernel_wy_finalize_k_npu,
         task_num=task_num,
         kernel_kwargs=dict(
-            **ascend_disable_dynamiccv(),
+            **finalize_compile_kwargs,
             k=k,
             beta=beta_arg,
             dA_out=dA_out,

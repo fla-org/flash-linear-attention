@@ -21,6 +21,7 @@ from fla.utils import (
     IS_TF32_SUPPORTED,
     autotune_cache_kwargs,
     check_shared_mem,
+    get_device_capability,
 )
 
 DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
@@ -35,9 +36,11 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     max_bk = max(min(BK_LIST), triton.next_power_of_2(args['K']))
     max_bv = max(min(BV_LIST), triton.next_power_of_2(args['V']))
+    is_sm80 = IS_NVIDIA and get_device_capability(args['q'].device.index) == (8, 0)
     return [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+        if not (is_sm80 and c.kwargs['BK'] == 64 and c.kwargs['BV'] == 128 and c.num_warps == 4 and c.num_stages == 1)
         if not (
             IS_NVIDIA_HOPPER
             and c.kwargs['BK'] == 64

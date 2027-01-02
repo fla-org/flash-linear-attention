@@ -12,7 +12,7 @@ import torch
 import triton
 
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent, fused_recurrent_cyfa
-from fla.ops.cyfa.chunk import _prune_table_grad_configs
+from fla.ops.cyfa.chunk import _chunk_cyfa_qk_norm_bwd_kernel, _prune_table_grad_configs
 from fla.ops.cyfa.fused_recurrent import _fused_recurrent_cyfa_fwd
 from fla.ops.cyfa.naive import naive_recurrent_cyfa
 from fla.ops.cyfa.qk_norm import qk_rmsnorm_fwd
@@ -20,6 +20,24 @@ from fla.ops.cyfa.utils import build_readout_table
 from fla.utils import IS_NVIDIA, IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, assert_close, device
 
 pytestmark = pytest.mark.skipif(not IS_NVIDIA, reason='CyFA kernels currently require NVIDIA GPUs')
+
+
+@pytest.mark.parametrize('BS', [29, 65])
+def test_qk_norm_backward_split_bounds(BS):
+    N, D = 128, 64
+    x = torch.ones(N, D, device=device)
+    w = torch.ones(D, device=device)
+    rstd = torch.ones(N, device=device)
+    dq, dk = (torch.full_like(x, torch.nan) for _ in range(2))
+
+    # Launch only the first split: a full grid would hide overlapping stores.
+    _chunk_cyfa_qk_norm_bwd_kernel[(1,)](
+        x, x, x, x, w, w, rstd, rstd, dq, dk, torch.empty(2, D, device=device),
+        N=N, D=D, BS=BS, BT=32, BD=D,
+    )
+    for out in (dq, dk):
+        assert torch.isfinite(out[:BS]).all()
+        assert torch.isnan(out[BS:]).all()
 
 
 @pytest.mark.smoke

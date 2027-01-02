@@ -71,3 +71,38 @@ def test_softmax_fwd_bwd_layouts(layout: str, dtype: torch.dtype):
     assert tri_ds.dtype == dtype
     assert tri_ds.is_contiguous()
     assert_close('ds', ref_ds, tri_ds, 1e-2)
+
+
+@pytest.mark.parametrize(
+    ('in_dtype', 'out_dtype', 'offset', 'max_rel_l2'),
+    [
+        pytest.param(torch.bfloat16, torch.float32, 1000.0, 2e-3, id='bf16-offset-fp32'),
+        pytest.param(torch.float16, torch.float32, 1000.0, 2e-3, id='fp16-offset-fp32'),
+        pytest.param(torch.float64, torch.float64, 1e6, 1e-8, id='fp64-offset-fp64'),
+    ],
+)
+def test_softmax_bwd_constant_offset_precision(
+    in_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    offset: float,
+    max_rel_l2: float,
+):
+    torch.manual_seed(42)
+    N, D = 32, 4096
+    logits = torch.randn((N, D), device=device, dtype=torch.float32) * 0.1
+    p = torch.softmax(logits.double(), dim=-1).to(in_dtype)
+    dp = (offset + torch.randn((N, D), device=device, dtype=torch.float64) * 0.5).to(in_dtype)
+
+    p64, dp64 = p.double(), dp.double()
+    ref64 = p64 * (dp64 - (p64 * dp64).sum(dim=-1, keepdim=True))
+    out = softmax_bwd(p, dp, dtype=out_dtype)
+
+    assert out.dtype == out_dtype
+    assert torch.isfinite(out).all()
+    rel_l2 = ((out.double() - ref64).norm() / ref64.norm()).item()
+    sign_flips = int(((out.double() * ref64) < 0).sum().item())
+    assert rel_l2 < max_rel_l2, f'rel_l2={rel_l2:.6e} >= {max_rel_l2:.6e}'
+    assert sign_flips == 0, f'sign_flips={sign_flips}/{ref64.numel()}'
+
+    out_zero = softmax_bwd(p, torch.zeros_like(dp), dtype=out_dtype)
+    assert torch.count_nonzero(out_zero) == 0
