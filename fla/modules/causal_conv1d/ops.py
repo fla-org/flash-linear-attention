@@ -18,6 +18,7 @@ from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.op import unflatten_program_id
 from fla.utils import IS_AMD, autotune_cache_kwargs, deprecate_kwarg, input_guard, tensor_cache
 
 try:
@@ -47,7 +48,7 @@ STATIC_WARPS = 32 if not IS_AMD else 16
     key=['D', 'W'],
     **autotune_cache_kwargs,
 )
-@triton.jit
+@triton.jit(do_not_specialize=['T', 'NT'])
 def causal_conv1d_fwd_kernel(
     x,
     y,
@@ -59,6 +60,7 @@ def causal_conv1d_fwd_kernel(
     chunk_indices,
     B,
     T,
+    NT,
     stride_x_n,
     stride_x_t,
     stride_x_d,
@@ -74,20 +76,23 @@ def causal_conv1d_fwd_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_d, i_tb = unflatten_program_id(tl.cdiv(D, BD))
+    i_d = i_d.to(tl.int32)
 
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         p_x = x + bos * stride_x_t
     else:
+        i_b, i_t = i_tb // NT, i_tb % NT
         i_n = i_b
-        bos, eos = (i_b * T).to(tl.int64), (i_b * T + T).to(tl.int64)
-        p_x = x + tl.cast(i_b, tl.int64) * stride_x_n
+        bos, eos = i_b * T, i_b * T + T
+        p_x = x + i_b * stride_x_n
 
     o_d = i_d * BD + tl.arange(0, BD)
-    o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+    o_t = i_t * BT + tl.arange(0, BT)
     o_w = tl.arange(0, BW) + W - BW
     m_d = o_d < D
     m_w = o_w >= 0
@@ -118,7 +123,7 @@ def causal_conv1d_fwd_kernel(
                 b_yi *= tl.sum(b_w * (o_w == (i_w + W - 1)), 1)
             b_y += b_yi
     else:
-        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        o_t = i_t * BT + tl.arange(0, BT)
         for i_w in tl.static_range(-W + 1, 1):
             o_x = o_t + i_w
             m_x = ((o_x >= 0) & (o_x < T))[:, None] & m_d
@@ -126,7 +131,7 @@ def causal_conv1d_fwd_kernel(
 
             b_yi = tl.load(p_x + o_x[:, None] * stride_x_t + o_d.to(tl.int64) * stride_x_d, mask=m_x, other=0).to(tl.float32)
 
-            b_yi += tl.load(initial_state + i_n * D*W + o_d * W + (o_x + W)[:, None], mask=m_c, other=0).to(tl.float32)
+            b_yi += tl.load(initial_state + i_n * D * W + o_d * W + (o_x + W)[:, None], mask=m_c, other=0).to(tl.float32)
 
             if HAS_WEIGHT:
                 b_yi *= tl.sum(b_w * (o_w == (i_w + W - 1)), 1)
@@ -163,7 +168,7 @@ def causal_conv1d_fwd_kernel(
     key=['D', 'W'],
     **autotune_cache_kwargs,
 )
-@triton.jit
+@triton.jit(do_not_specialize=['T', 'NT'])
 def causal_conv1d_bwd_kernel(
     x,
     y,
@@ -178,6 +183,7 @@ def causal_conv1d_bwd_kernel(
     chunk_indices,
     B,
     T,
+    NT,
     stride_x_n,
     stride_x_t,
     stride_x_d,
@@ -199,26 +205,25 @@ def causal_conv1d_bwd_kernel(
     USE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_d, i_tb = unflatten_program_id(tl.cdiv(D, BD))
+    i_d = i_d.to(tl.int32)
+    i_tg = i_tb
     if IS_VARLEN:
-        i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
         p_x = x + bos * stride_x_t
-    else:
-        i_tg = i_b * tl.num_programs(1) + i_t
-        i_n = i_b
-        bos, eos = (i_b * T).to(tl.int64), (i_b * T + T).to(tl.int64)
-        p_x = x + tl.cast(i_b, tl.int64) * stride_x_n
-
-    if IS_VARLEN:
         p_dy = dy + bos * stride_dy_t
     else:
-        p_dy = dy + tl.cast(i_b, tl.int64) * stride_dy_n
+        i_b, i_t = i_tb // NT, i_tb % NT
+        i_n = i_b
+        bos, eos = i_b * T, i_b * T + T
+        p_x = x + i_b * stride_x_n
+        p_dy = dy + i_b * stride_dy_n
 
     o_d = i_d * BD + tl.arange(0, BD)
-    o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+    o_t = i_t * BT + tl.arange(0, BT)
     o_w = tl.arange(0, BW) + W - BW
     m_d = o_d < D
     m_w = o_w >= 0
@@ -278,7 +283,7 @@ def causal_conv1d_bwd_kernel(
                 b_db += tl.sum(b_dy, 0)
             b_dx += b_wdy
     else:
-        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        o_t = i_t * BT + tl.arange(0, BT)
         for i_w in tl.static_range(0, W):
             o_dy = o_t + i_w
             p_dy_blk = p_dy + o_dy[:, None] * stride_dy_t + o_d[None, :].to(tl.int64) * stride_dy_d
@@ -327,7 +332,7 @@ def causal_conv1d_bwd_kernel(
         tl.store(db + i_tg * D + o_d, b_db, mask=m_d)
 
     if USE_FINAL_STATE:
-        if i_t * BT + BT >= T-W:
+        if i_t * BT + BT >= T - W:
             start_tok = max(0, T - W)
             offset = i_t * BT + tl.arange(0, BT)
             mask = (offset >= start_tok) & (offset < T)
@@ -342,7 +347,7 @@ def causal_conv1d_bwd_kernel(
     if IS_VARLEN:
         p_dx = dx + bos * stride_dx_t
     else:
-        p_dx = dx + tl.cast(i_b, tl.int64) * stride_dx_n
+        p_dx = dx + i_b * stride_dx_n
 
     p_dx = p_dx + o_t[:, None] * stride_dx_t + o_d[None, :].to(tl.int64) * stride_dx_d
     tl.store(p_dx, tl.cast(b_dx, dtype=p_dx.dtype.element_ty, fp_downcast_rounding='rtne'), mask=m_x)
@@ -634,8 +639,7 @@ def causal_conv1d_fwd(
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
 
     def grid(meta) -> tuple[int, ...]:
-
-        return (triton.cdiv(D, meta['BD']), NT, B)
+        return (triton.cdiv(D, meta['BD']) * NT * B,)
     causal_conv1d_fwd_kernel[grid](
         x=x,
         y=y,
@@ -647,6 +651,7 @@ def causal_conv1d_fwd(
         chunk_indices=chunk_indices,
         B=B,
         T=T,
+        NT=NT,
         stride_x_n=stride_x_n,
         stride_x_t=stride_x_t,
         stride_x_d=stride_x_d,
@@ -763,8 +768,7 @@ def causal_conv1d_bwd(
     stride_dx_n, stride_dx_t, stride_dx_d = dx.stride()
 
     def grid(meta) -> tuple[int, ...]:
-
-        return (triton.cdiv(D, meta['BD']), NT, B)
+        return (triton.cdiv(D, meta['BD']) * NT * B,)
     causal_conv1d_bwd_kernel[grid](
         x=x,
         y=y,
@@ -779,6 +783,7 @@ def causal_conv1d_bwd(
         chunk_indices=chunk_indices,
         B=B,
         T=T,
+        NT=NT,
         stride_x_n=stride_x_n,
         stride_x_t=stride_x_t,
         stride_x_d=stride_x_d,
