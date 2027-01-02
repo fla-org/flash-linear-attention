@@ -13,6 +13,7 @@ from fla.backends import dispatch
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size, triadic_intra_r
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp
+from fla.utils import is_npu, is_nvidia_hopper
 
 
 @triton.heuristics({
@@ -101,7 +102,6 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
         # [BT, BK] loaded once when BK <= 128; for larger K load [BK, BT] directly to save SMEM
         p_kt = (bos + o_t[None, :]) * H*K + i_h * K + o_k[:, None]
-        b_q = tl.load(q + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
         if BK <= 128:
             b_k = tl.load(k + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
             b_kt = tl.trans(b_k)
@@ -124,6 +124,7 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         tl.store(dx + p_vt, b_dx.to(dx.dtype.element_ty), mask=m_vt)
 
         # dS_e <- exp(g_last_e) * dS_e + scale * q^T @ (q2_e * exp(g_e) * do) - k^T @ (beta * k2_e * exp(g_e) * dx)
+        b_q = tl.load(q + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
         b_new = ()
         for i_e in tl.static_range(E):
             b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
@@ -298,6 +299,7 @@ def chunk_triadic_gdn_bwd_kernel_intra(
     BE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     NV: tl.constexpr = 1,
+    USE_VEC_DIAG: tl.constexpr = False,
 ):
     """
     Gradients through the intra-chunk matrices `A` and `Aqk`.
@@ -352,7 +354,7 @@ def chunk_triadic_gdn_bwd_kernel_intra(
         b_kk += tl.dot(b_k, tl.trans(b_k))
         b_qk += tl.dot(b_q, tl.trans(b_k))
 
-    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE)
+    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE, USE_VEC_DIAG)
     b_dbeta += tl.sum(b_dA * b_kk * b_R, 1)
     # gradients of k_i . k_j and q_i . k_j
     b_dP = b_dA * b_beta[:, None] * b_R
@@ -524,6 +526,7 @@ def chunk_triadic_gdn_bwd(
             chunk_size=chunk_size,
         )
 
+    BK = max(16, triton.next_power_of_2(K))
     BV, num_warps = get_state_block_size(K, E)
     dh = torch.empty_like(h)
     dx = torch.empty_like(v)
@@ -551,10 +554,10 @@ def chunk_triadic_gdn_bwd(
         V=V,
         E=E,
         BT=BT,
-        BK=max(16, triton.next_power_of_2(K)),
+        BK=BK,
         BV=BV,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=1 if (BK > 128 and not is_nvidia_hopper) else 2,
     )
 
     # tl.dot needs every tile dim to be at least 16; cap BV=32 to avoid spilling in inter and SMEM OOR on Ada
@@ -645,7 +648,8 @@ def chunk_triadic_gdn_bwd(
         BC=16,
         BK=BK,
         BV=BV_intra,
-        BE=triton.next_power_of_2(E),
+        BE=max(16, triton.next_power_of_2(E)) if is_npu else triton.next_power_of_2(E),
+        USE_VEC_DIAG=not is_npu,
         num_warps=8,
         num_stages=1,
     )
