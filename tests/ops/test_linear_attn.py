@@ -16,15 +16,17 @@ from fla.utils import assert_close, device
 
 
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'D', 'scale', 'dtype'),
+    ('B', 'T', 'H', 'K', 'V', 'scale', 'dtype'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-D{}-scale{}-{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-H{}-K{}-V{}-scale{}-{}".format(*test))
         for test in [
-            (1, 64, 1, 64, None, torch.float),
-            (2, 512, 4, 60, None, torch.float),
-            (3, 1024, 8, 128, 1., torch.float),
-            (3, 1024, 8, 128, 0.1, torch.float),
-            (3, 1024, 8, 128, None, torch.float),
+            (1, 64, 1, 64, 64, None, torch.float),
+            (2, 512, 4, 60, 60, None, torch.float),
+            (1, 65, 2, 64, 128, None, torch.float),
+            (1, 65, 2, 128, 64, None, torch.float),
+            (3, 1024, 8, 128, 128, 1., torch.float),
+            (3, 1024, 8, 128, 128, 0.1, torch.float),
+            (3, 1024, 8, 128, 128, None, torch.float),
         ]
     ],
 )
@@ -32,15 +34,16 @@ def test_fused_recurrent(
     B: int,
     T: int,
     H: int,
-    D: int,
+    K: int,
+    V: int,
     scale: float | None,
     dtype: torch.dtype,
 ):
     torch.manual_seed(42)
-    q = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
-    k = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
-    v = torch.randn((B, T, H, D), dtype=dtype, device=device).requires_grad_()
-    h0 = torch.randn((B, H, D, D), dtype=torch.float, device=device).requires_grad_()
+    q = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    k = torch.randn((B, T, H, K), dtype=dtype, device=device).requires_grad_()
+    v = torch.randn((B, T, H, V), dtype=dtype, device=device).requires_grad_()
+    h0 = torch.randn((B, H, K, V), dtype=torch.float, device=device).requires_grad_()
     do = torch.randn_like(v)
     dht = torch.randn_like(h0)
 
