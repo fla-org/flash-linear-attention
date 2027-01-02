@@ -95,7 +95,7 @@ def chunk_oja_bwd(
     gv: torch.Tensor,
     beta: torch.Tensor,
     A: torch.Tensor,
-    o: torch.Tensor,
+    o: torch.Tensor | None,
     scale: float,
     initial_state: torch.Tensor,
     do: torch.Tensor,
@@ -181,7 +181,26 @@ def chunk_oja_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
-    del k_new, h, dh
+    del k_new, dh
+
+    recomputed_o = o is None
+    if recomputed_o:
+        # Recompute FP32 o only after vg, w, k_new, and dh are freed so it does
+        # not overlap with the backward peak memory footprint.
+        _, o = chunk_oja_fwd_o(
+            q=q,
+            k=k,
+            v=v,
+            gv=gv,
+            h=h,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            output_dtype=torch.float32,
+            A=Aqk,
+        )
+    del h
 
     dv, dgv1 = chunk_oja_bwd_dv_o(
         v=v,
@@ -195,6 +214,8 @@ def chunk_oja_bwd(
         chunk_size=chunk_size,
     )
     del Aqk
+    if recomputed_o:
+        del o
 
     dk, dv1, db, dgv2, dAvv = prepare_wy_repr_bwd(
         k=k,
@@ -272,7 +293,8 @@ class ChunkOJAFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             chunk_size=chunk_size,
         )
-        ctx.save_for_backward(q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, cu_seqlens, chunk_indices)
+        saved_o = None if o.dtype == torch.bfloat16 else o
+        ctx.save_for_backward(q, q_rstd, k, k_rstd, v, gv, beta, A, saved_o, initial_state, cu_seqlens, chunk_indices)
         ctx.scale = scale
         ctx.chunk_size = chunk_size
         ctx.use_q_l2norm = use_q_l2norm
