@@ -70,7 +70,7 @@ CACHE_REQUIRES_LAYER_IDX_CASES = [
         id="lightnet",
     ),
     pytest.param(
-        lambda: LogLinearMamba2(hidden_size=64, num_heads=1, head_dim=64),
+        lambda: LogLinearMamba2(hidden_size=64, num_heads=2, head_dim=64),
         torch.randn(1, 1, 64),
         id="log_linear_mamba2",
     ),

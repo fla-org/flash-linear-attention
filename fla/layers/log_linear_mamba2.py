@@ -337,6 +337,12 @@ class LogLinearMamba2(nn.Module):
         self.head_dim = head_dim
         self.chunk_size = chunk_size
 
+        if num_heads * head_dim != self.intermediate_size:
+            raise ValueError(
+                f"`num_heads * head_dim` ({num_heads * head_dim}) must equal "
+                f"`expand * hidden_size` ({self.intermediate_size})."
+            )
+
         self.dt_limit = dt_limit
         if tuple(dt_limit) != (0.0, float("inf")):
             raise NotImplementedError("Non-default `dt_limit` is not implemented for `LogLinearMamba2` yet.")
