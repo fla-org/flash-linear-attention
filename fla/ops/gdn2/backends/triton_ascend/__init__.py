@@ -7,6 +7,7 @@
 
 from fla.ops.gdn2.backends.triton_ascend import (  # noqa: F401
     chunk_bwd_wy,
+    chunk_entry,
     chunk_fwd_intra,
     chunk_fwd_wy,
     fused_recurrent,

@@ -7,6 +7,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -761,6 +762,28 @@ def _assert_chunk_matches_reference(
             assert torch.equal(default_grad, explicit_grad)
 
 
+@pytest.mark.skipif(not is_ascend_950 or backends._DISPATCH_DISABLED, reason='Ascend 950 dispatch required')
+def test_chunk_ascend_masked_v_first(monkeypatch):
+    monkeypatch.setattr(testing, 'FLA_CI_ENV', False)
+    _assert_chunk_matches_reference(
+        1, 129, 2, 256, 256,
+        scale=0.1,
+        gate_logit_normalizer=1.0,
+        mask_p=0.0,
+        has_initial_state=True,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=False,
+        safe_gate=True,
+        lower_bound=-5.0,
+        disable_recompute=False,
+        state_v_first=True,
+        has_A_log=False,
+        has_dt_bias=False,
+        dtype=torch.bfloat16,
+    )
+
+
 @pytest.mark.skipif(IS_NPU, reason='Ascend uses separate intra kernels')
 @pytest.mark.parametrize(
     ('B', 'T', 'H', 'K'),
@@ -1049,6 +1072,12 @@ def test_chunk_causality(
             (2, 64, 32, 0.0, False, True, True, -2.0, False, False, [0, 1, 17, 38], torch.bfloat16),
             (2, 96, 112, 0.0, True, True, False, None, False, False, [0, 1, 2, 65, 66, 131], torch.bfloat16),
         ]
+    ] + [
+        pytest.param(
+            4, 256, 128, 0.0, True, False, False, None, True, True, [0, 15, 80, 145], torch.bfloat16,
+            id='packed-VK-saved-wy',
+            marks=pytest.mark.skipif(not is_ascend_950 or backends._DISPATCH_DISABLED, reason='Ascend 950 dispatch required'),
+        ),
     ],
 )
 @pytest.mark.smoke
@@ -1366,6 +1395,9 @@ def test_triton_ascend_backend(monkeypatch):
         assert list(inspect.signature(npu_fn).parameters) == expected
         assert list(inspect.signature(verifier).parameters) == expected
 
+    adapter = backends._function_registries[inspect.unwrap(chunk_gdn2)]._backends['triton_ascend']
+    assert inspect.signature(adapter.chunk_gdn2) == inspect.signature(chunk_gdn2)
+
     x = torch.empty(1, 64, 2, 64)
     x_wide = torch.empty(1, 64, 2, 257)
     A = torch.empty(1, 64, 2, 64)
@@ -1380,6 +1412,8 @@ def test_triton_ascend_backend(monkeypatch):
 
     if IS_NPU:
         calls = []
+        entry_spy = Mock(wraps=adapter.chunk_gdn2)
+        monkeypatch.setattr(adapter, 'implementation', entry_spy)
         for entry in (
             chunk_gate_cumsum_fwd,
             chunk_gate_cumsum_bwd,
@@ -1422,6 +1456,7 @@ def test_triton_ascend_backend(monkeypatch):
             dt_bias=dt_bias,
         )
         ((o * torch.randn_like(o)).sum() + (ht * torch.randn_like(ht)).sum()).backward()
+        assert entry_spy.called == is_ascend_950
         assert {
             'chunk_gate_cumsum_fwd',
             'chunk_gdn2_fwd_intra',
