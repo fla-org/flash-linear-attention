@@ -5,16 +5,20 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+from functools import partial
+
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
-from fla.ops.cp import build_cp_context
+from fla.ops.cp import build_cp_context, cp_recompute_context_fn
 from fla.ops.gated_delta_product import chunk_gated_delta_product
 from fla.ops.gated_delta_product.naive import naive_recurrent_gated_delta_product
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import gather_global, shard_tensor, wait_for_reference
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -23,6 +27,7 @@ def _run_chunk(
     rank: int,
     world_size: int,
     num_householder: int,
+    checkpoint_entries: bool = False,
 ) -> None:
     current_device = torch.device(f"{device}:{rank}")
     dtype = torch.bfloat16
@@ -101,6 +106,7 @@ def _run_chunk(
             "dg": g_ref.grad.detach(),
         }
 
+    wait_for_reference(rank)
     dist.barrier()
     cp_context = build_cp_context(cu_seqlens_global, group=dist.group.WORLD)
     q_local = shard_tensor(q_global, rank=rank, world_size=world_size).detach().clone().requires_grad_(True)
@@ -112,7 +118,10 @@ def _run_chunk(
 
     dist.barrier()
 
-    o_local, final_state = chunk_gated_delta_product(
+    run_core = chunk_gated_delta_product
+    if checkpoint_entries:
+        run_core = partial(checkpoint, run_core, use_reentrant=False, context_fn=cp_recompute_context_fn)
+    o_local, final_state = run_core(
         q=q_local,
         k=k_local,
         v=v_local,
@@ -141,6 +150,25 @@ def _run_chunk(
             assert_close(name, expected, actual[name], ratio=ratios[name], warning=False)
 
 
-@pytest.mark.parametrize("num_householder", [2, 3], ids=["n2", "n3"])
-def test_chunk(run_distributed, num_householder: int) -> None:
-    run_distributed(worker=_run_chunk, world_size=2, num_householder=num_householder)
+@pytest.mark.parametrize(
+    ('num_householder', 'checkpoint_entries'),
+    [
+        (2, False),
+        (3, False),
+        pytest.param(
+            3, True,
+            marks=[
+                pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP entry replay"),
+                pytest.mark.skipif(os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1", reason="backend dispatch disabled"),
+            ],
+        ),
+    ],
+    ids=['n2-ordinary', 'n3-ordinary', 'n3-derived-offset-replay'],
+)
+def test_chunk(run_distributed, num_householder: int, checkpoint_entries: bool) -> None:
+    run_distributed(
+        worker=_run_chunk,
+        world_size=2,
+        num_householder=num_householder,
+        checkpoint_entries=checkpoint_entries,
+    )

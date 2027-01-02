@@ -78,6 +78,53 @@ Variable-length inputs start as global `cu_seqlens` **before** partitioning; `bu
 
 ---
 
+## Ascend summary exchange and state reuse
+
+Sparse exchange, local transition reuse, and checkpoint entry reuse require eager contiguous packed CP on Triton-Ascend. Inputs have one physical batch, equal token partitions, and arbitrary document lengths. Unsupported or disabled backend dispatch fails explicitly; CPU metadata construction is supported. These options do not support zigzag, compile, or graph capture. Local transition reuse is supported by KDA and GDN.
+
+Select each rank's NPU and initialize its HCCL group before building the context. AllGather remains the default; every rank must use the same global boundaries and transport, with immutable device offsets and their CPU mirror:
+
+```python
+cp_context = build_cp_context(
+    cu_seqlens_global,
+    group=dist.group.WORLD,
+    summary_exchange="alltoallv",  # or "all_gather"
+    cache_local_transition=True,  # optional; default False
+)
+```
+
+For a document window, `H_out = S + M @ H_in` and `D_in = G + N @ D_out`. Both transports use the existing S/M forward and G/N backward producers and ordered merge. AllToAllV derives routes from global document boundaries without per-document groups: forward sends tail summaries to document successors, and backward reverses those edges for head summaries. Receives preserve source-rank order. Every rank joins an active collective, including zero-split ranks; only a globally disconnected plan skips exchange. Long documents can favor AllGather because sparse sends replicate summaries for each consumer.
+
+### Rank-local transition reuse
+
+Set `cache_local_transition=True` to retain the rank's own forward M for backward, with either transport. When forward and backward summaries cover the same document window, the backward transition is `N = M.T` in exact arithmetic. Backward produces G alone for eligible ranks and sends `[G, M.T]` through the existing exchange and reverse merge. Floating-point matrix-chain ordering differs from independently generating N; the option preserves FP32 transitions and is checked against the existing numerical tolerances rather than requiring bitwise agreement.
+
+Reuse applies to intermediate ranks whose single local document continues in both directions. A tail transition is never substituted for a different head document. Independently of this cache option, eager contiguous CP produces only G when the head document ends locally: its outgoing gradient is zero, so the reverse merge does not need its N. The existing N payload slot stays zero, including on a rank whose head ends while its tail continues. Other uncached ranks generate G/N normally. The collective schedule and payload shape are unchanged; graph and zigzag paths retain their existing producers.
+
+The saved M is a compact independent FP32 tensor of `HV*K*K*4` bytes per eligible live call (6 MiB at `HV=96, K=128`), independent of CP degree and local token count. It stores no successor transitions and does not retain the gathered summaries. Backward still communicates the transition, so this option reduces N production rather than halving communication volume. AllGather's temporary workspace remains proportional to the CP group size, and caches accumulate across live layers or microbatches.
+
+### Checkpoint entry reuse
+
+```python
+from torch.utils.checkpoint import checkpoint
+from fla.ops.cp import cp_recompute_context_fn
+
+# core closes over the immutable cp_context and returns local attention output.
+output = checkpoint(
+    core, q_local, k_local, v_local, g_local, beta_local,
+    use_reentrant=False,
+    context_fn=cp_recompute_context_fn,
+)
+```
+
+Enable the same checkpoint regions on every rank and pass the factory itself for each invocation. Forward saves an independent FP32 copy of the actual first local document's H0; subsequent local documents start from zero. Replay recomputes local preparation/attention while skipping forward summary production, exchange, and merge. Real backward, convolution halos, and other collectives still execute. The reusable CP context stores metadata only.
+
+H0 costs `HV*K*V*4` bytes per call (6 MiB at `HV=96, K=V=128`), summed across live scopes rather than local tokens or CP degree. This retained copy can increase peak memory. When local transition reuse is also enabled, replay carries the eligible saved M into the new autograd invocation without rerunning its producer. This M has the same per-call lifetime as its backward use; it is not stored on the shared CP context.
+
+Replay requires identical inputs and call order with immutable context metadata, including deterministic random preprocessing. It checks context identity/version and tensor layouts; derived offsets may be recreated, but arbitrary input mutation or swaps between identically described calls are not detected. Multiple in-flight scopes and reverse backward are supported. Replay exit, including early-stop/errors, or unused-graph disposal releases entries. Do not reuse the factory's returned pair. Nested scopes and a second replay with `retain_graph` are unsupported.
+
+---
+
 ## Notation
 
 We follow the notation from the [Kimi Linear technical report](https://yzhang.site/assets/pubs/techreport/2025/kda.pdf) (Section 2.1). Throughout this document, subscript $[t]$ denotes chunk index, while subscript $t$ denotes token position.
@@ -246,7 +293,7 @@ $$\mathrm{d}\mathbf{S} = \mathbf{0}; \quad \text{for } j = (r + n_\text{post}) \
 
 ## Code Flow
 
-The following examples show how CP integrates with the existing kernel interfaces.
+The following examples show the default `cache_local_transition=False` flow. With local transition reuse enabled, KDA/GDN autograd also receives M from forward preprocessing, saves it for that invocation, and passes it to backward preprocessing.
 
 ### GDN Forward
 

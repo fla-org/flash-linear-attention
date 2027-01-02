@@ -7,10 +7,13 @@
 
 import logging
 import os
+from contextlib import contextmanager
 from datetime import timedelta
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from torch.distributed.distributed_c10d import _get_default_store
 
 from fla.utils import device_torch_lib
 
@@ -38,14 +41,21 @@ def gather_global(tensor: torch.Tensor, world_size: int, layout: str = 'contiguo
     return torch.cat(gathered, dim=1)
 
 
+def wait_for_reference(rank: int) -> None:
+    """Wait on the host while rank 0 computes or compiles the full-sequence reference."""
+    store = _get_default_store()
+    store.set_timeout(timedelta(hours=2))
+    key = "cp_reference_done"
+    if rank == 0:
+        store.set(key, "1")
+    else:
+        store.get(key)
+
+
 def _run_worker(rank, world_size, init_method, backend, worker, kwargs, destroy_process_group):
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world_size))
     device_torch_lib.set_device(rank)
-    # 910B3's barrier is a socket AllReduce. Its default 120s connect limit expires while
-    # rank 0 is still compiling the reference. 910_93 uses SIO and does not need this.
-    if backend == 'hccl' and '910B3' in device_torch_lib.get_device_name(rank):
-        os.environ.setdefault('HCCL_CONNECT_TIMEOUT', '600')
     try:
         dist.init_process_group(
             backend=backend,
@@ -59,3 +69,18 @@ def _run_worker(rank, world_size, init_method, backend, worker, kwargs, destroy_
         # graph workers keep captured communicators alive until process exit
         if destroy_process_group and dist.is_initialized():
             dist.destroy_process_group()
+
+
+@contextmanager
+def check_summary_routes(context):
+    """Check the two actual collectives surrounding one CP forward/backward."""
+    with (
+        patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor) as gather,
+        patch.object(dist, 'all_to_all_single', wraps=dist.all_to_all_single) as exchange,
+    ):
+        yield
+    if context.summary_exchange == 'all_gather':
+        assert exchange.call_count == 0 and gather.call_count == 2
+    else:
+        plan = context.summary_exchange_plan
+        assert gather.call_count == 0 and exchange.call_count == (2 if plan.active else 0)
