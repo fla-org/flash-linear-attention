@@ -21,6 +21,7 @@ from torch.distributed.distributed_c10d import _get_default_store
 with contextlib.suppress(ImportError):
     import torch_npu  # noqa: F401
 
+from fla import backends
 from fla.ops.cp import build_cp_context
 from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
@@ -399,3 +400,39 @@ def test_chunk(
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
     )
+
+
+def _run_activation_policy(rank, world_size, raw_gate):
+    # Reuse the same shard, entry context and upstream gradient for every policy.
+    h = 12
+    floor = -5.0 if raw_gate else None
+    *tensors, do, a_log, bias = _make_inputs(rank, 10240, h, 128, torch.bfloat16, raw_gate, raw_gate, floor)
+    q, k, v, g, beta, do = [x.chunk(world_size, dim=1)[rank].contiguous() for x in (*tensors, do)]
+    offsets = torch.tensor([0, 3000, 7000, 10240], device=device)
+    context = build_cp_context(cu_seqlens=offsets, group=dist.group.WORLD)
+    operands = (q, k, v, g, beta)
+    gate = {'A_log': a_log[:h], 'dt_bias': bias} if raw_gate else {}
+    leaves = (*operands, *gate.values())
+    for x in leaves:
+        x.requires_grad_()
+
+    def run(policy):
+        out, _ = chunk_kda(
+            *operands, cp_context=context, activation_policy=policy, use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=raw_gate, use_beta_sigmoid_in_kernel=raw_gate,
+            safe_gate=raw_gate, lower_bound=floor, **gate,
+        )
+        expected_matrices = {'qkv_gate_beta': 0, 'packed_matrices': 1, 'matrices': 2, None: 2}
+        saved = out.grad_fn.saved_tensors
+        assert sum(t is not None and t.shape == (*q.shape[:-1], 64) for t in saved) == expected_matrices[policy]
+        return (out.detach(), *torch.autograd.grad(out, leaves, do))
+
+    expected = run(None)
+    for policy in ('qkv_gate_beta', 'matrices', 'packed_matrices'):
+        torch.testing.assert_close(run(policy), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not IS_NPU or backends._DISPATCH_DISABLED, reason="requires Triton-Ascend CP dispatch")
+@pytest.mark.parametrize('raw_gate', [True, False])
+def test_cp_activation_policy(run_distributed, raw_gate):
+    run_distributed(worker=_run_activation_policy, world_size=2, raw_gate=raw_gate)
