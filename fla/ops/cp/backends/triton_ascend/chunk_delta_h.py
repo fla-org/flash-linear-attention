@@ -16,6 +16,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+from fla.ops.cp.checkpoint_state_cache import _cache_cp_entry
 from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
@@ -798,6 +799,7 @@ def pre_process_bwd_kernel_merged_npu(
 
 
 @input_guard
+@_cache_cp_entry
 def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -812,7 +814,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor | None:
     """Forward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return initial_state
