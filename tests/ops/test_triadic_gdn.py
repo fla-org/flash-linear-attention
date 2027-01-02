@@ -396,3 +396,37 @@ def test_chunk_then_fused_recurrent(B: int, T0: int, T1: int, H: int, K: int, V:
     o1, ht = fused_recurrent_triadic_gdn(*(x[:, T0:] for x in inputs), initial_state=h, output_final_state=True)
     assert_close('o', ref, torch.cat((o0, o1), 1), 0.005)
     assert_close('ht', ref_ht, ht, 0.005)
+
+
+@pytest.mark.parametrize(
+    ('chunk_size', 'E', 'dtype'),
+    [
+        pytest.param(32, 4, torch.bfloat16, id="BT32-E4-bf16"),
+        pytest.param(32, 4, torch.float32, id="BT32-E4-fp32"),
+        pytest.param(16, 4, torch.float32, id="BT16-E4-fp32"),
+    ],
+)
+def test_chunk_small_chunk_size(chunk_size: int, E: int, dtype: torch.dtype):
+    from fla.ops.triadic_gdn.chunk import ChunkTriadicGDNFunction
+
+    torch.manual_seed(42)
+    inputs = _make_inputs(2, 96, 2, 64, 64, E, 1, dtype)
+    h0 = torch.randn(2, 2, E, 64, 64, dtype=torch.float32, device=device)
+
+    ref_inputs = [x.detach().clone().requires_grad_(True) for x in inputs]
+    tri_inputs = [x.detach().clone().requires_grad_(True) for x in inputs]
+    h0_ref = h0.detach().clone().requires_grad_(True)
+    h0_tri = h0.detach().clone().requires_grad_(True)
+
+    ref, _ = naive_recurrent_triadic_gdn(*ref_inputs, scale=1.0, initial_state=h0_ref)
+    ref.sum().backward()
+
+    tri, _ = ChunkTriadicGDNFunction.apply(
+        *tri_inputs, 1.0, h0_tri, False, None, None, True, chunk_size,
+    )
+    tri.sum().backward()
+
+    assert_close(f'o_BT{chunk_size}', ref, tri, 0.005)
+    for name, r, t in zip(('dq', 'dk', 'dv', 'dk2', 'dq2', 'dg', 'dbeta'), ref_inputs, tri_inputs):
+        assert_close(f'{name}_BT{chunk_size}', r.grad, t.grad, 0.01)
+    assert_close(f'dh0_BT{chunk_size}', h0_ref.grad, h0_tri.grad, 0.01)

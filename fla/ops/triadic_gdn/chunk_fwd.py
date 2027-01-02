@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets, solve_tril
 from fla.ops.utils.op import exp
-from fla.utils import IS_TF32_SUPPORTED
+from fla.utils import IS_TF32_SUPPORTED, is_npu, is_nvidia, is_nvidia_hopper
 
 # precision of the float32 products that build R, Rq and their gradients, as in the fused GDN kkt and solve kernel
 DOT_PRECISION = tl.constexpr('tf32' if IS_TF32_SUPPORTED else 'ieee')
@@ -32,6 +32,7 @@ def triadic_intra_r(
     BT: tl.constexpr,
     BC: tl.constexpr,
     BE: tl.constexpr,
+    USE_VEC_DIAG: tl.constexpr = True,
 ):
     """
     `R[i, j] = sum_e k2[i, e] * k2[j, e] * D_e[i, j]` and `Rq[i, j] = sum_e q2[i, e] * k2[j, e] * D_e[i, j]` for `j <= i`,
@@ -43,13 +44,15 @@ def triadic_intra_r(
     """
     o_i = tl.arange(0, BT)
     o_c = tl.arange(0, BC)
-    o_n = tl.arange(0, BT // BC * BE)
-    o_nc, o_ne = o_n // BE, o_n % BE
+    NC: tl.constexpr = BT // BC
+    BE_OFF: tl.constexpr = BE if NC * BE >= 16 else 16 // NC
+    o_n = tl.arange(0, NC * BE_OFF)
+    o_nc, o_ne = o_n // BE_OFF, o_n % BE_OFF
     m_t = i_t * BT + o_i < T
     m_tn = m_t[:, None] & (o_ne < E)[None, :]
     m_r = (i_t * BT + o_nc * BC < T) & (o_ne < E)
     p_n = (bos + i_t * BT + o_i[:, None]) * H*E + i_h * E + o_ne[None, :]
-    # [BT, BT // BC * BE]
+    # [BT, NC * BE_OFF]
     b_g = tl.load(g + p_n, mask=m_tn, other=0).to(tl.float32)
     b_k2 = tl.load(k2 + p_n, mask=m_tn, other=0).to(tl.float32)
     b_q2 = tl.load(q2 + p_n, mask=m_tn, other=0).to(tl.float32)
@@ -62,26 +65,55 @@ def triadic_intra_r(
     b_R = tl.dot(b_k2 * b_a, tl.trans(b_b), input_precision=DOT_PRECISION)
     b_Rq = tl.dot(b_q2 * b_a, tl.trans(b_b), input_precision=DOT_PRECISION)
 
-    # diagonal sub-chunks as [BT, BC] tiles, whose column c holds j = BC * (i // BC) + c
-    m_d = (o_c[None, :] <= (o_i % BC)[:, None]) & m_t[:, None]
-    p_i = (bos + i_t * BT + o_i) * H*E + i_h * E
-    p_j = (bos + i_t * BT + (o_i // BC * BC)[:, None] + o_c[None, :]) * H*E + i_h * E
-    b_Rd = tl.zeros([BT, BC], dtype=tl.float32)
-    b_Rqd = tl.zeros([BT, BC], dtype=tl.float32)
-    for i_e in range(E):
-        b_gi = tl.load(g + p_i + i_e, mask=m_t, other=0).to(tl.float32)
-        b_k2i = tl.load(k2 + p_i + i_e, mask=m_t, other=0).to(tl.float32)
-        b_q2i = tl.load(q2 + p_i + i_e, mask=m_t, other=0).to(tl.float32)
-        b_gj = tl.load(g + p_j + i_e, mask=m_d, other=0).to(tl.float32)
-        b_k2j = tl.load(k2 + p_j + i_e, mask=m_d, other=0).to(tl.float32)
-        b_d = tl.where(m_d, exp(tl.where(m_d, b_gi[:, None] - b_gj, 0)), 0)
-        b_Rd += b_k2i[:, None] * b_k2j * b_d
-        b_Rqd += b_q2i[:, None] * b_k2j * b_d
-    # scatter the diagonal tiles into place
-    b_place = tl.where(o_i[None, :] % BC == o_c[:, None], 1., 0.)
-    m_blk = (o_i // BC)[:, None] == (o_i // BC)[None, :]
-    b_R += tl.where(m_blk, tl.dot(b_Rd, b_place, input_precision=DOT_PRECISION), 0)
-    b_Rq += tl.where(m_blk, tl.dot(b_Rqd, b_place, input_precision=DOT_PRECISION), 0)
+    if USE_VEC_DIAG:
+        # diagonal sub-chunks on CUDA: coalesced [BC, BE] loads vectorized across E, placed directly into [BT, BT]
+        o_e = tl.arange(0, BE)
+        o_nc4 = tl.arange(0, NC)
+        for i_c in range(NC):
+            o_rc = i_c * BC + o_c
+            m_rc = (i_t * BT + o_rc) < T
+            m_cc = (o_c[:, None] >= o_c[None, :]) & m_rc[:, None] & m_rc[None, :]
+            b_Rc = tl.zeros([BC, BC], dtype=tl.float32)
+            b_Rqc = tl.zeros([BC, BC], dtype=tl.float32)
+            for i_e0 in range(0, E, BE):
+                oe = i_e0 + o_e
+                m_e = oe < E
+                m_ce = m_rc[:, None] & m_e[None, :]
+                p_c = (bos + i_t * BT + o_rc[:, None]) * H*E + i_h * E + oe[None, :]
+                b_gc = tl.load(g + p_c, mask=m_ce, other=0).to(tl.float32)
+                b_k2c = tl.load(k2 + p_c, mask=m_ce, other=0).to(tl.float32)
+                b_q2c = tl.load(q2 + p_c, mask=m_ce, other=0).to(tl.float32)
+                m_cce = m_cc[:, :, None] & m_e[None, None, :]
+                b_k2j_d = tl.where(
+                    m_cce,
+                    b_k2c[None, :, :] * exp(tl.where(m_cce, b_gc[:, None, :] - b_gc[None, :, :], 0)),
+                    0.,
+                )
+                b_Rc += tl.sum(b_k2c[:, None, :] * b_k2j_d, 2)
+                b_Rqc += tl.sum(b_q2c[:, None, :] * b_k2j_d, 2)
+            m_diag4 = (o_nc4[:, None, None, None] == i_c) & (o_nc4[None, None, :, None] == i_c)
+            b_R += tl.reshape(tl.where(m_diag4, b_Rc[None, :, None, :], 0.), [BT, BT])
+            b_Rq += tl.reshape(tl.where(m_diag4, b_Rqc[None, :, None, :], 0.), [BT, BT])
+    else:
+        # diagonal sub-chunks as [BT, BC] tiles (2D UB-aligned path for Triton-Ascend)
+        m_d = (o_c[None, :] <= (o_i % BC)[:, None]) & m_t[:, None]
+        p_i = (bos + i_t * BT + o_i) * H*E + i_h * E
+        p_j = (bos + i_t * BT + (o_i // BC * BC)[:, None] + o_c[None, :]) * H*E + i_h * E
+        b_Rd = tl.zeros([BT, BC], dtype=tl.float32)
+        b_Rqd = tl.zeros([BT, BC], dtype=tl.float32)
+        for i_e in range(E):
+            b_gi = tl.load(g + p_i + i_e, mask=m_t, other=0).to(tl.float32)
+            b_k2i = tl.load(k2 + p_i + i_e, mask=m_t, other=0).to(tl.float32)
+            b_q2i = tl.load(q2 + p_i + i_e, mask=m_t, other=0).to(tl.float32)
+            b_gj = tl.load(g + p_j + i_e, mask=m_d, other=0).to(tl.float32)
+            b_k2j = tl.load(k2 + p_j + i_e, mask=m_d, other=0).to(tl.float32)
+            b_d = tl.where(m_d, exp(tl.where(m_d, b_gi[:, None] - b_gj, 0)), 0)
+            b_Rd += b_k2i[:, None] * b_k2j * b_d
+            b_Rqd += b_q2i[:, None] * b_k2j * b_d
+        b_place = tl.where(o_i[None, :] % BC == o_c[:, None], 1., 0.)
+        m_blk = (o_i // BC)[:, None] == (o_i // BC)[None, :]
+        b_R += tl.where(m_blk, tl.dot(b_Rd, b_place, input_precision=DOT_PRECISION), 0)
+        b_Rq += tl.where(m_blk, tl.dot(b_Rqd, b_place, input_precision=DOT_PRECISION), 0)
     return b_R, b_Rq
 
 
@@ -110,6 +142,7 @@ def chunk_triadic_gdn_fwd_kernel_intra(
     BK: tl.constexpr,
     BE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_VEC_DIAG: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -125,30 +158,25 @@ def chunk_triadic_gdn_fwd_kernel_intra(
     m_t = o_t < T
     p_A = (bos + o_t[:, None]) * H*BT + i_h * BT + o_i[None, :]
 
-    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE)
+    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE, USE_VEC_DIAG)
 
-    # A = beta * (k @ k^T) * R, strictly lower
+    # A = beta * (k @ k^T) * R (strictly lower) and Aqk = scale * (q @ k^T) * Rq (lower), sharing k loads
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    b_Aqk = tl.zeros([BT, BT], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
-        p_k = k + (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_t[:, None] & (o_k < K)[None, :], other=0)
-        b_A += tl.dot(b_k, tl.trans(b_k))
+        m_tk = m_t[:, None] & (o_k < K)[None, :]
+        p_qk = (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
+        b_k = tl.load(k + p_qk, mask=m_tk, other=0)
+        b_q = tl.load(q + p_qk, mask=m_tk, other=0)
+        b_kt = tl.trans(b_k)
+        b_A = tl.dot(b_k, b_kt, b_A)
+        b_Aqk = tl.dot(b_q, b_kt, b_Aqk)
     b_beta = tl.load(beta + (bos + o_t) * H + i_h, mask=m_t, other=0).to(tl.float32)
     b_A = tl.where(o_i[:, None] > o_i[None, :], b_beta[:, None] * b_A * b_R, 0)
     tl.store(A + p_A, b_A.to(A.dtype.element_ty), mask=m_t[:, None])
-
-    # Aqk = scale * (q @ k^T) * Rq, lower
-    b_A = tl.zeros([BT, BT], dtype=tl.float32)
-    for i_k in range(tl.cdiv(K, BK)):
-        o_k = i_k * BK + tl.arange(0, BK)
-        p_q = q + (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-        p_k = k + (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_t[:, None] & (o_k < K)[None, :], other=0)
-        b_k = tl.load(p_k, mask=m_t[:, None] & (o_k < K)[None, :], other=0)
-        b_A += tl.dot(b_q, tl.trans(b_k))
-    b_A = b_A * b_Rq * scale
-    tl.store(Aqk + p_A, b_A.to(Aqk.dtype.element_ty), mask=m_t[:, None])
+    b_Aqk = b_Aqk * b_Rq * scale
+    tl.store(Aqk + p_A, b_Aqk.to(Aqk.dtype.element_ty), mask=m_t[:, None])
 
 
 @triton.heuristics({
@@ -239,9 +267,12 @@ def chunk_triadic_gdn_fwd_kernel_h(
         p_At = (bos + o_t[None, :]) * H*BT + i_h * BT + o_i[:, None]
         p_e = (bos + o_t) * H*E + i_h * E
         p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
-        # [BT, BK] and [BK, BT]
-        b_k = tl.load(k + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
-        b_kt = tl.load(k + p_kt, mask=m_k[:, None] & m_t[None, :], other=0)
+        # reuse coalesced [BT, BK] load when BK <= 128; load [BK, BT] directly for larger K to save SMEM
+        if BK <= 128:
+            b_k = tl.load(k + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
+            b_kt = tl.trans(b_k)
+        else:
+            b_kt = tl.load(k + p_kt, mask=m_k[:, None] & m_t[None, :], other=0)
         b_beta = tl.load(beta + (bos + o_t) * H + i_h, mask=m_t, other=0).to(tl.float32)
         # [BV, BT]
         b_u = b_beta[None, :] * tl.load(v + p_vt, mask=m_vt, other=0).to(tl.float32)
@@ -252,7 +283,7 @@ def chunk_triadic_gdn_fwd_kernel_h(
         # u = (I + A)^-1 (beta * v - sum_e (beta * k2_e * exp(g_e)) * (k @ S_e))
         # o = scale * sum_e (q2_e * exp(g_e)) * (q @ S_e) + Aqk @ u
         for i_e in tl.static_range(E):
-            b_h = b_hs[i_e].to(b_k.dtype)
+            b_h = b_hs[i_e].to(b_kt.dtype)
             if SAVE_STATES:
                 tl.store(h + (((boh + i_t) * H + i_h) * E + i_e) * K*V + p_h, b_h.to(h.dtype.element_ty), mask=m_h)
             b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
@@ -261,11 +292,11 @@ def chunk_triadic_gdn_fwd_kernel_h(
             if STORE_OUTPUT:
                 b_q2 = tl.load(q2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
                 b_o += (b_q2 * exp(b_g))[None, :] * tl.dot(b_h, b_qt)
-        b_u = tl.dot(b_u.to(b_k.dtype), tl.load(Ai + p_At, mask=m_t[None, :], other=0))
+        b_u = tl.dot(b_u.to(b_kt.dtype), tl.load(Ai + p_At, mask=m_t[None, :], other=0))
         if SAVE_STATES:
             tl.store(v_new + p_vt, b_u.to(v_new.dtype.element_ty), mask=m_vt)
         if STORE_OUTPUT:
-            b_o = b_o * scale + tl.dot(b_u.to(b_k.dtype), tl.load(Aqk + p_At, mask=m_t[None, :], other=0).to(b_k.dtype))
+            b_o = b_o * scale + tl.dot(b_u.to(b_kt.dtype), tl.load(Aqk + p_At, mask=m_t[None, :], other=0).to(b_kt.dtype))
             tl.store(o + p_vt, b_o.to(o.dtype.element_ty), mask=m_vt)
 
         # S_e <- exp(g_last_e) * S_e + k^T @ (k2_e * exp(g_last_e - g_e) * u)
@@ -274,8 +305,11 @@ def chunk_triadic_gdn_fwd_kernel_h(
             b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
             b_g = tl.load(g + p_e + i_e, mask=m_t, other=0).to(tl.float32)
             b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
-            b_w = ((b_k2 * exp(b_g_last - b_g))[None, :] * b_u).to(b_k.dtype)
-            b_new = b_new + (b_hs[i_e] * exp(b_g_last) + tl.dot(b_w, b_k),)
+            b_w = ((b_k2 * exp(b_g_last - b_g))[None, :] * b_u).to(b_kt.dtype)
+            if BK <= 128:
+                b_new = b_new + (b_hs[i_e] * exp(b_g_last) + tl.dot(b_w, b_k),)
+            else:
+                b_new = b_new + (b_hs[i_e] * exp(b_g_last) + tl.dot(b_w, tl.trans(b_kt)),)
         b_hs = b_new
 
     if STORE_FINAL_STATE:
@@ -319,9 +353,10 @@ def chunk_triadic_gdn_fwd_intra(
         E=E,
         BT=BT,
         BC=16,
-        # tl.dot needs every tile dim to be at least 16
+        # tl.dot needs every tile dim to be at least 16; keep BE >= 16 on Ascend for 32-byte UB alignment
         BK=max(16, min(64, triton.next_power_of_2(K))),
-        BE=max(16, triton.next_power_of_2(E)),
+        BE=max(16, triton.next_power_of_2(E)) if is_npu else triton.next_power_of_2(E),
+        USE_VEC_DIAG=not is_npu,
         num_warps=8,
         num_stages=1,
     )
@@ -331,9 +366,10 @@ def chunk_triadic_gdn_fwd_intra(
 
 def get_state_block_size(K: int, E: int) -> tuple[int, int]:
     """Value block size and warp count of the state kernels, which keep `E` [BV, K] tiles in registers."""
-    # tuned on H100 at K=V=128; a value block of 32 wins up to E=8 despite some register spilling
-    BV = 32 if E * triton.next_power_of_2(K) <= 1024 else 16
-    return BV, 4 if E <= 2 else 8
+    # BV=16 avoids Ada/Ampere local-memory spills and doubles grid parallelism; keep H100/Ascend tuning intact
+    if is_nvidia and not is_nvidia_hopper:
+        return 16, 4 if E <= 2 else 8
+    return (32 if E * triton.next_power_of_2(K) <= 1024 else 16), 4 if E <= 2 else 8
 
 
 @dispatch

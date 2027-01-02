@@ -13,6 +13,7 @@ from fla.backends import dispatch
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd_h, get_state_block_size, triadic_intra_r
 from fla.ops.utils import prepare_chunk_offsets
 from fla.ops.utils.op import exp
+from fla.utils import is_npu, is_nvidia_hopper
 
 
 @triton.heuristics({
@@ -93,17 +94,19 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         m_t = o_t < T
         m_vt = m_v[:, None] & m_t[None, :]
         p_qk = (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-        p_kt = (bos + o_t[None, :]) * H*K + i_h * K + o_k[:, None]
         # [BV, BT] tile of a [T, V] tensor
         p_vt = (bos + o_t[None, :]) * H*V + i_h * V + o_v[:, None]
         # [BT, BT] tile of a [T, BT] matrix
         p_A = (bos + o_t[:, None]) * H*BT + i_h * BT + o_i[None, :]
         p_e = (bos + o_t) * H*E + i_h * E
         p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
-        # [BT, BK] and [BK, BT]
-        b_q = tl.load(q + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
-        b_k = tl.load(k + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
-        b_kt = tl.load(k + p_kt, mask=m_k[:, None] & m_t[None, :], other=0)
+        # [BT, BK] loaded once when BK <= 128; for larger K load [BK, BT] directly to save SMEM
+        p_kt = (bos + o_t[None, :]) * H*K + i_h * K + o_k[:, None]
+        if BK <= 128:
+            b_k = tl.load(k + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
+            b_kt = tl.trans(b_k)
+        else:
+            b_kt = tl.load(k + p_kt, mask=m_k[:, None] & m_t[None, :], other=0)
         # [BV, BT]
         b_do = tl.load(do + p_vt, mask=m_vt, other=0)
         b_beta = tl.load(beta + (bos + o_t) * H + i_h, mask=m_t, other=0).to(tl.float32)
@@ -111,16 +114,17 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
         # du = Aqk^T @ do + sum_e (k2_e * exp(g_last_e - g_e)) * (k @ dS_e)
         b_du = tl.dot(b_do, tl.load(Aqk + p_A, mask=m_t[:, None], other=0).to(b_do.dtype))
         for i_e in tl.static_range(E):
-            b_dhb = b_dhs[i_e].to(b_k.dtype)
+            b_dhb = b_dhs[i_e].to(b_kt.dtype)
             tl.store(dh + (((boh + i_t) * H + i_h) * E + i_e) * K*V + p_h, b_dhb.to(dh.dtype.element_ty), mask=m_h)
             b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
             b_g = tl.load(g + p_e + i_e, mask=m_t, other=0).to(tl.float32)
             b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
             b_du += (b_k2 * exp(b_g_last - b_g))[None, :] * tl.dot(b_dhb, b_kt)
-        b_dx = tl.dot(b_du.to(b_k.dtype), tl.load(Ai + p_A, mask=m_t[:, None], other=0))
+        b_dx = tl.dot(b_du.to(b_kt.dtype), tl.load(Ai + p_A, mask=m_t[:, None], other=0))
         tl.store(dx + p_vt, b_dx.to(dx.dtype.element_ty), mask=m_vt)
 
         # dS_e <- exp(g_last_e) * dS_e + scale * q^T @ (q2_e * exp(g_e) * do) - k^T @ (beta * k2_e * exp(g_e) * dx)
+        b_q = tl.load(q + p_qk, mask=m_t[:, None] & m_k[None, :], other=0)
         b_new = ()
         for i_e in tl.static_range(E):
             b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
@@ -129,7 +133,10 @@ def chunk_triadic_gdn_bwd_kernel_dhu(
             b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
             b_dh = b_dhs[i_e] * exp(b_g_last)
             b_dh += tl.dot(((scale * b_q2 * exp(b_g))[None, :] * b_do).to(b_q.dtype), b_q)
-            b_dh -= tl.dot(((b_beta * b_k2 * exp(b_g))[None, :] * b_dx).to(b_k.dtype), b_k)
+            if BK <= 128:
+                b_dh -= tl.dot(((b_beta * b_k2 * exp(b_g))[None, :] * b_dx).to(b_k.dtype), b_k)
+            else:
+                b_dh -= tl.dot(((b_beta * b_k2 * exp(b_g))[None, :] * b_dx).to(b_kt.dtype), tl.trans(b_kt))
             b_new = b_new + (b_dh,)
         b_dhs = b_new
 
@@ -175,13 +182,15 @@ def chunk_triadic_gdn_bwd_kernel_inter(
     BK: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    NK: tl.constexpr = 1,
+    NV: tl.constexpr = 1,
 ):
     """
     Gradients that flow through the chunk-start state `S_e` and the chunk-end state gradient `dS_e`.
 
     For one key block, accumulates into `dq` and `dk` and writes per-slice row reductions over this block:
     `qs = rowsum(q * (do @ S_e^T))`, `ks = rowsum(k * (dx @ S_e^T))`, `kd = rowsum(k * (u @ dS_e^T))`
-    and `ss = sum(S_e * dS_e)`, which the gate gradients consume after summing over key blocks.
+    and `ss = sum(S_e * dS_e)`, which the gate gradients consume after summing over key/value blocks.
     """
     i_k, i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -203,42 +212,49 @@ def chunk_triadic_gdn_bwd_kernel_inter(
     p_e = (bos + o_t) * H*E + i_h * E
     p_last = (bos + tl.minimum(i_t * BT + BT, T) - 1) * H*E + i_h * E
     p_qk = (bos + o_t[:, None]) * H*K + i_h * K + o_k[None, :]
-    # [BT, BK]
-    b_q = tl.load(q + p_qk, mask=m_tk, other=0).to(tl.float32)
-    b_k = tl.load(k + p_qk, mask=m_tk, other=0).to(tl.float32)
+    # keep q, k in native dtype to avoid holding two fp32 tiles live across the slice loop
+    b_q = tl.load(q + p_qk, mask=m_tk, other=0)
+    b_k = tl.load(k + p_qk, mask=m_tk, other=0)
     b_beta = tl.load(beta + (bos + o_t) * H + i_h, mask=m_t, other=0).to(tl.float32)
-
-    o_v = tl.arange(0, BV)
-    m_v = o_v < V
-    p_v = (bos + o_t[:, None]) * H*V + i_h * V + o_v[None, :]
-    p_h = (i_tg * H + i_h) * E*K*V + o_k[:, None] * V + o_v[None, :]
-    # [BT, BV], shared by all slices
-    b_do = tl.load(do + p_v, mask=m_t[:, None] & m_v[None, :], other=0)
-    b_dx = tl.load(dx + p_v, mask=m_t[:, None] & m_v[None, :], other=0).to(b_do.dtype)
-    b_u = tl.load(u + p_v, mask=m_t[:, None] & m_v[None, :], other=0).to(b_do.dtype)
 
     b_dq = tl.zeros([BT, BK], dtype=tl.float32)
     b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-    for i_e in range(E):
-        # [BK, BV]
-        b_h = tl.load(h + p_h + i_e * K*V, mask=m_k[:, None] & m_v[None, :], other=0)
-        b_dh = tl.load(dh + p_h + i_e * K*V, mask=m_k[:, None] & m_v[None, :], other=0)
-        # [BT, BK]
-        b_p1 = tl.dot(b_do, tl.trans(b_h))
-        b_p2 = tl.dot(b_dx, tl.trans(b_h))
-        b_p3 = tl.dot(b_u, tl.trans(b_dh))
-        b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
-        b_q2 = tl.load(q2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
-        b_g = tl.load(g + p_e + i_e, mask=m_t, other=0).to(tl.float32)
-        b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
-        b_dq += (scale * b_q2 * exp(b_g))[:, None] * b_p1
-        b_dk += (b_k2 * exp(b_g_last - b_g))[:, None] * b_p3 - (b_beta * b_k2 * exp(b_g))[:, None] * b_p2
+    for i_v in range(NV):
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_v = o_v < V
+        m_tv = m_t[:, None] & m_v[None, :]
+        m_kv = m_k[:, None] & m_v[None, :]
+        p_v = (bos + o_t[:, None]) * H*V + i_h * V + o_v[None, :]
+        p_h = (i_tg * H + i_h) * E*K*V + o_k[:, None] * V + o_v[None, :]
+        # [BT, BV], shared by all slices for this V tile
+        b_do = tl.load(do + p_v, mask=m_tv, other=0)
+        b_dx = tl.load(dx + p_v, mask=m_tv, other=0).to(b_do.dtype)
+        b_u = tl.load(u + p_v, mask=m_tv, other=0).to(b_do.dtype)
+        i_vk = i_v * NK + i_k
+        p_r0 = ((i_vk * TG + bos + o_t) * H + i_h) * E
 
-        p_r = ((i_k * TG + bos + o_t) * H + i_h) * E + i_e
-        tl.store(qs + p_r, tl.sum(b_q * b_p1, 1), mask=m_t)
-        tl.store(ks + p_r, tl.sum(b_k * b_p2, 1), mask=m_t)
-        tl.store(kd + p_r, tl.sum(b_k * b_p3, 1), mask=m_t)
-        tl.store(ss + ((i_k * NTG + i_tg) * H + i_h) * E + i_e, tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)))
+        for i_e in range(E):
+            # evaluate one matmul at a time so only one [BT, BK] fp32 product stays live
+            b_h = tl.load(h + p_h + i_e * K*V, mask=m_kv, other=0)
+            b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
+            b_q2 = tl.load(q2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
+            b_g = tl.load(g + p_e + i_e, mask=m_t, other=0).to(tl.float32)
+            b_g_last = tl.load(g + p_last + i_e).to(tl.float32)
+
+            # [BT, BK]
+            b_p = tl.dot(b_do, tl.trans(b_h))
+            b_dq += (scale * b_q2 * exp(b_g))[:, None] * b_p
+            tl.store(qs + p_r0 + i_e, tl.sum(b_q.to(tl.float32) * b_p, 1), mask=m_t)
+
+            b_p = tl.dot(b_dx, tl.trans(b_h))
+            b_dk -= (b_beta * b_k2 * exp(b_g))[:, None] * b_p
+            tl.store(ks + p_r0 + i_e, tl.sum(b_k.to(tl.float32) * b_p, 1), mask=m_t)
+
+            b_dh = tl.load(dh + p_h + i_e * K*V, mask=m_kv, other=0)
+            b_p = tl.dot(b_u, tl.trans(b_dh))
+            b_dk += (b_k2 * exp(b_g_last - b_g))[:, None] * b_p
+            tl.store(kd + p_r0 + i_e, tl.sum(b_k.to(tl.float32) * b_p, 1), mask=m_t)
+            tl.store(ss + ((i_vk * NTG + i_tg) * H + i_h) * E + i_e, tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32)))
 
     tl.store(dq + p_qk, b_dq.to(dq.dtype.element_ty), mask=m_tk)
     tl.store(dk + p_qk, b_dk.to(dk.dtype.element_ty), mask=m_tk)
@@ -282,6 +298,8 @@ def chunk_triadic_gdn_bwd_kernel_intra(
     BV: tl.constexpr,
     BE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    NV: tl.constexpr = 1,
+    USE_VEC_DIAG: tl.constexpr = False,
 ):
     """
     Gradients through the intra-chunk matrices `A` and `Aqk`.
@@ -336,7 +354,7 @@ def chunk_triadic_gdn_bwd_kernel_intra(
         b_kk += tl.dot(b_k, tl.trans(b_k))
         b_qk += tl.dot(b_q, tl.trans(b_k))
 
-    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE)
+    b_R, b_Rq = triadic_intra_r(k2, q2, g, bos, i_t, i_h, T, H, E, BT, BC, BE, USE_VEC_DIAG)
     b_dbeta += tl.sum(b_dA * b_kk * b_R, 1)
     # gradients of k_i . k_j and q_i . k_j
     b_dP = b_dA * b_beta[:, None] * b_R
@@ -362,8 +380,9 @@ def chunk_triadic_gdn_bwd_kernel_intra(
     for i_e in range(E):
         b_k2 = tl.load(k2 + p_e + i_e, mask=m_t, other=0).to(tl.float32)
         b_g = tl.load(g + p_e + i_e, mask=m_t, other=0).to(tl.float32)
-        for i_k in range(NK):
-            b_dbeta -= b_k2 * exp(b_g) * tl.load(ks + ((i_k * TG + bos + o_t) * H + i_h) * E + i_e, mask=m_t, other=0)
+        b_k2_eg = b_k2 * exp(b_g)
+        for i_vk in range(NV * NK):
+            b_dbeta -= b_k2_eg * tl.load(ks + ((i_vk * TG + bos + o_t) * H + i_h) * E + i_e, mask=m_t, other=0)
     tl.store(dbeta + (bos + o_t) * H + i_h, b_dbeta.to(dbeta.dtype.element_ty), mask=m_t)
     tl.store(dR + p_A, b_dR, mask=m_t[:, None])
     tl.store(dRq + p_A, b_dRq, mask=m_t[:, None])
@@ -396,6 +415,7 @@ def chunk_triadic_gdn_bwd_kernel_gate(
     H: tl.constexpr,
     E: tl.constexpr,
     NK: tl.constexpr,
+    NV: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
@@ -445,12 +465,12 @@ def chunk_triadic_gdn_bwd_kernel_gate(
     b_ks = tl.zeros([BT], dtype=tl.float32)
     b_kd = tl.zeros([BT], dtype=tl.float32)
     b_ss = tl.zeros([1], dtype=tl.float32)
-    for i_k in range(NK):
-        p_r = ((i_k * TG + bos + o_t) * H + i_h) * E + i_e
+    for i_vk in range(NV * NK):
+        p_r = ((i_vk * TG + bos + o_t) * H + i_h) * E + i_e
         b_qs += tl.load(qs + p_r, mask=m_t, other=0)
         b_ks += tl.load(ks + p_r, mask=m_t, other=0)
         b_kd += tl.load(kd + p_r, mask=m_t, other=0)
-        b_ss += tl.load(ss + ((i_k * NTG + i_tg) * H + i_h) * E + i_e + tl.zeros([1], dtype=tl.int64))
+        b_ss += tl.load(ss + ((i_vk * NTG + i_tg) * H + i_h) * E + i_e + tl.zeros([1], dtype=tl.int64))
     b_w = b_k2 * exp(b_g_last - b_g)
     b_dq2 += scale * exp(b_g) * b_qs
     b_dk2 += exp(b_g_last - b_g) * b_kd - b_beta * exp(b_g) * b_ks
@@ -506,6 +526,7 @@ def chunk_triadic_gdn_bwd(
             chunk_size=chunk_size,
         )
 
+    BK = max(16, triton.next_power_of_2(K))
     BV, num_warps = get_state_block_size(K, E)
     dh = torch.empty_like(h)
     dx = torch.empty_like(v)
@@ -533,21 +554,25 @@ def chunk_triadic_gdn_bwd(
         V=V,
         E=E,
         BT=BT,
-        BK=max(16, triton.next_power_of_2(K)),
+        BK=BK,
         BV=BV,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=1 if (BK > 128 and not is_nvidia_hopper) else 2,
     )
 
-    # tl.dot needs every tile dim to be at least 16
+    # tl.dot needs every tile dim to be at least 16; cap BV=32 to avoid spilling in inter and SMEM OOR on Ada
     BK = max(16, min(64, triton.next_power_of_2(K)))
+    max_bv = 16 if v.dtype == torch.float32 else 32
+    BV = max(16, min(max_bv, triton.next_power_of_2(V)))
+    BV_intra = max(16, min(64, triton.next_power_of_2(V)))
     NK = triton.cdiv(K, BK)
+    NV = triton.cdiv(V, BV)
     dq = torch.empty_like(q, dtype=torch.float32)
     dk = torch.empty_like(k, dtype=torch.float32)
-    qs = q.new_empty(NK, B, T, H, E, dtype=torch.float32)
+    qs = q.new_empty(NV * NK, B, T, H, E, dtype=torch.float32)
     ks = torch.empty_like(qs)
     kd = torch.empty_like(qs)
-    ss = q.new_empty(NK, B * NT if cu_seqlens is None else NT, H, E, dtype=torch.float32)
+    ss = q.new_empty(NV * NK, B * NT if cu_seqlens is None else NT, H, E, dtype=torch.float32)
     chunk_triadic_gdn_bwd_kernel_inter[(NK, NT, B * H)](
         q=q,
         k=k,
@@ -577,10 +602,13 @@ def chunk_triadic_gdn_bwd(
         K=K,
         V=V,
         E=E,
+        NK=NK,
+        NV=NV,
         BT=BT,
         BK=BK,
-        BV=max(16, triton.next_power_of_2(V)),
-        num_warps=8,
+        BV=BV,
+        num_warps=4 if BV <= 32 else 8,
+        num_stages=2,
     )
 
     dv = torch.empty_like(v)
@@ -615,11 +643,13 @@ def chunk_triadic_gdn_bwd(
         V=V,
         E=E,
         NK=NK,
+        NV=NV,
         BT=BT,
         BC=16,
         BK=BK,
-        BV=max(16, min(64, triton.next_power_of_2(V))),
-        BE=max(16, triton.next_power_of_2(E)),
+        BV=BV_intra,
+        BE=max(16, triton.next_power_of_2(E)) if is_npu else triton.next_power_of_2(E),
+        USE_VEC_DIAG=not is_npu,
         num_warps=8,
         num_stages=1,
     )
@@ -650,6 +680,7 @@ def chunk_triadic_gdn_bwd(
         H=H,
         E=E,
         NK=NK,
+        NV=NV,
         BT=BT,
         num_warps=4,
     )
