@@ -40,7 +40,14 @@ def prune_wy_bwd_configs(configs, nargs, **kwargs):
     return [
         c for c in configs
         if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
-        if not (is_sm80 and c.kwargs['BK'] == 64 and c.kwargs['BV'] == 128 and c.num_warps == 4 and c.num_stages == 1)
+        if not (
+            is_sm80
+            and (
+                (c.kwargs['BK'] == 64 and c.kwargs['BV'] == 128 and c.num_warps == 4 and c.num_stages == 1)
+                or (c.num_warps == 2 and (c.kwargs['BK'] >= 64 or c.kwargs['BV'] >= 128))
+                or (c.kwargs['BV'] == 128 and c.num_stages == 4)
+            )
+        )
         if not (
             IS_NVIDIA_HOPPER
             and c.kwargs['BK'] == 64

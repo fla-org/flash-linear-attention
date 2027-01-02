@@ -14,6 +14,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gated_delta_rule.chunk_bwd_wy import chunk_gated_delta_rule_bwd_wy_dqkg
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
+from fla.utils import IS_NVIDIA, get_device_capability
 
 
 def chunk_gated_delta_rule_bwd(
@@ -55,7 +56,19 @@ def chunk_gated_delta_rule_bwd(
     if cp_context is not None:
         initial_state = expand_h0(initial_state, context=cp_context)
 
-    if h is None:
+    # recomputed h and dh stay internal to backward; V-first [V, K] avoids SMEM transpose
+    # bank conflicts in bwd_wy_dqkg on SM80 without boundary transposes or public layout changes
+    bwd_state_v_first = state_v_first or (
+        h is None
+        and initial_state is None
+        and dht is None
+        and cp_context is None
+        and IS_NVIDIA
+        and get_device_capability(q.device.index) == (8, 0)
+    )
+
+    recomputed_h = h is None
+    if recomputed_h:
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,
@@ -64,7 +77,7 @@ def chunk_gated_delta_rule_bwd(
             initial_state=initial_state,
             output_final_state=False,
             chunk_size=chunk_size,
-            state_v_first=state_v_first,
+            state_v_first=bwd_state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
@@ -107,7 +120,7 @@ def chunk_gated_delta_rule_bwd(
         h0=initial_state,
         dht=dht,
         scale=scale,
-        state_v_first=state_v_first,
+        state_v_first=bwd_state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
@@ -126,11 +139,14 @@ def chunk_gated_delta_rule_bwd(
         dh=dh,
         dv=dv,
         scale=scale,
-        state_v_first=state_v_first,
+        state_v_first=bwd_state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del dh
+    if recomputed_h:
+        del h, v_new
     dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
         dg=dg,
         g=g_input,
