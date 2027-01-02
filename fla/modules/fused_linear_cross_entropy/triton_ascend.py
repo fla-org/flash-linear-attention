@@ -216,6 +216,12 @@ def fused_linear_cross_entropy_fwd_npu(
         raise NotImplementedError("Vocabulary-parallel fused linear cross entropy is not supported by the Ascend backend")
     device = x.device
     N, H, V = *x.shape, weight.shape[0]
+    if N == 0:
+        loss = x.new_zeros((), dtype=torch.float)
+        dx = torch.zeros_like(x, device=device)
+        dw = torch.zeros_like(weight, device=device) if weight is not None else None
+        db = torch.zeros_like(bias, device=device) if bias is not None else None
+        return loss, dx, dw, db
     BV = _npu_vocab_block_size(vocab_size=V, num_rows=N)
     has_softcapping = logit_softcapping is not None
     softcap_val = float(logit_softcapping) if has_softcapping else 0.0
@@ -305,16 +311,16 @@ def fused_linear_cross_entropy_bwd_npu(
     db: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     N, H = dx.shape
-    B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
+    if dx.numel() > 0:
+        B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
+        elementwise_mul_kernel[(triton.cdiv(N * H, B),)](x=dx, g=do, N=N*H, B=B, num_warps=STATIC_WARPS)
 
-    elementwise_mul_kernel[(triton.cdiv(N * H, B),)](x=dx, g=do, N=N*H, B=B, num_warps=STATIC_WARPS)
-
-    if dw is not None:
+    if dw is not None and dw.numel() > 0:
         V, H = dw.shape
         B = compute_elementwise_block_size(n_elements=V * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
         elementwise_mul_kernel[(triton.cdiv(V * H, B),)](x=dw, g=do, N=V*H, B=B, num_warps=STATIC_WARPS)
 
-    if db is not None:
+    if db is not None and db.numel() > 0:
         V = db.shape[0]
         B = compute_elementwise_block_size(n_elements=V, memory_multiplier=_ELEMENTWISE_MEM_MULT)
         elementwise_mul_kernel[(triton.cdiv(V, B),)](x=db, g=do, N=V, B=B, num_warps=STATIC_WARPS)

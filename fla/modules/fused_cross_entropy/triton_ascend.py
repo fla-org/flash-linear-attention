@@ -287,6 +287,11 @@ def fused_cross_entropy_forward_npu(
     total_classes = world_size * n_cols
     rank = 0 if process_group is None else torch.distributed.get_rank(process_group)
     class_start_idx = rank * n_cols
+    if n_rows == 0:
+        losses = torch.empty(0, dtype=torch.float, device=logits.device)
+        z_losses = torch.empty(0, dtype=torch.float, device=logits.device)
+        lse = torch.empty(0, dtype=torch.float, device=logits.device)
+        return losses, z_losses, lse, total_classes, class_start_idx
 
     if logits.stride(-1) != 1:
         logits = logits.contiguous()
@@ -366,6 +371,8 @@ def fused_cross_entropy_backward_npu(
     class_start_idx: int,
 ) -> torch.Tensor:
     n_rows, n_cols = logits.shape
+    if n_rows == 0:
+        return dlogits
     BLOCK_SIZE, num_warps = _npu_block_size(n_cols=n_cols, n_rows=n_rows, is_backward=True)
     has_softcapping = logit_softcapping is not None
     softcap_val = float(logit_softcapping) if has_softcapping else 0.0

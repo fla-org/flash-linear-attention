@@ -119,12 +119,21 @@ def fused_kl_div_fwd_npu(
     device = x.device
 
     N, H, V = *x.shape, weight.shape[0]
+    grad_dtype = torch.float32 if accumulate_grad_in_fp32 else weight.dtype
+    if N == 0:
+        loss = x.new_zeros((), dtype=torch.float32)
+        dx = torch.zeros_like(x, device=device) if use_dx else None
+        dw = (
+            torch.zeros_like(weight, device=device, dtype=grad_dtype if defer_grad_scale else weight.dtype)
+            if use_dw
+            else None
+        )
+        return loss, dx, dw
     BV = _npu_vocab_block_size(vocab_size=V, num_rows=N)
     NC = min(8, triton.cdiv(V, H))
     C = min(triton.next_power_of_2(triton.cdiv(N, NC)), ASCEND_MAX_GRID_DIM)
     NC = triton.cdiv(N, C)
 
-    grad_dtype = torch.float32 if accumulate_grad_in_fp32 else weight.dtype
     scale_batch = reduction == 'batchmean' and N > 0
     dw_fwd_scale = (1.0 / math.sqrt(N)) if (scale_batch and defer_grad_scale and not accumulate_grad_in_fp32) else 1.0
 
@@ -192,19 +201,20 @@ def fused_kl_div_bwd_npu(
             outputs.append(None)
             continue
         N, H = grad.shape
-        B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
         use_inplace = inplace and (target_dtype is None or grad.dtype == target_dtype)
         out = grad if use_inplace else torch.empty_like(grad, dtype=target_dtype)
-        elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
-            x=grad,
-            out=out,
-            g=do,
-            scale=scale,
-            N=N * H,
-            B=B,
-            INPLACE=use_inplace,
-            num_warps=STATIC_WARPS,
-        )
+        if grad.numel() > 0:
+            B = compute_elementwise_block_size(n_elements=N * H, memory_multiplier=_ELEMENTWISE_MEM_MULT)
+            elementwise_mul_kernel[(triton.cdiv(N * H, B),)](
+                x=grad,
+                out=out,
+                g=do,
+                scale=scale,
+                N=N * H,
+                B=B,
+                INPLACE=use_inplace,
+                num_warps=STATIC_WARPS,
+            )
         outputs.append(out)
 
     return outputs[0], outputs[1]

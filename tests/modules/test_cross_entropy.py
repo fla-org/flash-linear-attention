@@ -756,3 +756,112 @@ def test_cross_entropy_loss_parallel(backend: str, tmp_path, monkeypatch):
     monkeypatch.setenv('FLA_GLUON', '0')
     monkeypatch.setenv('FLA_CE_GLUON', '1' if backend == 'gluon' else '0')
     mp.spawn(fn=run_parallel_cross_entropy_worker, args=(2, str(tmp_path / 'init'), backend), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize(
+    ('reduction', 'with_bias', 'use_l2warp', 'accumulate_grad_in_fp32', 'dtype'),
+    [
+        pytest.param('mean', True, False, True, torch.bfloat16, id='mean-bias-fp32_acc-bf16'),
+        pytest.param('sum', True, True, False, torch.bfloat16, id='sum-bias-l2warp-bf16_acc-bf16'),
+        pytest.param('mean', False, False, True, torch.float32, id='mean-nobias-fp32'),
+        pytest.param('sum', False, False, False, torch.float16, id='sum-nobias-fp16'),
+    ],
+)
+@pytest.mark.skipif(IS_INTEL, reason="Intel Triton Failure")
+def test_fused_linear_cross_entropy_empty_batch(
+    reduction: str,
+    with_bias: bool,
+    use_l2warp: bool,
+    accumulate_grad_in_fp32: bool,
+    dtype: torch.dtype,
+):
+    """Empty batches (N == 0) must return finite zero loss and all-zero parameter gradients."""
+    torch.manual_seed(42)
+    H, V = 64, 128
+    x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
+    target = torch.empty(0, device=device, dtype=torch.long)
+    weight = torch.randn(V, H, device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn(V, device=device, dtype=dtype, requires_grad=True) if with_bias else None
+
+    loss = FusedLinearCrossEntropyLoss(
+        reduction=reduction,
+        use_l2warp=use_l2warp,
+        accumulate_grad_in_fp32=accumulate_grad_in_fp32,
+    )(x, target, weight, bias)
+    assert loss.shape == ()
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss)
+    assert loss.item() == 0.0
+
+    inputs = (x, weight, bias) if with_bias else (x, weight)
+    grads = torch.autograd.grad(loss, inputs, grad_outputs=torch.tensor(2.5, device=device, dtype=torch.float32))
+    dx, dw = grads[0], grads[1]
+    assert dx.shape == (0, H) and dx.dtype == dtype
+    assert dw.shape == (V, H) and dw.dtype == dtype
+    assert torch.isfinite(dw).all() and torch.count_nonzero(dw).item() == 0
+    if with_bias:
+        db = grads[2]
+        assert db.shape == (V,) and db.dtype == dtype
+        assert torch.isfinite(db).all() and torch.count_nonzero(db).item() == 0
+
+
+@pytest.mark.parametrize(
+    ('backend', 'V', 'reduction', 'return_z_loss', 'inplace_backward', 'dtype'),
+    [
+        pytest.param('triton', 128, 'none', False, False, torch.bfloat16, id='triton-none'),
+        pytest.param('triton', 65600, 'none', True, True, torch.bfloat16, id='triton-split-none-zloss-inplace'),
+        pytest.param('triton', 128, 'sum', True, False, torch.float32, id='triton-sum-zloss'),
+        pytest.param('triton', 128, 'mean', True, False, torch.float32, id='triton-mean-zloss'),
+        pytest.param('gluon', 65600, 'none', True, False, torch.bfloat16, id='gluon-split-none-zloss'),
+        pytest.param('gluon', 65600, 'sum', False, True, torch.bfloat16, id='gluon-split-sum-inplace'),
+        pytest.param('gluon', 65600, 'mean', False, False, torch.bfloat16, id='gluon-split-mean'),
+    ],
+)
+@pytest.mark.skipif(IS_INTEL, reason="Intel Triton Failure")
+def test_fused_cross_entropy_empty_batch(
+    backend: str,
+    V: int,
+    reduction: str,
+    return_z_loss: bool,
+    inplace_backward: bool,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    """Empty batches (N == 0) must return expected empty/zero outputs across backends and reductions."""
+    from fla.backends import _DISPATCH_DISABLED, GluonBackend
+
+    if backend == 'gluon' and (not GluonBackend.is_available() or _DISPATCH_DISABLED):
+        pytest.skip("Gluon dispatch is unavailable")
+    monkeypatch.setenv('FLA_GLUON', '0')
+    monkeypatch.setenv('FLA_CE_GLUON', '1' if backend == 'gluon' else '0')
+
+    torch.manual_seed(42)
+    logits = torch.empty(0, V, device=device, dtype=dtype, requires_grad=True)
+    target = torch.empty(0, device=device, dtype=torch.long)
+
+    out = FusedCrossEntropyLoss(
+        reduction=reduction,
+        lse_square_scale=0.01 if return_z_loss else 0.0,
+        inplace_backward=inplace_backward,
+        return_z_loss=return_z_loss,
+    )(logits, target)
+    loss, z_loss = out if return_z_loss else (out, None)
+    expected_shape = (0,) if reduction == 'none' else ()
+    assert loss.shape == expected_shape
+    assert loss.dtype == torch.float32
+    if reduction == 'sum':
+        assert torch.isfinite(loss) and loss.item() == 0.0
+    elif reduction == 'mean':
+        assert torch.isnan(loss)
+    if return_z_loss:
+        assert z_loss.shape == expected_shape
+        assert z_loss.dtype == torch.float32
+        assert not z_loss.requires_grad
+        if reduction == 'sum':
+            assert torch.isfinite(z_loss) and z_loss.item() == 0.0
+        elif reduction == 'mean':
+            assert torch.isnan(z_loss)
+
+    dlogits, = torch.autograd.grad(loss, logits, grad_outputs=torch.ones_like(loss))
+    assert dlogits.shape == (0, V)
+    assert dlogits.dtype == dtype

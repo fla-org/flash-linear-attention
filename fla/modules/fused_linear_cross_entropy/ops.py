@@ -101,7 +101,8 @@ def logsumexp_fwd(x, scale: float | None = None, softcapping: float | None = Non
     ND = triton.cdiv(D, BD)
 
     z = x.new_empty(N, ND, dtype=torch.float)
-    logsumexp_fwd_kernel[(N, ND)](x=x, z=z, scale=scale, softcapping=softcapping, D=D, BD=BD)
+    if N > 0:
+        logsumexp_fwd_kernel[(N, ND)](x=x, z=z, scale=scale, softcapping=softcapping, D=D, BD=BD)
     z = z.logsumexp(-1).view(*shape[:-1])
     if dtype is not None and dtype != torch.float:
         z = z.to(dtype)
@@ -129,6 +130,12 @@ def fused_linear_cross_entropy_fwd(
     world_size = 1 if process_group is None else torch.distributed.get_world_size(process_group)
     # chunking keeps temporary logits storage close to the input tensor size.
     N, H, V = *x.shape, weight.shape[0]
+    if N == 0:
+        loss = x.new_zeros((), dtype=torch.float)
+        dx = torch.zeros_like(x, device=device)
+        dw = torch.zeros_like(weight, device=device) if weight is not None else None
+        db = torch.zeros_like(bias, device=device) if bias is not None else None
+        return loss, dx, dw, db
     NC = min(num_chunks, triton.cdiv(V, H))
     C = triton.next_power_of_2(triton.cdiv(N, NC))
     NC = triton.cdiv(N, C)
@@ -237,7 +244,8 @@ def fused_linear_cross_entropy_bwd(do: torch.Tensor, dx: torch.Tensor, dw: torch
     N, H = dx.shape
     BN = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
 
-    elementwise_mul_kernel[(triton.cdiv(N * H, BN),)](x=dx, g=do, N=N*H, BN=BN, num_warps=STATIC_WARPS)
+    if dx.numel() > 0:
+        elementwise_mul_kernel[(triton.cdiv(N * H, BN),)](x=dx, g=do, N=N*H, BN=BN, num_warps=STATIC_WARPS)
 
     if dw is not None:
         V, H = dw.shape
