@@ -168,6 +168,8 @@ class PaTHAttention(nn.Module):
 
                 past_k = rank_one_update(past_k, w, beta)
                 past_k = rearrange(past_k, '... h d -> ... (h d)')
+                k = self.maybe_k_norm(rearrange(k, '... (h d) -> ... h d', d=self.head_dim))
+                k = rearrange(k, '... h d -> ... (h d)')
                 k = torch.cat([past_k, k], dim=1)
                 v = torch.cat([past_v, v], dim=1)
                 g = torch.cat([past_g, g], dim=1) if g is not None else None
@@ -189,6 +191,7 @@ class PaTHAttention(nn.Module):
                 q = rearrange(q, '... (h d) -> ... h d', d=self.head_dim)
                 k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
+                q = self.maybe_q_norm(q)
                 o = attn_decoding_one_step(q, k, v, g, cu_seqlens=cu_seqlens, do_gate_scale=True)  # reduced to fox's decoding
             # Prefilling
             else:
@@ -211,6 +214,7 @@ class PaTHAttention(nn.Module):
                 k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
                 w = rearrange(w, '... (h d) -> ... h d', d=self.head_dim)
+                q, k = self.maybe_q_norm(q), self.maybe_k_norm(k)
                 w = l2_norm(w, output_dtype=torch.float32)
                 o, k_cache = parallel_path_attn(q=q, k=k, v=v, w=w, beta=beta, g=g,
                                                 cu_seqlens=cu_seqlens, use_cache=use_cache)
